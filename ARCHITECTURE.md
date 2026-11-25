@@ -118,7 +118,7 @@ done when it has a driver and passes that file unchanged.
 | Provider | Module | Backend | Notes |
 |---|---|---|---|
 | `mock` | `gateway/mock.py` | none | Deterministic. The default, used by CI and the demo. Streams in fixed 5-character pieces |
-| `ollama` | `gateway/ollama.py` | Ollama `POST /api/chat` | Standard library only (`urllib` in a worker thread). Streams the NDJSON reply line by line. No redirects, no proxies, `http`/`https` only, response size capped |
+| `ollama` | `gateway/ollama.py` | Ollama `POST /api/chat` | Standard library only (`http.client` in a daemon worker thread, ended from the caller's side when a run stops). Streams the NDJSON reply line by line. No redirects, no proxies, `http`/`https` only, response size capped |
 | `router` | `gateway/routing.py` | other providers | Not an adapter: it chooses one of the configured routes per request (section 4.1). Streams whatever its route streams |
 
 **Selection is configuration.** `gateway/factory.py` turns a `ProviderConfig` (built by
@@ -227,7 +227,9 @@ an execution. Later sinks will write to the database and feed Mission Control.
 
 `model.delta` carries a piece of streamed text and only appears when streaming is on (section
 4.3). `ConsoleSink` ignores it unless asked to show live text, and strips control characters when
-it does. `model.responded` carries the per-call tokens and who answered. `usage.reported` is emitted once,
+it does. Every console line and the CLI's final answer go through the same sanitizer
+(`terminal_safe`), because tool names, results, error messages and answers are all text a model
+or a provider chose. `model.responded` carries the per-call tokens and who answered. `usage.reported` is emitted once,
 just before the terminal event, with the cumulative totals, the per-model breakdown and the cost.
 
 ## 7. Deliberately not built yet

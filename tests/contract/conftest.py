@@ -30,8 +30,13 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     # A separate test checks that the declaration matches the provider.
     streaming_only = metafunc.module.__name__.endswith("test_streaming_contract")
     drivers = [cls for cls in DRIVERS if cls.streams or not streaming_only]
+    if "classified_failure" in metafunc.fixturenames:
+        # Only drivers that turn a real transport failure into a ProviderError
+        # can show that the classification is right.
+        drivers = [cls for cls in drivers if not cls.failures_are_scripted]
     cases: dict[str, tuple[type[Failure] | type[Malformation] | type[StreamFault], str]] = {
         "failure": (Failure, "failures"),
+        "classified_failure": (Failure, "failures"),
         "malformation": (Malformation, "malformations"),
         "stream_fault": (StreamFault, "stream_faults"),
     }

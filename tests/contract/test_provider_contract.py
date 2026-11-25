@@ -103,18 +103,37 @@ def test_usage_is_reported_and_non_negative(driver: ProviderDriver):
     assert isinstance(response.model, str) and response.model
 
 
-def test_failures_are_provider_errors_with_the_right_retryability(
-    driver: ProviderDriver, failure: Failure
-):
+def test_failures_surface_as_provider_errors(driver: ProviderDriver, failure: Failure):
     driver.prime_failure(failure)
     # pytest.raises(ProviderError) fails on any other exception type, which is
     # the "adapters never leak raw provider exceptions" rule.
     with pytest.raises(ProviderError) as caught:
         run(driver.provider.complete(request_for(Message.user("hello"))))
 
-    assert caught.value.retryable is EXPECTED_RETRYABLE[failure]
     assert caught.value.code == "provider_error"
     assert caught.value.message and "\n" not in caught.value.message
+    assert isinstance(caught.value.retryable, bool)
+    assert isinstance(caught.value.unmetered, bool)
+
+
+def test_real_failures_are_classified_with_the_right_retryability(
+    driver: ProviderDriver, classified_failure: Failure
+):
+    """The adapter decides ``retryable`` from what actually happened (ADR-0011).
+
+    This runs only for drivers that produce the failure for real (a status
+    code, a hung socket, a refused connection). A driver that scripts a
+    ``ProviderError`` picks the flag itself, so checking it here would be
+    checking the test's own input.
+    """
+    driver.prime_failure(classified_failure)
+    with pytest.raises(ProviderError) as caught:
+        run(driver.provider.complete(request_for(Message.user("hello"))))
+
+    assert caught.value.retryable is EXPECTED_RETRYABLE[classified_failure]
+    # A request that got an error status, or never connected, did no work. One
+    # whose answer never came may have (ADR-0012).
+    assert caught.value.unmetered is (classified_failure is Failure.TIMEOUT)
 
 
 def test_unusable_responses_are_invalid_model_responses(

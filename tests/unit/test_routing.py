@@ -342,3 +342,28 @@ def test_closing_the_routers_stream_closes_the_routes_stream():
 
     run(read_one_delta_then_leave())
     assert closed == ["closed"]
+
+
+# ----------------------------------------------------- review hardening (M3)
+@pytest.mark.parametrize("unmetered", [True, False])
+@pytest.mark.parametrize("streamed", [True, False])
+def test_route_errors_say_who_was_asked_and_whether_the_answer_was_lost(unmetered, streamed):
+    failure = ProviderError("timed out", retryable=True, unmetered=unmetered)
+    router = RoutingProvider([Route("a", Named("backend", failure), "route-model")])
+    call = (
+        collect_stream(router.stream(request()), "auto") if streamed else router.complete(request())
+    )
+    with pytest.raises(ProviderError) as caught:
+        run(call)
+    error = caught.value
+    assert (error.retryable, error.unmetered) == (True, unmetered)
+    assert (error.provider, error.model) == ("backend", "route-model")
+
+
+def test_a_nested_router_keeps_the_innermost_attribution():
+    failure = ProviderError("timed out", retryable=True, unmetered=True)
+    inner = RoutingProvider([Route("leaf", Named("backend", failure), "leaf-model")])
+    outer = RoutingProvider([Route("outer", inner, "auto")])
+    with pytest.raises(ProviderError) as caught:
+        run(outer.complete(request()))
+    assert (caught.value.provider, caught.value.model) == ("backend", "leaf-model")

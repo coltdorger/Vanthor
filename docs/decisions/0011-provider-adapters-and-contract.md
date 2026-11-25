@@ -181,3 +181,24 @@ guessed name would fail later as a confusing "model not found", so the user is a
 - Size and time caps bound the resources a misbehaving server can consume.
 - No credentials are involved for local Ollama. Base URLs with embedded credentials are rejected so
   they can't end up in logs.
+
+## Amendments
+
+### 2026-11-25: review hardening
+
+- **Transport.** Section 7 describes `urllib` inside `asyncio.to_thread`. The adapter now uses
+  `http.client` directly, in a daemon worker thread, and ends a call from the caller's side by
+  shutting the socket down. The properties section 7 lists (no redirects, no proxies, `http` and
+  `https` only, size and time caps) are unchanged. The consequence "a timed-out call keeps its
+  thread until the socket timeout fires" no longer holds. See ADR-0013 section 9 for the reasons.
+- **Error classification has a second flag.** Besides `retryable`, an adapter sets
+  `ProviderError(unmetered=True)` when the request went out and the answer was lost (a read
+  timeout, a connection cut after sending). The runtime then counts the call as "cost unknown"
+  instead of free (ADR-0012 section 3). The contract suite checks both flags, and only for
+  drivers that produce real transport failures: a driver that scripts a ready-made
+  `ProviderError` chooses the flags itself, so it sets `failures_are_scripted` and is left out of
+  the classification test.
+- **Token counts.** A missing or nonsensical count still becomes `0`. A count above
+  `MAX_TOKEN_COUNT` rejects the response as an `InvalidModelResponse`.
+- **Model name.** `ModelResponse.model` is the model the adapter was asked for, not a name from
+  the server's reply (ADR-0012 section 1).
