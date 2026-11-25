@@ -61,6 +61,8 @@ def test_empty_allowlist_means_deny_all():
         ("VANTHOR_TIMEOUT_SECONDS", "-1"),
         ("VANTHOR_OLLAMA_BASE_URL", "file:///etc/passwd"),
         ("VANTHOR_OLLAMA_BASE_URL", "localhost:11434"),
+        ("VANTHOR_ANTHROPIC_BASE_URL", "http://api.example.com"),
+        ("VANTHOR_ANTHROPIC_BASE_URL", "ftp://127.0.0.1"),
         ("VANTHOR_PROVIDER_TIMEOUT_SECONDS", "0"),
         ("VANTHOR_MAX_PROVIDER_RETRIES", "6"),
         ("VANTHOR_MAX_PROVIDER_RETRIES", "-1"),
@@ -69,6 +71,56 @@ def test_empty_allowlist_means_deny_all():
 def test_invalid_values_fail_fast(key, value):
     with pytest.raises(ConfigurationError, match=key):
         Settings.from_env({key: value})
+
+
+# ------------------------------------------------------------------ anthropic
+FAKE_KEY = "sk-ant-test-FAKE-KEY-do-not-use-0123456789"  # not a real key
+
+
+def test_anthropic_settings_reach_the_provider_config():
+    settings = Settings.from_env(
+        {
+            "VANTHOR_PROVIDER": "anthropic",
+            "VANTHOR_MODEL": "test-model",
+            "ANTHROPIC_API_KEY": FAKE_KEY,
+            "VANTHOR_ANTHROPIC_BASE_URL": "http://127.0.0.1:9999/",
+            "VANTHOR_PROVIDER_TIMEOUT_SECONDS": "12.5",
+        }
+    )
+    config = settings.provider_config()
+    assert (config.provider, config.resolved_model()) == ("anthropic", "test-model")
+    assert config.anthropic_base_url == "http://127.0.0.1:9999"
+    assert config.timeout_seconds == 12.5
+    assert config.anthropic_api_key is not None
+    assert config.anthropic_api_key.get_secret_value() == FAKE_KEY
+
+
+def test_the_api_key_has_one_name_and_no_default():
+    assert Settings.from_env({}).anthropic_api_key is None
+    assert Settings.from_env({"ANTHROPIC_API_KEY": ""}).anthropic_api_key is None
+    # The prefixed spelling is not an alias: one variable to set and to rotate.
+    assert Settings.from_env({"VANTHOR_ANTHROPIC_API_KEY": FAKE_KEY}).anthropic_api_key is None
+
+
+def test_the_api_key_never_shows_when_settings_are_printed_or_serialized():
+    settings = Settings.from_env({"VANTHOR_PROVIDER": "anthropic", "ANTHROPIC_API_KEY": FAKE_KEY})
+    config = settings.provider_config()
+    for shown in (
+        repr(settings),
+        str(settings),
+        settings.model_dump_json(),
+        repr(settings.model_dump()),
+        repr(config),
+        config.model_dump_json(),
+    ):
+        assert FAKE_KEY not in shown
+    assert "**********" in repr(settings)
+
+
+def test_a_configuration_error_next_to_the_key_does_not_repeat_it():
+    with pytest.raises(ConfigurationError) as caught:
+        Settings.from_env({"ANTHROPIC_API_KEY": FAKE_KEY, "VANTHOR_MAX_ITERATIONS": "0"})
+    assert FAKE_KEY not in caught.value.message and FAKE_KEY not in repr(caught.value)
 
 
 # ------------------------------------------------------------------ usage, cost, routing

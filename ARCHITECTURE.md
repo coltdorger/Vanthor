@@ -40,7 +40,7 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 | Module | Subsystem (FOUNDATION §5.2) | Responsibility | Key types |
 |---|---|---|---|
 | `core/` | Core | Provider-independent conversation primitives and the error hierarchy | `Message`, `ToolCall`, `ToolResult`, `Usage`, `VanthorError` |
-| `gateway/` | Gateway | The provider interface and its adapters, streaming, model routing, and usage and cost accounting. Only adapters may import provider SDKs | `ModelProvider`, `StreamingModelProvider`, `ModelRequest`, `ModelResponse`, `ToolSpec`, `StreamEvent`, `StreamAccumulator`, `OllamaProvider`, `ArithmeticMockProvider`, `ScriptedMockProvider`, `RoutingProvider`, `Route`, `UsageLedger`, `PriceTable`, `CostReport`, `build_provider` |
+| `gateway/` | Gateway | The provider interface and its adapters, streaming, model routing, and usage and cost accounting. Only adapters may import provider SDKs | `ModelProvider`, `StreamingModelProvider`, `ModelRequest`, `ModelResponse`, `ToolSpec`, `StreamEvent`, `StreamAccumulator`, `OllamaProvider`, `AnthropicProvider`, `ArithmeticMockProvider`, `ScriptedMockProvider`, `RoutingProvider`, `Route`, `UsageLedger`, `PriceTable`, `CostReport`, `build_provider` |
 | `tools/` | Nexus (initial) | Tool definitions, registration, argument validation, timed execution, result normalization | `Tool`, `ToolRegistry`, `RiskLevel`, `calculator_tool` |
 | `security/` | Sentinel (initial) | Permission policy (default deny) and human approval | `PermissionPolicy`, `AllowlistPolicy`, `Approver`, `DenyingApprover` |
 | `context/` | Memory (initial) | Assembles each model request: system prompt, history, tools | `ContextBuilder` |
@@ -119,11 +119,12 @@ done when it has a driver and passes that file unchanged.
 |---|---|---|---|
 | `mock` | `gateway/mock.py` | none | Deterministic. The default, used by CI and the demo. Streams in fixed 5-character pieces |
 | `ollama` | `gateway/ollama.py` | Ollama `POST /api/chat` | Standard library only (`http.client` in a daemon worker thread, ended from the caller's side when a run stops). Streams the NDJSON reply line by line. No redirects, no proxies, `http`/`https` only, response size capped |
+| `anthropic` | `gateway/anthropic.py` | Anthropic Messages API | The first hosted provider, on the plain `anthropic` SDK, which is an **optional extra** (section 4.4). The SDK's retries are off. Streams server-sent events. No redirects, no environment proxies, HTTPS unless the host is local |
 | `router` | `gateway/routing.py` | other providers | Not an adapter: it chooses one of the configured routes per request (section 4.1). Streams whatever its route streams |
 
 **Selection is configuration.** `gateway/factory.py` turns a `ProviderConfig` (built by
-`Settings.provider_config()` from `VANTHOR_PROVIDER`, `VANTHOR_MODEL`, `VANTHOR_OLLAMA_BASE_URL`,
-`VANTHOR_PROVIDER_TIMEOUT_SECONDS` and, for the router, `VANTHOR_ROUTES_FILE`, or the CLI's
+`Settings.provider_config()` from `VANTHOR_PROVIDER`, `VANTHOR_MODEL`, `VANTHOR_OLLAMA_BASE_URL`, `VANTHOR_ANTHROPIC_BASE_URL`,
+`ANTHROPIC_API_KEY`, `VANTHOR_PROVIDER_TIMEOUT_SECONDS` and, for the router, `VANTHOR_ROUTES_FILE`, or the CLI's
 `--provider` and `--model`) into a provider.
 The factory takes its own config type rather than `Settings` because `config/` imports `runtime/`
 and `gateway/` must not.
@@ -203,6 +204,34 @@ provider.stream() ──► StreamStart
 - **A cut stream's tokens are counted** toward the token budget but not as a model call, and they
   make that model's cost unknown unless it is free.
 
+### 4.4 Hosted providers and optional dependencies (ADR-0014)
+
+A hosted provider brings two things the local ones don't: a vendor SDK and a credential.
+
+- **The SDK is an optional extra.** `uv sync --extra anthropic` installs it. The base install is
+  still Pydantic only. `gateway/anthropic.py` is the only module that may import the SDK, and it
+  does so inside functions, so `import vanthor.gateway` works without it. Selecting the provider
+  without the SDK is a `ConfigurationError` with installation advice. `tests/security/` checks
+  the layering, and CI's `base-install` job checks a real environment without the SDK.
+- **One retry budget.** The SDK would retry by itself. It is built with `max_retries=0`, so a 429
+  or a 529 goes back to the runtime as a retryable `ProviderError`, shows up as a `model.retry`
+  event, and can move to the next route.
+- **The key.** `ANTHROPIC_API_KEY`, held as a `SecretStr` from `Settings` to the adapter. It
+  leaves only in the `Authorization` header. Provider text is scrubbed of it before being quoted,
+  and the adapter's errors don't keep the SDK exception (which references the request) as their
+  cause.
+- **Stop reasons.** `end_turn` and `stop_sequence` end the turn. `max_tokens` and
+  `model_context_window_exceeded` are `MAX_TOKENS`, and a truncated response never passes on a
+  tool call. A `refusal` is a non-retryable `ProviderError`, so it does not fall back to another
+  route. `pause_turn` and unknown reasons are `InvalidModelResponse`.
+- **Cost of lost answers.** A timeout, a connection cut after the request went out, a stream that
+  ends early and a refusal are raised as `unmetered`, so the run's cost becomes unknown instead of
+  too low. A refused connection and an HTTP error status are not. Usage is reported under the
+  requested model, and the non-streaming body is read under a size cap and parsed strictly.
+- **Streaming** maps the SDK's raw events onto the stream events of section 4.3 and uses the same
+  accumulator as every other provider. Tool-call events are held until the stop reason is known.
+- **Not yet:** extended thinking (reasoning blocks are dropped), prompt caching, images.
+
 ## 5. Security model (summary; see [SECURITY.md](SECURITY.md) and ADR-0008)
 
 - **Default deny.** `AllowlistPolicy()` with no arguments grants nothing. The runtime has no default
@@ -234,7 +263,8 @@ just before the terminal event, with the cumulative totals, the per-model breakd
 
 ## 7. Deliberately not built yet
 
-Hosted providers (Anthropic, OpenAI), an async HTTP client for streaming, persistence, sessions across runs, memory retrieval, plugins, agents,
+More hosted providers (OpenAI), extended thinking, prompt caching and image input for the Anthropic
+adapter (ADR-0014 section 7), retry backoff, an async HTTP client for Ollama streaming, persistence, sessions across runs, memory retrieval, plugins, agents,
 an HTTP API, a scheduler, multi-agent orchestration, sandboxed code execution, spending limits
 across executions (per user, workspace or day), routing with health memory. Each has a home in the
 roadmap, and none of them requires changing the loop's contract.

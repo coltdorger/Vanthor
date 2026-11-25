@@ -1,10 +1,13 @@
+import sys
 import typing
 from pathlib import Path
 
 import pytest
+from pydantic import SecretStr
 
 from vanthor.config.settings import Settings
 from vanthor.core.errors import ConfigurationError
+from vanthor.gateway.anthropic import AnthropicProvider
 from vanthor.gateway.factory import (
     DEFAULT_MOCK_MODEL,
     PROVIDER_NAMES,
@@ -18,7 +21,9 @@ from vanthor.gateway.mock import ArithmeticMockProvider
 from vanthor.gateway.ollama import OllamaProvider
 from vanthor.gateway.provider import ModelProvider
 from vanthor.gateway.routing import RoutingProvider
+from vanthor.gateway.streaming import StreamingModelProvider
 
+FAKE_KEY = "sk-ant-test-FAKE-KEY-do-not-use-0123456789"  # not a real key
 EXAMPLES = Path(__file__).resolve().parents[2] / "docs" / "examples"
 
 
@@ -46,7 +51,7 @@ def test_builds_ollama_with_its_settings():
 
 def test_unknown_provider_is_a_clear_configuration_error():
     with pytest.raises(
-        ConfigurationError, match=r"unknown provider 'skynet'.*mock, ollama, router"
+        ConfigurationError, match=r"unknown provider 'skynet'.*anthropic, mock, ollama, router"
     ):
         build_provider(ProviderConfig(provider="skynet"))
 
@@ -73,8 +78,80 @@ def test_every_listed_provider_can_be_built():
     # The router is the one provider made of others, so it also needs a route.
     routes = (RouteConfig(provider="mock"),)
     for name in PROVIDER_NAMES:
-        config = ProviderConfig(provider=name, model="m", routes=routes)
+        config = ProviderConfig(
+            provider=name, model="m", routes=routes, anthropic_api_key=SecretStr(FAKE_KEY)
+        )
         assert isinstance(build_provider(config), ModelProvider)
+
+
+# --------------------------------------------------------------- anthropic
+def test_builds_anthropic_with_its_settings():
+    config = ProviderConfig(
+        provider="anthropic",
+        model="test-model",
+        anthropic_api_key=SecretStr(FAKE_KEY),
+        anthropic_base_url="http://127.0.0.1:9999",
+        timeout_seconds=5,
+    )
+    provider = build_provider(config)
+    assert isinstance(provider, AnthropicProvider)
+    assert isinstance(provider, StreamingModelProvider)
+    assert (provider.name, provider.base_url) == ("anthropic", "http://127.0.0.1:9999")
+    assert config.resolved_model() == "test-model"
+
+
+def test_anthropic_has_no_default_model():
+    # A guessed model name would fail later as "model not found", and a
+    # hardcoded one would go stale. The user chooses, as for Ollama.
+    config = ProviderConfig(provider="anthropic", anthropic_api_key=SecretStr(FAKE_KEY))
+    with pytest.raises(ConfigurationError, match="VANTHOR_MODEL"):
+        build_provider(config)
+
+
+def test_anthropic_without_a_key_names_the_variable_to_set():
+    with pytest.raises(ConfigurationError, match="ANTHROPIC_API_KEY"):
+        build_provider(ProviderConfig(provider="anthropic", model="test-model"))
+
+
+def test_anthropic_without_the_sdk_says_how_to_install_it(monkeypatch):
+    monkeypatch.setitem(sys.modules, "anthropic", None)  # what a base install looks like
+    config = ProviderConfig(
+        provider="anthropic", model="test-model", anthropic_api_key=SecretStr(FAKE_KEY)
+    )
+    with pytest.raises(ConfigurationError, match=r"uv sync --extra anthropic"):
+        build_provider(config)
+    # The other providers do not care.
+    assert isinstance(build_provider(ProviderConfig()), ArithmeticMockProvider)
+
+
+def test_a_route_can_name_the_anthropic_provider():
+    config = ProviderConfig(
+        provider="router",
+        anthropic_api_key=SecretStr(FAKE_KEY),
+        routes=(
+            RouteConfig(provider="ollama", model="llama3.2", name="local"),
+            RouteConfig(provider="anthropic", model="test-model", name="hosted"),
+        ),
+    )
+    router = build_provider(config)
+    assert isinstance(router, RoutingProvider)
+    hosted = router.routes[1]
+    assert (hosted.name, hosted.model) == ("hosted", "test-model")
+    assert isinstance(hosted.provider, AnthropicProvider)
+
+
+def test_an_anthropic_route_needs_a_key_and_a_model():
+    route = RouteConfig(provider="anthropic", model="test-model")
+    with pytest.raises(ConfigurationError, match="ANTHROPIC_API_KEY"):
+        build_provider(ProviderConfig(provider="router", routes=(route,)))
+    with pytest.raises(ConfigurationError, match="needs a model"):
+        build_provider(
+            ProviderConfig(
+                provider="router",
+                anthropic_api_key=SecretStr(FAKE_KEY),
+                routes=(RouteConfig(provider="anthropic"),),
+            )
+        )
 
 
 # ------------------------------------------------------------------ router

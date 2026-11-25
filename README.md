@@ -7,8 +7,8 @@ runtime, tool layer, permissions, context and observability that let a model do 
 auditable work. See [FOUNDATION.md](FOUNDATION.md) for the full charter.
 
 > **Status:** `v0.1.0`, Sprint 001 "Genesis". The core harness runs end to end against a
-> deterministic mock provider, and v0.2 work has added a first real one (local models through
-> Ollama). See [ROADMAP.md](ROADMAP.md).
+> deterministic mock provider, and v0.2 work has added real ones: local models through Ollama
+> and hosted models through Anthropic's API (an optional extra). See [ROADMAP.md](ROADMAP.md).
 
 ## What works today
 
@@ -51,6 +51,7 @@ demonstrated too:
 | `vanthor run "Calculate 25 multiplied by 17" --stream` | The model's text shown live as it arrives (`[STREAM]` lines on stderr) |
 | `vanthor run x --scenario stream-cut --stream` | A stream that drops mid-answer fails the run instead of retrying behind half an answer |
 | `vanthor run "What is 6 times 7?" --provider ollama --model llama3.2` | The same loop driven by a local model (see below) |
+| `vanthor run "What is 6 times 7?" --provider anthropic --model <model-id>` | The same loop driven by a hosted model (needs the optional extra and an API key, see below) |
 | `vanthor tools` | Registered tools, their risk level and whether policy grants them |
 
 ## Quick start
@@ -80,6 +81,32 @@ uv run vanthor run "What is 25 multiplied by 17?" --provider ollama --model llam
 [.env.example](.env.example). A small local model won't always choose to call the tool or phrase
 its answer the same way twice. The harness's behavior (validation, policy, limits, events) is
 identical either way.
+
+### Using a hosted model (Anthropic)
+
+The Anthropic adapter uses the vendor's Python SDK, which is an **optional extra**: the base
+install doesn't include it, and nothing else in VANTHOR needs it. Install it, set your API key
+and choose a model:
+
+```bash
+uv sync --extra anthropic            # plain `uv sync` (the dev setup) already includes it
+export ANTHROPIC_API_KEY=...         # from your Anthropic account. Never commit it
+export VANTHOR_MODEL=<model-id>      # a model your key can use. There is no default
+uv run vanthor run "What is 25 multiplied by 17?" --provider anthropic
+```
+
+On Windows PowerShell use `$env:ANTHROPIC_API_KEY = "..."` and `$env:VANTHOR_MODEL = "..."`.
+
+- **This costs money, and your prompts leave your machine.** Every other provider so far runs
+  locally. Set `VANTHOR_MAX_COST` with a price table (next section) if you want a hard stop.
+- The key is read only from `ANTHROPIC_API_KEY`. VANTHOR never prints it, logs it or puts it in
+  an event, and ignores proxy variables and redirects so it only goes to the API.
+- Without the extra installed, selecting the provider is a clear error telling you to install it.
+- `--stream` works, and a routes file can name `"provider": "anthropic"` next to a local model.
+- Not supported yet: extended thinking, prompt caching and image input.
+
+The reasoning is in
+[ADR-0014](docs/decisions/0014-anthropic-adapter-and-optional-provider-dependencies.md).
 
 ### Token usage, cost and routing
 
@@ -133,7 +160,7 @@ uv run pytest --cov
 
 A **modular monolith** in `src/vanthor/`. The **runtime** (`runtime/`) drives an explicit state
 machine and a bounded loop. It asks the **context builder** (`context/`) what the model should see,
-calls a **provider** (the mock, Ollama, or a router that picks between them) through a provider-independent interface
+calls a **provider** (the mock, Ollama, Anthropic, or a router that picks between them) through a provider-independent interface
 (`gateway/`), optionally as a stream, validates any requested tool call against the **tool registry** (`tools/`), asks the
 **permission policy** (`security/`) whether it may run (default deny), executes it with a timeout,
 and feeds the result back. Every

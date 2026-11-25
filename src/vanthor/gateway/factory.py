@@ -14,9 +14,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from vanthor.core.errors import ConfigurationError
+from vanthor.gateway.anthropic import DEFAULT_BASE_URL as DEFAULT_ANTHROPIC_BASE_URL
+from vanthor.gateway.anthropic import AnthropicProvider
 from vanthor.gateway.config_files import describe_validation_error, read_json_object
 from vanthor.gateway.mock import ArithmeticMockProvider
 from vanthor.gateway.ollama import DEFAULT_BASE_URL, DEFAULT_TIMEOUT_SECONDS, OllamaProvider
@@ -55,6 +57,10 @@ class ProviderConfig(BaseModel):
     provider: str = "mock"
     model: str | None = None
     ollama_base_url: str = DEFAULT_BASE_URL
+    # A SecretStr: the repr of a config, and anything that prints one, shows
+    # asterisks instead of the key.
+    anthropic_api_key: SecretStr | None = None
+    anthropic_base_url: str = DEFAULT_ANTHROPIC_BASE_URL
     timeout_seconds: float = Field(default=DEFAULT_TIMEOUT_SECONDS, gt=0)
     # Only used by the "router" provider, in preference order.
     routes: tuple[RouteConfig, ...] = ()
@@ -74,7 +80,7 @@ class ProviderConfig(BaseModel):
             return ROUTER_MODEL_LABEL
         raise ConfigurationError(
             f"provider '{self.provider}' needs a model: set VANTHOR_MODEL or pass --model "
-            "(for example --model llama3.2)"
+            "(for example --model llama3.2 for Ollama)"
         )
 
 
@@ -84,6 +90,21 @@ def _build_mock(config: ProviderConfig) -> ModelProvider:
 
 def _build_ollama(config: ProviderConfig) -> ModelProvider:
     return OllamaProvider(base_url=config.ollama_base_url, timeout_seconds=config.timeout_seconds)
+
+
+def _build_anthropic(config: ProviderConfig) -> ModelProvider:
+    if config.anthropic_api_key is None:
+        raise ConfigurationError(
+            "provider 'anthropic' needs an API key: set the ANTHROPIC_API_KEY environment variable"
+        )
+    # Importing the adapter module is free. The SDK itself is only imported by
+    # the constructor, which raises a ConfigurationError with installation
+    # advice when the optional extra is missing (ADR-0014).
+    return AnthropicProvider(
+        api_key=config.anthropic_api_key,
+        base_url=config.anthropic_base_url,
+        timeout_seconds=config.timeout_seconds,
+    )
 
 
 def _build_router(config: ProviderConfig) -> ModelProvider:
@@ -120,6 +141,7 @@ def _build_router(config: ProviderConfig) -> ModelProvider:
 _ADAPTERS: dict[str, Callable[[ProviderConfig], ModelProvider]] = {
     "mock": _build_mock,
     "ollama": _build_ollama,
+    "anthropic": _build_anthropic,
 }
 
 _BUILDERS: dict[str, Callable[[ProviderConfig], ModelProvider]] = {

@@ -9,6 +9,7 @@ from vanthor.gateway.accounting import (
     UsageLedger,
     load_price_table,
 )
+from vanthor.gateway.anthropic import AnthropicProvider
 from vanthor.gateway.factory import (
     PROVIDER_NAMES,
     ProviderConfig,
@@ -43,6 +44,7 @@ from vanthor.gateway.streaming import (
 
 __all__ = [
     "PROVIDER_NAMES",
+    "AnthropicProvider",
     "ArithmeticMockProvider",
     "CostReport",
     "ModelCost",

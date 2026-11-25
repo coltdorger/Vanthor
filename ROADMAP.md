@@ -38,7 +38,8 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 
 ## v0.2 preview: what's next
 
-1. `gateway/anthropic.py`: first real provider (plain `anthropic` SDK), behind an optional extra.
+1. `gateway/anthropic.py`: first hosted provider (plain `anthropic` SDK), behind an optional
+   extra. ✅ (ADR-0014. Still needs a manual smoke test with a real API key before v0.2 ships)
 2. `gateway/ollama.py`: local models (Ollama is already installed on the dev laptop).
 3. A provider-contract test suite every adapter must pass (including the mock).
 4. Streaming events in the gateway interface. ✅ (ADR-0013: an optional `stream()` capability,

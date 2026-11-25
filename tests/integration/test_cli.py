@@ -1,10 +1,11 @@
 import io
 import json
 import re
+import sys
 
 import pytest
 
-from tests.contract import fake_ollama
+from tests.contract import fake_anthropic, fake_ollama
 from tests.contract.fake_http import ScriptedHttpServer, unused_local_url
 from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK, EXIT_USAGE, main
 
@@ -18,7 +19,7 @@ def cli(*argv: str) -> tuple[int, str, str]:
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
     for key in list(__import__("os").environ):
-        if key.startswith("VANTHOR_"):
+        if key.startswith("VANTHOR_") or key == "ANTHROPIC_API_KEY":
             monkeypatch.delenv(key)
 
 
@@ -404,3 +405,144 @@ def test_stream_with_a_provider_that_cannot_stream_says_so(monkeypatch):
     assert "[STREAM]" not in err
     # Nothing is said about it when streaming wasn't asked for.
     assert "can't stream" not in cli("run", "x")[2]
+
+
+# ----------------------------------------------------------------- anthropic
+FAKE_KEY = fake_anthropic.FAKE_API_KEY
+
+
+@pytest.fixture
+def anthropic_server(monkeypatch):
+    """A fake Messages API, with the environment pointing the CLI at it."""
+    with ScriptedHttpServer() as server:
+        monkeypatch.setenv("VANTHOR_PROVIDER", "anthropic")
+        monkeypatch.setenv("VANTHOR_MODEL", fake_anthropic.MODEL)
+        monkeypatch.setenv("VANTHOR_ANTHROPIC_BASE_URL", server.url)
+        monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_KEY)
+        yield server
+
+
+def _prime_calculation(server, *, streamed: bool) -> None:
+    arguments = {"operation": "multiply", "a": 25, "b": 17}
+    if streamed:
+        server.enqueue(
+            fake_anthropic.tool_call_stream("calculator", json.dumps(arguments)),
+            fake_anthropic.text_stream("The result ", "is 425."),
+        )
+    else:
+        server.enqueue(
+            fake_anthropic.tool_call_reply(fake_anthropic.tool_use_block("calculator", arguments)),
+            fake_anthropic.text_reply("The result is 425."),
+        )
+
+
+def test_run_through_anthropic(anthropic_server):
+    _prime_calculation(anthropic_server, streamed=False)
+    code, out, err = cli("run", "Calculate 25 multiplied by 17")
+    assert code == EXIT_OK
+    assert out.strip() == "VANTHOR: The result is 425."
+    assert "provider=anthropic" in err
+    assert f"[MODEL] anthropic/{fake_anthropic.MODEL} responded" in err
+    assert "[TOOL] Execution completed." in err
+    # The second request carried the real tool result back as a tool_result block.
+    second = anthropic_server.requests[1].json()
+    assert second["messages"][-1]["content"][0]["type"] == "tool_result"
+    assert json.loads(second["messages"][-1]["content"][0]["content"])["result"] == 425
+    assert FAKE_KEY not in out + err
+
+
+def test_stream_through_anthropic(anthropic_server):
+    _prime_calculation(anthropic_server, streamed=True)
+    code, out, err = cli("run", "Calculate 25 multiplied by 17", "--stream")
+    assert code == EXIT_OK
+    assert out.strip() == "VANTHOR: The result is 425."
+    assert "[STREAM] The result is 425." in err
+    assert anthropic_server.requests[0].json()["stream"] is True
+
+
+def test_anthropic_json_summary_names_the_provider_and_model(anthropic_server):
+    _prime_calculation(anthropic_server, streamed=False)
+    code, out, _ = cli("run", "Calculate 25 multiplied by 17", "--json")
+    summary = json.loads(out)
+    assert code == EXIT_OK
+    assert (summary["provider"], summary["model"]) == ("anthropic", fake_anthropic.MODEL)
+    assert summary["usage"]["total_tokens"] == 2 * (
+        fake_anthropic.INPUT_TOKENS + fake_anthropic.OUTPUT_TOKENS
+    )
+    assert FAKE_KEY not in out
+
+
+def test_anthropic_flag_selects_the_provider(anthropic_server, monkeypatch):
+    monkeypatch.delenv("VANTHOR_PROVIDER")
+    monkeypatch.delenv("VANTHOR_MODEL")
+    anthropic_server.enqueue(fake_anthropic.text_reply("Hello."))
+    code, out, _ = cli("run", "hi", "--provider", "anthropic", "--model", "test-model", "--quiet")
+    assert (code, out.strip()) == (EXIT_OK, "VANTHOR: Hello.")
+    assert anthropic_server.last_request.json()["model"] == "test-model"
+
+
+def test_anthropic_without_a_key_is_a_usage_error(anthropic_server, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    code, out, err = cli("run", "hi")
+    assert code == EXIT_USAGE and out == ""
+    assert "ANTHROPIC_API_KEY" in err
+    assert anthropic_server.requests == []
+
+
+def test_anthropic_without_a_model_is_a_usage_error(anthropic_server, monkeypatch):
+    monkeypatch.delenv("VANTHOR_MODEL")
+    code, _, err = cli("run", "hi")
+    assert code == EXIT_USAGE and "VANTHOR_MODEL" in err
+
+
+def test_anthropic_without_the_sdk_is_a_usage_error_with_install_advice(
+    anthropic_server, monkeypatch
+):
+    monkeypatch.setitem(sys.modules, "anthropic", None)
+    code, _, err = cli("run", "hi")
+    assert code == EXIT_USAGE
+    assert "uv sync --extra anthropic" in err and "vanthor[anthropic]" in err
+
+
+def test_a_rejected_key_fails_the_run_without_printing_the_key(anthropic_server, tmp_path):
+    anthropic_server.enqueue(fake_anthropic.error_reply(401, f"invalid key {FAKE_KEY}"))
+    events_file = tmp_path / "events.jsonl"
+    code, out, err = cli("run", "hi", "--events-file", str(events_file))
+    assert code == EXIT_EXECUTION_FAILED
+    assert "HTTP 401" in out and "check ANTHROPIC_API_KEY" in out
+    assert len(anthropic_server.requests) == 1  # a bad key is not retried
+    assert FAKE_KEY not in out + err + events_file.read_text(encoding="utf-8")
+
+
+def test_an_overloaded_api_is_retried_once_by_the_runtime(anthropic_server):
+    anthropic_server.enqueue(
+        fake_anthropic.error_reply(529, "Overloaded"), fake_anthropic.text_reply("Recovered.")
+    )
+    code, out, err = cli("run", "hi")
+    assert (code, out.strip()) == (EXIT_OK, "VANTHOR: Recovered.")
+    # One retry, made by the runtime and visible in the log. The SDK made none.
+    assert err.count("[MODEL] Retrying after provider error: anthropic returned HTTP 529") == 1
+    assert len(anthropic_server.requests) == 2
+
+
+def test_router_falls_back_from_ollama_to_anthropic(anthropic_server, tmp_path, monkeypatch):
+    routes = tmp_path / "routes.json"
+    routes.write_text(
+        json.dumps(
+            {
+                "routes": [
+                    {"name": "local", "provider": "ollama", "model": "llama3.2"},
+                    {"name": "hosted", "provider": "anthropic", "model": fake_anthropic.MODEL},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("VANTHOR_PROVIDER", "router")
+    monkeypatch.setenv("VANTHOR_ROUTES_FILE", str(routes))
+    monkeypatch.setenv("VANTHOR_OLLAMA_BASE_URL", unused_local_url())
+    anthropic_server.enqueue(fake_anthropic.text_reply("From the hosted route."))
+    code, out, err = cli("run", "hi")
+    assert (code, out.strip()) == (EXIT_OK, "VANTHOR: From the hosted route.")
+    assert "route 'local'" in err
+    assert f"anthropic/{fake_anthropic.MODEL} responded" in err
