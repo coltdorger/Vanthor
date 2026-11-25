@@ -339,3 +339,28 @@ def test_runtime_is_independent_of_registry_contents():
     provider = ScriptedMockProvider([final("no tools needed")])
     ex = Harness(provider, registry=registry).run("hello")
     assert ex.state is S.COMPLETED
+
+
+# ------------------------------------------------------------------ review fixes
+def test_unexpected_provider_exception_fails_the_run_instead_of_raising():
+    class BrokenAdapter:
+        name = "broken"
+
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            raise ConnectionError("socket closed")
+
+    ex = Harness(BrokenAdapter()).run()
+    assert ex.state is S.FAILED
+    assert ex.error_code == "provider_error"
+    assert "ConnectionError" in (ex.error_message or "")
+    assert "socket closed" not in (ex.error_message or "")
+
+
+def test_truncated_answer_is_not_reported_as_completed():
+    truncated = ModelResponse(
+        message=Message.assistant(text="The answer is 4"), stop_reason=StopReason.MAX_TOKENS
+    )
+    ex = Harness(ScriptedMockProvider([truncated])).run()
+    assert ex.state is S.FAILED
+    assert ex.error_code == "output_truncated"
+    assert ex.result is None

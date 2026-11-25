@@ -6,6 +6,21 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The runtime now enforces `requires_approval` itself, so a custom policy that returns ALLOW can't
+  skip the human. Only an explicit `True` from an approver approves.
+- A crashing policy denies and a crashing approver declines (fail closed), instead of escaping
+  `run()`.
+- An unexpected exception from a provider adapter fails the run (`provider_error`) instead of
+  escaping `run()` and leaving the execution non-terminal.
+- An answer cut off by the output token limit (`StopReason.MAX_TOKENS`) ends as `failed`
+  (`output_truncated`) instead of being reported as `completed`.
+- A tool that returns a value JSON can't encode becomes a `tool_crashed` error result instead of
+  an exception that escapes the runtime.
+- `tests/security/` now also forbids `os.system`/`popen`/`exec*`/`spawn*` and attribute-style
+  `eval`/`exec`, which AGENTS.md already prohibited but nothing enforced.
+
 ### Added
 
 - Project charter (`FOUNDATION.md`), README, architecture docs, roadmap, security policy,

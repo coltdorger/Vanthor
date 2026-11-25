@@ -47,6 +47,7 @@ from vanthor.security.policy import (
     Decision,
     DenyingApprover,
     PermissionPolicy,
+    PolicyDecision,
     PolicyRequest,
 )
 from vanthor.tools.base import ToolContext
@@ -177,6 +178,14 @@ class AgentRuntime:
             calls = response.message.tool_calls
             if not calls:
                 text = (response.message.text or "").strip()
+                if response.stop_reason is StopReason.MAX_TOKENS:
+                    # A cut-off answer is not a finished answer: never report it
+                    # as COMPLETED.
+                    raise _Terminate(
+                        _S.FAILED,
+                        "output_truncated",
+                        "the model hit its output token limit before finishing",
+                    )
                 if not text:
                     raise _Terminate(
                         _S.FAILED, InvalidModelResponse.code, "model returned no text and no tools"
@@ -219,6 +228,14 @@ class AgentRuntime:
                     self._emit(execution, EventType.MODEL_RETRY, error=exc.message, attempt=attempt)
                     continue
                 raise _Terminate(_S.FAILED, exc.code, exc.message) from exc
+            except Exception as exc:
+                # An adapter bug or an SDK error it failed to map. Fail the run
+                # instead of escaping run() and leaving the record non-terminal.
+                raise _Terminate(
+                    _S.FAILED,
+                    ProviderError.code,
+                    f"provider raised an unexpected {type(exc).__name__}",
+                ) from exc
             if not isinstance(response, ModelResponse):
                 raise _Terminate(
                     _S.FAILED, InvalidModelResponse.code, "provider returned a non-ModelResponse"
@@ -276,16 +293,26 @@ class AgentRuntime:
             )
         self._emit(execution, EventType.TOOL_VALIDATED, tool_call_id=call.id, tool=tool.name)
 
-        # 2. Permission policy (default deny).
-        decision = self._policy.evaluate(
-            PolicyRequest(
-                tool=tool,
-                arguments=arguments,
-                user_id=execution.user_id,
-                workspace_id=execution.workspace_id,
-                agent_id=execution.agent_id,
+        # 2. Permission policy (default deny). A policy that crashes denies.
+        try:
+            decision = self._policy.evaluate(
+                PolicyRequest(
+                    tool=tool,
+                    arguments=arguments,
+                    user_id=execution.user_id,
+                    workspace_id=execution.workspace_id,
+                    agent_id=execution.agent_id,
+                )
             )
-        )
+        except Exception:
+            decision = PolicyDecision(Decision.DENY, "policy evaluation failed")
+        # A tool that declares requires_approval always gets a human, whatever
+        # the policy said. The runtime enforces this, so a custom policy can't
+        # forget it.
+        if decision.decision is Decision.ALLOW and tool.requires_approval:
+            decision = PolicyDecision(
+                Decision.REQUIRE_APPROVAL, f"tool {tool.name!r} requires approval"
+            )
         if decision.decision is Decision.DENY:
             self._emit(
                 execution,
@@ -306,15 +333,19 @@ class AgentRuntime:
                 tool=tool.name,
                 reason=decision.reason,
             )
-            approved = await self._approver.request(
-                ApprovalRequest(
-                    execution_id=execution.id,
-                    tool_call_id=call.id,
-                    tool_name=tool.name,
-                    arguments=arguments.model_dump(mode="json"),
-                    reason=decision.reason,
+            try:
+                answer = await self._approver.request(
+                    ApprovalRequest(
+                        execution_id=execution.id,
+                        tool_call_id=call.id,
+                        tool_name=tool.name,
+                        arguments=arguments.model_dump(mode="json"),
+                        reason=decision.reason,
+                    )
                 )
-            )
+            except Exception:
+                answer = False  # a broken approval channel declines
+            approved = answer is True  # only an explicit True approves
             self._emit(
                 execution, EventType.APPROVAL_RESOLVED, tool_call_id=call.id, approved=approved
             )

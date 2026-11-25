@@ -115,6 +115,9 @@ class ToolRegistry:
         )
         try:
             output = await asyncio.wait_for(self._invoke(tool, arguments, context), limit)
+            # Normalizing is inside the try: an unserializable return value is
+            # a tool bug and must not escape into the runtime.
+            content = normalize_output(output)
         except TimeoutError:
             return ExecutionOutcome(
                 ok=False,
@@ -131,7 +134,7 @@ class ToolRegistry:
                 content=_error_json("tool_crashed", "the tool failed unexpectedly"),
                 error_code="tool_crashed",
             )
-        return ExecutionOutcome(ok=True, content=normalize_output(output))
+        return ExecutionOutcome(ok=True, content=content)
 
     @staticmethod
     async def _invoke(tool: Tool, arguments: BaseModel, context: ToolContext) -> ToolOutput:

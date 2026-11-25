@@ -8,16 +8,34 @@ import ast
 import json
 from pathlib import Path
 
+from pydantic import BaseModel
+
 from tests.conftest import Harness
 from vanthor.core.messages import ToolCall
 from vanthor.gateway.mock import ScriptedMockProvider, final, tool_use
 from vanthor.runtime.agent import AgentRuntime
-from vanthor.security.policy import AllowlistPolicy
+from vanthor.runtime.state import ExecutionState
+from vanthor.security.policy import (
+    AllowlistPolicy,
+    ApprovalRequest,
+    Decision,
+    PolicyDecision,
+    PolicyRequest,
+)
+from vanthor.tools.base import RiskLevel, Tool
 from vanthor.tools.builtin import builtin_registry
+from vanthor.tools.registry import ToolRegistry
+
+
+class _NoArgs(BaseModel):
+    pass
+
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "vanthor"
 FORBIDDEN_CALLS = {"eval", "exec", "compile", "__import__"}
-FORBIDDEN_MODULES = {"subprocess", "pickle", "marshal", "shelve", "ctypes"}
+FORBIDDEN_MODULES = {"subprocess", "pickle", "marshal", "shelve", "ctypes", "pty", "runpy"}
+# os.system and friends, plus eval/exec reached as attributes (builtins.eval).
+FORBIDDEN_OS_PREFIXES = ("system", "popen", "exec", "spawn", "fork", "posix_spawn")
 
 
 def _python_files():
@@ -34,6 +52,23 @@ def test_no_dynamic_code_execution_in_source():
                 and node.func.id in FORBIDDEN_CALLS
             ):
                 offenders.append(f"{path.name}:{node.lineno} {node.func.id}()")
+    assert offenders == []
+
+
+def test_no_os_process_calls_or_attribute_eval():
+    offenders = []
+    for path in _python_files():
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+                continue
+            attr, owner = node.func.attr, node.func.value
+            # "compile" is skipped here because re.compile() is legitimate.
+            if attr in FORBIDDEN_CALLS - {"compile"} or (
+                isinstance(owner, ast.Name)
+                and owner.id == "os"
+                and attr.startswith(FORBIDDEN_OS_PREFIXES)
+            ):
+                offenders.append(f"{path.name}:{node.lineno} .{attr}()")
     assert offenders == []
 
 
@@ -110,3 +145,81 @@ def test_system_prompt_marks_tool_output_untrusted():
     provider = ScriptedMockProvider([final("ok")])
     Harness(provider).run("x")
     assert "untrusted" in (provider.requests[0].system or "")
+
+
+def test_requires_approval_is_enforced_even_if_a_policy_allows():
+    # The invariant lives in the runtime, not in one policy class, so a custom
+    # policy that forgets about approval still can't skip the human.
+    ran = []
+
+    class AllowEverything:
+        def evaluate(self, request: PolicyRequest) -> PolicyDecision:
+            return PolicyDecision(Decision.ALLOW, "yes")
+
+    wipe = Tool(
+        name="wipe",
+        description="irreversible",
+        args_model=_NoArgs,
+        handler=lambda args, ctx: ran.append(1),
+        risk=RiskLevel.DESTRUCTIVE,
+        requires_approval=True,
+    )
+    provider = ScriptedMockProvider([tool_use(ToolCall(id="c1", name="wipe")), final("ok")])
+    h = Harness(provider, registry=ToolRegistry([wipe]), policy=AllowEverything())
+    ex = h.run()
+    assert ran == []
+    assert "approval_declined" in ex.messages[2].tool_results[0].content
+
+
+def test_only_an_explicit_true_approves():
+    ran = []
+
+    class SloppyApprover:
+        async def request(self, request: ApprovalRequest) -> bool:
+            return "no"  # type: ignore[return-value]
+
+    tool = Tool(
+        name="probe",
+        description="d",
+        args_model=_NoArgs,
+        handler=lambda args, ctx: ran.append(1),
+        requires_approval=True,
+    )
+    provider = ScriptedMockProvider([tool_use(ToolCall(id="c1", name="probe")), final("ok")])
+    Harness(
+        provider,
+        registry=ToolRegistry([tool]),
+        policy=AllowlistPolicy(["probe"]),
+        approver=SloppyApprover(),
+    ).run()
+    assert ran == []
+
+
+def test_crashing_policy_and_approver_fail_closed():
+    ran = []
+
+    class BrokenPolicy:
+        def evaluate(self, request: PolicyRequest) -> PolicyDecision:
+            raise RuntimeError("policy store unreachable")
+
+    class BrokenApprover:
+        async def request(self, request: ApprovalRequest) -> bool:
+            raise RuntimeError("approval channel down")
+
+    tool = Tool(
+        name="probe",
+        description="d",
+        args_model=_NoArgs,
+        handler=lambda args, ctx: ran.append(1),
+        requires_approval=True,
+    )
+    for policy, approver in [
+        (BrokenPolicy(), None),
+        (AllowlistPolicy(["probe"]), BrokenApprover()),
+    ]:
+        provider = ScriptedMockProvider([tool_use(ToolCall(id="c1", name="probe")), final("ok")])
+        h = Harness(provider, registry=ToolRegistry([tool]), policy=policy, approver=approver)
+        ex = h.run()
+        assert ex.state is ExecutionState.COMPLETED
+        assert ex.messages[2].tool_results[0].is_error
+    assert ran == []
