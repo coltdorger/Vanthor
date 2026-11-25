@@ -53,6 +53,12 @@ Design notes:
   so stored history never ends in a half-finished turn. A storage failure at
   either end fails the run instead of quietly running without its history or
   reporting success for a turn that was not kept (ADR-0016).
+* **Storage never runs on the event loop.** A store's calls block (a SQLite
+  writer waits up to five seconds for another process), and the event loop
+  is what enforces the wall-clock limit and cancellation. Loading, saving
+  and retrieval each run in a worker thread. A save that has started can't
+  be recalled, so the run waits for its outcome even when it is being
+  cancelled, and the record says truthfully whether the turn was stored.
 """
 
 from __future__ import annotations
@@ -62,6 +68,7 @@ import contextlib
 import json
 from datetime import UTC, datetime
 from decimal import Decimal
+from re import fullmatch
 
 from vanthor.context.builder import ContextBuilder
 from vanthor.core.errors import (
@@ -75,7 +82,7 @@ from vanthor.gateway.accounting import CostReport, ModelUsage, PriceTable, forma
 from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse, StopReason
 from vanthor.gateway.streaming import StreamAccumulator, StreamingModelProvider, TextDelta
 from vanthor.memory.retrieval import Retriever
-from vanthor.memory.store import Scope, SessionStore
+from vanthor.memory.store import IDENTIFIER_PATTERN, Scope, SessionRecord, SessionStore
 from vanthor.observability.events import Event, EventBus, EventType
 from vanthor.runtime.execution import (
     CancellationToken,
@@ -194,7 +201,7 @@ class AgentRuntime:
         try:
             try:
                 async with asyncio.timeout(execution.limits.timeout_seconds) as deadline:
-                    self._load_session(execution)
+                    await self._load_session(execution)
                     await self._retrieve_knowledge(execution)
                     await self._loop(execution, token)
             except _Terminate as stop:
@@ -266,7 +273,7 @@ class AgentRuntime:
                 execution.result = text
                 # Saved before the run is declared complete: "completed" on a
                 # persisted run means the turn is in the session.
-                self._save_session(execution)
+                await self._save_session(execution)
                 self._finish(execution, _S.COMPLETED)
                 return
 
@@ -287,7 +294,7 @@ class AgentRuntime:
                 "the user or workspace ID can't be used as a storage scope",
             ) from exc
 
-    def _load_session(self, execution: Execution) -> None:
+    async def _load_session(self, execution: Execution) -> None:
         """Put the session's stored messages in front of this run's objective.
 
         What comes back is untrusted data that the store has validated into
@@ -297,14 +304,30 @@ class AgentRuntime:
         if self._sessions is None:
             return
         scope = self._session_scope(execution)
+        if fullmatch(IDENTIFIER_PATTERN, execution.session_id) is None:
+            # The store would refuse this ID when the turn is saved, which is
+            # after the model has been called and paid for. Refuse it now.
+            raise _Terminate(
+                _S.FAILED,
+                StorageError.code,
+                "a session ID must be 1 to 64 letters, digits, dots, dashes or underscores, "
+                "and start with a letter or a digit",
+            )
         try:
-            stored = self._sessions.load_messages(scope, execution.session_id)
+            # In a worker thread: a read waits for a writer in another
+            # process, and the event loop must stay free to enforce the
+            # run's timeout. Abandoning a read on timeout is harmless.
+            loaded = await asyncio.to_thread(
+                self._sessions.load_session, scope, execution.session_id
+            )
         except StorageError as exc:
             # Running without the history would answer a different
             # conversation from the one the caller asked to continue.
             raise _Terminate(_S.FAILED, exc.code, exc.message) from exc
+        stored = loaded.messages
         execution.messages[0:0] = [item.message for item in stored]
         execution.history_length = len(stored)
+        execution.history_revision = loaded.revision
         self._emit(
             execution,
             EventType.SESSION_LOADED,
@@ -312,31 +335,53 @@ class AgentRuntime:
             messages=len(stored),
         )
 
-    def _save_session(self, execution: Execution) -> None:
-        """Append this run's messages to its session, all or none."""
+    async def _save_session(self, execution: Execution) -> None:
+        """Append this run's messages to its session, all or none.
+
+        The write runs in a worker thread, and a thread can't be stopped. If
+        the run is cancelled or times out while the write is in flight, this
+        waits for the write to end before passing the cancellation on, and
+        records what it did: the run then ends as cancelled or timed out
+        *with* ``session_saved`` true, because that is what happened.
+        """
         if self._sessions is None:
             return
+        store = self._sessions
         scope = self._session_scope(execution)
-        new = execution.new_messages
-        try:
-            record = self._sessions.append_messages(
+        new = list(execution.new_messages)
+
+        def append() -> SessionRecord:
+            return store.append_messages(
                 scope,
                 execution.session_id,
                 execution_id=execution.id,
                 messages=new,
                 expected_count=execution.history_length,
+                expected_revision=execution.history_revision,
                 title=execution.objective,
             )
+
+        write = asyncio.ensure_future(asyncio.to_thread(append))
+        try:
+            record = await asyncio.shield(write)
         except StorageError as exc:
             raise _Terminate(
                 _S.FAILED, exc.code, f"the answer was produced but not saved: {exc.message}"
             ) from exc
+        except asyncio.CancelledError:
+            await asyncio.wait([write])
+            if not write.cancelled() and write.exception() is None:
+                self._session_saved(execution, len(new), write.result())
+            raise
+        self._session_saved(execution, len(new), record)
+
+    def _session_saved(self, execution: Execution, count: int, record: SessionRecord) -> None:
         execution.session_saved = True
         self._emit(
             execution,
             EventType.SESSION_SAVED,
             session_id=execution.session_id,
-            messages=len(new),
+            messages=count,
             total_messages=record.message_count,
         )
 

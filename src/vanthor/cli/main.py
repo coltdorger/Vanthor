@@ -37,6 +37,7 @@ them to the model as untrusted reference data. ``--no-knowledge`` (or
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import sys
 from collections.abc import Sequence
@@ -134,6 +135,9 @@ def main(
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
 ) -> int:
+    _make_streams_safe(
+        *(real for given, real in ((stdout, sys.stdout), (stderr, sys.stderr)) if given is None)
+    )
     out, err = stdout or sys.stdout, stderr or sys.stderr
     args = build_parser().parse_args(argv)
     try:
@@ -149,6 +153,29 @@ def main(
     if args.command == "knowledge":
         return knowledge_cli.run(args, settings, out, err)
     return _cmd_run(args, settings, out, err)
+
+
+def _make_streams_safe(*streams: object) -> None:
+    """Make sure printing can't fail on a character the output encoding lacks.
+
+    A terminal usually speaks UTF-8. Output redirected to a file or a pipe on
+    Windows usually gets the ANSI code page (cp1252), which has no "→" and no
+    emoji, and Python's default for stdout is to raise ``UnicodeEncodeError``
+    for them: a stored note or a model's answer with one such character
+    would end the command with a traceback after the work was done.
+
+    ``backslashreplace`` writes such a character as ``\\u2192`` instead. It
+    was chosen over ``replace`` (which writes ``?``) because it loses
+    nothing: the redirected answer still says which character was there, and
+    it is what Python already does for stderr. The encoding itself is left
+    alone, since whoever reads the file or the pipe expects it.
+
+    Only real text streams are touched. A test's ``StringIO``, or anything
+    else a caller passes to :func:`main`, is none of this function's business.
+    """
+    for stream in streams:
+        if isinstance(stream, io.TextIOWrapper) and stream.errors == "strict":
+            stream.reconfigure(errors="backslashreplace")
 
 
 def _cmd_tools(settings: Settings, out: TextIO) -> int:

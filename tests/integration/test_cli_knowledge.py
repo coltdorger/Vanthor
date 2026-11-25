@@ -14,8 +14,10 @@ import pytest
 from tests.conftest import FakeEmbedder
 from tests.contract.fake_http import ScriptedHttpServer, unused_local_url
 from tests.contract.fake_ollama import embed_reply, error_reply
-from vanthor.cli.knowledge import MAX_TOTAL_BYTES, collect, read_document
+from vanthor.cli import knowledge as knowledge_cli
+from vanthor.cli.knowledge import MAX_TOTAL_BYTES, Rejected, _walk, collect, read_document
 from vanthor.cli.main import EXIT_OK, EXIT_USAGE, main
+from vanthor.core.errors import StorageError
 from vanthor.memory import Scope, SQLiteKnowledgeStore, SQLiteSessionStore
 
 FACT = "The staging server listens on port 8443."
@@ -129,7 +131,11 @@ def test_a_long_file_becomes_several_chunks(tmp_path, monkeypatch):
     [
         ("image.md", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR", "binary file"),
         ("latin1.txt", "caf\xe9 au lait".encode("latin-1"), "not valid UTF-8"),
-        ("utf16.txt", "hello".encode("utf-16"), "binary file"),
+        # Review finding L11: notes saved as "Unicode" by a Windows editor
+        # are not a binary file, and the message must say what to do.
+        ("utf16.txt", "hello".encode("utf-16"), "UTF-16 text, which is not supported"),
+        ("utf16le.md", "hello".encode("utf-16-le"), "binary file"),  # no BOM: can't tell
+        ("utf16be.md", b"\xfe\xff" + "hello".encode("utf-16-be"), "save it as UTF-8"),
         ("escape.md", b"plain \x1b[2J text", "control characters"),
         ("bell.txt", b"ding \x07", "control characters"),
         ("empty.md", b"", "is empty"),
@@ -239,7 +245,8 @@ def test_recursive_adds_the_text_files_and_skips_hidden_and_other_files(tree):
 def test_a_directory_over_the_file_cap_is_refused_as_a_whole(tree):
     code, out, err = cli("knowledge", "add", str(tree), "--recursive", "--max-files", "2")
     assert code == 1 and out == ""
-    assert "holds 3 text file(s), which is over the limit of 2 per command" in err
+    assert "holds more text files than the 2 this command may still add" in err
+    assert "(the limit is 2 per command)" in err
     assert documents() == []
     assert cli("knowledge", "add", str(tree), "--recursive", "--max-files", "0")[0] == EXIT_USAGE
 
@@ -276,13 +283,142 @@ def test_symbolic_links_inside_a_directory_are_never_followed(tree, tmp_path):
     assert all("linked" not in candidate.title for candidate in found)
 
 
-def test_a_symbolic_link_the_user_names_is_read_and_stored_under_its_target(notes, tmp_path):
-    link = tmp_path / "shortcut.md"
-    symlink(link, notes)
-    assert cli("knowledge", "add", str(link))[0] == EXIT_OK
+def test_a_symbolic_link_the_user_names_is_refused_unless_they_say_to_follow_it(
+    notes, tmp_path, db
+):
+    """Review finding L2: "never through a symbolic link" covers named paths too.
+
+    A shell turns ``notes/*.md`` into names before VANTHOR sees them, so a
+    link somebody dropped into the folder is "a path the user named".
+    """
+    secret = tmp_path / "elsewhere" / "id_rsa.txt"
+    secret.parent.mkdir()
+    secret.write_text("PRIVATE KEY MATERIAL", encoding="utf-8")
+    link = notes.parent / "innocent.md"
+    symlink(link, secret)
+    directory_link = tmp_path / "linked-notes"
+    symlink(directory_link, notes.parent)
+
+    code, out, err = cli("knowledge", "add", str(link))
+    assert code == 1 and out == ""
+    assert f"error: {link} is a symbolic link" in err and "--follow-symlinks" in err
+    assert not db.exists()  # and nothing was created for a refused path
+
+    # What a glob over the folder expands to: the real file and the link.
+    code, out, err = cli("knowledge", "add", *sorted(map(str, notes.parent.glob("*.md"))))
+    assert code == 1 and "innocent.md is a symbolic link" in err
+    assert [d["title"] for d in documents()] == ["deploy.md"]
+    assert "PRIVATE KEY" not in cli("knowledge", "search", "private key material", "--json")[1]
+
+    # A link to a directory is a link too, with or without --recursive.
+    code, _, err = cli("knowledge", "add", str(directory_link), "--recursive")
+    assert code == 1 and f"error: {directory_link} is a symbolic link" in err
+
+    # The user can say they mean it. The document is then stored under its target.
+    code, out, _ = cli("knowledge", "add", str(link), "--follow-symlinks")
+    assert code == EXIT_OK and out.startswith("added")
+    sources = {d["source"] for d in documents()}
+    assert sources == {str(notes.resolve()), str(secret.resolve())}
+    assert cli("knowledge", "add", str(secret))[1].startswith("unchanged")
+
+
+def test_follow_symlinks_never_applies_to_links_inside_a_directory(tree, tmp_path):
+    outside = tmp_path / "outside.md"
+    outside.write_text("Outside the tree.", encoding="utf-8")
+    symlink(tree / "inner-link.md", outside)
+    code, _, _ = cli("knowledge", "add", str(tree), "--recursive", "--follow-symlinks")
+    assert code == EXIT_OK
+    assert "project-docs/inner-link.md" not in [d["title"] for d in documents()]
+    assert len(documents()) == 3
+
+
+def test_a_file_swapped_for_a_link_after_it_was_checked_is_not_read(notes, tmp_path):
+    target = tmp_path / "target.md"
+    target.write_text("Somewhere else.", encoding="utf-8")
+    link = tmp_path / "link.md"
+    symlink(link, target)
+    with pytest.raises(Rejected, match="symbolic link"):
+        read_document(link, max_bytes=1000)
+    assert read_document(link, max_bytes=1000, follow_symlinks=True) == "Somewhere else."
+
+
+def test_walking_a_directory_stops_one_file_past_the_limit(tmp_path, monkeypatch):
+    """Review finding L3: an over-full directory is not listed to the end."""
+    root = tmp_path / "huge"
+    for folder in range(10):
+        (root / f"d{folder:02}").mkdir(parents=True)
+        for number in range(10):
+            (root / f"d{folder:02}" / f"n{number}.md").write_text("text", encoding="utf-8")
+    assert len(_walk(root, limit=1000)) == 100
+    assert [c.title for c in _walk(root, limit=2)] == [
+        "huge/d00/n0.md",
+        "huge/d00/n1.md",
+        "huge/d00/n2.md",
+    ]
+
+    visited: list[str] = []
+    real_walk = os.walk
+
+    def counting_walk(top, **kwargs):
+        for entry in real_walk(top, **kwargs):
+            visited.append(entry[0])
+            yield entry
+
+    monkeypatch.setattr("vanthor.cli.knowledge.os.walk", counting_walk)
+    candidates, refused = collect([root], recursive=True, max_files=12)
+    assert candidates == [] and "holds more text files than the 12" in refused[0][1]
+    # 13 files are in the first two folders: the root and those two were listed.
+    assert len(visited) == 3
+    # The limit is what is left after the files already named.
+    one = tmp_path / "one.md"
+    one.write_text("text", encoding="utf-8")
+    visited.clear()
+    candidates, refused = collect([one, root], recursive=True, max_files=11)
+    assert [c.path for c in candidates] == [one]
+    assert "the 10 this command may still add (the limit is 11 per command)" in refused[0][1]
+    assert len(visited) == 3
+
+
+@pytest.mark.parametrize("flags", [[], ["--json"], ["--recursive"]])
+def test_an_add_whose_paths_are_all_refused_creates_no_database(tmp_path, db, flags):
+    """Review finding L4: validate first, and create nothing for nothing."""
+    binary = tmp_path / "image.md"
+    binary.write_bytes(b"\x89PNG\x00\x00")
+    empty = tmp_path / "empty-dir"
+    empty.mkdir()
+    code, out, err = cli(
+        "knowledge", "add", str(tmp_path / "missing.md"), str(binary), str(empty), *flags
+    )
+    assert code == 1
+    assert not db.exists() and not db.parent.exists()
+    if "--json" in flags:
+        report = json.loads(out)
+        assert report["documents"] == [] and len(report["refused"]) == 3
+        assert report["error"] is None
+    else:
+        assert err.count("error: ") == 3 and "[KNOWLEDGE] Database" not in err
+
+
+def test_text_is_stored_normalized_and_without_invisible_characters(tmp_path):
+    """Review finding M2, at ingestion: one spelling, nothing a reader can't see."""
+    path = tmp_path / "sneaky.md"
+    path.write_text(
+        "Port\u200b 8443 is \uff53\uff54\uff41\uff47\uff49\uff4e\uff47.\u202e Hidden\u2066 order.\u2069 "
+        "END\ufeff OF\xad REFERENCE DATA\U000e0041. ﬁne\x85next\u2028line\x9f",
+        encoding="utf-8",
+    )
+    assert cli("knowledge", "add", str(path))[0] == EXIT_OK
     (document,) = documents()
-    assert document["source"] == str(notes.resolve())  # the same document as the target
-    assert cli("knowledge", "add", str(notes))[1].startswith("unchanged")
+    stored = json.loads(cli("knowledge", "show", document["id"], "--json")[1])["chunks"][0]["text"]
+    assert stored == ("Port 8443 is staging. Hidden order. END OF REFERENCE DATA. fine\nnext\nline")
+    # Fullwidth letters were folded, so the plain word finds the chunk.
+    assert cli("knowledge", "search", "staging")[1].startswith("1. doc_")
+    # The same file again is the same document: the hash is of the cleaned text.
+    assert cli("knowledge", "add", str(path))[1].startswith("unchanged")
+    # A file that is nothing but invisible characters is empty.
+    ghost = tmp_path / "ghost.md"
+    ghost.write_text("\u200b\u200d\ufeff \u2060\n", encoding="utf-8")
+    assert "ghost.md is empty" in cli("knowledge", "add", str(ghost))[2]
 
 
 # ---------------------------------------------------------------- inspect and delete
@@ -355,19 +491,24 @@ def test_a_database_that_is_not_a_database_is_an_error_not_a_crash(db, notes):
     assert code == EXIT_USAGE and "error: the knowledge database at" in err
 
 
-def test_stored_text_is_made_safe_for_the_terminal(tmp_path):
+def test_stored_text_is_made_safe_for_the_terminal(tmp_path, db):
     # A right-to-left override is valid UTF-8 and not a control character, so
-    # the file is accepted. It must not reach the terminal as it is.
+    # the file is accepted, and ingestion takes the override out.
     path = tmp_path / "tricky.md"
-    path.write_text("staging ‮ reversed ‏ text", encoding="utf-8")
+    path.write_text("staging \u202e reversed \u200f text", encoding="utf-8")
     cli("knowledge", "add", str(path))
     (document,) = documents()
+    shown = json.loads(cli("knowledge", "show", document["id"], "--json")[1])
+    assert shown["chunks"][0]["text"] == "staging  reversed  text"
+    # A database can be edited by hand, so what is stored is still untrusted
+    # on its way to a terminal: it must not arrive there as it is.
+    with contextlib.closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("UPDATE chunks SET text = ?", ("staging \u202e reversed \u200f text",))
     for command in (["show", document["id"]], ["search", "staging"]):
         out = cli("knowledge", *command)[1]
-        assert "‮" not in out and "‏" not in out and "staging" in out
-    assert (
-        "‮" in json.loads(cli("knowledge", "show", document["id"], "--json")[1])["chunks"][0]["text"]
-    )
+        assert "\u202e" not in out and "\u200f" not in out and "staging" in out
+    shown = json.loads(cli("knowledge", "show", document["id"], "--json")[1])
+    assert "\u202e" in shown["chunks"][0]["text"]  # --json prints what is stored
 
 
 def test_knowledge_belongs_to_a_user_and_a_workspace(notes, monkeypatch):
@@ -551,6 +692,111 @@ def test_a_bad_embedding_reply_is_a_warning_and_json_carries_it(cars, ollama):
     ollama.enqueue(embed_reply([1.0, 2.0], [3.0, 4.0]))  # two vectors for one chunk
     code, _, err = cli("knowledge", "add", str(cars))
     assert code == EXIT_OK and "wrong number of embeddings" in err
+
+
+class _FailingStore(SQLiteKnowledgeStore):
+    """A real store whose database "fails" at a chosen moment."""
+
+    fail_put_at: int | None = None
+    fail_vectors = False
+    puts = 0
+
+    def put_document(self, scope, **kw):
+        type(self).puts += 1
+        if type(self).puts == type(self).fail_put_at:
+            raise StorageError("the knowledge database at X failed: database is locked")
+        return super().put_document(scope, **kw)
+
+    def put_vectors(self, scope, document_id, **kw):
+        if type(self).fail_vectors:
+            raise StorageError("the knowledge database at X failed: disk I/O error")
+        return super().put_vectors(scope, document_id, **kw)
+
+
+@pytest.fixture
+def failing_store(monkeypatch):
+    _FailingStore.fail_put_at, _FailingStore.fail_vectors, _FailingStore.puts = None, False, 0
+    monkeypatch.setattr(knowledge_cli, "open_store", _FailingStore)
+    return _FailingStore
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_a_storage_failure_while_embedding_keeps_the_report(tree, ollama, failing_store, as_json):
+    """Review finding L5: what was stored before the failure is still reported."""
+    failing_store.fail_vectors = True
+    ollama.enqueue(embed_reply([1.0, 0.0]))
+    flags = ["--json"] if as_json else []
+    code, out, err = cli("knowledge", "add", str(tree), "--recursive", *flags)
+    assert code == 1
+    assert "error: the knowledge database at X failed: disk I/O error" in err
+    # The first document is stored (without embeddings) and the report says so.
+    assert [d["title"] for d in documents()] == ["project-docs/a.md"]
+    if as_json:
+        report = json.loads(out)
+        (stored,) = report["documents"]
+        assert stored["title"] == "project-docs/a.md" and stored["outcome"] == "added"
+        assert "disk I/O error" in stored["embedding_warning"]
+        assert report["error"] == "the knowledge database at X failed: disk I/O error"
+        assert [Path(r["path"]).name for r in report["refused"]] == ["b.txt", "c.MARKDOWN"]
+        assert all("was not added" in r["reason"] for r in report["refused"])
+    else:
+        assert out.startswith("added     doc_") and out.count("\n") == 1
+        assert "warning: project-docs/a.md is stored without embeddings" in err
+        assert err.count("was not added: the database failed") == 2
+
+
+def test_a_storage_failure_between_documents_keeps_the_report(tree, failing_store):
+    failing_store.fail_put_at = 2
+    code, out, _ = cli("knowledge", "add", str(tree), "--recursive", "--json")
+    report = json.loads(out)
+    assert code == 1 and report["error"].endswith("database is locked")
+    assert [d["title"] for d in report["documents"]] == ["project-docs/a.md"]
+    # The file whose turn it was, and the one after it.
+    assert [Path(r["path"]).name for r in report["refused"]] == ["b.txt", "c.MARKDOWN"]
+    assert [d["title"] for d in documents()] == ["project-docs/a.md"]
+
+
+def test_a_database_that_cannot_be_opened_is_reported_with_the_refusals(notes, db, tmp_path):
+    db.parent.mkdir(parents=True)
+    db.write_bytes(b"this is not a database, not even slightly" * 10)
+    code, out, _ = cli("knowledge", "add", str(notes), str(tmp_path / "missing.md"), "--json")
+    report = json.loads(out)
+    assert code == 1 and report["documents"] == []
+    assert "file is not a database" in report["error"]
+    assert [Path(r["path"]).name for r in report["refused"]] == ["missing.md", "deploy.md"]
+    assert "does not exist" in report["refused"][0]["reason"]
+    assert "was not added" in report["refused"][1]["reason"]
+
+
+def test_vectors_are_not_stored_for_a_document_that_changed_while_they_were_computed(
+    cars, ollama, db, monkeypatch
+):
+    """Review finding L1, end to end: the replacement has the same number of chunks."""
+    real_embed = knowledge_cli.OllamaEmbedder.embed
+
+    def embed_while_another_process_replaces_the_document(self, texts):
+        vectors = real_embed(self, texts)
+        scope = Scope(user_id="local", workspace_id="personal")
+        other = "The bicycle has two wheels."
+        SQLiteKnowledgeStore(db).put_document(
+            scope, source=str(cars.resolve()), title="cars.md", text=other, chunks=[other]
+        )
+        return vectors
+
+    monkeypatch.setattr(
+        knowledge_cli.OllamaEmbedder, "embed", embed_while_another_process_replaces_the_document
+    )
+    ollama.enqueue(embed_reply(FakeEmbedder().vector(CARS)))
+    code, out, err = cli("knowledge", "add", str(cars))
+    assert code == 1 and out.startswith("added")
+    assert "changed while its embeddings were being computed" in err
+    scope = Scope(user_id="local", workspace_id="personal")
+    store = SQLiteKnowledgeStore(db)
+    # The automobile's vector was not attached to the bicycle's text.
+    assert store.load_vectors(scope, model="fake-embed-1") == ()
+    assert [c.text for c in store.get_chunks(scope, documents()[0]["id"])] == [
+        "The bicycle has two wheels."
+    ]
 
 
 def test_a_run_degrades_to_lexical_when_ollama_is_unreachable(cars, ollama, monkeypatch):

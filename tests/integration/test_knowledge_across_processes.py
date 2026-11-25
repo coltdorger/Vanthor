@@ -40,16 +40,17 @@ def vanthor(tmp_path: Path):
         "PYTHONIOENCODING": "utf-8",
     }
 
-    def call(*argv: str, **extra_env: str) -> subprocess.CompletedProcess[str]:
+    def call(*argv: str, _raw: bool = False, **extra_env: str) -> subprocess.CompletedProcess:
+        # ``_raw`` returns bytes, for tests that choose the child's encoding.
+        decoding = {} if _raw else {"text": True, "encoding": "utf-8"}
         return subprocess.run(  # noqa: S603 - a fixed interpreter and test-chosen arguments
             [sys.executable, "-m", "vanthor", *argv],
             env=env | extra_env,
             cwd=tmp_path,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
             timeout=120,
             check=False,
+            **decoding,
         )
 
     call.db = db  # type: ignore[attr-defined]
@@ -149,3 +150,75 @@ def test_resume_and_retrieval_together_across_three_processes(vanthor, notes):
     # The session holds the conversation, not the reference data.
     shown = vanthor("sessions", "show", session, "--json").stdout
     assert "VANTHOR_REFERENCE" not in shown and json.loads(shown)["message_count"] == 8
+
+
+# ---------------------------------------------------------------- redirected output (review, M6)
+ARROW_NOTE = "Deploys go staging → production, and a green build gets a 🚀 in the channel."
+
+
+def _redirected(vanthor, *argv: str, encoding: str) -> tuple[int, str, str]:
+    """Run the CLI with stdout and stderr as pipes that use ``encoding``.
+
+    ``PYTHONIOENCODING=cp1252`` gives the child the streams it gets on
+    Windows when its output is redirected to a file or a pipe: cp1252, with
+    the default ``strict`` error handling on stdout.
+    """
+    done = vanthor(*argv, PYTHONIOENCODING=encoding, _raw=True)
+    codec = encoding.partition(":")[0]
+    return done.returncode, done.stdout.decode(codec), done.stderr.decode(codec)
+
+
+@pytest.fixture
+def arrow_note(vanthor, tmp_path: Path) -> Path:
+    path = tmp_path / "arrows.md"
+    path.write_text(f"# Releases\n\n{ARROW_NOTE}\n", encoding="utf-8")
+    assert vanthor("knowledge", "add", str(path)).returncode == 0
+    return path
+
+
+def test_knowledge_search_survives_an_output_encoding_without_the_characters(vanthor, arrow_note):
+    """A stored note with "→" and an emoji, printed to a cp1252 pipe.
+
+    This used to end in ``UnicodeEncodeError`` and a traceback: the note was
+    found and could not be shown.
+    """
+    code, out, err = _redirected(vanthor, "knowledge", "search", "green build", encoding="cp1252")
+    assert code == 0, err
+    assert "Traceback" not in err and "UnicodeEncodeError" not in err
+    # Nothing is lost: the characters cp1252 lacks arrive as escapes.
+    assert "staging \\u2192 production" in out and "gets a \\U0001f680 in the channel" in out
+    assert out.startswith("1. doc_")
+    # --json was never affected (JSON escapes non-ASCII itself), and still isn't.
+    code, out, _ = _redirected(
+        vanthor, "knowledge", "search", "green build", "--json", encoding="cp1252"
+    )
+    assert code == 0 and ARROW_NOTE in json.loads(out)["hits"][0]["text"]
+    code, out, _ = _redirected(vanthor, "knowledge", "show", _only_id(vanthor), encoding="cp1252")
+    assert code == 0 and "\\u2192" in out
+
+
+def test_a_run_survives_an_output_encoding_without_the_characters(vanthor, arrow_note):
+    question = "Where do deploys go after staging?"
+    for flags in ([], ["--quiet"], ["--stream"]):
+        code, out, err = _redirected(vanthor, "run", question, *flags, encoding="cp1252")
+        assert code == 0, err
+        assert "Traceback" not in err and "UnicodeEncodeError" not in err
+        assert out.strip() == (
+            "VANTHOR: According to arrows.md (chunk 0): Deploys go staging \\u2192 production, "
+            "and a green build gets a \\U0001f680 in the channel."
+        )
+
+
+def test_an_output_encoding_that_has_the_characters_is_left_alone(vanthor, arrow_note):
+    code, out, _ = _redirected(vanthor, "knowledge", "search", "green build", encoding="utf-8")
+    assert code == 0 and "staging → production" in out and "🚀" in out and "\\u2192" not in out
+    # A handler the user chose is theirs: only the crashing default is replaced.
+    code, out, _ = _redirected(
+        vanthor, "knowledge", "search", "green build", encoding="cp1252:replace"
+    )
+    assert code == 0 and "staging ? production" in out and "\\u2192" not in out
+
+
+def _only_id(vanthor) -> str:
+    (document,) = json.loads(vanthor("knowledge", "list", "--json").stdout)["documents"]
+    return str(document["id"])

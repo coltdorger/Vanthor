@@ -19,7 +19,14 @@ import pytest
 
 from vanthor.core.errors import SessionConflict, StorageError
 from vanthor.core.messages import Message, ToolCall, ToolResult
-from vanthor.memory import Scope, SessionStore, SQLiteSessionStore, title_from
+from vanthor.memory import (
+    NO_REVISION,
+    LoadedSession,
+    Scope,
+    SessionStore,
+    SQLiteSessionStore,
+    title_from,
+)
 from vanthor.memory.sqlite import LATEST_VERSION, MIGRATIONS, Migration
 
 SCOPE = Scope(user_id="colt", workspace_id="vanthor")
@@ -232,6 +239,117 @@ def test_rewind_removes_whole_turns_from_the_end(store):
     )
     assert store.rewind_session(SCOPE, "ses_1", turns=2) == 6
     assert [m.message for m in store.load_messages(SCOPE, "ses_1")] == turn()
+
+
+def test_a_rewind_then_an_append_of_the_same_length_is_a_conflict(store):
+    """The regression test for count-only conflict detection (ADR-0016, review fixes).
+
+    A run loads four messages. Somebody rewinds the last turn and another
+    run appends a different turn of the same length. The session has four
+    messages again, and they are not the four this run answered.
+    """
+    save(store, messages=[Message.user("Q1"), Message.assistant("A1")])
+    save(
+        store,
+        execution_id="exe_2",
+        messages=[Message.user("Q2"), Message.assistant("A2")],
+        expected_count=2,
+    )
+    loaded = store.load_session(SCOPE, "ses_1")
+    assert len(loaded.messages) == 4 and loaded.revision
+
+    assert store.rewind_session(SCOPE, "ses_1") == 2
+    other = [Message.user("something else"), Message.assistant("entirely")]
+    save(store, execution_id="exe_3", messages=other, expected_count=2)
+    assert store.get_session(SCOPE, "ses_1").message_count == 4  # the count can't tell
+
+    late = [Message.user("Q3"), Message.assistant("A3")]
+    with pytest.raises(SessionConflict, match="rewound or rewritten"):
+        save(
+            store,
+            execution_id="exe_4",
+            messages=late,
+            expected_count=4,
+            expected_revision=loaded.revision,
+        )
+    assert store.load_messages(SCOPE, "ses_1")[-1].message.text == "entirely"
+    # A caller that read the session as it is now may append.
+    current = store.load_session(SCOPE, "ses_1")
+    saved = save(
+        store,
+        execution_id="exe_4",
+        messages=late,
+        expected_count=4,
+        expected_revision=current.revision,
+    )
+    assert saved.message_count == 6 and saved.revision != current.revision
+
+
+def test_the_revision_changes_with_the_messages_and_only_with_them(store):
+    assert store.load_session(SCOPE, "ses_1") == LoadedSession()
+    assert LoadedSession().revision == NO_REVISION
+    first = save(store, expected_revision=NO_REVISION).revision
+    assert first and store.load_session(SCOPE, "ses_1").revision == first
+    assert [m.message for m in store.load_session(SCOPE, "ses_1").messages] == turn()
+    # A new title is not a new conversation.
+    store.rename_session(SCOPE, "ses_1", "Renamed")
+    assert store.get_session(SCOPE, "ses_1").revision == first
+    second = save(store, execution_id="exe_2", expected_count=4, expected_revision=first).revision
+    assert second != first
+    store.rewind_session(SCOPE, "ses_1")
+    third = store.get_session(SCOPE, "ses_1").revision
+    assert third not in {first, second}
+    # A rewind that removes nothing changes nothing.
+    assert store.rewind_session(SCOPE, "nope") == 0
+    # A new session is only "new" to a caller that saw none.
+    with pytest.raises(SessionConflict):
+        save(store, "ses_new", expected_revision="0" * 32)
+    with pytest.raises(SessionConflict):
+        save(store, execution_id="exe_3", expected_count=4, expected_revision=NO_REVISION)
+
+
+def test_a_session_deleted_and_started_again_is_not_the_one_that_was_loaded(store):
+    save(store)
+    loaded = store.load_session(SCOPE, "ses_1")
+    store.delete_session(SCOPE, "ses_1")
+    save(store, execution_id="exe_2", messages=turn("Other", "Other answer"))
+    with pytest.raises(SessionConflict, match="rewound or rewritten"):
+        save(store, execution_id="exe_3", expected_count=4, expected_revision=loaded.revision)
+
+
+def test_a_database_from_before_revisions_is_migrated_and_stays_usable(db):
+    """Schema 2 had no revision column. Its sessions get the empty revision."""
+    db.parent.mkdir(parents=True, exist_ok=True)
+    for migration in MIGRATIONS[:2]:
+        for statement in migration.statements:
+            raw(db, statement)
+    now = "2026-11-24T10:00:00+00:00"
+    raw(
+        db,
+        "INSERT INTO sessions VALUES ('colt', 'vanthor', 'ses_1', 'old', ?, ?, 1, 2)",
+        now,
+        now,
+    )
+    for position, message in enumerate([Message.user("hi"), Message.assistant("Hello.")]):
+        raw(
+            db,
+            "INSERT INTO messages VALUES ('colt', 'vanthor', 'ses_1', ?, 'exe_1', ?, ?, ?)",
+            position,
+            now,
+            message.role.value,
+            message.model_dump_json(),
+        )
+    assert raw(db, "PRAGMA user_version") == [(2,)]
+    store = SQLiteSessionStore(db)
+    assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)]
+    loaded = store.load_session(SCOPE, "ses_1")
+    assert [m.message.text for m in loaded.messages] == ["hi", "Hello."]
+    assert loaded.revision == NO_REVISION
+    # It can be continued, and from then on it has a real revision.
+    saved = save(store, execution_id="exe_2", expected_count=2, expected_revision=loaded.revision)
+    assert saved.message_count == 6 and saved.revision
+    with pytest.raises(SessionConflict):
+        save(store, execution_id="exe_3", expected_count=6, expected_revision=loaded.revision)
 
 
 def test_rewinding_more_turns_than_exist_empties_the_session(store):

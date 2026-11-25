@@ -8,6 +8,7 @@ bodies are real HTTP, not patched functions.
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
@@ -88,6 +89,48 @@ def test_a_server_that_trickles_the_body_hits_the_deadline(server):
         embedder(server, timeout_seconds=0.3).embed(["text"])
 
 
+def test_a_server_that_trickles_the_headers_hits_the_deadline(server):
+    """Review finding M3: the deadline covers the headers, not only the body.
+
+    One byte every 50 ms never trips a per-read socket timeout of 0.3 s, and
+    the headers below would take four seconds to arrive that way.
+    """
+    server.enqueue(
+        Reply(body=json.dumps({"embeddings": [[1.0]]}).encode(), header_drip_seconds=0.05)
+    )
+    started = time.monotonic()
+    with pytest.raises(EmbeddingError, match=r"timed out after 0\.3s"):
+        embedder(server, timeout_seconds=0.3).embed(["text"])
+    assert time.monotonic() - started < 1.5
+
+
+def test_a_server_that_trickles_an_error_body_hits_the_deadline(server):
+    """Review finding M3: the body of an error response is under the deadline too."""
+    body = json.dumps({"error": "x" * 200}).encode()
+    server.enqueue(Reply(status=500, body=body, drip_seconds=0.05))
+    started = time.monotonic()
+    with pytest.raises(EmbeddingError, match=r"timed out after 0\.3s"):
+        embedder(server, timeout_seconds=0.3).embed(["text"])
+    assert time.monotonic() - started < 1.5
+
+
+def test_the_deadline_is_one_budget_for_the_whole_exchange(server):
+    # Slow headers and then a slow body: each alone would fit, together they don't.
+    body = json.dumps({"embeddings": [[1.0] * 40]}).encode()
+    server.enqueue(Reply(body=body, drip_seconds=0.01, header_drip_seconds=0.005))
+    started = time.monotonic()
+    with pytest.raises(EmbeddingError, match="timed out"):
+        embedder(server, timeout_seconds=0.6).embed(["text"])
+    assert time.monotonic() - started < 2.0
+
+
+def test_slow_headers_inside_the_deadline_are_fine(server):
+    server.enqueue(
+        Reply(body=json.dumps({"embeddings": [[1.0, 2.0]]}).encode(), header_drip_seconds=0.001)
+    )
+    assert embedder(server, timeout_seconds=5).embed(["text"]) == [[1.0, 2.0]]
+
+
 def test_a_missing_model_says_how_to_get_it(server):
     server.enqueue(error_reply(404, 'model "embed-model" not found'))
     with pytest.raises(EmbeddingError) as failure:
@@ -148,6 +191,9 @@ def test_an_oversized_response_is_refused(server):
         (json_reply({"embeddings": [[1.0, None]]}), "not a list of numbers"),
         (json_reply({"embeddings": [[1.0] * 8193]}), "not a list of numbers"),
         (json_reply({"embeddings": [[0.0, 0.0]]}), "all zeros"),
+        # Finite in a float64, and too large for the float32 a vector is stored as.
+        (Reply(body=b'{"embeddings": [[1e300, 1.0]]}'), "outside the float32 range"),
+        (Reply(body=b'{"embeddings": [[1.0, -3.5e38]]}'), "outside the float32 range"),
         (json_reply({"embeddings": [[10**400]]}), "failed unexpectedly (OverflowError)"),
     ],
 )

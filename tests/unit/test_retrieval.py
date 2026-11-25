@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import FakeEmbedder
+from vanthor.core.errors import StorageError
 from vanthor.memory import KnowledgeRetriever, Retriever, Scope, SQLiteKnowledgeStore
 from vanthor.memory.retrieval import (
     Embedder,
@@ -64,6 +65,23 @@ def test_cosine_similarity():
     assert cosine_similarity([1, 0], [1, 0, 0]) == 0.0
     assert cosine_similarity([], []) == 0.0
     assert cosine_similarity([0, 0], [1, 1]) == 0.0
+
+
+@pytest.mark.parametrize(
+    ("a", "b"),
+    [
+        ([1e300, 1.0], [1e300, 1.0]),  # the squares overflow to infinity
+        ([1e300, -1e300], [1e300, 1e300]),  # infinity minus infinity
+        ([1.7e308, 1.7e308], [1.0, 1.0]),  # a partial sum overflows
+        ([float("inf"), 1.0], [1.0, 1.0]),
+        ([float("nan"), 1.0], [1.0, 1.0]),
+        ([1e-200, 1e-200], [1e-200, 1e-200]),  # the squares underflow to zero
+    ],
+)
+def test_cosine_similarity_never_raises_and_is_always_finite(a, b):
+    """Review finding M4: a huge coordinate must not crash retrieval."""
+    assert cosine_similarity(a, b) == 0.0
+    assert cosine_similarity(b, a) == 0.0
 
 
 def test_reciprocal_rank_fusion_rewards_agreement():
@@ -208,6 +226,40 @@ def test_an_embedder_that_returns_the_wrong_number_of_vectors_degrades(store):
     result = KnowledgeRetriever(store, embedder=embedder).retrieve(SCOPE, "automobile")
     assert result.mode == "lexical" and "exactly one vector" in (result.degraded or "")
     assert len(result.hits) == 1
+
+
+def test_any_failure_of_the_semantic_layer_that_is_not_storage_degrades(store):
+    embedder = FakeEmbedder()
+    put(store, "deploy.md", ["The staging server listens on port 8443."], embedder)
+
+    class Buggy(FakeEmbedder):
+        def embed(self, texts):
+            raise OverflowError("math range error with a secret query in it")
+
+    result = KnowledgeRetriever(store, embedder=Buggy()).retrieve(SCOPE, "staging port")
+    assert result.mode == "lexical" and len(result.hits) == 1
+    # The kind of error, and nothing the error said.
+    assert result.degraded == "the semantic layer failed unexpectedly (OverflowError)"
+
+    class Huge(FakeEmbedder):
+        def embed(self, texts):
+            return [[1e300] * len(embedder.vector(text)) for text in texts]
+
+    result = KnowledgeRetriever(store, embedder=Huge()).retrieve(SCOPE, "staging port")
+    assert len(result.hits) == 1 and result.hits[0].lexical_rank == 1
+    assert result.hits[0].semantic_rank is None  # not comparable, so not a candidate
+
+
+def test_a_storage_failure_in_the_semantic_layer_is_not_hidden_as_degradation(store, monkeypatch):
+    embedder = FakeEmbedder()
+    put(store, "deploy.md", ["The staging server listens on port 8443."], embedder)
+
+    def broken(scope, *, model):
+        raise StorageError("a stored embedding does not have the size its row declares")
+
+    monkeypatch.setattr(store, "load_vectors", broken)
+    with pytest.raises(StorageError, match="stored embedding"):
+        KnowledgeRetriever(store, embedder=embedder).retrieve(SCOPE, "staging port")
 
 
 def test_a_long_query_is_cut_before_it_is_embedded(store):

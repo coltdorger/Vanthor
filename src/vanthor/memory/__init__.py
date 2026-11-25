@@ -9,6 +9,7 @@ from vanthor.memory.knowledge import (
     DocumentRecord,
     KnowledgeStore,
     chunk_text,
+    clean_text,
     content_hash,
     normalize_text,
 )
@@ -23,6 +24,8 @@ from vanthor.memory.sqlite import SQLiteSessionStore
 from vanthor.memory.sqlite_knowledge import SQLiteKnowledgeStore, count_stored_documents
 from vanthor.memory.store import (
     MAX_TITLE_CHARS,
+    NO_REVISION,
+    LoadedSession,
     Scope,
     SessionRecord,
     SessionStore,
@@ -32,6 +35,7 @@ from vanthor.memory.store import (
 
 __all__ = [
     "MAX_TITLE_CHARS",
+    "NO_REVISION",
     "AddOutcome",
     "AddResult",
     "Chunk",
@@ -41,6 +45,7 @@ __all__ = [
     "Embedder",
     "KnowledgeRetriever",
     "KnowledgeStore",
+    "LoadedSession",
     "RetrievalResult",
     "RetrievedChunk",
     "Retriever",
@@ -51,6 +56,7 @@ __all__ = [
     "SessionStore",
     "StoredMessage",
     "chunk_text",
+    "clean_text",
     "content_hash",
     "count_stored_documents",
     "normalize_text",

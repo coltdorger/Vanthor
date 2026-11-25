@@ -30,6 +30,8 @@ from vanthor.core.messages import Message
 # free of anything a path, a shell or a terminal treats specially.
 IDENTIFIER_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
 MAX_TITLE_CHARS = 80
+# The revision of a session that doesn't exist (yet).
+NO_REVISION = ""
 
 
 class _Frozen(BaseModel):
@@ -55,6 +57,12 @@ class SessionRecord(_Frozen):
     created_at: datetime
     updated_at: datetime
     message_count: int = Field(ge=0)
+    # Which version of the conversation this is: a random token that is
+    # replaced every time the messages change (a turn appended, turns
+    # rewound). Two reads that see the same revision saw the same messages.
+    # Empty for a session stored before revisions existed and not changed
+    # since. A session that doesn't exist has NO_REVISION.
+    revision: str = NO_REVISION
 
 
 class StoredMessage(_Frozen):
@@ -65,6 +73,13 @@ class StoredMessage(_Frozen):
     execution_id: str
     created_at: datetime
     message: Message
+
+
+class LoadedSession(_Frozen):
+    """A session's messages together with the revision they were read at."""
+
+    messages: tuple[StoredMessage, ...] = ()
+    revision: str = NO_REVISION
 
 
 def title_from(text: str) -> str:
@@ -93,6 +108,15 @@ class SessionStore(Protocol):
         """The session's messages in order. Empty if the session doesn't exist."""
         ...
 
+    def load_session(self, scope: Scope, session_id: str) -> LoadedSession:
+        """The session's messages and the revision they belong to, read together.
+
+        What a caller that will append later needs: the revision is the one
+        these exact messages have, because both come from one read. A
+        session that doesn't exist is no messages and ``NO_REVISION``.
+        """
+        ...
+
     def append_messages(
         self,
         scope: Scope,
@@ -102,6 +126,7 @@ class SessionStore(Protocol):
         messages: Sequence[Message],
         expected_count: int,
         title: str,
+        expected_revision: str | None = None,
     ) -> SessionRecord:
         """Add one turn to the end of a session, creating the session if needed.
 
@@ -109,6 +134,15 @@ class SessionStore(Protocol):
         many messages the caller believes the session has (0 for a new one).
         If it has a different number, somebody else wrote to it in the
         meantime and :class:`~vanthor.core.errors.SessionConflict` is raised.
+
+        A count alone can't see every change: rewinding a turn and appending
+        another of the same length leaves the count where it was.
+        ``expected_revision`` is the ``revision`` the session had when the
+        caller read it (``NO_REVISION`` for one that didn't exist). When it
+        is given and the session's revision is different now, the same
+        :class:`~vanthor.core.errors.SessionConflict` is raised. A caller
+        that read the session before writing to it should always pass it.
+
         ``title`` is used only when the session is created.
         """
         ...

@@ -8,12 +8,18 @@ bound parameters only, the scope in every key and every statement.
 
 What is specific to knowledge:
 
-* **Lexical search is SQLite's FTS5** with BM25 ranking. The index
-  (``chunks_fts``) is *derived* data: it can always be rebuilt from the
-  ``chunks`` table, so it is not part of the versioned schema. This store
-  creates it when it is missing and fills it from ``chunks``. That keeps
-  FTS5 a requirement of knowledge only: a Python whose SQLite was built
-  without it can still use sessions, and gets a clear error here.
+* **Lexical search is SQLite's FTS5** with BM25 ranking. An index is
+  *derived* data: it can always be rebuilt from the ``chunks`` table, so it
+  is not part of the versioned schema. This store creates one when it is
+  missing and fills it from ``chunks``. That keeps FTS5 a requirement of
+  knowledge only: a Python whose SQLite was built without it can still use
+  sessions, and gets a clear error here.
+* **One index per scope.** BM25 weighs a word by how rare it is in the index
+  and a chunk by how long it is next to the index's average. In one shared
+  index those numbers would come from everybody's text, so a score, and the
+  order of two results, would say something about what other scopes have
+  stored. Each scope therefore has its own FTS5 table, named after a hash of
+  the scope (:func:`index_name`), and a search reads no other.
 * **Search terms are data.** FTS5 has a query language (``AND``, ``NEAR``,
   ``column:``, ``*``). A term is only ever sent inside double quotes, with
   any quote in it doubled, which FTS5 reads as a plain string.
@@ -24,13 +30,16 @@ What is specific to knowledge:
 
 from __future__ import annotations
 
+import hashlib
 import math
 import sys
 import uuid
 from array import array
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from re import fullmatch
 
 from pydantic import ValidationError
 
@@ -53,25 +62,48 @@ from vanthor.memory.store import Scope
 MAX_SEARCH_TERMS = 32
 MAX_VECTOR_DIMENSIONS = 8192
 
-# The full-text index. "porter" stems English words, so "deploy" also finds
+# The full-text indexes. "porter" stems English words, so "deploy" also finds
 # "deployed" and "deployment". "unicode61" splits on anything that isn't a
 # letter or a digit and folds case and accents. Only ``text`` is searchable:
-# the UNINDEXED columns ride along so that a search can filter by scope and
-# say which chunk it found without joining another table.
-_INDEX_NAME = "chunks_fts"
-_DDL_CREATE_INDEX = (
-    "CREATE VIRTUAL TABLE chunks_fts USING fts5("
+# the UNINDEXED columns ride along so that a search can say which chunk it
+# found without joining another table, and so that every statement still
+# names the scope even though the table already belongs to one.
+#
+# There is one index per scope, so these five statements are templates: the
+# only thing ever put into ``{index}`` is :func:`index_name`'s result, which
+# is "chunks_fts_" and 32 hexadecimal digits. Every value is still bound.
+_INDEX_NAME_PATTERN = r"chunks_fts_[0-9a-f]{32}"
+_FTS_CREATE = (
+    "CREATE VIRTUAL TABLE {index} USING fts5("
     "text, user_id UNINDEXED, workspace_id UNINDEXED, document_id UNINDEXED, "
     "position UNINDEXED, tokenize = 'porter unicode61 remove_diacritics 2')"
 )
-_DDL_TABLE_EXISTS = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?"
-# Maintenance, not a query: copies every chunk into a new, empty index. It is
-# the one statement here without a scope filter, because it rebuilds the
-# index for everybody, and it carries each row's scope with it.
-_DDL_FILL_INDEX = (
-    "INSERT INTO chunks_fts (text, user_id, workspace_id, document_id, position) "
-    "SELECT text, user_id, workspace_id, document_id, position FROM chunks"
+# Copies one scope's chunks into its new, empty index.
+_FTS_FILL = (
+    "INSERT INTO {index} (user_id, workspace_id, document_id, position, text) "
+    "SELECT user_id, workspace_id, document_id, position, text FROM chunks "
+    "WHERE user_id = ? AND workspace_id = ?"
 )
+_FTS_INSERT = (
+    "INSERT INTO {index} (user_id, workspace_id, document_id, position, text) "
+    "VALUES (?, ?, ?, ?, ?)"
+)
+_FTS_DELETE = "DELETE FROM {index} WHERE user_id = ? AND workspace_id = ? AND document_id = ?"
+# bm25() is smaller for a better match (it is negative), so ascending order
+# is best first. The tie-break makes the order the same on every run.
+_FTS_SEARCH = (
+    "SELECT document_id, position, bm25({index}) FROM {index} "
+    "WHERE user_id = ? AND workspace_id = ? AND {index} MATCH ? "
+    "ORDER BY bm25({index}), document_id, position LIMIT ?"
+)
+_DDL_TABLE_EXISTS = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?"
+# Maintenance, not queries: the two statements here without a scope filter.
+# The first finds out whose chunks exist, so that each scope's index can be
+# rebuilt from them. The second removes the single index that every scope
+# shared before each had its own.
+_DDL_SCOPES_WITH_CHUNKS = "SELECT DISTINCT user_id, workspace_id FROM chunks"
+_LEGACY_INDEX_NAME = "chunks_fts"
+_DDL_DROP_LEGACY_INDEX = "DROP TABLE chunks_fts"
 
 _SQL_DOCUMENT_COLUMNS = (
     "id, source, title, content_hash, char_count, chunk_count, created_at, updated_at"
@@ -111,20 +143,6 @@ _SQL_GET_CHUNK = (
     "SELECT position, text FROM chunks "
     "WHERE user_id = ? AND workspace_id = ? AND document_id = ? AND position = ?"
 )
-_SQL_INSERT_INDEX_ROW = (
-    "INSERT INTO chunks_fts (user_id, workspace_id, document_id, position, text) "
-    "VALUES (?, ?, ?, ?, ?)"
-)
-_SQL_DELETE_INDEX_ROWS = (
-    "DELETE FROM chunks_fts WHERE user_id = ? AND workspace_id = ? AND document_id = ?"
-)
-# bm25() is smaller for a better match (it is negative), so ascending order
-# is best first. The tie-break makes the order the same on every run.
-_SQL_SEARCH = (
-    "SELECT document_id, position, bm25(chunks_fts) FROM chunks_fts "
-    "WHERE user_id = ? AND workspace_id = ? AND chunks_fts MATCH ? "
-    "ORDER BY bm25(chunks_fts), document_id, position LIMIT ?"
-)
 _SQL_INSERT_VECTOR = (
     "INSERT INTO chunk_vectors "
     "(user_id, workspace_id, document_id, position, model, dimensions, vector) "
@@ -151,11 +169,59 @@ def _new_document_id() -> str:
     return f"doc_{uuid.uuid4().hex[:12]}"
 
 
+def index_name(scope: Scope) -> str:
+    """The name of ``scope``'s full-text index.
+
+    A hash, not the IDs themselves: a scope ID may contain dots and dashes
+    and is case-sensitive, and a table name is neither. 128 bits of SHA-256
+    keep two scopes from ever sharing a name. The NUL between the two IDs
+    can't occur in either, so ("ab", "c") and ("a", "bc") differ.
+    """
+    digest = hashlib.sha256(f"{scope.user_id}\x00{scope.workspace_id}".encode()).hexdigest()
+    return f"chunks_fts_{digest[:32]}"
+
+
+@dataclass(frozen=True)
+class _ScopeIndex:
+    """One scope's index: its table name and the statements that use it."""
+
+    name: str
+    create: str
+    fill: str
+    insert: str
+    delete: str
+    search: str
+
+    @classmethod
+    def of(cls, scope: Scope) -> _ScopeIndex:
+        name = index_name(scope)
+        if fullmatch(_INDEX_NAME_PATTERN, name) is None:  # pragma: no cover - a hash is hex
+            raise StorageError("a search index name is not valid")
+        return cls(
+            name,
+            *(
+                template.format(index=name)
+                for template in (_FTS_CREATE, _FTS_FILL, _FTS_INSERT, _FTS_DELETE, _FTS_SEARCH)
+            ),
+        )
+
+
+def _without_fts5(exc: StorageError) -> StorageError:
+    """``exc``, or a clearer error when it says this SQLite has no FTS5."""
+    if "no such module" not in exc.message:
+        return exc
+    return StorageError(
+        "knowledge search needs SQLite's FTS5 extension, and the SQLite library "
+        "this Python was built with doesn't have it. Use a Python from python.org "
+        "or from uv (`uv python install`): both include FTS5"
+    )
+
+
 class SQLiteKnowledgeStore:
     """A :class:`~vanthor.memory.knowledge.KnowledgeStore` in one SQLite file.
 
     Creating the store creates the file if needed, brings the schema up to
-    date and makes sure the full-text index exists. It never keeps a
+    date and rebuilds any search index that is missing. It never keeps a
     connection open.
     """
 
@@ -173,32 +239,64 @@ class SQLiteKnowledgeStore:
         self._clock = clock
         self._id_factory = id_factory
         self._database.prepare()
-        self._ensure_index()
+        self._rebuild_indexes()
 
     @property
     def path(self) -> Path:
         return self._database.path
 
-    # ================================================================ the index
-    def _ensure_index(self) -> None:
+    # ================================================================ the indexes
+    @staticmethod
+    def _table_exists(connection: Connection, name: str) -> bool:
+        return connection.execute(_DDL_TABLE_EXISTS, (name,)).fetchone() is not None
+
+    def _ensure_index(self, connection: Connection, scope: Scope) -> _ScopeIndex:
+        """``scope``'s index, created and filled from its chunks if it is missing.
+
+        Needs the write lock, so two processes can't both create it.
+        """
+        index = _ScopeIndex.of(scope)
+        if not self._table_exists(connection, index.name):
+            connection.execute(index.create)
+            connection.execute(index.fill, (scope.user_id, scope.workspace_id))
+        return index
+
+    def _stale_indexes(self, connection: Connection) -> tuple[bool, list[Scope]]:
+        """Whether the old shared index is still there, and who has chunks but no index."""
+        legacy = self._table_exists(connection, _LEGACY_INDEX_NAME)
+        missing: list[Scope] = []
+        for user_id, workspace_id in connection.execute(_DDL_SCOPES_WITH_CHUNKS).fetchall():
+            try:
+                scope = Scope(user_id=user_id, workspace_id=workspace_id)
+            except ValidationError as exc:
+                raise StorageError("a stored chunk has a scope that is not valid") from exc
+            if not self._table_exists(connection, index_name(scope)):
+                missing.append(scope)
+        return legacy, missing
+
+    def _rebuild_indexes(self) -> None:
+        """Bring the derived data up to date: one index per scope that has chunks.
+
+        Does nothing, and takes no write lock, when every index is in place.
+        A database written before each scope had its own index has one shared
+        ``chunks_fts`` table instead. It is dropped and every scope's index is
+        rebuilt from ``chunks``, which loses nothing.
+        """
         with self._database.transaction(write=False) as connection:
-            if connection.execute(_DDL_TABLE_EXISTS, (_INDEX_NAME,)).fetchone() is not None:
-                return
+            legacy, missing = self._stale_indexes(connection)
+        if not legacy and not missing:
+            return
         try:
             with self._database.transaction(write=True) as connection:
-                # Checked again under the write lock: another process may
-                # have built the index while this one waited.
-                if connection.execute(_DDL_TABLE_EXISTS, (_INDEX_NAME,)).fetchone() is None:
-                    connection.execute(_DDL_CREATE_INDEX)
-                    connection.execute(_DDL_FILL_INDEX)
+                # Looked at again under the write lock: another process may
+                # have done some or all of this while this one waited.
+                legacy, missing = self._stale_indexes(connection)
+                if legacy:
+                    connection.execute(_DDL_DROP_LEGACY_INDEX)
+                for scope in missing:
+                    self._ensure_index(connection, scope)
         except StorageError as exc:
-            if "no such module" in exc.message:
-                raise StorageError(
-                    "knowledge search needs SQLite's FTS5 extension, and the SQLite library "
-                    "this Python was built with doesn't have it. Use a Python from python.org "
-                    "or from uv (`uv python install`): both include FTS5"
-                ) from exc
-            raise
+            raise _without_fts5(exc) from exc
 
     # ================================================================ documents
     def _find(self, connection: Connection, scope: Scope, source: str) -> DocumentRecord | None:
@@ -217,11 +315,20 @@ class SQLiteKnowledgeStore:
         if not 0 < len(title) <= MAX_DOCUMENT_TITLE_CHARS:
             raise ValueError(f"a document title must be 1 to {MAX_DOCUMENT_TITLE_CHARS} characters")
         digest = content_hash(text)
+        try:
+            return self._put_document(scope, source, title, text, chunks, digest)
+        except StorageError as exc:
+            raise _without_fts5(exc) from exc
+
+    def _put_document(
+        self, scope: Scope, source: str, title: str, text: str, chunks: Sequence[str], digest: str
+    ) -> AddResult:
         with self._database.transaction(write=True) as connection:
             existing = self._find(connection, scope, source)
             if existing is not None and existing.content_hash == digest:
                 return AddResult(record=existing, outcome=AddOutcome.UNCHANGED)
             now = self._clock().isoformat()
+            index = self._ensure_index(connection, scope)
             if existing is None:
                 document_id = self._id_factory()
                 key = (scope.user_id, scope.workspace_id, document_id)
@@ -237,7 +344,7 @@ class SQLiteKnowledgeStore:
                 # and its embeddings. Each is deleted by name as well as by
                 # ON DELETE CASCADE, so nothing depends on a pragma.
                 connection.execute(_SQL_DELETE_VECTORS, key)
-                connection.execute(_SQL_DELETE_INDEX_ROWS, key)
+                connection.execute(index.delete, key)
                 connection.execute(_SQL_DELETE_CHUNKS, key)
                 connection.execute(
                     _SQL_UPDATE_DOCUMENT, (title, digest, len(text), len(chunks), now, *key)
@@ -245,7 +352,7 @@ class SQLiteKnowledgeStore:
                 outcome = AddOutcome.UPDATED
             rows = [(*key, position, chunk) for position, chunk in enumerate(chunks)]
             connection.executemany(_SQL_INSERT_CHUNK, rows)
-            connection.executemany(_SQL_INSERT_INDEX_ROW, rows)
+            connection.executemany(index.insert, rows)
             row = connection.execute(_SQL_GET_DOCUMENT, key).fetchone()
         if row is None:  # pragma: no cover - it was written in this transaction
             raise StorageError("a document disappeared while it was being stored")
@@ -292,7 +399,9 @@ class SQLiteKnowledgeStore:
         key = (scope.user_id, scope.workspace_id, document_id)
         with self._database.transaction(write=True) as connection:
             connection.execute(_SQL_DELETE_VECTORS, key)
-            connection.execute(_SQL_DELETE_INDEX_ROWS, key)
+            index = _ScopeIndex.of(scope)
+            if self._table_exists(connection, index.name):
+                connection.execute(index.delete, key)
             connection.execute(_SQL_DELETE_CHUNKS, key)
             return connection.execute(_SQL_DELETE_DOCUMENT, key).rowcount > 0
 
@@ -305,11 +414,16 @@ class SQLiteKnowledgeStore:
         query = _match_expression(terms)
         if query is None:
             return ()
+        index = _ScopeIndex.of(scope)
         with self._database.transaction(write=False) as connection:
+            if not self._table_exists(connection, index.name):
+                return ()  # nothing was ever stored for this scope
             rows = connection.execute(
-                _SQL_SEARCH, (scope.user_id, scope.workspace_id, query, limit)
+                index.search, (scope.user_id, scope.workspace_id, query, limit)
             ).fetchall()
-        # Reported the other way up: a higher score is a better match.
+        # Reported the other way up: a higher score is a better match. The
+        # score is computed from this scope's index alone, so nothing another
+        # scope stores can change it.
         return tuple(
             ChunkHit(document_id=str(document_id), position=int(position), score=-float(rank))
             for document_id, position, rank in rows
@@ -317,7 +431,13 @@ class SQLiteKnowledgeStore:
 
     # ================================================================ embeddings
     def put_vectors(
-        self, scope: Scope, document_id: str, *, model: str, vectors: Sequence[Sequence[float]]
+        self,
+        scope: Scope,
+        document_id: str,
+        *,
+        model: str,
+        vectors: Sequence[Sequence[float]],
+        expected_hash: str | None = None,
     ) -> None:
         if not 0 < len(model) <= MAX_EMBEDDING_MODEL_CHARS:
             raise ValueError("an embedding model name must be 1 to 200 characters")
@@ -330,6 +450,14 @@ class SQLiteKnowledgeStore:
             if row is None:
                 raise StorageError(f"no document {document_id} to attach embeddings to")
             record = _document_record(scope, row)
+            if expected_hash is not None and record.content_hash != expected_hash:
+                # Another process replaced the text while these vectors were
+                # being computed. The count can be the same by coincidence,
+                # and the vectors would then describe chunks that are gone.
+                raise StorageError(
+                    f"document {document_id} changed while its embeddings were being "
+                    "computed: they were not stored"
+                )
             if len(blobs) != record.chunk_count:
                 # The document changed between chunking and embedding, or the
                 # caller embedded something else. Either way these vectors

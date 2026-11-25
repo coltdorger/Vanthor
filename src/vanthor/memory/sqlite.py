@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import sqlite3
+import uuid
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -38,6 +39,8 @@ from vanthor.core.errors import SessionConflict, StorageError
 from vanthor.core.messages import Message, Role
 from vanthor.memory.store import (
     IDENTIFIER_PATTERN,
+    NO_REVISION,
+    LoadedSession,
     Scope,
     SessionRecord,
     StoredMessage,
@@ -153,10 +156,21 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 2",
         ),
     ),
+    Migration(
+        # Conflict detection by revision instead of by message count alone
+        # (ADR-0016, review fixes). Existing sessions get the empty revision,
+        # which is replaced the first time their messages change.
+        version=3,
+        name="session revisions",
+        statements=(
+            "ALTER TABLE sessions ADD COLUMN revision TEXT NOT NULL DEFAULT ''",
+            "PRAGMA user_version = 3",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 
-_SQL_SESSION_COLUMNS = "id, title, created_at, updated_at, message_count"
+_SQL_SESSION_COLUMNS = "id, title, created_at, updated_at, message_count, revision"
 _SQL_GET_SESSION = (
     f"SELECT {_SQL_SESSION_COLUMNS} FROM sessions "  # noqa: S608 - constants only
     "WHERE user_id = ? AND workspace_id = ? AND id = ?"
@@ -177,7 +191,7 @@ _SQL_INSERT_SESSION = (
     "VALUES (?, ?, ?, ?, ?, ?, ?, 0)"
 )
 _SQL_TOUCH_SESSION = (
-    "UPDATE sessions SET updated_at = ?, touch_seq = ?, message_count = ? "
+    "UPDATE sessions SET updated_at = ?, touch_seq = ?, message_count = ?, revision = ? "
     "WHERE user_id = ? AND workspace_id = ? AND id = ?"
 )
 _SQL_RENAME_SESSION = (
@@ -205,6 +219,15 @@ _SQL_DELETE_MESSAGES_FROM = (
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+def _new_revision() -> str:
+    """A fresh revision token. Random, so it can't repeat.
+
+    A counter would: delete a session at revision 2, create it again, append
+    twice, and it is at revision 2 once more with different messages.
+    """
+    return uuid.uuid4().hex
 
 
 # What the other SQLite adapter (``memory/sqlite_knowledge.py``) annotates its
@@ -345,6 +368,8 @@ class SQLiteSessionStore:
                 self._clock().isoformat(),
                 touch,
                 message_count,
+                # Only ever called because the messages changed.
+                _new_revision(),
                 scope.user_id,
                 scope.workspace_id,
                 sid,
@@ -372,6 +397,20 @@ class SQLiteSessionStore:
             ).fetchall()
         return tuple(_stored_message(session_id, index, row) for index, row in enumerate(rows))
 
+    def load_session(self, scope: Scope, session_id: str) -> LoadedSession:
+        # One transaction, so the revision is the one these messages have.
+        with self._transaction(write=False) as connection:
+            record = self._get(connection, scope, session_id)
+            rows = connection.execute(
+                _SQL_LOAD_MESSAGES, (scope.user_id, scope.workspace_id, session_id)
+            ).fetchall()
+        return LoadedSession(
+            messages=tuple(
+                _stored_message(session_id, index, row) for index, row in enumerate(rows)
+            ),
+            revision=NO_REVISION if record is None else record.revision,
+        )
+
     # ================================================================ writing
     def append_messages(
         self,
@@ -382,6 +421,7 @@ class SQLiteSessionStore:
         messages: Sequence[Message],
         expected_count: int,
         title: str,
+        expected_revision: str | None = None,
     ) -> SessionRecord:
         if not messages:
             raise ValueError("a turn needs at least one message")
@@ -403,6 +443,15 @@ class SQLiteSessionStore:
                 raise SessionConflict(
                     f"session {session_id} has {current} message(s), not the {expected_count} "
                     "this run started from: it was changed in the meantime"
+                )
+            revision = NO_REVISION if existing is None else existing.revision
+            if expected_revision is not None and revision != expected_revision:
+                # The same number of messages, and not the same messages: a
+                # turn was rewound and another appended, or the session was
+                # deleted and started again.
+                raise SessionConflict(
+                    f"session {session_id} is not the conversation this run started from: "
+                    "it was rewound or rewritten in the meantime"
                 )
             now = self._clock().isoformat()
             if existing is None:
@@ -490,7 +539,7 @@ def _timestamp(value: object) -> datetime:
 
 
 def _session_record(scope: Scope, row: tuple[object, ...]) -> SessionRecord:
-    session_id, title, created_at, updated_at, message_count = row
+    session_id, title, created_at, updated_at, message_count, revision = row
     try:
         return SessionRecord(
             id=str(session_id),
@@ -499,6 +548,7 @@ def _session_record(scope: Scope, row: tuple[object, ...]) -> SessionRecord:
             created_at=_timestamp(created_at),
             updated_at=_timestamp(updated_at),
             message_count=message_count,  # type: ignore[arg-type]  # validated by the model
+            revision=revision,  # type: ignore[arg-type]  # validated by the model
         )
     except ValidationError as exc:
         raise StorageError("a stored session record is not valid") from exc

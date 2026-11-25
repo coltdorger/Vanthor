@@ -14,8 +14,9 @@ Two layers:
   plain Python. The two rankings are merged with reciprocal rank fusion.
 
 The semantic layer can fail (the embedding backend is a network service).
-When it does, retrieval **degrades to lexical** and says so in its result.
-It never fails the caller for that reason.
+When it does, in any way that is not the store itself failing, retrieval
+**degrades to lexical** and says so in its result. It never fails the caller
+for that reason.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from vanthor.core.errors import EmbeddingError
+from vanthor.core.errors import EmbeddingError, StorageError
 from vanthor.memory.knowledge import DocumentRecord, KnowledgeStore
 from vanthor.memory.store import Scope
 
@@ -129,13 +130,22 @@ def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
     """The cosine of the angle between two vectors: 1 same direction, 0 unrelated.
 
     Zero for vectors of different lengths or with no length: they can't be
-    compared, and "not similar" is the safe reading.
+    compared, and "not similar" is the safe reading. Zero as well when the
+    arithmetic leaves the range of a float (a coordinate like 1e300 squares
+    to infinity) or meets a NaN: this never raises and never returns
+    anything but a finite number.
     """
     if len(a) != len(b) or not a:
         return 0.0
-    dot = math.fsum(x * y for x, y in zip(a, b, strict=True))
-    norm = math.sqrt(math.fsum(x * x for x in a)) * math.sqrt(math.fsum(y * y for y in b))
-    return dot / norm if norm else 0.0
+    try:
+        dot = math.fsum(x * y for x, y in zip(a, b, strict=True))
+        norm = math.sqrt(math.fsum(x * x for x in a)) * math.sqrt(math.fsum(y * y for y in b))
+        similarity = dot / norm if norm else 0.0
+    except (OverflowError, ValueError, ZeroDivisionError):
+        # fsum raises OverflowError when a partial sum overflows, and
+        # ValueError for infinity minus infinity.
+        return 0.0
+    return similarity if math.isfinite(similarity) else 0.0
 
 
 def reciprocal_rank_fusion(
@@ -184,11 +194,24 @@ class KnowledgeRetriever:
             return RetrievalResult(hits=self._resolve(scope, by_bm25, lexical_keys, []))
         try:
             semantic_keys = self._semantic(scope, query, self._embedder)
+        except StorageError:
+            # The store itself is broken, and the lexical layer reads the
+            # same store. This is the caller's to see.
+            raise
         except EmbeddingError as exc:
             # The lexical layer still works. A run should not fail because an
             # optional improvement to its context was unavailable.
             return RetrievalResult(
                 hits=self._resolve(scope, by_bm25, lexical_keys, []), degraded=exc.message
+            )
+        except Exception as exc:
+            # Anything else the optional layer can do wrong (an embedder with
+            # a bug, a vector that breaks the arithmetic) is the same case:
+            # no semantic layer this time. The message names the kind of
+            # error and nothing from the query or the stored text.
+            return RetrievalResult(
+                hits=self._resolve(scope, by_bm25, lexical_keys, []),
+                degraded=f"the semantic layer failed unexpectedly ({type(exc).__name__})",
             )
         fused = reciprocal_rank_fusion([lexical_keys, semantic_keys])
         return RetrievalResult(

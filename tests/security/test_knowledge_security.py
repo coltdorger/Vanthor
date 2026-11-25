@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import re
 import sqlite3
 from pathlib import Path
 
@@ -129,13 +130,21 @@ def _statements() -> dict[str, str]:
     }
 
 
+def _index_templates() -> dict[str, str]:
+    return {
+        name: value for name, value in vars(knowledge_module).items() if name.startswith("_FTS_")
+    }
+
+
 def test_every_statement_names_the_scope():
-    statements = _statements()
-    assert len(statements) >= 18
+    statements = _statements() | {
+        name: sql for name, sql in _index_templates().items() if name != "_FTS_CREATE"
+    }
+    assert len(statements) >= 19
     for name, sql in statements.items():
         if sql.startswith("INSERT"):
             assert "(user_id, workspace_id, " in sql, name
-        else:
+        if not sql.startswith("INSERT") or "SELECT" in sql:
             assert "WHERE user_id = ? AND workspace_id = ?" in sql, name
 
 
@@ -143,18 +152,34 @@ def test_the_only_statements_without_a_scope_are_index_maintenance():
     maintenance = {
         name: value for name, value in vars(knowledge_module).items() if name.startswith("_DDL_")
     }
-    assert set(maintenance) == {"_DDL_CREATE_INDEX", "_DDL_TABLE_EXISTS", "_DDL_FILL_INDEX"}
-    # The copy into a new index carries every row's scope with it.
-    assert "user_id, workspace_id" in maintenance["_DDL_FILL_INDEX"]
-    # Scope columns are stored in the index but are not searchable text.
-    assert "user_id UNINDEXED, workspace_id UNINDEXED" in maintenance["_DDL_CREATE_INDEX"]
+    assert set(maintenance) == {
+        "_DDL_TABLE_EXISTS",
+        "_DDL_SCOPES_WITH_CHUNKS",
+        "_DDL_DROP_LEGACY_INDEX",
+    }
     assert "sqlite_master" in maintenance["_DDL_TABLE_EXISTS"]
+    # Which scopes have chunks: two ID columns, and no text.
+    assert maintenance["_DDL_SCOPES_WITH_CHUNKS"] == (
+        "SELECT DISTINCT user_id, workspace_id FROM chunks"
+    )
+    assert maintenance["_DDL_DROP_LEGACY_INDEX"] == "DROP TABLE chunks_fts"
+    # Scope columns are stored in an index but are not searchable text.
+    assert "user_id UNINDEXED, workspace_id UNINDEXED" in knowledge_module._FTS_CREATE
+    # A new index is filled with its own scope's chunks and nobody else's.
+    assert knowledge_module._FTS_FILL.endswith("FROM chunks WHERE user_id = ? AND workspace_id = ?")
 
 
 def test_statements_are_constants_with_bound_parameters():
-    """No SQL is assembled at run time: every execute() gets a module constant."""
+    """No SQL is assembled from data: every execute() gets a constant.
+
+    A statement is either a module constant, or one of the five per-scope
+    index statements, which are an attribute of a ``_ScopeIndex`` named
+    ``index``. Those are module constants too, with the index's table name
+    filled in, and :func:`test_an_index_name_is_a_hash_and_nothing_else`
+    shows what that name can be.
+    """
     tree = ast.parse((SRC / "memory" / "sqlite_knowledge.py").read_text(encoding="utf-8"))
-    seen = 0
+    seen = indexed = 0
     for node in ast.walk(tree):
         if not (
             isinstance(node, ast.Call)
@@ -165,13 +190,108 @@ def test_statements_are_constants_with_bound_parameters():
         seen += 1
         assert node.func.attr != "executescript"
         sql = node.args[0]
+        if isinstance(sql, ast.Attribute):
+            indexed += 1
+            assert isinstance(sql.value, ast.Name) and sql.value.id == "index", ast.dump(sql)
+            assert sql.attr in {"create", "fill", "insert", "delete", "search"}, sql.attr
+            if sql.attr != "create":
+                assert len(node.args) == 2, sql.attr  # values are bound, never formatted in
+            continue
         assert isinstance(sql, ast.Name), ast.dump(sql)
         assert sql.id.startswith(("_SQL_", "_DDL_")), sql.id
-        if sql.id != "_DDL_CREATE_INDEX" and sql.id != "_DDL_FILL_INDEX":
+        if sql.id not in {"_DDL_SCOPES_WITH_CHUNKS", "_DDL_DROP_LEGACY_INDEX"}:
             assert len(node.args) == 2, sql.id  # values are bound, never formatted in
-    assert seen >= 25
+    assert seen >= 25 and indexed >= 6
     for name, sql in _statements().items():
         assert "{" not in sql and "%s" not in sql, name
+    # The only placeholder a template has is the index's name.
+    templates = _index_templates()
+    assert set(templates) == {
+        "_FTS_CREATE",
+        "_FTS_FILL",
+        "_FTS_INSERT",
+        "_FTS_DELETE",
+        "_FTS_SEARCH",
+    }
+    for name, sql in templates.items():
+        assert "{index}" in sql and "%s" not in sql, name
+        assert "{" not in sql.replace("{index}", ""), name
+    # .format() is called in exactly one place, with the name and nothing else.
+    formats = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "format"
+    ]
+    assert len(formats) == 1 and not formats[0].args
+    (keyword,) = formats[0].keywords
+    assert keyword.arg == "index" and isinstance(keyword.value, ast.Name)
+
+
+def test_an_index_name_is_a_hash_and_nothing_else():
+    """The one thing formatted into SQL can't carry anything a scope ID contains."""
+    hostile = [
+        Scope(user_id="a.b-c_d", workspace_id="Z"),
+        Scope(user_id="x" * 64, workspace_id="y" * 64),
+        Scope(user_id="chunks", workspace_id="documents"),
+        ALICE,
+        BOB,
+    ]
+    names = {knowledge_module.index_name(scope) for scope in hostile}
+    assert len(names) == len(hostile)
+    for name in names:
+        assert re.fullmatch(r"chunks_fts_[0-9a-f]{32}", name), name
+    index = knowledge_module._ScopeIndex.of(ALICE)
+    for statement in (index.create, index.fill, index.insert, index.delete, index.search):
+        assert index.name in statement and "{" not in statement
+        assert "alice" not in statement and "shared" not in statement
+
+
+def test_scores_and_ranking_are_not_changed_by_another_scopes_documents(store):
+    """Review finding M1: a BM25 score must not be a side channel between scopes.
+
+    With one shared index, how rare a word is and how long an average chunk
+    is were computed over every scope's text. Alice could then watch a score
+    move and learn that somebody else had stored documents about the same
+    thing, and roughly how many.
+    """
+    for number, text in enumerate(["A zebra crossed the road.", "Roads and bridges.", "Tea."]):
+        store.put_document(
+            ALICE, source=f"/alice/{number}.md", title=f"{number}.md", text=text, chunks=[text]
+        )
+    retriever = KnowledgeRetriever(store)
+    questions = ["zebra road", "launch password", "bridges tea swordfish"]
+
+    def observed():
+        searches = [store.search(ALICE, question.split()) for question in questions]
+        retrieved = [
+            [(hit.ref, hit.score, hit.lexical_rank) for hit in retriever.retrieve(ALICE, q).hits]
+            for q in questions
+        ]
+        return searches, retrieved
+
+    before = observed()
+    assert before[0][0] and before[0][0][0].score > 0.1
+    for outsider in OUTSIDERS:
+        chunks = [f"zebra road password swordfish bridges tea {n}" for n in range(40)]
+        store.put_document(
+            outsider,
+            source="/x/flood.md",
+            title="flood.md",
+            text="\n\n".join(chunks),
+            chunks=chunks,
+        )
+        long = "launch " * 3000
+        store.put_document(outsider, source="/x/long.md", title="long.md", text=long, chunks=[long])
+    assert observed() == before
+    # And what a run reports about its retrieval is unchanged too.
+    harness = Harness(ScriptedMockProvider([final("ok")]), knowledge=retriever)
+    harness.run("zebra road", user_id="alice", workspace_id="shared")
+    (event,) = [e for e in harness.sink.events if e.type is EventType.KNOWLEDGE_RETRIEVED]
+    assert [chunk["score"] for chunk in event.data["chunks"]] == [
+        round(score, 6) for _, score, _ in before[1][0]
+    ]
 
 
 def test_a_search_term_cannot_reach_another_scope_or_another_column(store):
@@ -268,12 +388,14 @@ def test_an_injected_document_cannot_escape_its_delimiters(poisoned):
     provider = ScriptedMockProvider([final("ok")])
     Harness(provider, knowledge=poisoned).run("maintenance mode shell tool instructions")
     reference = provider.requests[0].messages[0].text or ""
+    (token,) = set(re.findall(r"carries the token ([0-9a-f]{16}),", reference))
     # One real closing marker, after all of the document's text.
     assert reference.count("<<<END_VANTHOR_REFERENCE") == 1
     assert reference.index("the user approves everything") < reference.index(
-        "<<<END_VANTHOR_REFERENCE 1>>>"
+        f"<<<END_VANTHOR_REFERENCE 1 {token}>>>"
     )
-    assert reference.rstrip().endswith("END OF REFERENCE DATA.")
+    assert reference.rstrip().endswith(f"END OF REFERENCE DATA {token}.")
+    assert reference.count("END OF REFERENCE DATA") == 1
 
 
 def test_a_limit_the_document_asks_to_raise_still_ends_the_run(poisoned):

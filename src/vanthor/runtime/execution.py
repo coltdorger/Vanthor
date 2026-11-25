@@ -71,6 +71,9 @@ class Execution:
     # How many of ``messages`` were loaded from a stored session (ADR-0016).
     # They come first, and everything after them belongs to this run.
     history_length: int = 0
+    # The revision the stored session had when it was loaded. The save is
+    # refused if the session has a different one by then: it was changed.
+    history_revision: str = ""
     # True once this run's messages have been written to the session store.
     session_saved: bool = False
     # The retrieved project knowledge every model call of this run is shown as

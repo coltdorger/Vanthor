@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from collections.abc import Sequence
 from datetime import datetime
 from enum import StrEnum
@@ -40,6 +41,19 @@ MAX_SOURCE_CHARS = 1024
 MAX_DOCUMENT_TITLE_CHARS = 200
 # A model name as an embedding backend spells it ("nomic-embed-text:latest").
 MAX_EMBEDDING_MODEL_CHARS = 200
+
+# Characters that are invisible and are not in Unicode's "format" category,
+# which clean_text removes as a whole: the combining grapheme joiner, the
+# Hangul and Khmer fillers, the Mongolian variation selectors, and the
+# variation selectors of the supplementary plane (which carry no meaning in
+# plain text and have been used to smuggle hidden text past a reader).
+_INVISIBLE = frozenset(
+    {0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180C, 0x180D, 0x180F, 0x3164, 0xFFA0}
+    | set(range(0xE0100, 0xE01F0))
+)
+# Line breaks that are not "\n": next line (a C1 control), and the line and
+# paragraph separators.
+_LINE_BREAKS = str.maketrans({0x85: "\n", 0x2028: "\n", 0x2029: "\n"})
 
 _BLANK_LINES = re.compile(r"\n[ \t]*(?:\n[ \t]*)+")
 _PIECE = re.compile(r"\S+\s*")
@@ -113,6 +127,43 @@ def normalize_text(text: str) -> str:
     every machine.
     """
     return text.removeprefix("﻿").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def clean_text(text: str) -> str:
+    """``text`` in one canonical spelling, with nothing in it a reader can't see.
+
+    Stored knowledge is shown to a model between delimiters, and the same
+    visible text can be spelled in many ways: with fullwidth letters, with a
+    zero-width space in the middle of a word, with bidirectional controls
+    that reorder what is displayed. Each is a way to write something that
+    looks like one thing to a person (or to a check for a marker) and reads
+    as another to a model. So, in this order:
+
+    1. Unusual line breaks become ``\\n``.
+    2. The text is normalized to NFKC, which folds compatibility spellings
+       (fullwidth and other styled letters, ligatures) into the plain ones.
+    3. Format characters (Unicode category ``Cf``: zero-width spaces and
+       joiners, bidirectional controls, the soft hyphen, tag characters, a
+       byte-order mark), the C1 controls and a few other invisible
+       characters are removed.
+
+    Used when a document is stored and again when it is shown to a model, so
+    a database edited by hand gets the same treatment. The cost is real and
+    accepted: NFKC also rewrites a few visible characters (a superscript 2
+    becomes "2"), and removing the zero-width joiner splits emoji sequences
+    and loses a distinction some scripts make with it.
+
+    The C0 controls (below U+0020) are left alone: ingestion rejects a file
+    that has any besides tab, line feed and form feed.
+    """
+    normalized = unicodedata.normalize("NFKC", text.translate(_LINE_BREAKS))
+    return "".join(
+        ch
+        for ch in normalized
+        if unicodedata.category(ch) != "Cf"
+        and not 0x80 <= ord(ch) <= 0x9F
+        and ord(ch) not in _INVISIBLE
+    )
 
 
 def chunk_text(text: str, *, max_chars: int = DEFAULT_CHUNK_CHARS) -> tuple[str, ...]:
@@ -207,12 +258,26 @@ class KnowledgeStore(Protocol):
         ...
 
     def put_vectors(
-        self, scope: Scope, document_id: str, *, model: str, vectors: Sequence[Sequence[float]]
+        self,
+        scope: Scope,
+        document_id: str,
+        *,
+        model: str,
+        vectors: Sequence[Sequence[float]],
+        expected_hash: str | None = None,
     ) -> None:
         """Store one embedding per chunk, replacing any the document had.
 
         ``vectors[i]`` belongs to chunk ``i``, so there must be exactly as
         many as the document has chunks. ``model`` names what computed them.
+
+        ``expected_hash`` is the ``content_hash`` of the text the vectors
+        were computed from. Embedding takes seconds and happens outside any
+        transaction, so the document can be replaced in the meantime. When a
+        hash is given and the stored document no longer has it, nothing is
+        stored and :class:`~vanthor.core.errors.StorageError` is raised, in
+        the same transaction as the check. Callers that embed text they read
+        earlier should always pass it.
         """
         ...
 

@@ -26,6 +26,7 @@ from vanthor.memory import (
     count_stored_documents,
 )
 from vanthor.memory.sqlite import LATEST_VERSION, MIGRATIONS
+from vanthor.memory.sqlite_knowledge import index_name
 
 SCOPE = Scope(user_id="local", workspace_id="personal")
 DEPLOY = ["The staging server listens on port 8443.", "Rollbacks are run by the on-call engineer."]
@@ -128,7 +129,8 @@ def test_removing_a_document_removes_everything_about_it(store, db):
     assert store.get_chunks(SCOPE, record.id) == ()
     assert store.search(SCOPE, ["staging"]) == ()
     assert store.load_vectors(SCOPE, model="m") == ()
-    for table in ("chunks", "chunks_fts", "chunk_vectors"):
+    index = index_name(SCOPE)
+    for table in ("chunks", index, "chunk_vectors"):
         count = raw(
             db,
             f"SELECT COUNT(*) FROM {table} WHERE document_id = ?",  # noqa: S608 - fixed names
@@ -136,7 +138,7 @@ def test_removing_a_document_removes_everything_about_it(store, db):
         )
         assert count == [(0,)], table
     assert raw(db, "SELECT COUNT(*) FROM documents") == [(1,)]
-    assert raw(db, "SELECT COUNT(*) FROM chunks_fts") == [(2,)]
+    assert raw(db, f"SELECT COUNT(*) FROM {index}") == [(2,)]  # noqa: S608 - a fixed name
     assert store.remove_document(SCOPE, record.id) is False  # already gone
 
 
@@ -282,6 +284,32 @@ def test_vectors_must_match_the_documents_chunks(store):
     assert store.load_vectors(SCOPE, model="m") == ()
 
 
+def test_vectors_computed_from_text_that_has_since_been_replaced_are_refused(store):
+    """Review finding L1: the chunk count alone can't tell that the text changed."""
+    record = put(store, "/notes/deploy.md", DEPLOY).record
+    vectors = [[1.0, 0.0], [0.0, 1.0]]
+    # Replaced, by another process, with a document of the same number of chunks.
+    replaced = put(store, "/notes/deploy.md", CATS).record
+    assert replaced.id == record.id and replaced.chunk_count == record.chunk_count
+    with pytest.raises(StorageError, match="changed while its embeddings were being computed"):
+        store.put_vectors(
+            SCOPE, record.id, model="m", vectors=vectors, expected_hash=record.content_hash
+        )
+    assert store.load_vectors(SCOPE, model="m") == ()
+    assert store.has_vectors(SCOPE, record.id, model="m") is False
+    # With the hash of the text that is stored now, they are accepted.
+    store.put_vectors(
+        SCOPE, record.id, model="m", vectors=vectors, expected_hash=replaced.content_hash
+    )
+    assert store.has_vectors(SCOPE, record.id, model="m") is True
+    # The check and the write are one transaction: a refusal replaces nothing.
+    with pytest.raises(StorageError, match="changed"):
+        store.put_vectors(
+            SCOPE, record.id, model="m", vectors=[[9.0, 9.0]] * 2, expected_hash="0" * 64
+        )
+    assert [v.vector for v in store.load_vectors(SCOPE, model="m")] == [(1.0, 0.0), (0.0, 1.0)]
+
+
 @pytest.mark.parametrize(
     "vectors",
     [
@@ -358,24 +386,33 @@ def test_sessions_and_knowledge_share_one_database_file(db):
 
 def test_a_database_from_before_knowledge_is_migrated_and_keeps_its_sessions(db, monkeypatch):
     """A file written by the sessions slice (schema 1) gains the knowledge tables."""
-    with monkeypatch.context() as patch:
-        patch.setattr("vanthor.memory.sqlite.MIGRATIONS", MIGRATIONS[:1])
-        patch.setattr("vanthor.memory.sqlite.LATEST_VERSION", 1)
-        old = SQLiteSessionStore(db)
-        old.append_messages(
-            SCOPE,
-            "ses_1",
-            execution_id="exe_1",
-            messages=[Message.user("hi"), Message.assistant("Hello.")],
-            expected_count=0,
-            title="hi",
+    # Written the way schema 1 wrote it: today's code can't be made to, since
+    # it reads and writes columns that later migrations added.
+    db.parent.mkdir(parents=True)
+    for statement in MIGRATIONS[0].statements:
+        raw(db, statement)
+    now = "2026-11-24T10:00:00+00:00"
+    raw(
+        db,
+        "INSERT INTO sessions VALUES ('local', 'personal', 'ses_1', 'hi', ?, ?, 1, 2)",
+        now,
+        now,
+    )
+    for position, message in enumerate([Message.user("hi"), Message.assistant("Hello.")]):
+        raw(
+            db,
+            "INSERT INTO messages VALUES ('local', 'personal', 'ses_1', ?, 'exe_1', ?, ?, ?)",
+            position,
+            now,
+            message.role.value,
+            message.model_dump_json(),
         )
     assert raw(db, "PRAGMA user_version") == [(1,)]
     assert count_stored_documents(db, SCOPE) == 0  # and looking didn't migrate it
     assert raw(db, "PRAGMA user_version") == [(1,)]
 
     store = SQLiteKnowledgeStore(db)
-    assert raw(db, "PRAGMA user_version") == [(2,)]
+    assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)]
     put(store, "/a.md", DEPLOY)
     assert [m.message.text for m in SQLiteSessionStore(db).load_messages(SCOPE, "ses_1")] == [
         "hi",
@@ -396,33 +433,137 @@ def test_the_search_index_is_rebuilt_from_the_chunks_when_it_is_missing(db, stor
     put(store, "/notes/deploy.md", DEPLOY)
     other = Scope(user_id="bob", workspace_id="personal")
     put(store, "/notes/cats.md", CATS, scope=other)
-    raw(db, "DROP TABLE chunks_fts")
+    for scope in (SCOPE, other):
+        raw(db, f"DROP TABLE {index_name(scope)}")
+    # A search by a store that is already open finds no index and no hits.
+    assert store.search(SCOPE, ["staging"]) == ()
     reopened = SQLiteKnowledgeStore(db)
     assert [(h.document_id, h.position) for h in reopened.search(SCOPE, ["staging"])] == [
         ("doc_1", 0)
     ]
-    # Rebuilt for every scope, and each row kept its own scope.
+    # Rebuilt for every scope, and each scope's index holds only its own rows.
     assert reopened.search(SCOPE, ["kitten"]) == ()
     assert len(reopened.search(other, ["kitten"])) == 1
+    assert raw(db, f"SELECT DISTINCT user_id FROM {index_name(other)}") == [("bob",)]  # noqa: S608
+
+
+def test_each_scope_has_its_own_index_table(db, store):
+    other = Scope(user_id="bob", workspace_id="personal")
+    assert index_name(SCOPE) != index_name(other)
+    # Not fooled by where one ID ends and the next begins, or by case.
+    assert index_name(Scope(user_id="ab", workspace_id="c")) != index_name(
+        Scope(user_id="a", workspace_id="bc")
+    )
+    assert index_name(Scope(user_id="Bob", workspace_id="x")) != index_name(
+        Scope(user_id="bob", workspace_id="x")
+    )
+    put(store, "/notes/deploy.md", DEPLOY)
+    tables = {name for (name,) in raw(db, "SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert index_name(SCOPE) in tables and index_name(other) not in tables
+    assert "chunks_fts" not in tables
+    put(store, "/notes/cats.md", CATS, scope=other)
+    assert raw(db, f"SELECT COUNT(*) FROM {index_name(SCOPE)}") == [(2,)]  # noqa: S608
+    assert raw(db, f"SELECT COUNT(*) FROM {index_name(other)}") == [(2,)]  # noqa: S608
+    # Removing from a scope that never stored anything needs no index.
+    nobody = Scope(user_id="nobody", workspace_id="personal")
+    assert store.remove_document(nobody, "doc_1") is False
+    assert store.search(nobody, ["staging"]) == ()
+
+
+def test_a_score_does_not_depend_on_what_other_scopes_have_stored(store):
+    """BM25 uses the index's statistics, so the index must be the scope's own.
+
+    The regression test for the review finding: with one shared index, the
+    score of Alice's only "zebra" chunk fell from 0.5 to 0.000001 when Bob
+    stored thirty chunks about zebras, which told Alice something about
+    Bob's documents.
+    """
+    alice = Scope(user_id="alice", workspace_id="shared")
+    bob = Scope(user_id="bob", workspace_id="shared")
+    put(store, "/a/animals.md", ["The zebra runs.", "Nothing here.", "A plain chunk."], alice)
+    put(store, "/a/both.md", ["A zebra and a server.", "The server listens."], alice)
+    before = store.search(alice, ["zebra", "server"])
+    assert len(before) == 3 and before[0].score > 0.1
+    put(store, "/b/zebras.md", [f"zebra number {n} of the herd" for n in range(30)], bob)
+    put(store, "/b/long.md", ["server " * 500], bob)
+    assert store.search(alice, ["zebra", "server"]) == before  # scores and order, exactly
+    # The same holds the other way around when Alice's documents go away.
+    bobs = store.search(bob, ["zebra"], limit=5)
+    for record in store.list_documents(alice):
+        store.remove_document(alice, record.id)
+    assert store.search(bob, ["zebra"], limit=5) == bobs
+
+
+def test_a_database_with_the_old_shared_index_is_rebuilt_per_scope(db, store):
+    """Before the review fix every scope's chunks were in one ``chunks_fts`` table."""
+    other = Scope(user_id="bob", workspace_id="personal")
+    put(store, "/notes/deploy.md", DEPLOY)
+    put(store, "/notes/cats.md", CATS, scope=other)
+    expected = store.search(SCOPE, ["staging"])
+    for scope in (SCOPE, other):
+        raw(db, f"DROP TABLE {index_name(scope)}")
+    raw(
+        db,
+        "CREATE VIRTUAL TABLE chunks_fts USING fts5(text, user_id UNINDEXED, "
+        "workspace_id UNINDEXED, document_id UNINDEXED, position UNINDEXED)",
+    )
+    raw(
+        db,
+        "INSERT INTO chunks_fts (text, user_id, workspace_id, document_id, position) "
+        "SELECT text, user_id, workspace_id, document_id, position FROM chunks",
+    )
+    reopened = SQLiteKnowledgeStore(db)
+    tables = {name for (name,) in raw(db, "SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert "chunks_fts" not in tables and {index_name(SCOPE), index_name(other)} <= tables
+    assert reopened.search(SCOPE, ["staging"]) == expected
+    assert len(reopened.search(other, ["kitten"])) == 1
+    # Opening it again finds nothing to do.
+    assert SQLiteKnowledgeStore(db).search(SCOPE, ["staging"]) == expected
+
+
+def test_a_chunk_row_with_an_invalid_scope_is_a_storage_error(db, store):
+    put(store, "/notes/deploy.md", DEPLOY)
+    raw(db, "PRAGMA foreign_keys = OFF")
+    raw(db, "INSERT INTO chunks VALUES ('not a scope!', 'personal', 'doc_9', 0, 'text')")
+    with pytest.raises(StorageError, match="scope that is not valid"):
+        SQLiteKnowledgeStore(db)
 
 
 def test_a_sqlite_without_fts5_is_reported_clearly(db, monkeypatch):
     monkeypatch.setattr(
         knowledge_module,
-        "_DDL_CREATE_INDEX",
-        "CREATE VIRTUAL TABLE chunks_fts USING fts5_not_compiled_in(text)",
+        "_FTS_CREATE",
+        "CREATE VIRTUAL TABLE {index} USING fts5_not_compiled_in(text)",
     )
+    # An index is built when a scope first stores something, so that is when
+    # a SQLite without FTS5 is noticed.
+    store = SQLiteKnowledgeStore(db)
     with pytest.raises(StorageError, match="FTS5") as failure:
-        SQLiteKnowledgeStore(db)
+        put(store, "/a.md", DEPLOY)
     assert "uv python install" in failure.value.message
+    assert store.count_documents(SCOPE) == 0  # nothing half stored
     # Sessions don't need the index, so they still work on this Python.
     assert SQLiteSessionStore(db).list_sessions(SCOPE) == ()
 
 
-def test_another_index_failure_is_passed_on_as_it_is(db, monkeypatch):
-    monkeypatch.setattr(knowledge_module, "_DDL_CREATE_INDEX", "CREATE VIRTUAL TABLE oops")
-    with pytest.raises(StorageError, match="knowledge database"):
+def test_a_missing_index_on_a_sqlite_without_fts5_is_reported_when_the_store_opens(
+    db, store, monkeypatch
+):
+    put(store, "/a.md", DEPLOY)
+    raw(db, f"DROP TABLE {index_name(SCOPE)}")
+    monkeypatch.setattr(
+        knowledge_module,
+        "_FTS_CREATE",
+        "CREATE VIRTUAL TABLE {index} USING fts5_not_compiled_in(text)",
+    )
+    with pytest.raises(StorageError, match="FTS5"):
         SQLiteKnowledgeStore(db)
+
+
+def test_another_index_failure_is_passed_on_as_it_is(db, monkeypatch):
+    monkeypatch.setattr(knowledge_module, "_FTS_CREATE", "CREATE VIRTUAL TABLE {index}_oops")
+    with pytest.raises(StorageError, match="knowledge database"):
+        put(SQLiteKnowledgeStore(db), "/a.md", DEPLOY)
 
 
 def test_this_pythons_sqlite_has_fts5():

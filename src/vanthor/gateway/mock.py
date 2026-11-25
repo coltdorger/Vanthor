@@ -77,8 +77,9 @@ NO_EARLIER_RESULT = "I have no earlier result in this conversation."
 # (vanthor.context.builder.render_excerpt). tests/unit/test_mock_provider.py
 # renders one with the real function, so the two can't drift apart unnoticed.
 _EXCERPT = re.compile(
-    r"<<<VANTHOR_REFERENCE (\d+) \| source: (.*?) \| document: \S+ \| chunk: (\d+)>>>\n"
-    r"(.*?)\n<<<END_VANTHOR_REFERENCE \1>>>",
+    r"<<<VANTHOR_REFERENCE (\d+) ([0-9a-f]+) \| source: (.*?) \| document: \S+ "
+    r"\| chunk: (\d+)>>>\n"
+    r"(.*?)\n<<<END_VANTHOR_REFERENCE \1 \2>>>",
     re.DOTALL,
 )
 _MAX_QUOTE_CHARS = 300
@@ -120,7 +121,7 @@ def _answer_from_reference(messages: Sequence[Message], objective: str) -> str |
         excerpt = _EXCERPT.search(message.text)
         if excerpt is None:
             continue
-        _, source, chunk, body = excerpt.groups()
+        _, _, source, chunk, body = excerpt.groups()
         wanted = set(re.findall(r"\w+", objective.lower()))
         lines = [line.strip() for line in body.splitlines() if line.strip()]
         if not lines:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import unicodedata
+
 import pytest
 
 from vanthor.memory.knowledge import (
@@ -9,6 +11,7 @@ from vanthor.memory.knowledge import (
     MAX_CHUNK_CHARS,
     MIN_CHUNK_CHARS,
     chunk_text,
+    clean_text,
     content_hash,
     normalize_text,
 )
@@ -115,3 +118,74 @@ def test_a_chunk_size_outside_the_allowed_range_is_refused(limit):
 def test_the_content_hash_is_sha256_of_the_utf8_text():
     assert content_hash("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     assert content_hash("héllo") != content_hash("hello")
+
+
+# ---------------------------------------------------------------- clean_text (ADR-0017, review)
+def test_clean_text_leaves_ordinary_text_alone():
+    plain = "# Deploy\n\nNaïve café → 8443.\tTabs, 日本語, العربية, and 🙂 stay.\n"
+    assert clean_text(plain) == plain
+    assert clean_text("") == ""
+
+
+def test_clean_text_folds_compatibility_spellings():
+    assert (
+        clean_text(
+            "\uff36\uff21\uff2e\uff34\uff28\uff2f\uff32\uff3f\uff32\uff25\uff26\uff25\uff32\uff25\uff2e\uff23\uff25"
+        )
+        == "VANTHOR_REFERENCE"
+    )
+    assert clean_text("\uff1c\uff1c\uff1c\uff45\uff4e\uff44\uff1e\uff1e\uff1e") == "<<<end>>>"
+    assert clean_text("ﬁle ①") == "file 1"
+    # A decomposed accent and a composed one are the same text.
+    assert clean_text("cafe\u0301") == "caf\u00e9"
+
+
+def test_clean_text_removes_what_cannot_be_seen():
+    invisible = [
+        "\u200b",  # zero-width space
+        "\u200c",  # zero-width non-joiner
+        "\u200d",  # zero-width joiner
+        "\u2060",  # word joiner
+        "\ufeff",  # byte-order mark
+        "\xad",  # soft hyphen
+        "\u200e",  # left-to-right mark
+        "\u200f",  # right-to-left mark
+        "\u202a",  # the bidirectional embeddings, overrides and isolates
+        "\u202b",
+        "\u202c",
+        "\u202d",
+        "\u202e",
+        "\u2066",
+        "\u2067",
+        "\u2068",
+        "\u2069",
+        "\u061c",  # Arabic letter mark
+        "\U000e0001",  # tag characters
+        "\U000e0041",
+        "\U000e007f",
+        "\U000e0100",  # a supplementary variation selector
+        "\u034f",  # combining grapheme joiner
+        "\u115f",  # Hangul fillers
+        "\u3164",
+        "\u180e",  # Mongolian vowel separator
+        "\x80",  # C1 controls
+        "\x9b",
+        "\x9f",
+    ]
+    for character in invisible:
+        assert clean_text(f"a{character}b") == "ab", f"U+{ord(character):04X}"
+    assert clean_text("".join(invisible)) == ""
+    # Every format character there is, not just the ones listed here.
+    for code in range(0x110000):
+        if unicodedata.category(chr(code)) == "Cf":
+            assert clean_text(f"a{chr(code)}b") == "ab", f"U+{code:04X}"
+
+
+def test_clean_text_turns_unusual_line_breaks_into_newlines():
+    assert clean_text("a\x85b\u2028c\u2029d") == "a\nb\nc\nd"
+
+
+def test_clean_text_is_idempotent():
+    messy = "\uff21\u200b\uff22\u202e \ufb01 \x85 \U000e0041 \u338f \u2460"
+    once = clean_text(messy)
+    assert clean_text(once) == once and unicodedata.is_normalized("NFKC", once)

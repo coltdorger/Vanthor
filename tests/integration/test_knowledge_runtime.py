@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -112,6 +113,12 @@ def test_without_a_retriever_nothing_about_knowledge_happens():
     assert not [e for e in harness.sink.events if e.type.value.startswith("knowledge.")]
 
 
+def nonce_of(reference: str) -> str:
+    """The random token a rendered reference message says its delimiters carry."""
+    (token,) = set(re.findall(r"carries the token ([0-9a-f]{16}),", reference))
+    return token
+
+
 def test_every_model_call_of_a_run_carries_the_same_reference(store):
     put(store, "math.md", ["To check a sum, calculate 25 multiplied by 17 with the calculator."])
     seen = []
@@ -126,7 +133,12 @@ def test_every_model_call_of_a_run_carries_the_same_reference(store):
     assert execution.result == "The result is 425."
     assert len(seen) == 2 and len(events_of(harness, EventType.KNOWLEDGE_RETRIEVED)) == 1
     first, second = (request.messages[0].text for request in seen)
-    assert first == second == render_reference(execution.knowledge)
+    # The same chunks in the same frame. Only the delimiters' random token
+    # differs: it is chosen again for every request.
+    assert first == render_reference(execution.knowledge, nonce=nonce_of(first))
+    assert second == render_reference(execution.knowledge, nonce=nonce_of(second))
+    assert nonce_of(first) != nonce_of(second)
+    assert first.replace(nonce_of(first), "") == second.replace(nonce_of(second), "")
     # After the reference: the objective, then the tool call and its result.
     assert [m.role for m in seen[1].messages] == [Role.USER, Role.USER, Role.ASSISTANT, Role.TOOL]
 
@@ -158,7 +170,8 @@ def test_a_resumed_run_gets_history_then_reference_then_the_new_objective(store,
     assert execution.history_length == 4
     sent = provider.requests[0].messages
     assert len(sent) == 6
-    assert sent[4].text == render_reference(execution.knowledge) and sent[5].text == QUESTION
+    assert sent[4].text == render_reference(execution.knowledge, nonce=nonce_of(sent[4].text))
+    assert sent[5].text == QUESTION
     # Nothing was trimmed, and the reference message is not counted as history.
     assert events_of(harness, EventType.CONTEXT_TRIMMED) == []
 
@@ -187,14 +200,14 @@ def test_chunks_over_the_knowledge_budget_are_retrieved_but_not_sent(store):
     harness = Harness(
         provider,
         knowledge=KnowledgeRetriever(store),
-        context=ContextBuilder(budget=ContextBudget(max_knowledge_chars=1700)),
+        context=ContextBuilder(budget=ContextBudget(max_knowledge_chars=1900)),
     )
     execution = harness.run(QUESTION)
     assert len(execution.knowledge) == 2
     (event,) = events_of(harness, EventType.KNOWLEDGE_RETRIEVED)
     assert len(event.data["chunks"]) == 4 and event.data["injected"] == 2
     assert "2 sent as untrusted reference data, 2 left out by the budget" in render(event)
-    assert len(provider.requests[0].messages[0].text) <= 1700
+    assert len(provider.requests[0].messages[0].text) <= 1900
 
 
 def test_knowledge_is_scoped_to_the_runs_user_and_workspace(store):
@@ -257,6 +270,45 @@ def test_a_knowledge_store_that_cannot_be_read_fails_the_run_before_any_model_ca
     assert execution.state is ExecutionState.FAILED
     assert execution.error_code == "storage_error" and "disk I/O" in execution.error_message
     assert provider.requests == [] and execution.model_calls == 0
+
+
+def test_a_huge_number_from_the_embedding_server_degrades_and_the_run_completes(store):
+    """The regression test for review finding M4.
+
+    A query embedding with a coordinate of 1e300 used to break the cosine
+    arithmetic (1e300 squared is infinity) and end the run as an
+    ``internal_error``. The semantic layer is optional: whatever goes wrong
+    in it, the run continues on lexical search and says so.
+    """
+    embedder = FakeEmbedder()
+    document = put(store, "deploy.md", [FACT])
+    store.put_vectors(SCOPE, document, model=embedder.model, vectors=[embedder.vector(FACT)])
+
+    class Huge(FakeEmbedder):
+        def embed(self, texts):
+            return [[1e300, -1e300, *embedder.vector(text)[2:]] for text in texts]
+
+    harness = Harness(
+        ArithmeticMockProvider(), knowledge=KnowledgeRetriever(store, embedder=Huge())
+    )
+    execution = harness.run(QUESTION)
+    assert execution.state is ExecutionState.COMPLETED and execution.error_code is None
+    assert execution.result == f"According to deploy.md (chunk 0): {FACT}"
+
+    class Crashing(FakeEmbedder):
+        def embed(self, texts):
+            raise ZeroDivisionError("a bug in an embedder")
+
+    harness = Harness(
+        ArithmeticMockProvider(), knowledge=KnowledgeRetriever(store, embedder=Crashing())
+    )
+    execution = harness.run(QUESTION)
+    assert execution.state is ExecutionState.COMPLETED
+    assert execution.result == f"According to deploy.md (chunk 0): {FACT}"
+    (degraded,) = events_of(harness, EventType.KNOWLEDGE_DEGRADED)
+    assert degraded.data == {"reason": "the semantic layer failed unexpectedly (ZeroDivisionError)"}
+    (retrieved,) = events_of(harness, EventType.KNOWLEDGE_RETRIEVED)
+    assert retrieved.data["mode"] == "lexical" and retrieved.data["injected"] == 1
 
 
 def test_a_retriever_that_crashes_ends_the_run_as_an_internal_error():
