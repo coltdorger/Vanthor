@@ -32,7 +32,6 @@ import urllib.error
 import urllib.request
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
-from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
@@ -47,6 +46,7 @@ from vanthor.gateway.adapter_support import (
     clip_detail,
     is_retryable_status,
     new_tool_call_id,
+    normalize_base_url,
     strict_json_loads,
 )
 from vanthor.gateway.provider import ModelRequest, ModelResponse, StopReason
@@ -71,33 +71,6 @@ DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 _MAX_ERROR_BODY_BYTES = 64 * 1024
 _READ_CHUNK_BYTES = 64 * 1024
 _MAX_ID_CHARS = 128
-_ALLOWED_SCHEMES = ("http", "https")
-
-
-def normalize_base_url(url: str) -> str:
-    """Validate a provider base URL and return it without a trailing slash.
-
-    Raises :class:`ValueError` so it can be used both as a settings validator
-    and by the adapter's constructor. Only ``http`` and ``https`` are accepted:
-    ``urllib`` can also open ``file:`` and ``ftp:`` URLs, and a configuration
-    value must never be able to turn a model call into a local file read.
-    """
-    candidate = url.strip()
-    try:
-        parts = urlsplit(candidate)
-        _ = parts.port  # reading .port is what validates it
-    except ValueError as exc:
-        raise ValueError(f"base URL is not a valid URL: {exc}") from exc
-    if parts.scheme not in _ALLOWED_SCHEMES:
-        raise ValueError("base URL must start with http:// or https://")
-    if not parts.hostname:
-        raise ValueError("base URL must include a host")
-    if parts.username is not None or parts.password is not None:
-        # Credentials in a URL end up in logs and error messages.
-        raise ValueError("base URL must not contain credentials")
-    if parts.query or parts.fragment:
-        raise ValueError("base URL must not contain a query string or fragment")
-    return candidate.rstrip("/")
 
 
 def _build_opener() -> urllib.request.OpenerDirector:

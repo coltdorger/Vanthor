@@ -11,12 +11,14 @@ from __future__ import annotations
 import json
 import uuid
 from typing import Any, NoReturn
+from urllib.parse import urlsplit
 
 # Statuses that describe a *temporary* condition on the provider's side.
 # 408 request timeout, 425 too early, 429 rate limited, 5xx server trouble.
 _RETRYABLE_STATUSES = frozenset({408, 425, 429})
 
 MAX_ERROR_DETAIL_CHARS = 300
+_ALLOWED_SCHEMES = ("http", "https")
 
 
 def is_retryable_status(status: int) -> bool:
@@ -27,6 +29,32 @@ def is_retryable_status(status: int) -> bool:
     wastes the retry budget and delays the error the user needs to see.
     """
     return status in _RETRYABLE_STATUSES or 500 <= status <= 599
+
+
+def normalize_base_url(url: str) -> str:
+    """Validate a provider base URL and return it without a trailing slash.
+
+    Raises :class:`ValueError` so it can be used both as a settings validator
+    and by an adapter's constructor. Only ``http`` and ``https`` are accepted:
+    ``urllib`` can also open ``file:`` and ``ftp:`` URLs, and a configuration
+    value must never be able to turn a model call into a local file read.
+    """
+    candidate = url.strip()
+    try:
+        parts = urlsplit(candidate)
+        _ = parts.port  # reading .port is what validates it
+    except ValueError as exc:
+        raise ValueError(f"base URL is not a valid URL: {exc}") from exc
+    if parts.scheme not in _ALLOWED_SCHEMES:
+        raise ValueError("base URL must start with http:// or https://")
+    if not parts.hostname:
+        raise ValueError("base URL must include a host")
+    if parts.username is not None or parts.password is not None:
+        # Credentials in a URL end up in logs and error messages.
+        raise ValueError("base URL must not contain credentials")
+    if parts.query or parts.fragment:
+        raise ValueError("base URL must not contain a query string or fragment")
+    return candidate.rstrip("/")
 
 
 def new_tool_call_id() -> str:
