@@ -25,6 +25,7 @@ class EventType(StrEnum):
     EXECUTION_COMPLETED = "execution.completed"
     EXECUTION_FAILED = "execution.failed"
     MODEL_INVOKED = "model.invoked"
+    MODEL_DELTA = "model.delta"
     MODEL_RESPONDED = "model.responded"
     MODEL_RETRY = "model.retry"
     TOOL_REQUESTED = "tool.requested"
@@ -103,15 +104,53 @@ class JsonlSink:
 
 
 class ConsoleSink:
-    """Human-readable, tagged progress lines, e.g. ``[TOOL] Result: 425``."""
+    """Human-readable, tagged progress lines, e.g. ``[TOOL] Result: 425``.
 
-    def __init__(self, stream: TextIO | None = None) -> None:
+    With ``live_text=True`` it also writes streamed model text as it arrives
+    (``model.delta`` events), on ``[STREAM]`` lines that grow piece by piece.
+    Without it those events are ignored, so the output is the same whether or
+    not the runtime streamed.
+    """
+
+    def __init__(self, stream: TextIO | None = None, *, live_text: bool = False) -> None:
         self._stream = stream
+        self._live_text = live_text
+        self._mid_line = False  # a [STREAM] line is open and has no newline yet
 
     def handle(self, event: Event) -> None:
+        out = self._stream or sys.stderr
+        if event.type is EventType.MODEL_DELTA:
+            if self._live_text:
+                self._write_delta(out, str(event.data.get("text", "")))
+            return
+        if self._mid_line:
+            print(file=out)  # finish the streamed line before the next tagged one
+            self._mid_line = False
         line = render(event)
         if line is not None:
-            print(line, file=self._stream or sys.stderr)
+            print(line, file=out)
+
+    def _write_delta(self, out: TextIO, text: str) -> None:
+        for number, part in enumerate(_terminal_safe(text).split("\n")):
+            if number:
+                print(file=out)
+                self._mid_line = False
+            if part:
+                if not self._mid_line:
+                    out.write(f"{STREAM_TAG} ")
+                    self._mid_line = True
+                out.write(part)
+        out.flush()  # a delta that waits in a buffer isn't live
+
+
+STREAM_TAG = "[STREAM]"
+
+
+def _terminal_safe(text: str) -> str:
+    """Model text goes to a terminal while it is still arriving, so it can't
+    be allowed to carry control characters (an escape sequence can move the
+    cursor, recolor or retitle the terminal). Newlines are kept."""
+    return "".join(ch if ch == "\n" or ch.isprintable() else " " for ch in text)
 
 
 def render(event: Event) -> str | None:
@@ -123,6 +162,10 @@ def render(event: Event) -> str | None:
             return f"[CORE] State: {d['from']} -> {d['to']}"
         case EventType.MODEL_INVOKED:
             return f"[MODEL] Invoking {d['provider']} provider (iteration {d['iteration']})"
+        case EventType.MODEL_DELTA:
+            # A piece of text is not a line. ConsoleSink writes these itself
+            # when asked to show streamed text.
+            return None
         case EventType.MODEL_RESPONDED:
             return (
                 f"[MODEL] {d['provider']}/{d['model']} responded: {d['stop_reason']} "

@@ -74,6 +74,24 @@ def test_ledger_counts_calls_with_a_missing_token_count(usage):
     assert ledger.by_model()[0].unmetered_calls == 1
 
 
+def test_an_incomplete_response_adds_tokens_but_is_not_a_call_and_is_never_metered():
+    # A stream that was cut off (ADR-0013): the tokens were spent, no response
+    # was received, and the counts are only a lower bound.
+    ledger = UsageLedger()
+    ledger.record(provider="p", model="m", usage=Usage(input_tokens=10, output_tokens=2))
+    entry = ledger.record(
+        provider="p", model="m", usage=Usage(input_tokens=50, output_tokens=3), complete=False
+    )
+    assert (entry.calls, entry.input_tokens, entry.output_tokens) == (1, 60, 5)
+    assert entry.unmetered_calls == 1  # even though both counts were non-zero
+    assert ledger.calls == 1 and ledger.total.total_tokens == 65
+
+    paid = PriceTable(prices=(price("m", "1", "1"),)).cost_of(ledger.by_model())
+    assert paid.total is None and paid.by_model[0].unknown_reason == "usage_missing"
+    free = PriceTable(prices=(price("m", "0", "0"),)).cost_of(ledger.by_model())
+    assert free.total == Decimal(0)
+
+
 def test_ledger_sanitizes_names_from_provider_responses():
     ledger = UsageLedger()
     ledger.record(provider="p", model="evil\n[CORE] forged line" + "x" * 500, usage=Usage())

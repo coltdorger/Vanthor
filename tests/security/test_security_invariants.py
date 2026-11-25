@@ -11,8 +11,18 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from tests.conftest import Harness
+from vanthor.core.errors import ProviderError
 from vanthor.core.messages import ToolCall
-from vanthor.gateway.mock import ScriptedMockProvider, final, tool_use
+from vanthor.gateway.mock import ScriptedMockProvider, ScriptedStream, final, tool_use
+from vanthor.gateway.provider import StopReason
+from vanthor.gateway.streaming import (
+    StreamStart,
+    StreamStop,
+    TextDelta,
+    ToolCallArgumentsDelta,
+    ToolCallEnd,
+    ToolCallStart,
+)
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.state import ExecutionState
 from vanthor.security.policy import (
@@ -243,3 +253,64 @@ def test_crashing_policy_and_approver_fail_closed():
         assert ex.state is ExecutionState.COMPLETED
         assert ex.messages[2].tool_results[0].is_error
     assert ran == []
+
+
+def test_a_streamed_tool_call_only_runs_from_a_complete_valid_response():
+    # ADR-0013: partial tool calls are never acted on. Each of these streams
+    # carries a tool call whose arguments are already complete JSON, and each
+    # stops short of being a finished response in a different way.
+    ran = []
+    probe = Tool(
+        name="probe", description="d", args_model=_NoArgs, handler=lambda args, ctx: ran.append(1)
+    )
+    call = (
+        StreamStart(),
+        ToolCallStart(index=0, id="c1", name="probe"),
+        ToolCallArgumentsDelta(index=0, fragment="{}"),
+    )
+    dropped = ProviderError("connection dropped", retryable=True)
+    stop = StreamStop(stop_reason=StopReason.TOOL_USE)
+    unfinished = [
+        (*call, dropped),  # cut before the call ended
+        (*call, ToolCallEnd(index=0), dropped),  # the call ended, the response did not
+        (*call, ToolCallEnd(index=0)),  # the stream just stops, with no stop event
+        (*call, stop),  # stop while the call is still open
+        (*call, ToolCallEnd(index=0), stop, TextDelta(text="more")),  # events after the stop
+    ]
+    for events in unfinished:
+        provider = ScriptedMockProvider([ScriptedStream(events), final("ok")])
+        h = Harness(
+            provider, registry=ToolRegistry([probe]), policy=AllowlistPolicy(["probe"]), stream=True
+        )
+        ex = h.run()
+        assert ex.state is ExecutionState.FAILED, events
+        assert not any(e.type.value == "tool.requested" for e in h.sink.events)
+    assert ran == []
+
+    # The same call in a complete stream does run, so the loop above is not
+    # passing because the tool could never run.
+    complete = ScriptedStream((*call, ToolCallEnd(index=0), stop))
+    Harness(
+        ScriptedMockProvider([complete, final("ok")]),
+        registry=ToolRegistry([probe]),
+        policy=AllowlistPolicy(["probe"]),
+        stream=True,
+    ).run()
+    assert ran == [1]
+
+
+def test_a_streamed_tool_call_still_needs_a_policy_decision():
+    stream = ScriptedStream(
+        (
+            StreamStart(),
+            ToolCallStart(index=0, id="c1", name="calculator"),
+            ToolCallArgumentsDelta(index=0, fragment='{"operation": "add", "a": 1, "b": 1}'),
+            ToolCallEnd(index=0),
+            StreamStop(stop_reason=StopReason.TOOL_USE),
+        )
+    )
+    h = Harness(ScriptedMockProvider([stream, final("ok")]), policy=AllowlistPolicy(), stream=True)
+    ex = h.run()
+    assert ex.messages[2].tool_results[0].is_error
+    assert any(e.type.value == "policy.denied" for e in h.sink.events)
+    assert not any(e.type.value == "tool.completed" for e in h.sink.events)

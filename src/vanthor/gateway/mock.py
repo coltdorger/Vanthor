@@ -8,17 +8,27 @@ and no cost, and they produce identical output on every run.
   then phrases the tool result as an answer.
 * :class:`ScriptedMockProvider` replays a fixed list of responses or errors,
   which is how tests and CLI scenarios exercise failure paths precisely.
+
+Both also stream (ADR-0013). A streamed answer is the ``complete()`` answer
+cut into fixed-size pieces, so the chunking is the same on every run and a
+piece boundary regularly falls inside a word or inside a JSON token, which is
+what a consumer has to cope with from a real model.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from dataclasses import dataclass
 
 from vanthor.core.errors import ProviderError
 from vanthor.core.messages import Message, Role, ToolCall, ToolResult, Usage
 from vanthor.gateway.provider import ModelRequest, ModelResponse, StopReason
+from vanthor.gateway.streaming import StreamAccumulator, StreamEvent, replay_as_stream
+
+# Small enough that even "The result is 425." arrives in several pieces.
+MOCK_STREAM_CHUNK_CHARS = 5
 
 _OPERATIONS: dict[str, str] = {
     "plus": "add",
@@ -105,6 +115,11 @@ class ArithmeticMockProvider:
             model=self._model,
         )
 
+    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        response = await self.complete(request)
+        for event in replay_as_stream(response, chunk_chars=MOCK_STREAM_CHUNK_CHARS):
+            yield event
+
     def _answer_from_results(self, results: Sequence[ToolResult], usage_in: int) -> ModelResponse:
         result = results[0]
         if result.is_error:
@@ -126,16 +141,36 @@ class ArithmeticMockProvider:
         )
 
 
+@dataclass(frozen=True)
+class ScriptedStream:
+    """A script step written as raw stream events.
+
+    This is how a test describes a stream that a well-behaved provider would
+    never produce: one that is cut off, out of order, or carries broken
+    tool-call JSON. An exception in the sequence is raised at that point, as a
+    connection that drops mid-stream would.
+    """
+
+    events: tuple[StreamEvent | Exception, ...]
+
+
+ScriptStep = ModelResponse | Exception | ScriptedStream
+
+
 class ScriptedMockProvider:
     """Replays a fixed script of responses and/or exceptions, in order.
 
     With ``repeat_last=True`` the final step repeats forever, which is how
     tests simulate a model stuck in a tool-calling loop.
+
+    ``complete()`` and ``stream()`` consume the same script, one step per
+    call. A :class:`ModelResponse` step is streamed in fixed-size pieces, and
+    a :class:`ScriptedStream` step is accumulated when ``complete()`` gets it.
     """
 
     def __init__(
         self,
-        steps: Sequence[ModelResponse | Exception],
+        steps: Sequence[ScriptStep],
         *,
         repeat_last: bool = False,
         model: str = "mock-scripted-1",
@@ -151,21 +186,44 @@ class ScriptedMockProvider:
     def name(self) -> str:
         return "mock"
 
-    def append(self, step: ModelResponse | Exception) -> None:
+    def append(self, step: ScriptStep) -> None:
         """Add a step to the end of the script, for tests that build it as they go."""
         self._steps.append(step)
 
-    async def complete(self, request: ModelRequest) -> ModelResponse:
+    def _next_step(self, request: ModelRequest) -> ScriptStep:
         self.requests.append(request)
         index = len(self.requests) - 1
         if index >= len(self._steps):
             if not self._repeat_last:
                 raise ProviderError("mock script exhausted", retryable=False)
             index = len(self._steps) - 1
-        step = self._steps[index]
+        return self._steps[index]
+
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        step = self._next_step(request)
         if isinstance(step, Exception):
             raise step
+        if isinstance(step, ScriptedStream):
+            accumulator = StreamAccumulator(request.model)
+            for item in step.events:
+                if isinstance(item, Exception):
+                    raise item
+                accumulator.add(item)
+            return accumulator.result()
         return step
+
+    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        step = self._next_step(request)
+        if isinstance(step, Exception):
+            raise step
+        if isinstance(step, ScriptedStream):
+            for item in step.events:
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+            return
+        for event in replay_as_stream(step, chunk_chars=MOCK_STREAM_CHUNK_CHARS):
+            yield event
 
 
 def tool_use(*calls: ToolCall, text: str | None = None) -> ModelResponse:

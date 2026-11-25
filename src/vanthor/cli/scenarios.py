@@ -10,7 +10,8 @@ from collections.abc import Callable
 
 from vanthor.core.errors import ProviderError
 from vanthor.core.messages import ToolCall
-from vanthor.gateway.mock import ScriptedMockProvider, final, tool_use
+from vanthor.gateway.mock import ScriptedMockProvider, ScriptedStream, final, tool_use
+from vanthor.gateway.streaming import StreamStart, TextDelta
 
 
 def _unknown_tool() -> ScriptedMockProvider:
@@ -66,12 +67,32 @@ def _flaky_provider() -> ScriptedMockProvider:
     )
 
 
+def _stream_cut() -> ScriptedMockProvider:
+    # The connection drops after part of the answer has arrived. With --stream
+    # that text has already been shown, so the run fails instead of retrying.
+    # Without --stream nothing was shown, the error is retried, and the second
+    # attempt answers.
+    return ScriptedMockProvider(
+        [
+            ScriptedStream(
+                (
+                    StreamStart(model="mock-scripted-1"),
+                    TextDelta(text="The answer is "),
+                    ProviderError("simulated connection drop mid-stream", retryable=True),
+                )
+            ),
+            final("Recovered after the stream was cut."),
+        ]
+    )
+
+
 SCENARIOS: dict[str, Callable[[], ScriptedMockProvider]] = {
     "unknown-tool": _unknown_tool,
     "invalid-args": _invalid_args,
     "runaway": _runaway,
     "provider-error": _provider_error,
     "flaky-provider": _flaky_provider,
+    "stream-cut": _stream_cut,
 }
 
 

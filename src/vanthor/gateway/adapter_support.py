@@ -8,7 +8,9 @@ supplied text is made safe to put in an error message.
 
 from __future__ import annotations
 
+import json
 import uuid
+from typing import Any, NoReturn
 
 # Statuses that describe a *temporary* condition on the provider's side.
 # 408 request timeout, 425 too early, 429 rate limited, 5xx server trouble.
@@ -51,3 +53,22 @@ def clip_detail(text: str, limit: int = MAX_ERROR_DETAIL_CHARS) -> str:
     if len(cleaned) > limit:
         return cleaned[: limit - 1] + "…"
     return cleaned
+
+
+def _reject_constant(name: str) -> NoReturn:
+    # Python's json module accepts NaN and Infinity, which are not JSON and
+    # which downstream schema validation and re-serialization handle badly.
+    raise ValueError(f"non-standard JSON constant {name}")
+
+
+def strict_json_loads(raw: bytes | str) -> Any:
+    """Parse provider-supplied JSON strictly. Raises ``ValueError`` for anything unparsable.
+
+    Shared by every adapter and by the stream accumulator, so "what counts as
+    valid JSON from a model" has one definition.
+    """
+    try:
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+        return json.loads(text, parse_constant=_reject_constant)
+    except RecursionError as exc:  # absurdly deep nesting
+        raise ValueError("JSON nesting too deep") from exc

@@ -30,6 +30,7 @@ class Harness:
         policy: PermissionPolicy | None = None,
         limits: ExecutionLimits | None = None,
         approver: Approver | None = None,
+        stream: bool = False,
     ) -> None:
         self.sink = MemorySink()
         self.runtime = AgentRuntime(
@@ -39,6 +40,7 @@ class Harness:
             limits=limits,
             approver=approver,
             events=EventBus([self.sink]),
+            stream=stream,
         )
 
     def run(self, objective: str = "Calculate 25 multiplied by 17", **kw: Any) -> Execution:

@@ -6,7 +6,7 @@ from collections.abc import Iterator
 
 import pytest
 
-from tests.contract.drivers import DRIVERS, Failure, Malformation, ProviderDriver
+from tests.contract.drivers import DRIVERS, Failure, Malformation, ProviderDriver, StreamFault
 
 
 @pytest.fixture
@@ -26,19 +26,23 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     """
     if "driver" not in metafunc.fixturenames:
         return
-    cases: dict[str, type[Failure] | type[Malformation]] = {
-        "failure": Failure,
-        "malformation": Malformation,
+    # The streaming contract only applies to drivers that declare streaming.
+    # A separate test checks that the declaration matches the provider.
+    streaming_only = metafunc.module.__name__.endswith("test_streaming_contract")
+    drivers = [cls for cls in DRIVERS if cls.streams or not streaming_only]
+    cases: dict[str, tuple[type[Failure] | type[Malformation] | type[StreamFault], str]] = {
+        "failure": (Failure, "failures"),
+        "malformation": (Malformation, "malformations"),
+        "stream_fault": (StreamFault, "stream_faults"),
     }
-    for argument, enum in cases.items():
+    for argument, (enum, supported) in cases.items():
         if argument in metafunc.fixturenames:
-            supported = "failures" if enum is Failure else "malformations"
             pairs = [
                 pytest.param(cls, case, id=f"{cls.id}-{case.value}")
-                for cls in DRIVERS
+                for cls in drivers
                 for case in enum
                 if case in getattr(cls, supported)
             ]
             metafunc.parametrize(("driver", argument), pairs, indirect=["driver"])
             return
-    metafunc.parametrize("driver", [pytest.param(cls, id=cls.id) for cls in DRIVERS], indirect=True)
+    metafunc.parametrize("driver", [pytest.param(cls, id=cls.id) for cls in drivers], indirect=True)

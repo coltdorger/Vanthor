@@ -26,12 +26,19 @@ keeps no state between calls, so it is safe to share between executions.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from vanthor.core.errors import ConfigurationError, InvalidModelResponse, ProviderError
 from vanthor.gateway.adapter_support import clip_detail
 from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse
+from vanthor.gateway.streaming import (
+    StreamEvent,
+    StreamingModelProvider,
+    StreamStart,
+    replay_as_stream,
+)
 
 ROUTER_NAME = "router"
 _ROUTE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -98,24 +105,61 @@ class RoutingProvider:
     async def complete(self, request: ModelRequest) -> ModelResponse:
         route = self.select(request)
         routed = request.model_copy(update={"model": route.model})
-        try:
-            response = await route.provider.complete(routed)
-        except ProviderError as exc:
-            # Same classification, plus which route failed, so a model.retry
-            # event shows what the fallback is falling back *from*.
-            raise ProviderError(
-                f"{route.describe()}: {exc.message}", retryable=exc.retryable
-            ) from exc
-        except InvalidModelResponse as exc:
-            raise InvalidModelResponse(f"{route.describe()}: {exc.message}") from exc
-        except Exception as exc:
-            # The contract (ADR-0011): no raw exception leaves a provider.
-            raise ProviderError(
-                f"{route.describe()} raised an unexpected {type(exc).__name__}", retryable=False
-            ) from exc
-        if not isinstance(response, ModelResponse):
-            raise InvalidModelResponse(f"{route.describe()} returned a non-ModelResponse")
-        if response.provider is None:
-            # Stamp who actually answered. A nested router has already done so.
-            response = response.model_copy(update={"provider": route.provider.name})
-        return response
+        with _route_errors(route):
+            return _checked(route, await route.provider.complete(routed))
+
+    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        """Stream from the selected route (ADR-0013).
+
+        Route selection, error mapping and the provider stamp are the same as
+        in :meth:`complete`. A route whose provider can't stream is asked to
+        ``complete()`` and its answer is delivered as one piece, so the router
+        can always offer streaming whatever its routes are made of.
+        """
+        route = self.select(request)
+        routed = request.model_copy(update={"model": route.model})
+        with _route_errors(route):
+            if isinstance(route.provider, StreamingModelProvider):
+                events = route.provider.stream(routed)
+                try:
+                    async for event in events:
+                        if isinstance(event, StreamStart) and event.provider is None:
+                            event = event.model_copy(update={"provider": route.provider.name})
+                        yield event
+                finally:
+                    # Closing the router's stream closes the route's, so an
+                    # abandoned stream releases its connection.
+                    close = getattr(events, "aclose", None)
+                    if close is not None:
+                        await close()
+            else:
+                response = _checked(route, await route.provider.complete(routed))
+                for event in replay_as_stream(response):
+                    yield event
+
+
+@contextmanager
+def _route_errors(route: Route) -> Iterator[None]:
+    """Re-raise a route's failure with the route named, classification unchanged."""
+    try:
+        yield
+    except ProviderError as exc:
+        # Same classification, plus which route failed, so a model.retry
+        # event shows what the fallback is falling back *from*.
+        raise ProviderError(f"{route.describe()}: {exc.message}", retryable=exc.retryable) from exc
+    except InvalidModelResponse as exc:
+        raise InvalidModelResponse(f"{route.describe()}: {exc.message}") from exc
+    except Exception as exc:
+        # The contract (ADR-0011): no raw exception leaves a provider.
+        raise ProviderError(
+            f"{route.describe()} raised an unexpected {type(exc).__name__}", retryable=False
+        ) from exc
+
+
+def _checked(route: Route, response: object) -> ModelResponse:
+    if not isinstance(response, ModelResponse):
+        raise InvalidModelResponse("returned a non-ModelResponse")
+    if response.provider is None:
+        # Stamp who actually answered. A nested router has already done so.
+        response = response.model_copy(update={"provider": route.provider.name})
+    return response

@@ -12,8 +12,12 @@ This is the first real provider adapter, and it follows ADR-0011:
   it the runtime's timeout and cancellation, keeps working while a slow local
   model thinks.
 
-Only the non-streaming API is used. Streaming arrives with the gateway's
-streaming interface later in v0.2.
+``complete()`` uses the non-streaming API. ``stream()`` (ADR-0013) asks for
+``"stream": true`` and reads the newline-delimited JSON reply line by line.
+The socket is still read by a blocking ``urllib`` call, in one worker thread
+that owns the connection from open to close and hands each line to the event
+loop. Both paths share the request encoding, the transport error mapping and
+the size and time caps.
 """
 
 from __future__ import annotations
@@ -22,11 +26,12 @@ import asyncio
 import http.client
 import json
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
-from typing import Any, NoReturn
+from collections.abc import AsyncIterator, Callable, Iterator
+from typing import Any
 from urllib.parse import urlsplit
 
 from pydantic import ValidationError
@@ -38,8 +43,23 @@ from vanthor.core.errors import (
     VanthorError,
 )
 from vanthor.core.messages import Message, Role, ToolCall, Usage
-from vanthor.gateway.adapter_support import clip_detail, is_retryable_status, new_tool_call_id
+from vanthor.gateway.adapter_support import (
+    clip_detail,
+    is_retryable_status,
+    new_tool_call_id,
+    strict_json_loads,
+)
 from vanthor.gateway.provider import ModelRequest, ModelResponse, StopReason
+from vanthor.gateway.streaming import (
+    StreamEvent,
+    StreamStart,
+    StreamStop,
+    StreamUsage,
+    TextDelta,
+    ToolCallArgumentsDelta,
+    ToolCallEnd,
+    ToolCallStart,
+)
 
 # 127.0.0.1 rather than "localhost": Ollama listens on IPv4 by default, and on
 # some systems (notably Windows) "localhost" tries IPv6 first and stalls.
@@ -104,21 +124,6 @@ def _build_opener() -> urllib.request.OpenerDirector:
     return opener
 
 
-def _reject_constant(name: str) -> NoReturn:
-    # Python's json module accepts NaN and Infinity, which are not JSON and
-    # which downstream schema validation and re-serialization handle badly.
-    raise ValueError(f"non-standard JSON constant {name}")
-
-
-def _loads(raw: bytes | str) -> Any:
-    """Parse JSON strictly. Raises ``ValueError`` for anything unparsable."""
-    try:
-        text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-        return json.loads(text, parse_constant=_reject_constant)
-    except RecursionError as exc:  # absurdly deep nesting
-        raise ValueError("JSON nesting too deep") from exc
-
-
 class OllamaProvider:
     """A :class:`~vanthor.gateway.provider.ModelProvider` backed by Ollama."""
 
@@ -167,8 +172,61 @@ class OllamaProvider:
                 f"ollama adapter failed unexpectedly ({type(exc).__name__})", retryable=False
             ) from exc
 
+    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        """Yield the response as it is generated (ADR-0013).
+
+        The same request as :meth:`complete` with ``"stream": true``. Ollama
+        answers with one JSON object per line: text arrives in pieces, a tool
+        call arrives whole in one line, and the last line (``"done": true``)
+        carries the stop reason and the token counts.
+        """
+        try:
+            body = json.dumps(self._encode_request(request, stream=True), allow_nan=False).encode(
+                "utf-8"
+            )
+            loop = asyncio.get_running_loop()
+            queue: asyncio.Queue[bytes | VanthorError | None] = asyncio.Queue()
+            stop = threading.Event()
+
+            def deliver(item: bytes | VanthorError | None) -> None:
+                try:
+                    loop.call_soon_threadsafe(queue.put_nowait, item)
+                except RuntimeError:
+                    stop.set()  # the event loop is gone, so nobody is listening
+
+            # One thread owns the HTTP response from open to close. This side
+            # only ever sets `stop`, so the connection is never touched from
+            # two threads. Nothing awaits the thread: when the consumer walks
+            # away it notices `stop` after its current read (at the latest
+            # when the socket timeout fires) and closes the connection.
+            loop.run_in_executor(None, self._pump_lines, body, deliver, stop)
+            decoder = _StreamDecoder(self._id_factory)
+            try:
+                while not decoder.done:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    if isinstance(item, VanthorError):
+                        raise item
+                    for event in decoder.feed(item):
+                        yield event
+            finally:
+                stop.set()
+            if not decoder.done:
+                # The body ended without the final "done" line. That is a cut
+                # connection, not a malformed answer.
+                raise ProviderError(
+                    "ollama closed the stream before the response was complete", retryable=True
+                )
+        except VanthorError:
+            raise
+        except Exception as exc:
+            raise ProviderError(
+                f"ollama adapter failed unexpectedly ({type(exc).__name__})", retryable=False
+            ) from exc
+
     # ------------------------------------------------------------ encoding
-    def _encode_request(self, request: ModelRequest) -> dict[str, Any]:
+    def _encode_request(self, request: ModelRequest, *, stream: bool = False) -> dict[str, Any]:
         messages: list[dict[str, Any]] = []
         if request.system:
             messages.append({"role": "system", "content": request.system})
@@ -177,7 +235,7 @@ class OllamaProvider:
         payload: dict[str, Any] = {
             "model": request.model,
             "messages": messages,
-            "stream": False,
+            "stream": stream,
             "options": {"num_predict": request.max_output_tokens},
         }
         if request.tools:
@@ -220,6 +278,70 @@ class OllamaProvider:
     # ----------------------------------------------------------- transport
     def _post(self, body: bytes) -> bytes:
         """Blocking POST to ``/api/chat``. Runs in a worker thread."""
+        return self._exchange(body, self._read_capped)
+
+    def _pump_lines(
+        self,
+        body: bytes,
+        deliver: Callable[[bytes | VanthorError | None], None],
+        stop: threading.Event,
+    ) -> None:
+        """Blocking streamed POST. Runs in a worker thread for the whole stream.
+
+        Every line of the reply is handed to ``deliver``. A failure is handed
+        over as the exception to raise, and ``None`` marks the end. Nothing is
+        raised from here, because nobody awaits this thread.
+        """
+        try:
+            self._exchange(
+                body, lambda response, deadline: self._read_lines(response, deadline, deliver, stop)
+            )
+        except VanthorError as exc:
+            deliver(exc)
+        except Exception as exc:
+            deliver(
+                ProviderError(
+                    f"ollama adapter failed unexpectedly ({type(exc).__name__})", retryable=False
+                )
+            )
+        finally:
+            deliver(None)
+
+    def _read_lines(
+        self,
+        response: http.client.HTTPResponse,
+        deadline: float,
+        deliver: Callable[[bytes], None],
+        stop: threading.Event,
+    ) -> None:
+        """Split the body into lines as it arrives, under the same caps as
+        :meth:`_read_capped`: the socket timeout bounds each read, the
+        deadline bounds the whole stream, and the size cap bounds its bytes."""
+        buffer = b""
+        total = 0
+        while not stop.is_set():
+            if time.monotonic() > deadline:
+                raise ProviderError(
+                    f"ollama did not finish responding within {self._timeout:g}s", retryable=True
+                )
+            chunk = response.read1(_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > self._max_response_bytes:
+                raise self._too_large()
+            *lines, buffer = (buffer + chunk).split(b"\n")
+            for line in lines:
+                if line.strip():
+                    deliver(line)
+        if buffer.strip() and not stop.is_set():
+            deliver(buffer)  # a last line with no newline after it
+
+    def _exchange[T](
+        self, body: bytes, consume: Callable[[http.client.HTTPResponse, float], T]
+    ) -> T:
+        """POST ``body`` and let ``consume`` read the reply, mapping every
+        transport failure to a :class:`ProviderError`."""
         # The scheme was restricted to http/https in the constructor, and the
         # opener has no handler for anything else.
         http_request = urllib.request.Request(  # noqa: S310
@@ -235,7 +357,7 @@ class OllamaProvider:
         deadline = time.monotonic() + self._timeout
         try:
             with self._opener.open(http_request, timeout=self._timeout) as response:
-                return self._read_capped(response, deadline)
+                return consume(response, deadline)
         except urllib.error.HTTPError as exc:
             with exc:
                 raise self._status_error(exc.code, exc) from exc
@@ -282,7 +404,7 @@ class OllamaProvider:
     def _status_error(self, status: int, error: urllib.error.HTTPError) -> ProviderError:
         detail = ""
         try:
-            parsed = _loads(error.read(_MAX_ERROR_BODY_BYTES))
+            parsed = strict_json_loads(error.read(_MAX_ERROR_BODY_BYTES))
             if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
                 detail = clip_detail(parsed["error"])
         except (OSError, ValueError, http.client.HTTPException):
@@ -304,6 +426,11 @@ class OllamaProvider:
                 f"ollama TLS certificate verification failed for {self._base_url}",
                 retryable=False,
             )
+        if isinstance(cause, http.client.IncompleteRead):
+            # A chunked body (every streamed reply) that ended mid-way.
+            return ProviderError(
+                "ollama closed the connection before the response was complete", retryable=True
+            )
         if isinstance(cause, TimeoutError):
             return ProviderError(
                 f"ollama request timed out after {self._timeout:g}s", retryable=True
@@ -322,7 +449,7 @@ class OllamaProvider:
     # ------------------------------------------------------------ decoding
     def _decode_response(self, raw: bytes, request: ModelRequest) -> ModelResponse:
         try:
-            data = _loads(raw)
+            data = strict_json_loads(raw)
         except ValueError as exc:
             raise InvalidModelResponse("ollama response was not valid JSON") from exc
         if not isinstance(data, dict):
@@ -363,36 +490,11 @@ class OllamaProvider:
             ) from exc
 
     def _decode_tool_calls(self, wire_calls: object) -> tuple[ToolCall, ...]:
-        if wire_calls is None:
-            return ()
-        if not isinstance(wire_calls, list):
-            raise InvalidModelResponse("ollama tool_calls was not a list")
         calls: list[ToolCall] = []
-        seen: set[str] = set()
-        for wire_call in wire_calls:
-            function = wire_call.get("function") if isinstance(wire_call, dict) else None
-            if not isinstance(function, dict):
-                raise InvalidModelResponse("ollama tool call had no function object")
-            name = function.get("name")
-            if not isinstance(name, str) or not name:
-                raise InvalidModelResponse("ollama tool call had no function name")
-            call_id = wire_call.get("id")
-            if (
-                not isinstance(call_id, str)
-                or not 0 < len(call_id) <= _MAX_ID_CHARS
-                or call_id in seen
-            ):
-                # Most Ollama versions send no ID. One that is missing, unusable
-                # or repeated within the response is replaced, never trusted.
-                call_id = self._id_factory()
-            seen.add(call_id)
+        for call_id, name, arguments in _wire_tool_calls(wire_calls, set(), self._id_factory):
             try:
                 calls.append(
-                    ToolCall(
-                        id=call_id,
-                        name=name,
-                        arguments=_decode_arguments(function.get("arguments")),
-                    )
+                    ToolCall(id=call_id, name=name, arguments=_decode_arguments(arguments))
                 )
             except ValidationError as exc:
                 raise InvalidModelResponse("ollama tool call was malformed") from exc
@@ -412,6 +514,110 @@ class OllamaProvider:
         raise InvalidModelResponse(f"ollama returned an unknown done_reason ({shown})")
 
 
+def _wire_tool_calls(
+    wire_calls: object, seen: set[str], id_factory: Callable[[], str]
+) -> Iterator[tuple[str, str, object]]:
+    """Yield ``(id, name, raw arguments)`` for each call in a wire ``tool_calls`` list.
+
+    ``seen`` holds the IDs already used in this response. For a stream it
+    outlives one line, so an ID can't repeat across lines either.
+    """
+    if wire_calls is None:
+        return
+    if not isinstance(wire_calls, list):
+        raise InvalidModelResponse("ollama tool_calls was not a list")
+    for wire_call in wire_calls:
+        function = wire_call.get("function") if isinstance(wire_call, dict) else None
+        if not isinstance(function, dict):
+            raise InvalidModelResponse("ollama tool call had no function object")
+        name = function.get("name")
+        if not isinstance(name, str) or not name:
+            raise InvalidModelResponse("ollama tool call had no function name")
+        call_id = wire_call.get("id")
+        if not isinstance(call_id, str) or not 0 < len(call_id) <= _MAX_ID_CHARS or call_id in seen:
+            # Most Ollama versions send no ID. One that is missing, unusable
+            # or repeated within the response is replaced, never trusted.
+            call_id = id_factory()
+        seen.add(call_id)
+        yield call_id, name, function.get("arguments")
+
+
+class _StreamDecoder:
+    """Turns the lines of a streamed ``/api/chat`` reply into stream events."""
+
+    def __init__(self, id_factory: Callable[[], str]) -> None:
+        self._id_factory = id_factory
+        self._started = False
+        self._seen_ids: set[str] = set()
+        self._calls = 0
+        self.done = False
+
+    def feed(self, line: bytes) -> list[StreamEvent]:
+        try:
+            data = strict_json_loads(line)
+        except ValueError as exc:
+            raise InvalidModelResponse("ollama stream line was not valid JSON") from exc
+        if not isinstance(data, dict):
+            raise InvalidModelResponse("ollama stream line was not a JSON object")
+        if isinstance(data.get("error"), str):
+            # Ollama reports a failure during generation as an error line.
+            raise ProviderError(
+                f"ollama reported an error: {clip_detail(data['error'])}", retryable=False
+            )
+        done = data.get("done") is True
+        try:
+            events = list(self._decode_line(data, done))
+        except ValidationError as exc:
+            raise InvalidModelResponse("ollama tool call was malformed") from exc
+        self.done = done
+        return events
+
+    def _decode_line(self, data: dict[str, Any], done: bool) -> Iterator[StreamEvent]:
+        wire_message = data.get("message")
+        if wire_message is None and not done:
+            raise InvalidModelResponse("ollama stream line had no message object")
+        if wire_message is not None:
+            if not isinstance(wire_message, dict):
+                raise InvalidModelResponse("ollama stream line had no message object")
+            if wire_message.get("role") != "assistant":
+                raise InvalidModelResponse("ollama stream message was not from the assistant")
+        if not self._started:
+            self._started = True
+            model = data.get("model")
+            yield StreamStart(model=model if isinstance(model, str) and model else None)
+        if wire_message is not None:
+            content = wire_message.get("content")
+            if content is not None and not isinstance(content, str):
+                raise InvalidModelResponse("ollama stream content was not a string")
+            if content:
+                yield TextDelta(text=content)
+            for call_id, name, arguments in _wire_tool_calls(
+                wire_message.get("tool_calls"), self._seen_ids, self._id_factory
+            ):
+                index, self._calls = self._calls, self._calls + 1
+                yield ToolCallStart(index=index, id=call_id, name=name)
+                if arguments is not None:
+                    # Ollama sends the arguments whole. They travel as JSON text
+                    # so the accumulator validates them like any provider's.
+                    yield ToolCallArgumentsDelta(
+                        index=index,
+                        fragment=arguments
+                        if isinstance(arguments, str)
+                        else json.dumps(arguments, allow_nan=False),
+                    )
+                yield ToolCallEnd(index=index)
+        if done:
+            yield StreamUsage(
+                input_tokens=_token_count(data.get("prompt_eval_count")),
+                output_tokens=_token_count(data.get("eval_count")),
+            )
+            yield StreamStop(
+                stop_reason=OllamaProvider._decode_stop_reason(
+                    data.get("done_reason"), has_calls=self._calls > 0
+                )
+            )
+
+
 def _decode_arguments(arguments: object) -> dict[str, Any]:
     """Tool arguments must end up as a JSON object, whatever the model sent."""
     if arguments is None:
@@ -420,7 +626,7 @@ def _decode_arguments(arguments: object) -> dict[str, Any]:
         # The native API sends an object, but some models and compatibility
         # layers send the object encoded as a string.
         try:
-            arguments = _loads(arguments)
+            arguments = strict_json_loads(arguments)
         except ValueError as exc:
             raise InvalidModelResponse("ollama tool call arguments were not valid JSON") from exc
     if not isinstance(arguments, dict):
