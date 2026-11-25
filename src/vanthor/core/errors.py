@@ -35,15 +35,40 @@ class ProviderError(VanthorError):
 
     code = "provider_error"
 
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool = False,
+        unmetered: bool = False,
+        provider: str | None = None,
+        model: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.retryable = retryable
+        # True when the request reached the provider and the answer was lost
+        # (a read timeout, a connection cut after sending). The provider may
+        # have done, and billed, work whose token counts nobody saw, so the
+        # runtime records the attempt as unmetered instead of as free
+        # (ADR-0012). False when no work can have happened: the connection
+        # was refused, or the provider answered with an error status.
+        self.unmetered = unmetered
+        # Who was asked, when the caller would not otherwise know. A router
+        # fills these in so a lost call is priced as the route's model.
+        self.provider = provider
+        self.model = model
 
 
 class InvalidModelResponse(VanthorError):
     """The model returned something structurally unusable."""
 
     code = "invalid_model_response"
+
+
+class AccountingError(VanthorError):
+    """Usage or cost accounting could not record a call (ADR-0012)."""
+
+    code = "accounting_error"
 
 
 class ToolRegistrationError(VanthorError):
