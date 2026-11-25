@@ -10,6 +10,12 @@ and no cost, and they produce identical output on every run.
   history, and "that" stands for the previous result ("Now multiply that by
   2"). That is how resuming a stored session is demonstrated and tested with
   no model (ADR-0016).
+  And it can use reference data: when the request carries retrieved project
+  knowledge (ADR-0017) and the objective is not arithmetic, it answers by
+  quoting the line of the best-ranked excerpt that shares the most words
+  with the objective, and names the source. It only ever quotes: nothing in
+  an excerpt changes what it does. That is how retrieval across processes is
+  demonstrated and tested with no model.
 * :class:`ScriptedMockProvider` replays a fixed list of responses or errors,
   which is how tests and CLI scenarios exercise failure paths precisely.
 
@@ -67,6 +73,15 @@ _RECALL = re.compile(r"\b(?:previous|last|earlier)\s+(?:result|answer)\b", re.IG
 # The mock's own way of stating a result, which is what it looks for in history.
 _STATED_RESULT = re.compile(rf"The (?:previous )?result (?:is|was) ({_NUMBER})\.")
 NO_EARLIER_RESULT = "I have no earlier result in this conversation."
+# One excerpt of retrieved reference data, as the context builder writes it
+# (vanthor.context.builder.render_excerpt). tests/unit/test_mock_provider.py
+# renders one with the real function, so the two can't drift apart unnoticed.
+_EXCERPT = re.compile(
+    r"<<<VANTHOR_REFERENCE (\d+) \| source: (.*?) \| document: \S+ \| chunk: (\d+)>>>\n"
+    r"(.*?)\n<<<END_VANTHOR_REFERENCE \1>>>",
+    re.DOTALL,
+)
+_MAX_QUOTE_CHARS = 300
 
 
 def _estimate_tokens(request: ModelRequest) -> int:
@@ -94,6 +109,25 @@ def _previous_result(messages: Sequence[Message]) -> int | float | None:
             found = _STATED_RESULT.search(message.text)
             if found is not None:
                 return _parse_number(found.group(1))
+    return None
+
+
+def _answer_from_reference(messages: Sequence[Message], objective: str) -> str | None:
+    """Quote the best line of the first (best-ranked) excerpt, or None without one."""
+    for message in messages:
+        if message.role is not Role.USER or not message.text:
+            continue
+        excerpt = _EXCERPT.search(message.text)
+        if excerpt is None:
+            continue
+        _, source, chunk, body = excerpt.groups()
+        wanted = set(re.findall(r"\w+", objective.lower()))
+        lines = [line.strip() for line in body.splitlines() if line.strip()]
+        if not lines:
+            continue
+        # max() keeps the first of several equally good lines.
+        best = max(lines, key=lambda line: len(wanted & set(re.findall(r"\w+", line.lower()))))
+        return f"According to {source} (chunk {chunk}): {best[:_MAX_QUOTE_CHARS]}"
     return None
 
 
@@ -154,6 +188,8 @@ class ArithmeticMockProvider:
             if previous is None:
                 return self._final(NO_EARLIER_RESULT, usage_in)
             return self._final(f"The previous result was {previous}.", usage_in)
+        if arguments is None and (quoted := _answer_from_reference(request.messages, objective)):
+            return self._final(quoted, usage_in)
         if arguments is None or not tool_available:
             text = (
                 "I can only handle simple arithmetic in mock mode, for example "

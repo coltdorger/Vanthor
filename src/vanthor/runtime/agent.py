@@ -38,6 +38,15 @@ Design notes:
   and emits ``model.delta`` events as text arrives. The stream is folded into
   the same ``ModelResponse`` ``complete()`` returns, so steps 2c to 2f are one
   code path either way (ADR-0013).
+* **Knowledge is retrieved once, and it is data.** With ``knowledge=`` set,
+  the objective is used to look up stored project knowledge before the first
+  model call. The chunks go to the context builder, which shows them to the
+  model as delimited, untrusted reference data. They are never added to the
+  conversation, never saved, and nothing in them is read by the harness: the
+  tools, the policy and the limits of a run are fixed before retrieval
+  happens and no code path leads from retrieved text to any of them. If the
+  optional semantic layer is unavailable the run continues on lexical search
+  and says so in an event (ADR-0017).
 * **Sessions are loaded once and saved once.** With ``sessions=`` set, a run
   starts from the stored conversation and appends its own messages in one
   transaction when it completes. A run that ends any other way saves nothing,
@@ -65,6 +74,7 @@ from vanthor.core.messages import Message, ToolCall, ToolResult, Usage
 from vanthor.gateway.accounting import CostReport, ModelUsage, PriceTable, format_money
 from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse, StopReason
 from vanthor.gateway.streaming import StreamAccumulator, StreamingModelProvider, TextDelta
+from vanthor.memory.retrieval import Retriever
 from vanthor.memory.store import Scope, SessionStore
 from vanthor.observability.events import Event, EventBus, EventType
 from vanthor.runtime.execution import (
@@ -115,6 +125,7 @@ class AgentRuntime:
         prices: PriceTable | None = None,
         stream: bool = False,
         sessions: SessionStore | None = None,
+        knowledge: Retriever | None = None,
     ) -> None:
         self._provider = provider
         self._registry = registry
@@ -132,6 +143,9 @@ class AgentRuntime:
         # With a store, every run loads its session's history first and saves
         # its own turn when it completes. Without one nothing is persisted.
         self._sessions = sessions
+        # With a retriever, every run looks up stored project knowledge for
+        # its objective and shows the model what it finds, as reference data.
+        self._knowledge = knowledge
         self._sequence: dict[str, int] = {}
 
     # ================================================================ public API
@@ -181,6 +195,7 @@ class AgentRuntime:
             try:
                 async with asyncio.timeout(execution.limits.timeout_seconds) as deadline:
                     self._load_session(execution)
+                    await self._retrieve_knowledge(execution)
                     await self._loop(execution, token)
             except _Terminate as stop:
                 self._finish(execution, stop.state, stop.code, stop.message)
@@ -325,15 +340,59 @@ class AgentRuntime:
             total_messages=record.message_count,
         )
 
+    # ================================================================ knowledge
+    async def _retrieve_knowledge(self, execution: Execution) -> None:
+        """Look up stored project knowledge for the objective, once per run.
+
+        The lookup runs in a worker thread: it reads a file and, with the
+        semantic layer on, makes one bounded HTTP call, and neither may stall
+        the event loop that enforces the run's timeout.
+
+        What comes back is untrusted text. It is handed to the context
+        builder and to nothing else.
+        """
+        if self._knowledge is None:
+            return
+        scope = self._session_scope(execution)
+        try:
+            result = await asyncio.to_thread(self._knowledge.retrieve, scope, execution.objective)
+        except StorageError as exc:
+            # The caller asked for a run that uses its stored knowledge.
+            # Answering without it, silently, would be a different run.
+            raise _Terminate(_S.FAILED, exc.code, exc.message) from exc
+        if result.degraded is not None:
+            self._emit(execution, EventType.KNOWLEDGE_DEGRADED, reason=result.degraded)
+        execution.knowledge = self._context.fit_knowledge(execution.messages, result.hits)
+        # IDs, ranks and scores: enough to audit what the model was shown
+        # and why. Never the text, which `vanthor knowledge show` can print.
+        self._emit(
+            execution,
+            EventType.KNOWLEDGE_RETRIEVED,
+            mode=result.mode,
+            injected=len(execution.knowledge),
+            chunks=[
+                {
+                    "document_id": hit.document_id,
+                    "chunk": hit.position,
+                    "score": round(hit.score, 6),
+                    "lexical_rank": hit.lexical_rank,
+                    "semantic_rank": hit.semantic_rank,
+                }
+                for hit in result.hits
+            ],
+        )
+
     def _report_trimming(self, execution: Execution, request: ModelRequest) -> None:
         """Say so when the context budget left part of the history out."""
-        dropped = len(execution.messages) - len(request.messages)
+        # The reference message is in the request and not in the conversation.
+        sent = len(request.messages) - (1 if execution.knowledge else 0)
+        dropped = len(execution.messages) - sent
         if dropped > 0 and dropped != execution.context_dropped:
             self._emit(
                 execution,
                 EventType.CONTEXT_TRIMMED,
                 dropped=dropped,
-                sent=len(request.messages),
+                sent=sent,
             )
         execution.context_dropped = max(dropped, 0)
 
@@ -342,6 +401,7 @@ class AgentRuntime:
         request = self._context.build(
             model=execution.model,
             messages=execution.messages,
+            knowledge=execution.knowledge,
             tools=[
                 tool.spec()
                 for name in sorted(execution.available_tools)

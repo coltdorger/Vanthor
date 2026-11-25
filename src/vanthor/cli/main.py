@@ -11,6 +11,8 @@ Examples::
     vanthor run "Calculate 25 multiplied by 17" --save
     vanthor run "Now multiply that by 2" --resume
     vanthor sessions list
+    vanthor knowledge add notes/deploy.md
+    vanthor run "Which port does the staging server use?"
     vanthor tools
 
 Progress lines go to stderr and the final answer goes to stdout, so
@@ -25,6 +27,11 @@ Nothing is stored unless it is asked for. ``--save`` keeps the conversation
 as a new session, ``--session ID`` and ``--resume`` continue a stored one, and
 ``VANTHOR_PERSIST_SESSIONS=true`` saves every run. A run that saves says where
 the database is before it starts (ADR-0016).
+
+Project knowledge is stored only by ``vanthor knowledge add``. Once something
+is stored, ``run`` looks up the chunks relevant to its objective and shows
+them to the model as untrusted reference data. ``--no-knowledge`` (or
+``VANTHOR_KNOWLEDGE=false``) turns the lookup off (ADR-0017).
 """
 
 from __future__ import annotations
@@ -37,6 +44,7 @@ from pathlib import Path
 from typing import TextIO
 
 from vanthor import __version__
+from vanthor.cli import knowledge as knowledge_cli
 from vanthor.cli import sessions as sessions_cli
 from vanthor.cli.scenarios import SCENARIOS, build_scenario
 from vanthor.config.settings import Settings
@@ -45,7 +53,7 @@ from vanthor.core.errors import ConfigurationError, StorageError
 from vanthor.gateway.factory import DEFAULT_MOCK_MODEL, PROVIDER_NAMES, build_provider
 from vanthor.gateway.provider import ModelProvider
 from vanthor.gateway.streaming import StreamingModelProvider
-from vanthor.memory import SessionStore
+from vanthor.memory import Retriever, SessionStore, count_stored_documents
 from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink, terminal_safe
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import Execution
@@ -104,11 +112,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="continue the most recently used stored session, and store the new turn",
     )
+    run.add_argument(
+        "--knowledge",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="look up stored project knowledge for the objective and show it to the model as "
+        "untrusted reference data (default: on when anything is stored, see VANTHOR_KNOWLEDGE)",
+    )
     run.add_argument("--quiet", action="store_true", help="print only the final answer")
     run.add_argument("--json", action="store_true", help="print a JSON execution summary")
 
     sub.add_parser("tools", help="list registered tools and whether policy grants them")
     sessions_cli.add_parser(sub)
+    knowledge_cli.add_parser(sub)
     return parser
 
 
@@ -130,6 +146,8 @@ def main(
         return _cmd_tools(settings, out)
     if args.command == "sessions":
         return sessions_cli.run(args, settings, out, err)
+    if args.command == "knowledge":
+        return knowledge_cli.run(args, settings, out, err)
     return _cmd_run(args, settings, out, err)
 
 
@@ -178,6 +196,7 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
     verbose = not args.quiet and not args.json
     try:
         store, session_id = _open_session(args, settings, err, announce=verbose)
+        retriever = _open_knowledge(args, settings, err, announce=verbose)
     except _SessionUnavailable as exc:
         print(terminal_safe(f"error: {exc}"), file=err)
         return EXIT_USAGE
@@ -200,6 +219,7 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
         stream=args.stream,
         context=ContextBuilder(budget=settings.context_budget()),
         sessions=store,
+        knowledge=retriever,
     )
     if verbose:
         print(
@@ -227,6 +247,7 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
             "session_id": execution.session_id,
             "session_saved": execution.session_saved,
             "resumed_messages": execution.history_length,
+            "knowledge_chunks": [chunk.ref for chunk in execution.knowledge],
             "state": execution.state.value,
             "result": execution.result,
             "error_code": execution.error_code,
@@ -292,6 +313,44 @@ def _open_session(
         # prompt was written to disk.
         print(terminal_safe(f"[SESSION] Saving this conversation to {path} ({scope})"), file=err)
     return store, session_id
+
+
+def _open_knowledge(
+    args: argparse.Namespace, settings: Settings, err: TextIO, *, announce: bool
+) -> Retriever | None:
+    """The retriever this run uses, or None when it retrieves nothing.
+
+    Retrieval is on by default and costs nothing until something is stored:
+    with no database, or none of this scope's documents in it, there is no
+    retriever, the database is not opened for writing, and the run is exactly
+    what it was before knowledge existed. Storing a document with
+    ``vanthor knowledge add`` is what opts a scope in.
+    """
+    enabled = settings.knowledge if args.knowledge is None else args.knowledge
+    if not enabled:
+        return None
+    path, scope = settings.database_path(), settings.scope()
+    try:
+        if count_stored_documents(path, scope) == 0:
+            if args.knowledge and announce:
+                print(
+                    terminal_safe(f"[KNOWLEDGE] Nothing is stored for {scope} in {path}"),
+                    file=err,
+                )
+            return None
+        retriever = knowledge_cli.build_retriever(settings, knowledge_cli.open_store(path))
+    except (StorageError, ConfigurationError) as exc:
+        raise _SessionUnavailable(exc.message) from exc
+    if announce:
+        # Said before the run: stored text is about to be shown to the model.
+        semantic = (
+            f", semantic search with {settings.embedding_model}" if settings.embedding_model else ""
+        )
+        print(
+            terminal_safe(f"[KNOWLEDGE] Using stored knowledge in {path} ({scope}){semantic}"),
+            file=err,
+        )
+    return retriever
 
 
 def _print_outcome(execution: Execution, out: TextIO) -> None:

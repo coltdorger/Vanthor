@@ -97,3 +97,15 @@ class SessionConflict(StorageError):
     the run tried to save its turn."""
 
     code = "session_conflict"
+
+
+class EmbeddingError(VanthorError):
+    """An embedding could not be computed (ADR-0017).
+
+    Raised by an embedder when its backend is unreachable or answers with
+    something unusable. Retrieval treats it as "no semantic layer this time"
+    and continues with lexical search. The message never quotes the text that
+    was being embedded.
+    """
+
+    code = "embedding_error"

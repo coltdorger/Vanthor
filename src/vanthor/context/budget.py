@@ -32,6 +32,8 @@ from vanthor.core.messages import Message, Role
 DEFAULT_MAX_MESSAGES = 200
 # Roughly 50,000 tokens of English text, at about four characters per token.
 DEFAULT_MAX_CHARS = 200_000
+# Roughly 2,000 tokens of retrieved project knowledge per request (ADR-0017).
+DEFAULT_MAX_KNOWLEDGE_CHARS = 8_000
 
 
 class ContextBudget(BaseModel):
@@ -41,6 +43,10 @@ class ContextBudget(BaseModel):
 
     max_messages: int | None = Field(default=DEFAULT_MAX_MESSAGES, ge=1)
     max_chars: int | None = Field(default=DEFAULT_MAX_CHARS, ge=1)
+    # The most retrieved reference text one request may carry (ADR-0017). It
+    # is a cap inside ``max_chars``, not on top of it: what retrieval uses is
+    # taken away from what history may use.
+    max_knowledge_chars: int | None = Field(default=DEFAULT_MAX_KNOWLEDGE_CHARS, ge=0)
 
     def allows(self, *, messages: int, chars: int) -> bool:
         return (self.max_messages is None or messages <= self.max_messages) and (
@@ -66,18 +72,28 @@ def split_turns(messages: Sequence[Message]) -> list[tuple[Message, ...]]:
     return [tuple(turn) for turn in turns]
 
 
-def fit_to_budget(messages: Sequence[Message], budget: ContextBudget) -> tuple[Message, ...]:
+def fit_to_budget(
+    messages: Sequence[Message],
+    budget: ContextBudget,
+    *,
+    reserved_messages: int = 0,
+    reserved_chars: int = 0,
+) -> tuple[Message, ...]:
     """The most recent whole turns of ``messages`` that fit ``budget``.
 
     The last turn is returned even when it is over the budget by itself: it
     is the work in progress, and the execution limits bound it.
+
+    ``reserved_messages`` and ``reserved_chars`` are what the request already
+    carries besides the conversation (retrieved reference data, ADR-0017).
+    They count against the budget first, so older history gives way to them.
     """
     turns = split_turns(messages)
     if not turns:
         return ()
     kept = [turns[-1]]
-    count = len(turns[-1])
-    chars = sum(message_chars(message) for message in turns[-1])
+    count = reserved_messages + len(turns[-1])
+    chars = reserved_chars + sum(message_chars(message) for message in turns[-1])
     for turn in reversed(turns[:-1]):
         count += len(turn)
         chars += sum(message_chars(message) for message in turn)

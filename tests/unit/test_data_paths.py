@@ -102,7 +102,11 @@ def test_session_settings_from_the_environment():
     )
     assert settings.persist_sessions is True
     assert str(settings.scope()) == "user=colt, workspace=vanthor-dev"
-    assert settings.context_budget().model_dump() == {"max_messages": 40, "max_chars": 8000}
+    assert settings.context_budget().model_dump() == {
+        "max_messages": 40,
+        "max_chars": 8000,
+        "max_knowledge_chars": 8000,  # the default (ADR-0017)
+    }
 
 
 @pytest.mark.parametrize(
