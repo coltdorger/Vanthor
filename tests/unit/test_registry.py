@@ -106,6 +106,13 @@ def test_unexpected_crash_is_contained_and_not_leaked():
     assert "secret" not in outcome.content
 
 
+def test_unserializable_output_is_contained():
+    # A handler returning something JSON can't encode is a tool bug. It must
+    # become an error outcome, not an exception that escapes the runtime.
+    outcome = run(ToolRegistry().execute(make_tool(handler=lambda a, c: {1, 2}), NoArgs(), CTX))
+    assert (outcome.ok, outcome.error_code) == (False, "tool_crashed")
+
+
 def test_tool_timeout():
     async def slow(args, ctx):
         await asyncio.sleep(5)
