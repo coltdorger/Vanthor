@@ -2,7 +2,8 @@
 
 One call to :meth:`AgentRuntime.run` drives one execution:
 
-1. Create an execution record and enter ``RUNNING``.
+1. Create an execution record and enter ``RUNNING``. With a session store,
+   load the session's earlier messages and put them before the objective.
 2. Loop, bounded by iteration, tool-call, token, cost and wall-clock limits:
    a. Assemble context (``ContextBuilder``).
    b. Invoke the provider, with controlled retries for transient errors.
@@ -12,7 +13,8 @@ One call to :meth:`AgentRuntime.run` drives one execution:
       permission policy, request approval if needed, execute with a timeout,
       and capture the result or error.
    e. Append the tool results to context and return to ``RUNNING``.
-   f. Otherwise, take the text as the final answer and enter ``COMPLETED``.
+   f. Otherwise, take the text as the final answer, save the turn to the
+      session store if there is one, and enter ``COMPLETED``.
 3. Every step is emitted as a structured event; the record is returned.
 
 Design notes:
@@ -36,6 +38,12 @@ Design notes:
   and emits ``model.delta`` events as text arrives. The stream is folded into
   the same ``ModelResponse`` ``complete()`` returns, so steps 2c to 2f are one
   code path either way (ADR-0013).
+* **Sessions are loaded once and saved once.** With ``sessions=`` set, a run
+  starts from the stored conversation and appends its own messages in one
+  transaction when it completes. A run that ends any other way saves nothing,
+  so stored history never ends in a half-finished turn. A storage failure at
+  either end fails the run instead of quietly running without its history or
+  reporting success for a turn that was not kept (ADR-0016).
 """
 
 from __future__ import annotations
@@ -47,11 +55,17 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 from vanthor.context.builder import ContextBuilder
-from vanthor.core.errors import AccountingError, InvalidModelResponse, ProviderError
+from vanthor.core.errors import (
+    AccountingError,
+    InvalidModelResponse,
+    ProviderError,
+    StorageError,
+)
 from vanthor.core.messages import Message, ToolCall, ToolResult, Usage
 from vanthor.gateway.accounting import CostReport, ModelUsage, PriceTable, format_money
 from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse, StopReason
 from vanthor.gateway.streaming import StreamAccumulator, StreamingModelProvider, TextDelta
+from vanthor.memory.store import Scope, SessionStore
 from vanthor.observability.events import Event, EventBus, EventType
 from vanthor.runtime.execution import (
     CancellationToken,
@@ -100,6 +114,7 @@ class AgentRuntime:
         events: EventBus | None = None,
         prices: PriceTable | None = None,
         stream: bool = False,
+        sessions: SessionStore | None = None,
     ) -> None:
         self._provider = provider
         self._registry = registry
@@ -114,6 +129,9 @@ class AgentRuntime:
         # Ask for streamed responses when the provider can stream. A provider
         # that can't is called with complete(), exactly as without this flag.
         self._stream = stream
+        # With a store, every run loads its session's history first and saves
+        # its own turn when it completes. Without one nothing is persisted.
+        self._sessions = sessions
         self._sequence: dict[str, int] = {}
 
     # ================================================================ public API
@@ -162,6 +180,7 @@ class AgentRuntime:
         try:
             try:
                 async with asyncio.timeout(execution.limits.timeout_seconds) as deadline:
+                    self._load_session(execution)
                     await self._loop(execution, token)
             except _Terminate as stop:
                 self._finish(execution, stop.state, stop.code, stop.message)
@@ -230,6 +249,9 @@ class AgentRuntime:
                         _S.FAILED, InvalidModelResponse.code, "model returned no text and no tools"
                     )
                 execution.result = text
+                # Saved before the run is declared complete: "completed" on a
+                # persisted run means the turn is in the session.
+                self._save_session(execution)
                 self._finish(execution, _S.COMPLETED)
                 return
 
@@ -238,6 +260,82 @@ class AgentRuntime:
             execution.messages.append(Message.tool(tuple(results)))
             self._emit(execution, EventType.CONTEXT_APPENDED, count=len(results))
             self._transition(execution, _S.RUNNING)
+
+    # ================================================================ sessions
+    def _session_scope(self, execution: Execution) -> Scope:
+        try:
+            return Scope(user_id=execution.user_id, workspace_id=execution.workspace_id)
+        except ValueError as exc:
+            raise _Terminate(
+                _S.FAILED,
+                StorageError.code,
+                "the user or workspace ID can't be used as a storage scope",
+            ) from exc
+
+    def _load_session(self, execution: Execution) -> None:
+        """Put the session's stored messages in front of this run's objective.
+
+        What comes back is untrusted data that the store has validated into
+        messages. It becomes history the model reads. It changes nothing
+        about which tools exist, what policy allows or what the limits are.
+        """
+        if self._sessions is None:
+            return
+        scope = self._session_scope(execution)
+        try:
+            stored = self._sessions.load_messages(scope, execution.session_id)
+        except StorageError as exc:
+            # Running without the history would answer a different
+            # conversation from the one the caller asked to continue.
+            raise _Terminate(_S.FAILED, exc.code, exc.message) from exc
+        execution.messages[0:0] = [item.message for item in stored]
+        execution.history_length = len(stored)
+        self._emit(
+            execution,
+            EventType.SESSION_LOADED,
+            session_id=execution.session_id,
+            messages=len(stored),
+        )
+
+    def _save_session(self, execution: Execution) -> None:
+        """Append this run's messages to its session, all or none."""
+        if self._sessions is None:
+            return
+        scope = self._session_scope(execution)
+        new = execution.new_messages
+        try:
+            record = self._sessions.append_messages(
+                scope,
+                execution.session_id,
+                execution_id=execution.id,
+                messages=new,
+                expected_count=execution.history_length,
+                title=execution.objective,
+            )
+        except StorageError as exc:
+            raise _Terminate(
+                _S.FAILED, exc.code, f"the answer was produced but not saved: {exc.message}"
+            ) from exc
+        execution.session_saved = True
+        self._emit(
+            execution,
+            EventType.SESSION_SAVED,
+            session_id=execution.session_id,
+            messages=len(new),
+            total_messages=record.message_count,
+        )
+
+    def _report_trimming(self, execution: Execution, request: ModelRequest) -> None:
+        """Say so when the context budget left part of the history out."""
+        dropped = len(execution.messages) - len(request.messages)
+        if dropped > 0 and dropped != execution.context_dropped:
+            self._emit(
+                execution,
+                EventType.CONTEXT_TRIMMED,
+                dropped=dropped,
+                sent=len(request.messages),
+            )
+        execution.context_dropped = max(dropped, 0)
 
     # ================================================================ model
     async def _invoke_model(self, execution: Execution, cancel: CancellationToken) -> ModelResponse:
@@ -250,6 +348,7 @@ class AgentRuntime:
                 if (tool := self._registry.get(name)) is not None
             ],
         )
+        self._report_trimming(execution, request)
         attempts = execution.limits.max_provider_retries + 1
         provider = self._provider
         streaming = self._stream and isinstance(provider, StreamingModelProvider)

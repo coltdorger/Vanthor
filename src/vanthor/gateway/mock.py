@@ -5,7 +5,11 @@ and no cost, and they produce identical output on every run.
 
 * :class:`ArithmeticMockProvider` behaves like a tiny tool-using model: it
   recognizes simple arithmetic objectives, asks for the ``calculator`` tool,
-  then phrases the tool result as an answer.
+  then phrases the tool result as an answer. It can also use the earlier
+  conversation it is shown: "What was the previous result?" is answered from
+  history, and "that" stands for the previous result ("Now multiply that by
+  2"). That is how resuming a stored session is demonstrated and tested with
+  no model (ADR-0016).
 * :class:`ScriptedMockProvider` replays a fixed list of responses or errors,
   which is how tests and CLI scenarios exercise failure paths precisely.
 
@@ -50,6 +54,19 @@ _OPERATIONS: dict[str, str] = {
 _NUMBER = r"-?\d+(?:\.\d+)?"
 _OP_PATTERN = "|".join(re.escape(k) for k in sorted(_OPERATIONS, key=len, reverse=True))
 _ARITHMETIC = re.compile(rf"({_NUMBER})\s*({_OP_PATTERN})\s*({_NUMBER})", re.IGNORECASE)
+# "that plus 5", "multiply that by 2", "it times 3": the previous result, then an operation.
+_ON_PREVIOUS = re.compile(rf"\b(?:that|it)\s*({_OP_PATTERN}|by)\s*({_NUMBER})", re.IGNORECASE)
+_VERBS: dict[str, str] = {
+    "add": "add",
+    "subtract": "subtract",
+    "multiply": "multiply",
+    "divide": "divide",
+}
+_VERB = re.compile(rf"\b({'|'.join(_VERBS)})\b", re.IGNORECASE)
+_RECALL = re.compile(r"\b(?:previous|last|earlier)\s+(?:result|answer)\b", re.IGNORECASE)
+# The mock's own way of stating a result, which is what it looks for in history.
+_STATED_RESULT = re.compile(rf"The (?:previous )?result (?:is|was) ({_NUMBER})\.")
+NO_EARLIER_RESULT = "I have no earlier result in this conversation."
 
 
 def _estimate_tokens(request: ModelRequest) -> int:
@@ -64,6 +81,33 @@ def _estimate_tokens(request: ModelRequest) -> int:
 
 def _parse_number(raw: str) -> int | float:
     return float(raw) if "." in raw else int(raw)
+
+
+def _previous_result(messages: Sequence[Message]) -> int | float | None:
+    """The latest result stated in the conversation before the current objective."""
+    last_user = max(
+        (index for index, message in enumerate(messages) if message.role is Role.USER),
+        default=0,
+    )
+    for message in reversed(messages[:last_user]):
+        if message.role is Role.ASSISTANT and message.text:
+            found = _STATED_RESULT.search(message.text)
+            if found is not None:
+                return _parse_number(found.group(1))
+    return None
+
+
+def _operation_on_previous(objective: str) -> tuple[str, int | float] | None:
+    """``(operation, operand)`` when the objective applies one to "that"."""
+    match = _ON_PREVIOUS.search(objective)
+    if match is None:
+        return None
+    word, operand = match.group(1).lower(), _parse_number(match.group(2))
+    if word != "by":
+        return _OPERATIONS[word], operand
+    # "multiply that by 2": the verb names the operation.
+    verb = _VERB.search(objective)
+    return None if verb is None else (_VERBS[verb.group(1).lower()], operand)
 
 
 class ArithmeticMockProvider:
@@ -90,23 +134,36 @@ class ArithmeticMockProvider:
         )
         match = _ARITHMETIC.search(objective)
         tool_available = any(t.name == "calculator" for t in request.tools)
-        if match is None or not tool_available:
+        arguments: dict[str, str | int | float] | None = None
+        if match is not None:
+            a, op_word, b = match.groups()
+            arguments = {
+                "operation": _OPERATIONS[op_word.lower()],
+                "a": _parse_number(a),
+                "b": _parse_number(b),
+            }
+        elif (on_previous := _operation_on_previous(objective)) is not None:
+            # "that" is whatever the earlier conversation ended with. Without
+            # earlier conversation in context there is nothing to work on.
+            previous = _previous_result(request.messages)
+            if previous is None:
+                return self._final(NO_EARLIER_RESULT, usage_in)
+            arguments = {"operation": on_previous[0], "a": previous, "b": on_previous[1]}
+        elif _RECALL.search(objective):
+            previous = _previous_result(request.messages)
+            if previous is None:
+                return self._final(NO_EARLIER_RESULT, usage_in)
+            return self._final(f"The previous result was {previous}.", usage_in)
+        if arguments is None or not tool_available:
             text = (
                 "I can only handle simple arithmetic in mock mode, for example "
                 "'Calculate 25 multiplied by 17'."
             )
             return self._final(text, usage_in)
 
-        a, op_word, b = match.groups()
         self._call_counter += 1
         call = ToolCall(
-            id=f"mock_call_{self._call_counter}",
-            name="calculator",
-            arguments={
-                "operation": _OPERATIONS[op_word.lower()],
-                "a": _parse_number(a),
-                "b": _parse_number(b),
-            },
+            id=f"mock_call_{self._call_counter}", name="calculator", arguments=arguments
         )
         return ModelResponse(
             message=Message.assistant(tool_calls=(call,)),

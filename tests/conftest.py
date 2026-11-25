@@ -6,7 +6,9 @@ from typing import Any
 
 import pytest
 
+from vanthor.context.builder import ContextBuilder
 from vanthor.gateway.provider import ModelProvider
+from vanthor.memory import SessionStore
 from vanthor.observability.events import EventBus, MemorySink
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import Execution, ExecutionLimits
@@ -31,6 +33,8 @@ class Harness:
         limits: ExecutionLimits | None = None,
         approver: Approver | None = None,
         stream: bool = False,
+        sessions: SessionStore | None = None,
+        context: ContextBuilder | None = None,
     ) -> None:
         self.sink = MemorySink()
         self.runtime = AgentRuntime(
@@ -41,6 +45,8 @@ class Harness:
             approver=approver,
             events=EventBus([self.sink]),
             stream=stream,
+            sessions=sessions,
+            context=context,
         )
 
     def run(self, objective: str = "Calculate 25 multiplied by 17", **kw: Any) -> Execution:

@@ -38,6 +38,9 @@ class EventType(StrEnum):
     TOOL_COMPLETED = "tool.completed"
     TOOL_FAILED = "tool.failed"
     CONTEXT_APPENDED = "context.appended"
+    CONTEXT_TRIMMED = "context.trimmed"
+    SESSION_LOADED = "session.loaded"
+    SESSION_SAVED = "session.saved"
     LIMIT_REACHED = "limit.reached"
     USAGE_REPORTED = "usage.reported"
 
@@ -218,6 +221,20 @@ def _render(event: Event) -> str | None:
             return f"[TOOL] Execution failed ({d['code']}): {d['content']}"
         case EventType.CONTEXT_APPENDED:
             return f"[CONTEXT] {d['count']} tool result(s) appended"
+        case EventType.CONTEXT_TRIMMED:
+            return (
+                f"[CONTEXT] History over budget: the oldest {d['dropped']} message(s) "
+                f"are not sent ({d['sent']} sent)"
+            )
+        case EventType.SESSION_LOADED:
+            if d["messages"]:
+                return f"[SESSION] Resumed {d['session_id']} ({d['messages']} earlier message(s))"
+            return f"[SESSION] New session {d['session_id']}"
+        case EventType.SESSION_SAVED:
+            return (
+                f"[SESSION] Saved {d['messages']} message(s) to {d['session_id']} "
+                f"({d['total_messages']} in total)"
+            )
         case EventType.LIMIT_REACHED:
             return f"[LIMIT] {d['limit']} reached ({d['detail']})"
         case EventType.USAGE_REPORTED:

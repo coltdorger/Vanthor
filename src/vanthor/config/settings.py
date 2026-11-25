@@ -24,6 +24,8 @@ from pydantic import (
     model_validator,
 )
 
+from vanthor.config.paths import DATABASE_FILE_NAME, default_data_dir
+from vanthor.context.budget import DEFAULT_MAX_CHARS, DEFAULT_MAX_MESSAGES, ContextBudget
 from vanthor.core.errors import ConfigurationError
 from vanthor.gateway.accounting import PriceTable, load_price_table
 from vanthor.gateway.adapter_support import normalize_base_url
@@ -31,6 +33,7 @@ from vanthor.gateway.anthropic import DEFAULT_BASE_URL as DEFAULT_ANTHROPIC_BASE
 from vanthor.gateway.anthropic import normalize_anthropic_base_url
 from vanthor.gateway.factory import ProviderConfig, RouteConfig, load_routes
 from vanthor.gateway.ollama import DEFAULT_BASE_URL, DEFAULT_TIMEOUT_SECONDS
+from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
 from vanthor.runtime.execution import ExecutionLimits
 
 ENV_PREFIX = "VANTHOR_"
@@ -79,6 +82,23 @@ class Settings(BaseModel):
     price_table: Path | None = None
     # Stop a run once its cost passes this amount, in the price table's currency.
     max_cost: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)
+    # --- Persistent sessions (ADR-0016).
+    # Whose data this process reads and writes. Every stored record carries
+    # both, and no query crosses them. They are identifiers, not credentials:
+    # deciding who may use which one is authentication, which is v0.4.
+    user_id: str = Field(default="local", pattern=IDENTIFIER_PATTERN)
+    workspace_id: str = Field(default="personal", pattern=IDENTIFIER_PATTERN)
+    # Off by default: nothing is written to disk unless the user asks, here
+    # or with `vanthor run --save`.
+    persist_sessions: bool = False
+    # Where the database lives: db_path if set, otherwise vanthor.db inside
+    # data_dir, otherwise inside the platform's per-user data directory.
+    data_dir: Path | None = None
+    db_path: Path | None = None
+    # How much conversation one model request may carry. Whole turns are
+    # dropped from the old end of a resumed history to stay within both.
+    max_context_messages: int = Field(default=DEFAULT_MAX_MESSAGES, ge=1)
+    max_context_chars: int = Field(default=DEFAULT_MAX_CHARS, ge=1)
 
     @model_validator(mode="after")
     def _max_cost_needs_prices(self) -> Self:
@@ -119,6 +139,23 @@ class Settings(BaseModel):
     def prices(self) -> PriceTable:
         """The configured price table, or an empty one (every cost unknown)."""
         return PriceTable() if self.price_table is None else load_price_table(self.price_table)
+
+    def scope(self) -> Scope:
+        """The storage scope every session call of this process is limited to."""
+        return Scope(user_id=self.user_id, workspace_id=self.workspace_id)
+
+    def database_path(self, environ: Mapping[str, str] | None = None) -> Path:
+        """The session database file, as an absolute path. Nothing is created."""
+        if self.db_path is not None:
+            path = self.db_path
+        else:
+            path = (self.data_dir or default_data_dir(environ)) / DATABASE_FILE_NAME
+        return path.expanduser().absolute()
+
+    def context_budget(self) -> ContextBudget:
+        return ContextBudget(
+            max_messages=self.max_context_messages, max_chars=self.max_context_chars
+        )
 
     def limits(self) -> ExecutionLimits:
         return ExecutionLimits(

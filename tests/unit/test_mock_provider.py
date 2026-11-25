@@ -87,3 +87,77 @@ def test_scripted_provider_repeat_last():
 def test_scripted_provider_requires_steps():
     with pytest.raises(ValueError, match="at least one"):
         ScriptedMockProvider([])
+
+
+# ---------------------------------------------------------------- earlier conversation (ADR-0016)
+def _ask(objective: str, history: list[Message] | None = None, *, tools: bool = True):
+    request = ModelRequest(
+        model="m",
+        messages=(*(history or []), Message.user(objective)),
+        tools=SPECS if tools else (),
+    )
+    return run(ArithmeticMockProvider().complete(request))
+
+
+_EARLIER = [
+    Message.user("Calculate 25 multiplied by 17"),
+    Message.assistant("The result is 425."),
+    Message.user("Calculate 1 plus 1"),
+    Message.assistant("The result is 2."),
+]
+
+
+def test_arithmetic_mock_recalls_the_latest_earlier_result():
+    assert _ask("What was the previous result?", _EARLIER).message.text == (
+        "The previous result was 2."
+    )
+    assert _ask("Remind me of the last answer", _EARLIER[:2]).message.text == (
+        "The previous result was 425."
+    )
+    # Its own recall sentence counts as a stated result too.
+    chained = [
+        *_EARLIER[:2],
+        Message.user("again?"),
+        Message.assistant("The previous result was 425."),
+    ]
+    assert (
+        _ask("the earlier result, please", chained).message.text == "The previous result was 425."
+    )
+
+
+def test_arithmetic_mock_says_so_when_there_is_no_earlier_result():
+    expected = "I have no earlier result in this conversation."
+    assert _ask("What was the previous result?").message.text == expected
+    assert _ask("Now multiply that by 2").message.text == expected
+    # A result stated in the *current* objective is not an earlier one.
+    assert _ask("The result is 5. What was the previous result?").message.text == expected
+
+
+@pytest.mark.parametrize(
+    ("objective", "operation", "b"),
+    [
+        ("Now multiply that by 2", "multiply", 2),
+        ("divide it by 4", "divide", 4),
+        ("Add that by 3", "add", 3),
+        ("that plus 5", "add", 5),
+        ("What is that times 1.5?", "multiply", 1.5),
+        ("it minus 10", "subtract", 10),
+        ("that multiplied by 3", "multiply", 3),
+    ],
+)
+def test_arithmetic_mock_applies_an_operation_to_the_previous_result(objective, operation, b):
+    response = _ask(objective, _EARLIER[:2])
+    (call,) = response.message.tool_calls
+    assert call.name == "calculator"
+    assert call.arguments == {"operation": operation, "a": 425, "b": b}
+
+
+def test_explicit_numbers_win_over_that():
+    (call,) = _ask("is that 3 plus 4?", _EARLIER).message.tool_calls
+    assert call.arguments == {"operation": "add", "a": 3, "b": 4}
+
+
+def test_that_by_without_a_verb_and_no_tool_fall_back():
+    fallback = "I can only handle simple arithmetic in mock mode"
+    assert fallback in _ask("that by 2", _EARLIER).message.text
+    assert fallback in _ask("Now multiply that by 2", _EARLIER, tools=False).message.text
