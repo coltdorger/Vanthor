@@ -50,6 +50,7 @@ def test_model_tool_model_cycle():
         E.MODEL_INVOKED,
         E.MODEL_RESPONDED,
         E.STATE_CHANGED,  # running -> completed
+        E.USAGE_REPORTED,
         E.EXECUTION_COMPLETED,
     ]
 

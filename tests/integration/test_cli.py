@@ -171,3 +171,118 @@ def test_scenario_replaces_the_configured_provider():
 def test_model_flag_applies_to_the_mock():
     code, out, _ = cli("run", "Calculate 2 plus 2", "--model", "my-mock", "--json")
     assert code == EXIT_OK and json.loads(out)["result"] == "The result is 4."
+
+
+# ------------------------------------------------------------------ usage, cost, routing
+def write_json(path, data) -> str:
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return str(path)
+
+
+def mock_prices(tmp_path, per_million: str) -> str:
+    entry = {
+        "provider": "mock",
+        "model": "mock-arithmetic-1",
+        "input_per_million": per_million,
+        "output_per_million": per_million,
+    }
+    return write_json(tmp_path / "prices.json", {"currency": "USD", "prices": [entry]})
+
+
+def test_json_summary_reports_usage_and_an_unknown_cost_by_default():
+    _, out, _ = cli("run", "Calculate 6 times 7", "--json")
+    summary = json.loads(out)
+
+    assert (summary["provider"], summary["model"]) == ("mock", "mock-arithmetic-1")
+    assert (summary["iterations"], summary["tool_calls"], summary["model_calls"]) == (2, 1, 2)
+    usage = summary["usage"]
+    assert usage["input_tokens"] > 0 and usage["output_tokens"] > 0
+    assert usage["total_tokens"] == usage["input_tokens"] + usage["output_tokens"]
+    (by_model,) = usage["by_model"]
+    assert (by_model["provider"], by_model["model"], by_model["calls"]) == (
+        "mock",
+        "mock-arithmetic-1",
+        2,
+    )
+    assert by_model["input_tokens"] == usage["input_tokens"]
+    # No price table is configured, so the cost is unknown: null, never 0.
+    assert summary["cost"]["total"] is None
+    assert summary["cost"]["by_model"][0]["unknown_reason"] == "no_price"
+
+
+def test_a_price_table_turns_usage_into_cost(tmp_path, monkeypatch):
+    monkeypatch.setenv("VANTHOR_PRICE_TABLE", mock_prices(tmp_path, "0"))
+    _, out, _ = cli("run", "Calculate 6 times 7", "--json")
+    assert json.loads(out)["cost"] == {
+        "currency": "USD",
+        "total": "0",
+        "known_subtotal": "0",
+        "by_model": [
+            {"provider": "mock", "model": "mock-arithmetic-1", "cost": "0", "unknown_reason": None}
+        ],
+    }
+
+    code, _, err = cli("run", "Calculate 6 times 7")
+    assert code == EXIT_OK and "[USAGE] 2 model call(s)" in err and "cost 0 USD" in err
+
+
+def test_console_shows_which_provider_and_model_answered_and_an_unknown_cost():
+    _, _, err = cli("run", "Calculate 6 times 7")
+    assert "[MODEL] mock/mock-arithmetic-1 responded: tool_use" in err
+    assert "cost unknown (no price for mock/mock-arithmetic-1)" in err
+
+
+def test_max_cost_stops_a_run_that_costs_more(tmp_path, monkeypatch):
+    monkeypatch.setenv("VANTHOR_PRICE_TABLE", mock_prices(tmp_path, "1000000"))
+    monkeypatch.setenv("VANTHOR_MAX_COST", "1")
+    code, out, _ = cli("run", "Calculate 6 times 7", "--json")
+    summary = json.loads(out)
+    assert code == EXIT_EXECUTION_FAILED
+    assert (summary["state"], summary["error_code"]) == ("budget_exhausted", "max_cost")
+    assert summary["model_calls"] == 1 and summary["tool_calls"] == 0
+
+
+def test_cost_configuration_errors_are_usage_errors(tmp_path, monkeypatch):
+    monkeypatch.setenv("VANTHOR_MAX_COST", "1")
+    code, _, err = cli("run", "hi")
+    assert code == EXIT_USAGE and "VANTHOR_MAX_COST needs VANTHOR_PRICE_TABLE" in err
+
+    monkeypatch.delenv("VANTHOR_MAX_COST")
+    monkeypatch.setenv("VANTHOR_PRICE_TABLE", str(tmp_path / "absent.json"))
+    code, _, err = cli("run", "hi")
+    assert code == EXIT_USAGE and "cannot read price table" in err
+
+
+def test_router_falls_back_to_the_next_route_and_shows_it(tmp_path, monkeypatch):
+    routes = {
+        "routes": [
+            {"name": "local", "provider": "ollama", "model": "some-model"},
+            {"name": "offline", "provider": "mock"},
+        ]
+    }
+    monkeypatch.setenv("VANTHOR_ROUTES_FILE", write_json(tmp_path / "routes.json", routes))
+    monkeypatch.setenv("VANTHOR_OLLAMA_BASE_URL", unused_local_url())  # nothing listens here
+    monkeypatch.setenv("VANTHOR_PRICE_TABLE", mock_prices(tmp_path, "0"))
+
+    code, out, err = cli("run", "Calculate 6 times 7", "--provider", "router")
+    assert code == EXIT_OK and out.strip() == "VANTHOR: The result is 42."
+    assert "provider=router" in err
+    # Both iterations try the preferred route first, then fall back, visibly.
+    assert (
+        err.count("[MODEL] Retrying after provider error: route 'local' (ollama/some-model)") == 2
+    )
+    assert err.count("[MODEL] mock/mock-arithmetic-1 responded") == 2
+
+    _, out, _ = cli("run", "Calculate 6 times 7", "--provider", "router", "--json")
+    summary = json.loads(out)
+    assert (summary["provider"], summary["model"]) == ("router", "auto")
+    assert [(m["provider"], m["model"]) for m in summary["usage"]["by_model"]] == [
+        ("mock", "mock-arithmetic-1")
+    ]
+    assert summary["cost"]["total"] == "0"
+
+
+def test_router_without_routes_is_a_usage_error(monkeypatch):
+    monkeypatch.setenv("VANTHOR_PROVIDER", "router")
+    code, _, err = cli("run", "hi")
+    assert code == EXIT_USAGE and "VANTHOR_ROUTES_FILE" in err

@@ -34,6 +34,7 @@ from vanthor.core.messages import ToolCall
 from vanthor.gateway.mock import ArithmeticMockProvider, ScriptedMockProvider, final, tool_use
 from vanthor.gateway.ollama import OllamaProvider
 from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse
+from vanthor.gateway.routing import Route, RoutingProvider
 
 # The one workflow every provider is asked to perform.
 OBJECTIVE = "Calculate 25 multiplied by 17"
@@ -280,9 +281,55 @@ class OllamaDriver(ProviderDriver):
             )
 
 
+# -------------------------------------------------------------- router drivers
+class _TextOnlyProvider:
+    """A route that can't use tools. Every contract request offers the
+    calculator, so the router must never send one here."""
+
+    @property
+    def name(self) -> str:
+        return "text-only"
+
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        raise AssertionError("a request with tools was routed to a route without tool support")
+
+
+class RouterOverMockDriver(ScriptedMockDriver):
+    """The router with a preferred text-only route and a tool-capable one.
+
+    The scripting is inherited from the scripted mock: only the provider the
+    tests talk to changes. Passing the contract here shows that capability
+    routing picks the second route and that the router is itself a provider.
+    """
+
+    id = "router-mock"
+
+    @property
+    def provider(self) -> ModelProvider:
+        return RoutingProvider(
+            [
+                Route("text-only", _TextOnlyProvider(), "text-model", supports_tools=False),
+                Route("tools", super().provider, "mock-scripted-1"),
+            ]
+        )
+
+
+class RouterOverOllamaDriver(OllamaDriver):
+    """The router in front of the real Ollama adapter and the fake server, so
+    every HTTP failure and malformed body is also checked *through* a router."""
+
+    id = "router-ollama"
+
+    @property
+    def provider(self) -> ModelProvider:
+        return RoutingProvider([Route("local", super().provider, "routed-model")])
+
+
 # Every provider VANTHOR ships must be listed here.
 DRIVERS: tuple[type[ProviderDriver], ...] = (
     ArithmeticMockDriver,
     ScriptedMockDriver,
     OllamaDriver,
+    RouterOverMockDriver,
+    RouterOverOllamaDriver,
 )

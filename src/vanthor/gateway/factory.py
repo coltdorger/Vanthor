@@ -12,15 +12,39 @@ must not (AGENTS.md §5).
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from vanthor.core.errors import ConfigurationError
+from vanthor.gateway.config_files import describe_validation_error, read_json_object
 from vanthor.gateway.mock import ArithmeticMockProvider
 from vanthor.gateway.ollama import DEFAULT_BASE_URL, DEFAULT_TIMEOUT_SECONDS, OllamaProvider
 from vanthor.gateway.provider import ModelProvider
+from vanthor.gateway.routing import ROUTER_NAME, Route, RoutingProvider
 
 DEFAULT_MOCK_MODEL = "mock-arithmetic-1"
+# With the router, the model the runtime asks for is only a label: each route
+# names the model it really uses, and responses report which one answered.
+ROUTER_MODEL_LABEL = "auto"
+
+
+class RouteConfig(BaseModel):
+    """One route of the router, as written in configuration."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    provider: str = Field(min_length=1)
+    model: str | None = Field(default=None, min_length=1)
+    # Defaults to the provider name. Two routes to the same provider need names.
+    name: str | None = Field(default=None, min_length=1)
+    supports_tools: bool = True
+
+
+class _RoutesFile(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    routes: tuple[RouteConfig, ...] = Field(min_length=1)
 
 
 class ProviderConfig(BaseModel):
@@ -32,6 +56,8 @@ class ProviderConfig(BaseModel):
     model: str | None = None
     ollama_base_url: str = DEFAULT_BASE_URL
     timeout_seconds: float = Field(default=DEFAULT_TIMEOUT_SECONDS, gt=0)
+    # Only used by the "router" provider, in preference order.
+    routes: tuple[RouteConfig, ...] = ()
 
     def resolved_model(self) -> str:
         """The model name to request, or a clear error if one is required.
@@ -44,6 +70,8 @@ class ProviderConfig(BaseModel):
             return self.model
         if self.provider == "mock":
             return DEFAULT_MOCK_MODEL
+        if self.provider == ROUTER_NAME:
+            return ROUTER_MODEL_LABEL
         raise ConfigurationError(
             f"provider '{self.provider}' needs a model: set VANTHOR_MODEL or pass --model "
             "(for example --model llama3.2)"
@@ -58,9 +86,45 @@ def _build_ollama(config: ProviderConfig) -> ModelProvider:
     return OllamaProvider(base_url=config.ollama_base_url, timeout_seconds=config.timeout_seconds)
 
 
-_BUILDERS: dict[str, Callable[[ProviderConfig], ModelProvider]] = {
+def _build_router(config: ProviderConfig) -> ModelProvider:
+    if not config.routes:
+        raise ConfigurationError(
+            "provider 'router' needs routes: set VANTHOR_ROUTES_FILE to a routes file "
+            "(see docs/examples/routes.json)"
+        )
+    routes: list[Route] = []
+    for route in config.routes:
+        builder = _ADAPTERS.get(route.provider)
+        if builder is None:
+            raise ConfigurationError(
+                f"route provider '{route.provider}' is not one of {', '.join(sorted(_ADAPTERS))}"
+            )
+        # A route is built exactly like a standalone provider, so it gets the
+        # same validation and the same per-provider settings.
+        leaf = config.model_copy(
+            update={"provider": route.provider, "model": route.model, "routes": ()}
+        )
+        routes.append(
+            Route(
+                name=route.name or route.provider,
+                provider=builder(leaf),
+                model=leaf.resolved_model(),
+                supports_tools=route.supports_tools,
+            )
+        )
+    return RoutingProvider(routes)
+
+
+# Providers that talk to a model themselves. A route must name one of these,
+# so a router can't contain another router through configuration.
+_ADAPTERS: dict[str, Callable[[ProviderConfig], ModelProvider]] = {
     "mock": _build_mock,
     "ollama": _build_ollama,
+}
+
+_BUILDERS: dict[str, Callable[[ProviderConfig], ModelProvider]] = {
+    **_ADAPTERS,
+    ROUTER_NAME: _build_router,
 }
 
 PROVIDER_NAMES: tuple[str, ...] = tuple(sorted(_BUILDERS))
@@ -79,3 +143,14 @@ def build_provider(config: ProviderConfig) -> ModelProvider:
         )
     config.resolved_model()  # fail on a missing model before constructing anything
     return builder(config)
+
+
+def load_routes(path: Path) -> tuple[RouteConfig, ...]:
+    """Load the router's routes from a JSON file (see ``docs/examples/routes.json``)."""
+    data = read_json_object(path, "routes file")
+    try:
+        return _RoutesFile.model_validate(data).routes
+    except ValidationError as exc:
+        raise ConfigurationError(
+            f"invalid routes file '{path}': {describe_validation_error(exc)}"
+        ) from exc

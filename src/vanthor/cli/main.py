@@ -125,6 +125,7 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
         else:
             provider_config = settings.provider_config()
             provider, model = build_provider(provider_config), provider_config.resolved_model()
+        prices = settings.prices()
     except ConfigurationError as exc:
         print(f"error: {exc.message}", file=err)
         return EXIT_USAGE
@@ -144,6 +145,7 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
         model=model,
         limits=settings.limits(),
         events=events,
+        prices=prices,
     )
     if verbose:
         print(
@@ -154,6 +156,8 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
     execution = runtime.run_sync(args.objective)
 
     if args.json:
+        usage = execution.usage_summary()
+        del usage["model_calls"]  # reported next to iterations and tool_calls
         summary = {
             "execution_id": execution.id,
             "session_id": execution.session_id,
@@ -161,9 +165,13 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
             "result": execution.result,
             "error_code": execution.error_code,
             "error_message": execution.error_message,
+            "provider": execution.provider,
+            "model": execution.model,
             "iterations": execution.iterations,
             "tool_calls": execution.tool_calls,
-            "usage": execution.usage.model_dump(),
+            "model_calls": execution.model_calls,
+            "usage": usage,
+            "cost": execution.cost_summary(),
         }
         print(json.dumps(summary, indent=2), file=out)
     else:

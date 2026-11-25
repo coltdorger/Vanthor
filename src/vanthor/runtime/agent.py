@@ -3,7 +3,7 @@
 One call to :meth:`AgentRuntime.run` drives one execution:
 
 1. Create an execution record and enter ``RUNNING``.
-2. Loop, bounded by iteration, tool-call, token and wall-clock limits:
+2. Loop, bounded by iteration, tool-call, token, cost and wall-clock limits:
    a. Assemble context (``ContextBuilder``).
    b. Invoke the provider, with controlled retries for transient errors.
    c. Validate the normalized response.
@@ -32,6 +32,7 @@ import json
 from vanthor.context.builder import ContextBuilder
 from vanthor.core.errors import InvalidModelResponse, ProviderError
 from vanthor.core.messages import Message, ToolCall, ToolResult
+from vanthor.gateway.accounting import PriceTable, format_money
 from vanthor.gateway.provider import ModelProvider, ModelResponse, StopReason
 from vanthor.observability.events import Event, EventBus, EventType
 from vanthor.runtime.execution import (
@@ -76,6 +77,7 @@ class AgentRuntime:
         approver: Approver | None = None,
         context: ContextBuilder | None = None,
         events: EventBus | None = None,
+        prices: PriceTable | None = None,
     ) -> None:
         self._provider = provider
         self._registry = registry
@@ -85,6 +87,8 @@ class AgentRuntime:
         self._approver = approver or DenyingApprover()
         self._context = context or ContextBuilder()
         self.events = events or EventBus()
+        # No table means no prices are known, so costs are reported as unknown.
+        self._prices = prices or PriceTable()
         self._sequence: dict[str, int] = {}
 
     # ================================================================ public API
@@ -115,6 +119,7 @@ class AgentRuntime:
             provider=self._provider.name,
             available_tools=available,
             limits=limits or self._limits,
+            cost=self._prices.cost_of(()),
         )
         token = cancel or CancellationToken()
         self._emit(
@@ -124,7 +129,7 @@ class AgentRuntime:
             agent_id=agent_id,
             objective=objective,
             tools=sorted(available),
-            limits=execution.limits.model_dump(),
+            limits=execution.limits.model_dump(mode="json"),
         )
         execution.messages.append(Message.user(objective))
         self._transition(execution, _S.RUNNING)
@@ -170,9 +175,9 @@ class AgentRuntime:
             execution.iterations += 1
 
             response = await self._invoke_model(execution)
-            execution.usage = execution.usage + response.usage
             execution.messages.append(response.message)
             self._check_tokens(execution)
+            self._check_cost(execution)
             self._check_cancel(execution, cancel)
 
             calls = response.message.tool_calls
@@ -222,7 +227,12 @@ class AgentRuntime:
                 attempt=attempt,
             )
             try:
-                response = await self._provider.complete(request)
+                # The attempt number travels with the request so a routing
+                # provider can turn "the runtime is retrying" into "use the
+                # next route" without keeping a retry budget of its own.
+                response = await self._provider.complete(
+                    request.model_copy(update={"attempt": attempt})
+                )
             except ProviderError as exc:
                 if exc.retryable and attempt < attempts:
                     self._emit(execution, EventType.MODEL_RETRY, error=exc.message, attempt=attempt)
@@ -245,20 +255,32 @@ class AgentRuntime:
                 raise _Terminate(
                     _S.FAILED, InvalidModelResponse.code, "provider returned a non-ModelResponse"
                 )
+            # Account for the response before judging it: the tokens were
+            # spent even if the answer turns out to be unusable.
+            entry = execution.ledger.record(
+                provider=response.provider or self._provider.name,
+                model=response.model,
+                usage=response.usage,
+            )
+            execution.cost = self._prices.cost_of(execution.ledger.by_model())
+            self._emit(
+                execution,
+                EventType.MODEL_RESPONDED,
+                # The ledger's names, not the response's: those are untrusted
+                # text and the ledger has made them safe to print.
+                provider=entry.provider,
+                model=entry.model,
+                stop_reason=response.stop_reason.value,
+                tool_calls=len(response.message.tool_calls),
+                input_tokens=response.usage.input_tokens,
+                output_tokens=response.usage.output_tokens,
+            )
             if response.stop_reason is StopReason.TOOL_USE and not response.message.tool_calls:
                 raise _Terminate(
                     _S.FAILED,
                     InvalidModelResponse.code,
                     "stop reason was tool_use but no tool calls were present",
                 )
-            self._emit(
-                execution,
-                EventType.MODEL_RESPONDED,
-                stop_reason=response.stop_reason.value,
-                tool_calls=len(response.message.tool_calls),
-                input_tokens=response.usage.input_tokens,
-                output_tokens=response.usage.output_tokens,
-            )
             return response
         raise AssertionError("unreachable")  # pragma: no cover
 
@@ -415,6 +437,32 @@ class AgentRuntime:
                 _S.BUDGET_EXHAUSTED, "max_total_tokens", f"token budget of {cap} exceeded"
             )
 
+    def _check_cost(self, execution: Execution) -> None:
+        cap = execution.limits.max_cost
+        if cap is None:
+            return
+        cost = execution.cost
+        if cost.total is None:
+            # Fail closed: a spending limit that can't be evaluated must not
+            # behave like "no limit".
+            unknown = ", ".join(
+                f"{entry.provider}/{entry.model} ({entry.unknown_reason})" for entry in cost.unknown
+            )
+            self._limit(execution, "max_cost", f"cost unknown: {unknown}")
+            raise _Terminate(
+                _S.BUDGET_EXHAUSTED,
+                "cost_unknown",
+                f"max_cost is set but the cost of this run can't be computed: {unknown}",
+            )
+        if cost.total > cap:
+            spent, allowed = format_money(cost.total), format_money(cap)
+            self._limit(execution, "max_cost", f"{spent} > {allowed} {cost.currency}")
+            raise _Terminate(
+                _S.BUDGET_EXHAUSTED,
+                "max_cost",
+                f"cost budget of {allowed} {cost.currency} exceeded",
+            )
+
     def _check_cancel(self, execution: Execution, cancel: CancellationToken) -> None:
         if cancel.cancelled:
             raise _Terminate(_S.CANCELLED, "cancelled", cancel.reason or "cancelled")
@@ -439,11 +487,16 @@ class AgentRuntime:
             return
         execution.error_code, execution.error_message = code, message
         self._transition(execution, state)
+        usage = execution.usage_summary()
+        # One event carries the whole account (per-model usage and cost), so a
+        # consumer never has to add up model.responded events to get it.
+        self._emit(execution, EventType.USAGE_REPORTED, **usage, cost=execution.cost_summary())
         summary = {
             "iterations": execution.iterations,
             "tool_calls": execution.tool_calls,
-            "input_tokens": execution.usage.input_tokens,
-            "output_tokens": execution.usage.output_tokens,
+            "model_calls": usage["model_calls"],
+            "input_tokens": usage["input_tokens"],
+            "output_tokens": usage["output_tokens"],
         }
         if state is _S.COMPLETED:
             self._emit(execution, EventType.EXECUTION_COMPLETED, result=execution.result, **summary)
