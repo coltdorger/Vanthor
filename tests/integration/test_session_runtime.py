@@ -15,7 +15,13 @@ from vanthor.context import ContextBudget, ContextBuilder
 from vanthor.core.errors import ProviderError, SessionConflict, StorageError
 from vanthor.core.messages import Message, Role, ToolCall
 from vanthor.gateway.mock import ArithmeticMockProvider, ScriptedMockProvider, final, tool_use
-from vanthor.memory import Scope, SessionRecord, SQLiteSessionStore, StoredMessage
+from vanthor.memory import (
+    LoadedSession,
+    Scope,
+    SessionRecord,
+    SQLiteSessionStore,
+    StoredMessage,
+)
 from vanthor.observability.events import EventType, render
 from vanthor.runtime.execution import ExecutionLimits
 from vanthor.runtime.state import ExecutionState
@@ -212,6 +218,7 @@ class BrokenStore:
     def __init__(self, *, load: Exception | None = None, save: Exception | None = None) -> None:
         self._load, self._save = load, save
         self.appended = 0
+        self.loaded = 0
 
     def get_session(self, scope: Scope, session_id: str) -> SessionRecord | None:
         return None
@@ -220,9 +227,13 @@ class BrokenStore:
         return ()
 
     def load_messages(self, scope: Scope, session_id: str) -> tuple[StoredMessage, ...]:
+        return self.load_session(scope, session_id).messages
+
+    def load_session(self, scope: Scope, session_id: str) -> LoadedSession:
+        self.loaded += 1
         if self._load is not None:
             raise self._load
-        return ()
+        return LoadedSession()
 
     def append_messages(
         self,
@@ -233,6 +244,7 @@ class BrokenStore:
         messages: Sequence[Message],
         expected_count: int,
         title: str,
+        expected_revision: str | None = None,
     ) -> SessionRecord:
         self.appended += 1
         raise self._save or AssertionError("unexpected save")
@@ -302,8 +314,8 @@ def test_two_runs_continuing_one_session_at_once_do_not_interleave(db):
     class SlowStore(SQLiteSessionStore):
         """Another process finishes its turn between this run's load and save."""
 
-        def load_messages(self, scope, session_id):
-            loaded = super().load_messages(scope, session_id)
+        def load_session(self, scope, session_id):
+            loaded = super().load_session(scope, session_id)
             super().append_messages(
                 scope,
                 session_id,
@@ -312,7 +324,7 @@ def test_two_runs_continuing_one_session_at_once_do_not_interleave(db):
                     Message.user("Calculate 1 plus 1"),
                     Message.assistant("The result is 2."),
                 ],
-                expected_count=len(loaded),
+                expected_count=len(loaded.messages),
                 title="unused",
             )
             return loaded
@@ -323,6 +335,164 @@ def test_two_runs_continuing_one_session_at_once_do_not_interleave(db):
     assert late.result == "The result is 850."  # computed from the history it had loaded
     # The session holds the other run's turn, whole, and nothing of this one.
     assert stored_texts(db)[-1] == "The result is 2." and len(stored_texts(db)) == 6
+
+
+def test_a_rewind_and_a_new_turn_between_load_and_save_is_a_conflict(db):
+    """Same number of messages, different conversation (review finding M5).
+
+    While this run is working, its session loses its last turn and gains
+    another of the same length. Counting messages sees nothing. The run's
+    answer was computed from a turn that is no longer in the session, so
+    saving it would store a reply to something that isn't there.
+    """
+    new_runtime(db).run("Calculate 25 multiplied by 17", session_id="ses_1")
+    new_runtime(db).run("Now multiply that by 2", session_id="ses_1")
+
+    class Meanwhile(SQLiteSessionStore):
+        def load_session(self, scope, session_id):
+            loaded = super().load_session(scope, session_id)
+            assert super().rewind_session(scope, session_id) == 4
+            new_runtime(db).run("Now multiply that by 3", session_id=session_id)
+            return loaded
+
+    before = len(stored_texts(db))
+    h = Harness(ArithmeticMockProvider(), sessions=Meanwhile(db))
+    late = h.run("Now multiply that by 10", session_id="ses_1")
+    assert len(stored_texts(db)) == before == late.history_length == 8  # the count agrees
+    assert late.state is ExecutionState.FAILED and late.error_code == "session_conflict"
+    assert "rewound or rewritten" in late.error_message and not late.session_saved
+    assert late.result == "The result is 8500."  # from the turn that was rewound: 850
+    # The session holds the other run's turn and nothing of this one.
+    assert stored_texts(db)[-1] == "The result is 1275."
+
+
+@pytest.mark.parametrize("session_id", ["has space", "../etc", "", "x" * 65, "-leading", "a/b"])
+def test_a_session_id_the_store_would_refuse_fails_before_any_model_call(db, session_id):
+    """An API caller's bad ID must not cost a model call first (review finding L8)."""
+    provider = ScriptedMockProvider([final("never asked")])
+    store = BrokenStore()
+    h = Harness(provider, sessions=store)
+    execution = h.runtime.run_sync("hello", session_id=session_id or " ")
+    assert execution.state is ExecutionState.FAILED and execution.error_code == "storage_error"
+    assert "session ID must be" in execution.error_message
+    assert provider.requests == [] and store.loaded == 0 and store.appended == 0
+    assert execution.usage.total_tokens == 0
+    # The real store is never created or touched either.
+    assert new_runtime(db, provider).run("hello", session_id=session_id or " ").error_code == (
+        "storage_error"
+    )
+    assert provider.requests == [] and SQLiteSessionStore(db).list_sessions(SCOPE) == ()
+
+
+def test_storage_calls_do_not_block_the_event_loop(db):
+    """Loading and saving run in worker threads (review finding L7).
+
+    A store that waits on a lock (SQLite's busy timeout is five seconds) used
+    to freeze the loop, and with it the run's own timeout and anything else
+    scheduled there. Here the store blocks until a task on the same loop
+    has run, which can only happen if the loop is free.
+    """
+    import asyncio
+    import threading
+
+    ticked = threading.Event()
+    threads: set[str] = set()
+
+    class Waiting(SQLiteSessionStore):
+        def load_session(self, scope, session_id):
+            threads.add(threading.current_thread().name)
+            assert ticked.wait(timeout=5), "the event loop was blocked during the load"
+            ticked.clear()
+            return super().load_session(scope, session_id)
+
+        def append_messages(self, scope, session_id, **kw):
+            threads.add(threading.current_thread().name)
+            assert ticked.wait(timeout=5), "the event loop was blocked during the save"
+            return super().append_messages(scope, session_id, **kw)
+
+    async def scenario():
+        h = Harness(ArithmeticMockProvider(), sessions=Waiting(db))
+
+        async def ticker():
+            while True:
+                ticked.set()
+                await asyncio.sleep(0.005)
+
+        background = asyncio.create_task(ticker())
+        try:
+            return await h.runtime.run("Calculate 25 multiplied by 17", session_id="ses_1")
+        finally:
+            background.cancel()
+
+    execution = asyncio.run(scenario())
+    assert execution.succeeded and execution.session_saved
+    assert threading.main_thread().name not in threads and threads
+    assert len(stored_texts(db)) == 4
+
+
+def test_the_run_timeout_still_fires_while_a_load_is_stuck(db):
+    import threading
+
+    release = threading.Event()
+
+    class Stuck(SQLiteSessionStore):
+        def load_session(self, scope, session_id):
+            release.wait(timeout=5)
+            return super().load_session(scope, session_id)
+
+    provider = ScriptedMockProvider([final("never asked")])
+    h = Harness(provider, sessions=Stuck(db), limits=ExecutionLimits(timeout_seconds=0.2))
+    try:
+        execution = h.run(session_id="ses_1")
+    finally:
+        release.set()
+    assert execution.state is ExecutionState.TIMED_OUT and provider.requests == []
+
+
+def test_a_save_in_flight_when_the_run_times_out_is_waited_for_and_reported(db):
+    """A write can't be recalled, so the record must say what it did.
+
+    The timeout fires while the save is in its worker thread. The run ends
+    as timed out, and it says the turn was stored, because it was.
+    """
+    import threading
+    import time
+
+    started = threading.Event()
+
+    class Slow(SQLiteSessionStore):
+        def append_messages(self, scope, session_id, **kw):
+            started.set()
+            time.sleep(0.5)
+            return super().append_messages(scope, session_id, **kw)
+
+    h = Harness(
+        ArithmeticMockProvider(), sessions=Slow(db), limits=ExecutionLimits(timeout_seconds=0.25)
+    )
+    execution = h.run(session_id="ses_1")
+    assert started.is_set()
+    assert execution.state is ExecutionState.TIMED_OUT
+    assert execution.session_saved and len(stored_texts(db)) == 4
+    types = h.sink.types()
+    assert EventType.SESSION_SAVED in types and types[-1] is EventType.EXECUTION_FAILED
+
+
+def test_a_save_that_fails_after_the_timeout_is_not_reported_as_saved(db):
+    import time
+
+    class SlowAndBroken(SQLiteSessionStore):
+        def append_messages(self, scope, session_id, **kw):
+            time.sleep(0.5)
+            raise StorageError("the session database at X failed: database is locked")
+
+    h = Harness(
+        ArithmeticMockProvider(),
+        sessions=SlowAndBroken(db),
+        limits=ExecutionLimits(timeout_seconds=0.25),
+    )
+    execution = h.run(session_id="ses_1")
+    assert execution.state is ExecutionState.TIMED_OUT and not execution.session_saved
+    assert EventType.SESSION_SAVED not in h.sink.types() and stored_texts(db) == []
 
 
 def test_a_store_that_raises_something_unexpected_still_ends_the_run():

@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from vanthor.core.messages import Message, Usage
 from vanthor.gateway.accounting import CostReport, PriceTable, UsageLedger
+from vanthor.memory.retrieval import RetrievedChunk
 from vanthor.runtime.state import ExecutionState, check_transition
 
 
@@ -70,8 +71,16 @@ class Execution:
     # How many of ``messages`` were loaded from a stored session (ADR-0016).
     # They come first, and everything after them belongs to this run.
     history_length: int = 0
+    # The revision the stored session had when it was loaded. The save is
+    # refused if the session has a different one by then: it was changed.
+    history_revision: str = ""
     # True once this run's messages have been written to the session store.
     session_saved: bool = False
+    # The retrieved project knowledge every model call of this run is shown as
+    # reference data (ADR-0017). Chosen once, before the first call. It is
+    # context, not conversation: it is never part of ``messages`` and so is
+    # never saved to the session.
+    knowledge: tuple[RetrievedChunk, ...] = ()
     # How many of the oldest messages the context budget last left out.
     context_dropped: int = 0
     iterations: int = 0

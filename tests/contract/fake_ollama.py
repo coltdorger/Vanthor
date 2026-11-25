@@ -82,3 +82,16 @@ def tool_call_stream(*calls: dict[str, Any], **overrides: Any) -> Reply:
         "tool_calls": [{"function": call} for call in calls],
     }
     return ndjson_reply(stream_line(message), done_line(**overrides))
+
+
+# ------------------------------------------------------------------ embeddings
+def embed_reply(*vectors: list[float], **overrides: Any) -> Reply:
+    """An ``/api/embed`` reply: one vector per input text (ADR-0017)."""
+    body: dict[str, Any] = {
+        "model": "contract-embed",
+        "embeddings": [list(vector) for vector in vectors],
+        "total_duration": 1,
+        "prompt_eval_count": 3,
+    }
+    body.update(overrides)
+    return json_reply(body)
