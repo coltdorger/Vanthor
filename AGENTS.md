@@ -80,7 +80,9 @@ src/vanthor/
                   streaming, model routing, usage and cost accounting
   tools/          Tool definition, registry, validation/execution, builtin/ tools
   security/       permission policies and approvals (Sentinel)
-  context/        context assembly: what the model sees
+  context/        context assembly: what the model sees, and the context budget
+  memory/         durable sessions: the storage protocol and its SQLite adapter (the only
+                  module that may import sqlite3)
   runtime/        execution record, state machine, the agent loop (Core)
   observability/  structured events and sinks
   config/         validated settings from VANTHOR_* env vars
@@ -89,10 +91,10 @@ tests/unit | integration | security | contract (every provider must pass tests/c
 ```
 
 **Dependency direction** (imports flow downward only):
-`cli → runtime → {context, gateway, tools, security, observability} → core`.
-`gateway`, `tools` and `security` must never import `runtime`.
+`cli → runtime → {context, gateway, tools, security, observability, memory} → core`.
+`gateway`, `tools`, `security` and `memory` must never import `runtime`.
 
-Don't create empty packages for future subsystems (memory, agents, plugins, …). Create them when
+Don't create empty packages for future subsystems (agents, plugins, …). Create them when
 the first real code for them lands.
 
 ## 6. Multi-agent coordination

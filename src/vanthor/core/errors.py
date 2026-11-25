@@ -80,3 +80,20 @@ class ToolExecutionError(VanthorError):
     (for example, division by zero). The message is returned to the model."""
 
     code = "tool_execution_error"
+
+
+class StorageError(VanthorError):
+    """Durable storage could not be read or written (ADR-0016).
+
+    The message never quotes stored content: that is conversation text, and
+    an error message ends up in events and on a terminal.
+    """
+
+    code = "storage_error"
+
+
+class SessionConflict(StorageError):
+    """A session changed between the moment a run loaded it and the moment
+    the run tried to save its turn."""
+
+    code = "session_conflict"

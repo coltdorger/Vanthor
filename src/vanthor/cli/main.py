@@ -8,6 +8,9 @@ Examples::
     vanthor run "anything" --scenario runaway --max-iterations 3
     vanthor run "What is 6 times 7?" --provider ollama --model llama3.2
     vanthor run "Calculate 25 multiplied by 17" --stream
+    vanthor run "Calculate 25 multiplied by 17" --save
+    vanthor run "Now multiply that by 2" --resume
+    vanthor sessions list
     vanthor tools
 
 Progress lines go to stderr and the final answer goes to stdout, so
@@ -17,6 +20,11 @@ only when the execution completed.
 ``--stream`` asks the provider for a streamed response and shows the text as
 it arrives. That text is progress, so it goes to stderr with the other
 progress lines, and stdout is the same with and without the flag (ADR-0013).
+
+Nothing is stored unless it is asked for. ``--save`` keeps the conversation
+as a new session, ``--session ID`` and ``--resume`` continue a stored one, and
+``VANTHOR_PERSIST_SESSIONS=true`` saves every run. A run that saves says where
+the database is before it starts (ADR-0016).
 """
 
 from __future__ import annotations
@@ -29,12 +37,15 @@ from pathlib import Path
 from typing import TextIO
 
 from vanthor import __version__
+from vanthor.cli import sessions as sessions_cli
 from vanthor.cli.scenarios import SCENARIOS, build_scenario
 from vanthor.config.settings import Settings
-from vanthor.core.errors import ConfigurationError
+from vanthor.context.builder import ContextBuilder
+from vanthor.core.errors import ConfigurationError, StorageError
 from vanthor.gateway.factory import DEFAULT_MOCK_MODEL, PROVIDER_NAMES, build_provider
 from vanthor.gateway.provider import ModelProvider
 from vanthor.gateway.streaming import StreamingModelProvider
+from vanthor.memory import SessionStore
 from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink, terminal_safe
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import Execution
@@ -74,10 +85,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="stream the model's response and show its text live on stderr "
         "(stdout, --quiet and --json output are unchanged)",
     )
+    saving = run.add_mutually_exclusive_group()
+    saving.add_argument(
+        "--save",
+        action="store_true",
+        help="store this conversation as a new session (nothing is stored by default)",
+    )
+    saving.add_argument(
+        "--no-save",
+        action="store_true",
+        help="don't store this run, even when VANTHOR_PERSIST_SESSIONS is on",
+    )
+    saving.add_argument(
+        "--session", metavar="ID", help="continue the stored session ID, and store the new turn"
+    )
+    saving.add_argument(
+        "--resume",
+        action="store_true",
+        help="continue the most recently used stored session, and store the new turn",
+    )
     run.add_argument("--quiet", action="store_true", help="print only the final answer")
     run.add_argument("--json", action="store_true", help="print a JSON execution summary")
 
     sub.add_parser("tools", help="list registered tools and whether policy grants them")
+    sessions_cli.add_parser(sub)
     return parser
 
 
@@ -97,6 +128,8 @@ def main(
 
     if args.command == "tools":
         return _cmd_tools(settings, out)
+    if args.command == "sessions":
+        return sessions_cli.run(args, settings, out, err)
     return _cmd_run(args, settings, out, err)
 
 
@@ -142,8 +175,14 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
         print(f"error: {exc.message}", file=err)
         return EXIT_USAGE
 
-    events = EventBus()
     verbose = not args.quiet and not args.json
+    try:
+        store, session_id = _open_session(args, settings, err, announce=verbose)
+    except _SessionUnavailable as exc:
+        print(terminal_safe(f"error: {exc}"), file=err)
+        return EXIT_USAGE
+
+    events = EventBus()
     if verbose:
         events.add(ConsoleSink(err, live_text=args.stream))
     if args.events_file:
@@ -159,6 +198,8 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
         events=events,
         prices=prices,
         stream=args.stream,
+        context=ContextBuilder(budget=settings.context_budget()),
+        sessions=store,
     )
     if verbose:
         print(
@@ -171,7 +212,12 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
                 f"[VANTHOR] Provider {provider.name} can't stream: responses will arrive whole",
                 file=err,
             )
-    execution = runtime.run_sync(args.objective)
+    execution = runtime.run_sync(
+        args.objective,
+        session_id=session_id,
+        user_id=settings.user_id,
+        workspace_id=settings.workspace_id,
+    )
 
     if args.json:
         usage = execution.usage_summary()
@@ -179,6 +225,8 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
         summary = {
             "execution_id": execution.id,
             "session_id": execution.session_id,
+            "session_saved": execution.session_saved,
+            "resumed_messages": execution.history_length,
             "state": execution.state.value,
             "result": execution.result,
             "error_code": execution.error_code,
@@ -197,6 +245,53 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
             print(file=out)  # visually separate the event log from the answer
         _print_outcome(execution, out)
     return EXIT_OK if execution.succeeded else EXIT_EXECUTION_FAILED
+
+
+class _SessionUnavailable(Exception):
+    """The session this run was asked to use can't be used. A usage error."""
+
+
+def _open_session(
+    args: argparse.Namespace, settings: Settings, err: TextIO, *, announce: bool
+) -> tuple[SessionStore | None, str | None]:
+    """The store and session this run uses, or ``(None, None)`` when it isn't saved.
+
+    Saving is opt-in: a flag on this run, or VANTHOR_PERSIST_SESSIONS. The
+    database is only opened, and so only created, when the run will save.
+    """
+    continuing = args.session is not None or args.resume
+    if args.no_save or not (args.save or continuing or settings.persist_sessions):
+        return None, None
+    path, scope = settings.database_path(), settings.scope()
+    missing = f"for {scope} in {path}"
+    try:
+        if continuing and not path.exists():
+            # Don't create a database just to report that it is empty.
+            raise _SessionUnavailable(
+                f"no session {args.session} {missing}"
+                if args.session is not None
+                else f"no stored session to resume {missing}"
+            )
+        store = sessions_cli.open_store(path)
+        session_id: str | None = None
+        if args.session is not None:
+            # A typo must not quietly start a new conversation. Another
+            # scope's session is reported the same way as a missing one.
+            if store.get_session(scope, args.session) is None:
+                raise _SessionUnavailable(f"no session {args.session} {missing}")
+            session_id = args.session
+        elif args.resume:
+            latest = store.list_sessions(scope, limit=1)
+            if not latest:
+                raise _SessionUnavailable(f"no stored session to resume {missing}")
+            session_id = latest[0].id
+    except StorageError as exc:
+        raise _SessionUnavailable(exc.message) from exc
+    if announce:
+        # Said before the run, so nobody finds out afterwards that their
+        # prompt was written to disk.
+        print(terminal_safe(f"[SESSION] Saving this conversation to {path} ({scope})"), file=err)
+    return store, session_id
 
 
 def _print_outcome(execution: Execution, out: TextIO) -> None:

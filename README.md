@@ -52,6 +52,8 @@ demonstrated too:
 | `vanthor run x --scenario stream-cut --stream` | A stream that drops mid-answer fails the run instead of retrying behind half an answer |
 | `vanthor run "What is 6 times 7?" --provider ollama --model llama3.2` | The same loop driven by a local model (see below) |
 | `vanthor run "What is 6 times 7?" --provider anthropic --model <model-id>` | The same loop driven by a hosted model (needs the optional extra and an API key, see below) |
+| `vanthor run "Calculate 25 multiplied by 17" --save` then `vanthor run "Now multiply that by 2" --resume` | A second, separate process continues the first one's conversation (see below) |
+| `vanthor sessions list` | Stored conversations, which can be shown, renamed, rewound and deleted |
 | `vanthor tools` | Registered tools, their risk level and whether policy grants them |
 
 ## Quick start
@@ -153,6 +155,33 @@ without the flag. Tool calls are never acted on until the whole response has arr
 stream that fails after text has appeared is not retried. The reasoning is in
 [ADR-0013](docs/decisions/0013-streaming-responses.md).
 
+### Persistent sessions
+
+By default `vanthor run` stores nothing. Ask for it, and a later run can pick the conversation up:
+
+```bash
+uv run vanthor run "Calculate 25 multiplied by 17" --save      # VANTHOR: The result is 425.
+uv run vanthor run "Now multiply that by 2" --resume           # VANTHOR: The result is 850.
+uv run vanthor run "What was the previous result?" --resume    # VANTHOR: The previous result was 850.
+
+uv run vanthor sessions list              # what is stored, newest first
+uv run vanthor sessions show <id>         # every message of one conversation
+uv run vanthor sessions rename <id> "A better title"
+uv run vanthor sessions rewind <id>       # remove the last turn
+uv run vanthor sessions delete <id>       # remove the conversation
+```
+
+Each command is its own process. The only thing they share is a SQLite file, which a saving run
+names before it starts (`[SESSION] Saving this conversation to ...`). It lives in your per-user
+data directory (`%LOCALAPPDATA%\vanthor\vanthor.db` on Windows) unless `VANTHOR_DB_PATH` or
+`VANTHOR_DATA_DIR` says otherwise, and it is not encrypted. `--session <id>` continues a specific
+conversation, `VANTHOR_PERSIST_SESSIONS=true` saves every run, and `--no-save` skips one.
+
+Sessions belong to a user and a workspace (`VANTHOR_USER_ID`, `VANTHOR_WORKSPACE_ID`), and one
+can't see another's. Only runs that complete are saved, and a long history is sent to the model
+only up to a budget (`VANTHOR_MAX_CONTEXT_MESSAGES`, `VANTHOR_MAX_CONTEXT_CHARS`), newest turns
+first. The reasoning is in [ADR-0016](docs/decisions/0016-persistent-sessions-and-resume.md).
+
 ### Quality checks (the same ones CI runs)
 
 ```bash
@@ -165,7 +194,7 @@ uv run pytest --cov
 ## Architecture in one paragraph
 
 A **modular monolith** in `src/vanthor/`. The **runtime** (`runtime/`) drives an explicit state
-machine and a bounded loop. It asks the **context builder** (`context/`) what the model should see,
+machine and a bounded loop. It can load an earlier conversation from the **session store** (`memory/`) and save its own turn there, asks the **context builder** (`context/`) what the model should see,
 calls a **provider** (the mock, Ollama, Anthropic, or a router that picks between them) through a provider-independent interface
 (`gateway/`), optionally as a stream, validates any requested tool call against the **tool registry** (`tools/`), asks the
 **permission policy** (`security/`) whether it may run (default deny), executes it with a timeout,

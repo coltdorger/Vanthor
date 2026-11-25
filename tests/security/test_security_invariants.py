@@ -144,7 +144,7 @@ def test_the_import_scanner_sees_every_way_of_writing_an_import():
 
 
 # AGENTS.md §5: `cli -> runtime -> {context, gateway, tools, security,
-# observability} -> core`, with imports flowing downward only. For each
+# observability, memory} -> core`, with imports flowing downward only. For each
 # package, the packages above it, which it must never import. A provider
 # adapter, a tool, a policy or an event sink that could reach the runtime (or
 # the settings and CLI above it) could reach the things that are supposed to
@@ -152,7 +152,7 @@ def test_the_import_scanner_sees_every_way_of_writing_an_import():
 _ABOVE_THE_RUNTIME = ("vanthor.config", "vanthor.cli")
 _LAYERS_ABOVE = {
     package: ("vanthor.runtime", *_ABOVE_THE_RUNTIME)
-    for package in ("core", "gateway", "tools", "security", "observability", "context")
+    for package in ("core", "gateway", "tools", "security", "observability", "context", "memory")
 }
 _LAYERS_ABOVE["runtime"] = _ABOVE_THE_RUNTIME
 _LAYERS_ABOVE["config"] = ("vanthor.cli",)
