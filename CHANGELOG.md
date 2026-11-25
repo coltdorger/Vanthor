@@ -193,6 +193,9 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Fixed
 
+- Windows: stopping an Ollama call no longer leaves the socket object owning a closed handle.
+  Its later close could close an unrelated socket that Windows had reused the number for, such as
+  a new event loop's self-pipe (`WinError 10038` in CI).
 - The embedding client's timeout now bounds the whole exchange. Connecting, slow response
   headers and the body of an error response were each outside the deadline.
 - A very large number in an embedding (such as `1e300`) no longer ends a run as
