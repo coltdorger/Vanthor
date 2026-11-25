@@ -1,0 +1,80 @@
+"""The provider-independent model interface (ADR-0004).
+
+A *provider* turns a :class:`ModelRequest` into a :class:`ModelResponse`.
+Anthropic, OpenAI, Ollama and the deterministic mock all implement the same
+:class:`ModelProvider` protocol, so the runtime never knows which one it is
+talking to.
+"""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from typing import Any, Protocol, runtime_checkable
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from vanthor.core.messages import Message, Role, Usage
+
+
+class ToolSpec(BaseModel):
+    """What a model is told about a tool: name, purpose and JSON Schema."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+
+
+class StopReason(StrEnum):
+    END_TURN = "end_turn"  # the model has produced its final answer
+    TOOL_USE = "tool_use"  # the model wants one or more tools executed
+    MAX_TOKENS = "max_tokens"  # the model ran out of output budget
+
+
+class ModelRequest(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    model: str
+    system: str | None = None
+    messages: tuple[Message, ...]
+    tools: tuple[ToolSpec, ...] = ()
+    max_output_tokens: int = Field(default=1024, gt=0)
+
+
+class ModelResponse(BaseModel):
+    """A normalized model response.
+
+    The validator enforces the minimum structural contract. Anything a real
+    adapter cannot map into this shape must become an
+    :class:`~vanthor.core.errors.InvalidModelResponse` inside the adapter.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    message: Message
+    stop_reason: StopReason
+    usage: Usage = Usage()
+    model: str = "unknown"
+
+    @model_validator(mode="after")
+    def _check(self) -> ModelResponse:
+        if self.message.role is not Role.ASSISTANT:
+            raise ValueError("model responses must be assistant messages")
+        return self
+
+
+@runtime_checkable
+class ModelProvider(Protocol):
+    """Anything that can complete a :class:`ModelRequest`."""
+
+    @property
+    def name(self) -> str: ...
+
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        """Return the model's next message.
+
+        Implementations raise :class:`~vanthor.core.errors.ProviderError` for
+        provider failures, with ``retryable=True`` for transient ones.
+        """
+        ...

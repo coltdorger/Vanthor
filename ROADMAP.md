@@ -1,0 +1,48 @@
+# VANTHOR roadmap
+
+Provisional plan from [FOUNDATION.md §12](FOUNDATION.md#12-development-roadmap). Dates are
+targets, not promises. Re-evaluate at the end of every sprint against verified progress.
+
+Legend: ✅ done · 🟡 in progress · ⬜ not started
+
+| Version | Name | Target | Release gate | Status |
+|---|---|---|---|---|
+| v0.1 | **Genesis** | Nov 24 – Dec 6, 2026 | Complete model → tool → model cycle on our own harness | 🟡 |
+| v0.2 | Intelligence gateway | Dec 2026 | Same workflows across multiple providers with no core changes | ⬜ |
+| v0.3 | Persistent memory | Jan 2027 | Resume conversations and retrieve project knowledge across sessions | ⬜ |
+| v0.4 | Extensibility & security | Feb 2027 | Controlled plugins, enforceable permissions across isolated workspaces | ⬜ |
+| v0.5 | Persistent agents | Mar 2027 | A background agent completes bounded tasks without an interactive session | ⬜ |
+| v0.6 | Multi-agent orchestration | Apr 2027 | Specialized agents collaborate with observable histories | ⬜ |
+| v0.7 | Forge | May 2027 | Approved engineering assignment, from requirements to tested PR | ⬜ |
+| v0.8 | Enterprise & Mission Control | Jun – Jul 2027 | Simulated end-to-end enterprise workflow | ⬜ |
+| v0.9 | Ambient intelligence | Aug – Sep 2027 | Personalized voice interaction and authorized device automation | ⬜ |
+| v1.0 | Operational platform | Oct – Nov 2027 | Stable, documented, independently evaluated platform | ⬜ |
+
+## v0.1 Genesis: progress
+
+| Area | Item | Status |
+|---|---|---|
+| Infrastructure | Local environment inspected (VAN-001) | ✅ |
+| | Private GitHub repository (VAN-002) | ⬜ waiting on `gh auth login` |
+| | Mission Control board (VAN-003) | ⬜ waiting on the `project` scope |
+| | README, ADRs, architecture docs, agent instructions (VAN-004..006) | ✅ |
+| | Python package, uv, Ruff, mypy, pytest (VAN-007) | ✅ |
+| Harness | Messages, provider interface, mock providers (VAN-008..010) | ✅ |
+| | Tool registry, validation, calculator, default-deny policy (VAN-011..014) | ✅ |
+| | Runtime, bounded loop, states, limits, events, cancellation (VAN-015..020) | ✅ |
+| Verification | Test suites for the happy path and negative paths (VAN-021..025) | ✅ |
+| | CLI (VAN-026), configuration (VAN-028) | ✅ |
+| | GitHub Actions CI (VAN-027) | 🟡 workflow written, first run pending the push |
+| | FastAPI health endpoint (VAN-029) | ⬜ deferred to v0.2 (see devlog) |
+| | Foundation review and v0.1.0 (VAN-030) | ⬜ |
+
+## v0.2 preview: what's next
+
+1. `gateway/anthropic.py`: first real provider (plain `anthropic` SDK), behind an optional extra.
+2. `gateway/ollama.py`: local models (Ollama is already installed on the dev laptop).
+3. A provider-contract test suite every adapter must pass (including the mock).
+4. Streaming events in the gateway interface.
+5. Cost tracking: a per-model price table, with `Usage` converted to currency per execution.
+6. Basic model routing (a configurable choice by capability and cost).
+7. FastAPI app with `/health` and `POST /executions` (local only, no public exposure).
+8. A Docker / Compose development environment (once Docker is installed).

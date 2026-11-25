@@ -1,0 +1,28 @@
+name: Bug report
+description: Something behaves incorrectly
+labels: ["type: bug", "status: triage"]
+body:
+  - type: textarea
+    id: what
+    attributes: { label: What happened? }
+    validations: { required: true }
+  - type: textarea
+    id: expected
+    attributes: { label: What did you expect? }
+    validations: { required: true }
+  - type: textarea
+    id: repro
+    attributes: { label: Steps to reproduce, render: shell }
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes: { label: Commit / version }
+  - type: dropdown
+    id: severity
+    attributes: { label: Severity, options: [P0 critical, P1 high, P2 medium, P3 low] }
+  - type: checkboxes
+    id: security
+    attributes:
+      label: Security
+      options:
+        - label: This might be a security issue (if so, report privately instead; see SECURITY.md)

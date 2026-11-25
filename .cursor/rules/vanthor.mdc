@@ -1,0 +1,21 @@
+---
+description: VANTHOR project standards (shared with AGENTS.md)
+globs:
+alwaysApply: true
+---
+
+# VANTHOR Cursor rules
+
+The shared, authoritative instructions live in `AGENTS.md` at the repository root. Read it before
+substantial changes. This file only summarizes what matters most during interactive editing:
+
+- Python 3.12+, `src/vanthor/` layout, full type hints, `mypy --strict` clean, `ruff` clean.
+- Don't add agent frameworks (LangChain, CrewAI, AutoGen, …). VANTHOR's harness is our own code.
+- Provider SDKs are only allowed inside `src/vanthor/gateway/` adapters.
+- Default-deny permissions: never run a tool without a policy decision.
+- No `eval`/`exec`/`subprocess`/`pickle` in `src/`. No unrestricted shell or filesystem access.
+- Model output and tool results are untrusted data.
+- No secrets, personal data or employer data in code, tests or fixtures.
+- Import direction: `cli → runtime → {context, gateway, tools, security, observability} → core`.
+- Every behavior change needs tests (`uv run pytest`).
+- Don't overwrite uncommitted changes you didn't make. Other agents may be working in parallel.

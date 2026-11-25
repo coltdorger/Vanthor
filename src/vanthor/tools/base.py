@@ -1,0 +1,88 @@
+"""Tool definitions (ADR-0005).
+
+A :class:`Tool` bundles everything the harness needs to expose and execute a
+capability safely:
+
+* a unique, constrained **name**;
+* a **description** for the model;
+* a Pydantic **argument model**, which is both the JSON Schema sent to the
+  model and the validator applied to whatever the model sends back;
+* an async or sync **handler**;
+* **security metadata**: the permission scope it needs, whether it requires
+  human approval, and an execution timeout.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any
+
+from pydantic import BaseModel
+
+from vanthor.core.errors import ToolRegistrationError
+from vanthor.gateway.provider import ToolSpec
+
+TOOL_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+ToolOutput = BaseModel | dict[str, Any] | str | int | float | bool | None
+ToolHandler = Callable[..., ToolOutput | Awaitable[ToolOutput]]
+
+
+class RiskLevel(StrEnum):
+    """A coarse risk classification used by permission policies and audits."""
+
+    READ_ONLY = "read_only"  # no side effects (calculator, lookups)
+    LOCAL_WRITE = "local_write"  # changes local state inside a sandbox
+    EXTERNAL = "external"  # talks to an external system
+    DESTRUCTIVE = "destructive"  # deletes or irreversibly changes things
+
+
+@dataclass(frozen=True, slots=True)
+class ToolContext:
+    """Information about the execution a tool runs within.
+
+    Tools receive identity context, never the runtime itself, so a tool cannot
+    reach into the harness to change its own permissions or limits.
+    """
+
+    execution_id: str
+    tool_call_id: str
+    user_id: str
+    workspace_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class Tool:
+    name: str
+    description: str
+    args_model: type[BaseModel]
+    handler: ToolHandler
+    risk: RiskLevel = RiskLevel.READ_ONLY
+    requires_approval: bool = False
+    timeout_seconds: float = 10.0
+    tags: frozenset[str] = field(default_factory=frozenset)
+
+    def __post_init__(self) -> None:
+        if not TOOL_NAME_PATTERN.fullmatch(self.name):
+            raise ToolRegistrationError(
+                f"invalid tool name {self.name!r}: must match {TOOL_NAME_PATTERN.pattern}"
+            )
+        if not self.description.strip():
+            raise ToolRegistrationError(f"tool {self.name!r} needs a description")
+        if self.timeout_seconds <= 0:
+            raise ToolRegistrationError(f"tool {self.name!r} timeout must be positive")
+        if self.risk is RiskLevel.DESTRUCTIVE and not self.requires_approval:
+            raise ToolRegistrationError(
+                f"destructive tool {self.name!r} must require human approval"
+            )
+
+    def spec(self) -> ToolSpec:
+        """The model-facing description of this tool."""
+        return ToolSpec(
+            name=self.name,
+            description=self.description,
+            input_schema=self.args_model.model_json_schema(),
+        )

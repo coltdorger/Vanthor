@@ -1,0 +1,436 @@
+"""The agent runtime and its bounded iterative loop (VAN-015, VAN-016).
+
+One call to :meth:`AgentRuntime.run` drives one execution:
+
+1. Create an execution record and enter ``RUNNING``.
+2. Loop, bounded by iteration, tool-call, token and wall-clock limits:
+   a. Assemble context (``ContextBuilder``).
+   b. Invoke the provider, with controlled retries for transient errors.
+   c. Validate the normalized response.
+   d. If the model requested tools, enter ``AWAITING_TOOL`` and, for each call:
+      reject duplicate IDs, validate name and arguments, evaluate the
+      permission policy, request approval if needed, execute with a timeout,
+      and capture the result or error.
+   e. Append the tool results to context and return to ``RUNNING``.
+   f. Otherwise, take the text as the final answer and enter ``COMPLETED``.
+3. Every step is emitted as a structured event; the record is returned.
+
+Design notes:
+
+* **The model is untrusted.** Every response is checked, and a bad tool call
+  becomes an error *result* the model can recover from. Only harness-level
+  failures (provider down, malformed response, limits) end an execution.
+* **Every exit path goes through** :meth:`_finish`, so the execution always
+  lands in exactly one terminal state with a matching event.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+from vanthor.context.builder import ContextBuilder
+from vanthor.core.errors import InvalidModelResponse, ProviderError
+from vanthor.core.messages import Message, ToolCall, ToolResult
+from vanthor.gateway.provider import ModelProvider, ModelResponse, StopReason
+from vanthor.observability.events import Event, EventBus, EventType
+from vanthor.runtime.execution import (
+    CancellationToken,
+    Execution,
+    ExecutionLimits,
+    new_id,
+)
+from vanthor.runtime.state import ExecutionState
+from vanthor.security.policy import (
+    ApprovalRequest,
+    Approver,
+    Decision,
+    DenyingApprover,
+    PermissionPolicy,
+    PolicyRequest,
+)
+from vanthor.tools.base import ToolContext
+from vanthor.tools.registry import ToolRegistry
+
+_S = ExecutionState
+
+
+class _Terminate(Exception):
+    """Internal signal: end the execution in ``state``."""
+
+    def __init__(self, state: ExecutionState, code: str, message: str) -> None:
+        super().__init__(message)
+        self.state, self.code, self.message = state, code, message
+
+
+class AgentRuntime:
+    def __init__(
+        self,
+        *,
+        provider: ModelProvider,
+        registry: ToolRegistry,
+        policy: PermissionPolicy,
+        model: str = "default",
+        limits: ExecutionLimits | None = None,
+        approver: Approver | None = None,
+        context: ContextBuilder | None = None,
+        events: EventBus | None = None,
+    ) -> None:
+        self._provider = provider
+        self._registry = registry
+        self._policy = policy
+        self._model = model
+        self._limits = limits or ExecutionLimits()
+        self._approver = approver or DenyingApprover()
+        self._context = context or ContextBuilder()
+        self.events = events or EventBus()
+        self._sequence: dict[str, int] = {}
+
+    # ================================================================ public API
+    async def run(
+        self,
+        objective: str,
+        *,
+        agent_id: str = "default",
+        session_id: str | None = None,
+        user_id: str = "local",
+        workspace_id: str = "personal",
+        tools: frozenset[str] | None = None,
+        limits: ExecutionLimits | None = None,
+        cancel: CancellationToken | None = None,
+    ) -> Execution:
+        """Run one objective to a terminal state. Never raises for runtime
+        failures; inspect ``execution.state`` and ``execution.error_code``."""
+        if not objective.strip():
+            raise ValueError("objective must not be empty")
+        available = frozenset(self._registry.names()) if tools is None else tools
+        execution = Execution(
+            objective=objective,
+            agent_id=agent_id,
+            session_id=session_id or new_id("ses"),
+            user_id=user_id,
+            workspace_id=workspace_id,
+            model=self._model,
+            provider=self._provider.name,
+            available_tools=available,
+            limits=limits or self._limits,
+        )
+        token = cancel or CancellationToken()
+        self._emit(
+            execution,
+            EventType.EXECUTION_CREATED,
+            session_id=execution.session_id,
+            agent_id=agent_id,
+            objective=objective,
+            tools=sorted(available),
+            limits=execution.limits.model_dump(),
+        )
+        execution.messages.append(Message.user(objective))
+        self._transition(execution, _S.RUNNING)
+
+        try:
+            async with asyncio.timeout(execution.limits.timeout_seconds) as deadline:
+                await self._loop(execution, token)
+        except _Terminate as stop:
+            self._finish(execution, stop.state, stop.code, stop.message)
+        except TimeoutError:
+            if not deadline.expired():  # a TimeoutError from deeper code is a bug
+                raise
+            self._limit(execution, "timeout", f"{execution.limits.timeout_seconds:g}s")
+            self._finish(
+                execution,
+                _S.TIMED_OUT,
+                "timeout",
+                f"execution exceeded {execution.limits.timeout_seconds:g}s",
+            )
+        except asyncio.CancelledError:
+            self._finish(execution, _S.CANCELLED, "cancelled", "task cancelled")
+            raise
+        finally:
+            self._sequence.pop(execution.id, None)
+        return execution
+
+    def run_sync(self, objective: str, **kwargs: object) -> Execution:
+        """Convenience wrapper for synchronous callers such as the CLI."""
+        return asyncio.run(self.run(objective, **kwargs))  # type: ignore[arg-type]
+
+    # ================================================================ the loop
+    async def _loop(self, execution: Execution, cancel: CancellationToken) -> None:
+        limits = execution.limits
+        while True:
+            self._check_cancel(execution, cancel)
+            if execution.iterations >= limits.max_iterations:
+                self._limit(execution, "max_iterations", str(limits.max_iterations))
+                raise _Terminate(
+                    _S.BUDGET_EXHAUSTED,
+                    "max_iterations",
+                    f"reached the maximum of {limits.max_iterations} iterations",
+                )
+            execution.iterations += 1
+
+            response = await self._invoke_model(execution)
+            execution.usage = execution.usage + response.usage
+            execution.messages.append(response.message)
+            self._check_tokens(execution)
+            self._check_cancel(execution, cancel)
+
+            calls = response.message.tool_calls
+            if not calls:
+                text = (response.message.text or "").strip()
+                if not text:
+                    raise _Terminate(
+                        _S.FAILED, InvalidModelResponse.code, "model returned no text and no tools"
+                    )
+                execution.result = text
+                self._finish(execution, _S.COMPLETED)
+                return
+
+            self._transition(execution, _S.AWAITING_TOOL)
+            results = [await self._handle_tool_call(execution, call) for call in calls]
+            execution.messages.append(Message.tool(tuple(results)))
+            self._emit(execution, EventType.CONTEXT_APPENDED, count=len(results))
+            self._transition(execution, _S.RUNNING)
+
+    # ================================================================ model
+    async def _invoke_model(self, execution: Execution) -> ModelResponse:
+        request = self._context.build(
+            model=execution.model,
+            messages=execution.messages,
+            tools=[
+                tool.spec()
+                for name in sorted(execution.available_tools)
+                if (tool := self._registry.get(name)) is not None
+            ],
+        )
+        attempts = execution.limits.max_provider_retries + 1
+        for attempt in range(1, attempts + 1):
+            self._emit(
+                execution,
+                EventType.MODEL_INVOKED,
+                provider=self._provider.name,
+                model=execution.model,
+                iteration=execution.iterations,
+                attempt=attempt,
+            )
+            try:
+                response = await self._provider.complete(request)
+            except ProviderError as exc:
+                if exc.retryable and attempt < attempts:
+                    self._emit(execution, EventType.MODEL_RETRY, error=exc.message, attempt=attempt)
+                    continue
+                raise _Terminate(_S.FAILED, exc.code, exc.message) from exc
+            if not isinstance(response, ModelResponse):
+                raise _Terminate(
+                    _S.FAILED, InvalidModelResponse.code, "provider returned a non-ModelResponse"
+                )
+            if response.stop_reason is StopReason.TOOL_USE and not response.message.tool_calls:
+                raise _Terminate(
+                    _S.FAILED,
+                    InvalidModelResponse.code,
+                    "stop reason was tool_use but no tool calls were present",
+                )
+            self._emit(
+                execution,
+                EventType.MODEL_RESPONDED,
+                stop_reason=response.stop_reason.value,
+                tool_calls=len(response.message.tool_calls),
+                input_tokens=response.usage.input_tokens,
+                output_tokens=response.usage.output_tokens,
+            )
+            return response
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    # ================================================================ tools
+    async def _handle_tool_call(self, execution: Execution, call: ToolCall) -> ToolResult:
+        self._emit(
+            execution,
+            EventType.TOOL_REQUESTED,
+            tool_call_id=call.id,
+            tool=call.name,
+            arguments=call.arguments,
+        )
+
+        # Duplicate execution protection: a tool call ID runs at most once.
+        if call.id in execution.seen_tool_call_ids:
+            return self._reject(execution, call, "duplicate_tool_call", "tool call ID already used")
+        execution.seen_tool_call_ids.add(call.id)
+
+        if execution.tool_calls >= execution.limits.max_tool_calls:
+            self._limit(execution, "max_tool_calls", str(execution.limits.max_tool_calls))
+            raise _Terminate(
+                _S.BUDGET_EXHAUSTED,
+                "max_tool_calls",
+                f"reached the maximum of {execution.limits.max_tool_calls} tool calls",
+            )
+        execution.tool_calls += 1
+
+        # 1. Name and schema validation.
+        validation = self._registry.validate(call.name, call.arguments, execution.available_tools)
+        tool, arguments = validation.tool, validation.arguments
+        if not validation.ok or tool is None or arguments is None:
+            return self._reject(
+                execution,
+                call,
+                validation.error_code or "invalid_tool_call",
+                validation.error or "tool call could not be validated",
+            )
+        self._emit(execution, EventType.TOOL_VALIDATED, tool_call_id=call.id, tool=tool.name)
+
+        # 2. Permission policy (default deny).
+        decision = self._policy.evaluate(
+            PolicyRequest(
+                tool=tool,
+                arguments=arguments,
+                user_id=execution.user_id,
+                workspace_id=execution.workspace_id,
+                agent_id=execution.agent_id,
+            )
+        )
+        if decision.decision is Decision.DENY:
+            self._emit(
+                execution,
+                EventType.POLICY_DENIED,
+                tool_call_id=call.id,
+                tool=tool.name,
+                reason=decision.reason,
+            )
+            return _error_result(call, "permission_denied", decision.reason)
+
+        # 3. Human approval, when required.
+        if decision.decision is Decision.REQUIRE_APPROVAL:
+            self._transition(execution, _S.AWAITING_APPROVAL)
+            self._emit(
+                execution,
+                EventType.APPROVAL_REQUESTED,
+                tool_call_id=call.id,
+                tool=tool.name,
+                reason=decision.reason,
+            )
+            approved = await self._approver.request(
+                ApprovalRequest(
+                    execution_id=execution.id,
+                    tool_call_id=call.id,
+                    tool_name=tool.name,
+                    arguments=arguments.model_dump(mode="json"),
+                    reason=decision.reason,
+                )
+            )
+            self._emit(
+                execution, EventType.APPROVAL_RESOLVED, tool_call_id=call.id, approved=approved
+            )
+            self._transition(execution, _S.AWAITING_TOOL)
+            if not approved:
+                return _error_result(call, "approval_declined", "a human declined this tool call")
+        else:
+            self._emit(execution, EventType.POLICY_ALLOWED, tool_call_id=call.id, tool=tool.name)
+
+        # 4. Execute.
+        outcome = await self._registry.execute(
+            tool,
+            arguments,
+            ToolContext(
+                execution_id=execution.id,
+                tool_call_id=call.id,
+                user_id=execution.user_id,
+                workspace_id=execution.workspace_id,
+            ),
+        )
+        if outcome.ok:
+            self._emit(
+                execution,
+                EventType.TOOL_COMPLETED,
+                tool_call_id=call.id,
+                tool=tool.name,
+                content=outcome.content,
+            )
+        else:
+            self._emit(
+                execution,
+                EventType.TOOL_FAILED,
+                tool_call_id=call.id,
+                tool=tool.name,
+                code=outcome.error_code,
+                content=outcome.content,
+            )
+        return ToolResult(
+            tool_call_id=call.id,
+            tool_name=tool.name,
+            content=outcome.content,
+            is_error=not outcome.ok,
+        )
+
+    def _reject(self, execution: Execution, call: ToolCall, code: str, error: str) -> ToolResult:
+        self._emit(
+            execution,
+            EventType.TOOL_REJECTED,
+            tool_call_id=call.id,
+            tool=call.name,
+            code=code,
+            error=error,
+        )
+        return _error_result(call, code, error)
+
+    # ================================================================ limits & state
+    def _check_tokens(self, execution: Execution) -> None:
+        cap = execution.limits.max_total_tokens
+        if cap is not None and execution.usage.total_tokens > cap:
+            self._limit(execution, "max_total_tokens", f"{execution.usage.total_tokens} > {cap}")
+            raise _Terminate(
+                _S.BUDGET_EXHAUSTED, "max_total_tokens", f"token budget of {cap} exceeded"
+            )
+
+    def _check_cancel(self, execution: Execution, cancel: CancellationToken) -> None:
+        if cancel.cancelled:
+            raise _Terminate(_S.CANCELLED, "cancelled", cancel.reason or "cancelled")
+
+    def _limit(self, execution: Execution, limit: str, detail: str) -> None:
+        self._emit(execution, EventType.LIMIT_REACHED, limit=limit, detail=detail)
+
+    def _transition(self, execution: Execution, target: ExecutionState) -> None:
+        previous = execution.transition(target)
+        self._emit(
+            execution, EventType.STATE_CHANGED, **{"from": previous.value, "to": target.value}
+        )
+
+    def _finish(
+        self,
+        execution: Execution,
+        state: ExecutionState,
+        code: str | None = None,
+        message: str | None = None,
+    ) -> None:
+        if execution.state.is_terminal:  # already finished, e.g. completed then cancelled
+            return
+        execution.error_code, execution.error_message = code, message
+        self._transition(execution, state)
+        summary = {
+            "iterations": execution.iterations,
+            "tool_calls": execution.tool_calls,
+            "input_tokens": execution.usage.input_tokens,
+            "output_tokens": execution.usage.output_tokens,
+        }
+        if state is _S.COMPLETED:
+            self._emit(execution, EventType.EXECUTION_COMPLETED, result=execution.result, **summary)
+        else:
+            self._emit(
+                execution,
+                EventType.EXECUTION_FAILED,
+                state=state.value,
+                code=code,
+                message=message,
+                **summary,
+            )
+
+    def _emit(self, execution: Execution, type_: EventType, **data: object) -> None:
+        seq = self._sequence.get(execution.id, 0)
+        self._sequence[execution.id] = seq + 1
+        self.events.publish(Event(type=type_, execution_id=execution.id, sequence=seq, data=data))
+
+
+def _error_result(call: ToolCall, code: str, message: str) -> ToolResult:
+    return ToolResult(
+        tool_call_id=call.id,
+        tool_name=call.name,
+        content=json.dumps({"error": {"code": code, "message": message}}),
+        is_error=True,
+    )

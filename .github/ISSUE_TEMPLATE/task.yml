@@ -1,0 +1,42 @@
+name: Development task
+description: A substantial development assignment (feature, test, docs, infrastructure)
+labels: ["status: triage"]
+body:
+  - type: textarea
+    id: objective
+    attributes: { label: Objective, description: What outcome does this deliver? }
+    validations: { required: true }
+  - type: textarea
+    id: background
+    attributes: { label: Background, description: Why is this needed? Link ADRs, docs and issues. }
+  - type: textarea
+    id: scope
+    attributes: { label: Scope, description: In scope / out of scope. }
+    validations: { required: true }
+  - type: textarea
+    id: acceptance
+    attributes: { label: Acceptance criteria, description: Verifiable checklist. }
+    validations: { required: true }
+  - type: input
+    id: dependencies
+    attributes: { label: Dependencies, placeholder: "#12, #13" }
+  - type: textarea
+    id: testing
+    attributes: { label: Testing requirements }
+    validations: { required: true }
+  - type: textarea
+    id: done
+    attributes:
+      label: Definition of done
+      value: |
+        - [ ] Acceptance criteria verified
+        - [ ] Tests pass, ruff + mypy clean
+        - [ ] Docs/ADR updated
+        - [ ] Reviewed and merged via PR
+  - type: dropdown
+    id: priority
+    attributes: { label: Priority, options: [P0, P1, P2, P3] }
+    validations: { required: true }
+  - type: dropdown
+    id: effort
+    attributes: { label: Estimated effort, options: ["XS (<1h)", "S (1-2h)", "M (2-4h)", "L (4-8h)", "XL (>8h)"] }

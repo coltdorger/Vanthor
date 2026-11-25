@@ -1,1 +1,99 @@
-# Vanthor
+# VANTHOR
+
+**VANTHOR** is a persistent, modular, model-agnostic AI agent harness, engineered from scratch.
+
+It isn't a language model and it isn't a chatbot. It's the infrastructure *around* models: the
+runtime, tool layer, permissions, context and observability that let a model do bounded, useful,
+auditable work. See [FOUNDATION.md](FOUNDATION.md) for the full charter.
+
+> **Status:** `v0.1.0.dev0`, Sprint 001 "Genesis". The core harness runs end to end against a
+> deterministic mock provider. Real model providers arrive in v0.2. See [ROADMAP.md](ROADMAP.md).
+
+## What works today
+
+```text
+$ vanthor run "Calculate 25 multiplied by 17"
+[VANTHOR] Runtime initialized (provider=mock, granted tools=['calculator'])
+[VANTHOR] Execution exe_… created (session ses_…)
+[CORE] State: created -> running
+[MODEL] Invoking mock provider (iteration 1)
+[MODEL] Responded: tool_use (83 in / 12 out tokens)
+[CORE] State: running -> awaiting_tool
+[AGENT] Tool requested: calculator {"operation": "multiply", "a": 25, "b": 17}
+[TOOL] Arguments validated
+[POLICY] Tool execution authorized
+[TOOL] Execution completed. Result: {"operation":"multiply","a":25,"b":17,"result":425}
+[CONTEXT] 1 tool result(s) appended
+[CORE] State: awaiting_tool -> running
+[MODEL] Invoking mock provider (iteration 2)
+[MODEL] Responded: end_turn (109 in / 4 out tokens)
+[CORE] State: running -> completed
+[CORE] Execution completed in 2 iteration(s)
+
+VANTHOR: The result is 425.
+```
+
+That output is real: it's what the code in this repository prints. The negative paths can be
+demonstrated too:
+
+| Command | What it shows |
+|---|---|
+| `vanthor run "Calculate 25 multiplied by 17" --deny-tool calculator` | Default-deny policy blocks the tool and the model is told why |
+| `vanthor run x --scenario unknown-tool` | A model asking for a tool that doesn't exist (`shell`) is rejected safely |
+| `vanthor run x --scenario invalid-args` | Schema validation rejects `"a": "twenty-five"` before policy or execution |
+| `vanthor run x --scenario runaway --max-iterations 3` | A model stuck in a tool loop ends in `budget_exhausted` |
+| `vanthor run x --scenario provider-error` | A provider outage ends in `failed` with a clear error code |
+| `vanthor run x --scenario flaky-provider` | A transient provider error is retried once, then the run succeeds |
+| `vanthor run "Calculate 6 times 7" --json` | A machine-readable execution summary |
+| `vanthor run "..." --events-file events.jsonl` | Every structured event written as JSONL |
+| `vanthor tools` | Registered tools, their risk level and whether policy grants them |
+
+## Quick start
+
+Requires **Python 3.12+** and **[uv](https://docs.astral.sh/uv/)**.
+
+```bash
+git clone https://github.com/coltdorger/vanthor.git
+cd vanthor
+uv sync                       # creates .venv with the pinned dependencies from uv.lock
+uv run vanthor run "Calculate 25 multiplied by 17"
+```
+
+### Quality checks (the same ones CI runs)
+
+```bash
+uv run ruff format --check .
+uv run ruff check .
+uv run mypy
+uv run pytest --cov
+```
+
+## Architecture in one paragraph
+
+A **modular monolith** in `src/vanthor/`. The **runtime** (`runtime/`) drives an explicit state
+machine and a bounded loop. It asks the **context builder** (`context/`) what the model should see,
+calls a **provider** through a provider-independent interface (`gateway/`), validates any requested
+tool call against the **tool registry** (`tools/`), asks the **permission policy** (`security/`)
+whether it may run (default deny), executes it with a timeout, and feeds the result back. Every
+step is a structured **event** (`observability/`). Details: [ARCHITECTURE.md](ARCHITECTURE.md)
+and the decision records in [docs/decisions/](docs/decisions/).
+
+## Repository guide
+
+| Path | Purpose |
+|---|---|
+| [FOUNDATION.md](FOUNDATION.md) | The founding directive and strategic charter |
+| [AGENTS.md](AGENTS.md) | **Start here** if you're an AI coding agent (Claude Code, Codex, Cursor) |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | System design, module boundaries and the execution flow |
+| [ROADMAP.md](ROADMAP.md) | Milestones v0.1 → v1.0 |
+| [SECURITY.md](SECURITY.md) | Security model and how to report issues |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Branching, commits, reviews and the definition of done |
+| [docs/decisions/](docs/decisions/) | Architectural decision records (ADRs) |
+| [docs/devlogs/](docs/devlogs/) | Per-session development logs |
+| [docs/project-management/](docs/project-management/) | Mission Control setup and the sprint backlog |
+
+## License
+
+**No license has been selected.** This is a private project and all rights are reserved by the
+author. A license will only be chosen after an explicit discussion of intellectual-property
+ownership (FOUNDATION.md §21).

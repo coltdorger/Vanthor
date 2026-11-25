@@ -1,0 +1,756 @@
+{
+  "milestone": {
+    "title": "v0.1 Genesis",
+    "due_on": "2026-12-06T23:59:59Z",
+    "description": "Foundation and agent runtime. Gate: complete model-to-tool-to-model cycle on our own harness."
+  },
+  "labels": {
+    "type: feature": "1d76db",
+    "type: bug": "d73a4a",
+    "type: docs": "0075ca",
+    "type: test": "bfd4f2",
+    "type: security": "b60205",
+    "type: infrastructure": "5319e7",
+    "type: architecture": "0e8a16",
+    "type: tech-debt": "fbca04",
+    "status: blocked": "000000",
+    "status: triage": "ededed",
+    "priority: P0": "b60205",
+    "priority: P1": "d93f0b",
+    "priority: P2": "fbca04",
+    "priority: P3": "c5def5",
+    "sprint: 001": "f9d0c4",
+    "agent: claude": "cc785c",
+    "agent: codex": "10a37f",
+    "agent: cursor": "333333",
+    "agent: human": "7057ff",
+    "subsystem: core": "c2e0c6",
+    "subsystem: gateway": "c2e0c6",
+    "subsystem: tools": "c2e0c6",
+    "subsystem: security": "c2e0c6",
+    "subsystem: context": "c2e0c6",
+    "subsystem: runtime": "c2e0c6",
+    "subsystem: observability": "c2e0c6",
+    "subsystem: config": "c2e0c6",
+    "subsystem: cli": "c2e0c6",
+    "subsystem: api": "c2e0c6",
+    "subsystem: testing": "c2e0c6",
+    "subsystem: docs": "c2e0c6",
+    "subsystem: architecture": "c2e0c6",
+    "subsystem: infrastructure": "c2e0c6",
+    "subsystem: project-management": "c2e0c6",
+    "subsystem: memory": "c2e0c6",
+    "subsystem: agents": "c2e0c6",
+    "subsystem: forge": "c2e0c6",
+    "subsystem: nexus": "c2e0c6",
+    "subsystem: command": "c2e0c6",
+    "subsystem: presence": "c2e0c6",
+    "subsystem: voice": "c2e0c6",
+    "subsystem: terminal": "c2e0c6",
+    "subsystem: enterprise": "c2e0c6"
+  },
+  "issues": [
+    {
+      "key": "VAN-001",
+      "title": "VAN-001 — Inspect and initialize local development environment",
+      "subsystem": "infrastructure",
+      "priority": "P0",
+      "effort": "S",
+      "dependencies": [],
+      "status": "done",
+      "objective": "Inventory the founder's laptop toolchain and choose the project location.",
+      "acceptance_criteria": [
+        "Tool versions recorded in the 2026-11-24 devlog",
+        "Project folder C:\\Users\\coltd\\ClaudeProjects\\vanthor exists",
+        "Missing prerequisites and install steps documented"
+      ],
+      "testing": "Manual verification; results recorded in the devlog.",
+      "labels": [
+        "type: infrastructure",
+        "priority: P0",
+        "subsystem: infrastructure",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-002",
+      "title": "VAN-002 — Establish private GitHub repository",
+      "subsystem": "infrastructure",
+      "priority": "P0",
+      "effort": "XS",
+      "dependencies": [
+        "VAN-001"
+      ],
+      "status": "open",
+      "objective": "Create private coltdorger/vanthor and push the foundation commit.",
+      "acceptance_criteria": [
+        "Repository exists and is private",
+        "main contains the foundation commit",
+        "No license file (pending an IP discussion)",
+        "Local clone in ClaudeProjects\\vanthor tracks origin/main"
+      ],
+      "testing": "git ls-remote shows the expected commit.",
+      "labels": [
+        "type: infrastructure",
+        "priority: P0",
+        "subsystem: infrastructure",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-003",
+      "title": "VAN-003 — Establish Mission Control project board",
+      "subsystem": "project-management",
+      "priority": "P0",
+      "effort": "M",
+      "dependencies": [
+        "VAN-002"
+      ],
+      "status": "open",
+      "objective": "Create the 'VANTHOR — Mission Control' GitHub Project with fields and views.",
+      "acceptance_criteria": [
+        "Statuses: Backlog, Ready, In Progress, Testing, Review, Blocked, Done",
+        "Fields: Priority, Subsystem, Sprint, Complexity, Estimate, Agent owner, Dependencies, Target date",
+        "Seven views from FOUNDATION §11",
+        "All Sprint 001 issues added"
+      ],
+      "testing": "Visual inspection; gh project field-list output.",
+      "labels": [
+        "type: infrastructure",
+        "priority: P0",
+        "subsystem: project-management",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-004",
+      "title": "VAN-004 — Create project charter and README",
+      "subsystem": "docs",
+      "priority": "P1",
+      "effort": "S",
+      "dependencies": [],
+      "status": "done",
+      "objective": "Preserve the directive and give the repository a clear front door.",
+      "acceptance_criteria": [
+        "FOUNDATION.md preserves the directive",
+        "README explains purpose, status, quick start and the demo"
+      ],
+      "testing": "Docs review.",
+      "labels": [
+        "type: docs",
+        "priority: P1",
+        "subsystem: docs",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-005",
+      "title": "VAN-005 — Establish architecture documentation and initial ADRs",
+      "subsystem": "architecture",
+      "priority": "P1",
+      "effort": "M",
+      "dependencies": [
+        "VAN-004"
+      ],
+      "status": "done",
+      "objective": "Document the architecture and its foundational decisions.",
+      "acceptance_criteria": [
+        "ARCHITECTURE.md describes modules, dependency direction and the execution flow",
+        "ADRs 0001-0010 written with context, decision, alternatives and consequences"
+      ],
+      "testing": "Docs review.",
+      "labels": [
+        "type: architecture",
+        "priority: P1",
+        "subsystem: architecture",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-006",
+      "title": "VAN-006 — Configure shared AI development instructions",
+      "subsystem": "docs",
+      "priority": "P1",
+      "effort": "S",
+      "dependencies": [
+        "VAN-004"
+      ],
+      "status": "done",
+      "objective": "One source of truth for Claude Code, Codex and Cursor.",
+      "acceptance_criteria": [
+        "AGENTS.md is primary",
+        "CLAUDE.md and .cursor/rules reference it without duplicating it"
+      ],
+      "testing": "Docs review.",
+      "labels": [
+        "type: docs",
+        "priority: P1",
+        "subsystem: docs",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-007",
+      "title": "VAN-007 — Initialize Python package and dependency management",
+      "subsystem": "infrastructure",
+      "priority": "P0",
+      "effort": "S",
+      "dependencies": [],
+      "status": "done",
+      "objective": "A reproducible Python 3.12+ package managed with uv.",
+      "acceptance_criteria": [
+        "pyproject.toml with src layout and the vanthor console script",
+        "uv.lock committed",
+        "Ruff, strict mypy and pytest configured"
+      ],
+      "testing": "uv sync --locked; all checks pass.",
+      "labels": [
+        "type: infrastructure",
+        "priority: P0",
+        "subsystem: infrastructure",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-008",
+      "title": "VAN-008 — Define structured message and execution models",
+      "subsystem": "core",
+      "priority": "P0",
+      "effort": "S",
+      "dependencies": [
+        "VAN-007"
+      ],
+      "status": "done",
+      "objective": "Provider-independent, immutable conversation and execution types.",
+      "acceptance_criteria": [
+        "Message/ToolCall/ToolResult/Usage with shape validation",
+        "Execution record with IDs, limits, usage and result"
+      ],
+      "testing": "tests/unit/test_messages.py, test_state.py",
+      "labels": [
+        "type: feature",
+        "priority: P0",
+        "subsystem: core",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-009",
+      "title": "VAN-009 — Implement provider-independent model interface",
+      "subsystem": "gateway",
+      "priority": "P0",
+      "effort": "S",
+      "dependencies": [
+        "VAN-008"
+      ],
+      "status": "done",
+      "objective": "ModelProvider protocol with normalized request/response types.",
+      "acceptance_criteria": [
+        "ModelRequest/ModelResponse/StopReason/ToolSpec",
+        "ProviderError(retryable)",
+        "Runtime imports no provider SDK"
+      ],
+      "testing": "tests/unit/test_mock_provider.py",
+      "labels": [
+        "type: feature",
+        "priority: P0",
+        "subsystem: gateway",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-010",
+      "title": "VAN-010 — Implement deterministic mock model provider",
+      "subsystem": "gateway",
+      "priority": "P0",
+      "effort": "S",
+      "dependencies": [
+        "VAN-009"
+      ],
+      "status": "done",
+      "objective": "Run the harness end to end without paid APIs.",
+      "acceptance_criteria": [
+        "ArithmeticMockProvider requests the calculator and phrases results",
+        "ScriptedMockProvider replays responses and errors",
+        "Outputs are deterministic"
+      ],
+      "testing": "tests/unit/test_mock_provider.py",
+      "labels": [
+        "type: feature",
+        "priority: P0",
+        "subsystem: gateway",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-011",
+      "title": "VAN-011 — Implement tool definitions and registry",
+      "subsystem": "tools",
+      "priority": "P0",
+      "effort": "M",
+      "dependencies": [
+        "VAN-008"
+      ],
+      "status": "done",
+      "objective": "Register tools without modifying the loop.",
+      "acceptance_criteria": [
+        "Unique, constrained names",
+        "Descriptions, schemas, risk, approval and timeout metadata",
+        "Result normalization with a size cap"
+      ],
+      "testing": "tests/unit/test_registry.py",
+      "labels": [
+        "type: feature",
+        "priority: P0",
+        "subsystem: tools",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-012",
+      "title": "VAN-012 — Implement structured tool argument validation",
+      "subsystem": "tools",
+      "priority": "P0",
+      "effort": "S",
+      "dependencies": [
+        "VAN-011"
+      ],
+      "status": "done",
+      "objective": "Reject malformed model arguments before execution.",
+      "acceptance_criteria": [
+        "Strict Pydantic validation, extra fields forbidden",
+        "Readable error returned to the model as invalid_arguments"
+      ],
+      "testing": "tests/unit/test_registry.py, test_calculator.py",
+      "labels": [
+        "type: feature",
+        "priority: P0",
+        "subsystem: tools",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-013",
+      "title": "VAN-013 — Implement safe demonstration calculator tool",
+      "subsystem": "tools",
+      "priority": "P0",
+      "effort": "XS",
+      "dependencies": [
+        "VAN-011"
+      ],
+      "status": "done",
+      "objective": "A demo tool with effectively no attack surface.",
+      "acceptance_criteria": [
+        "Structured {operation,a,b}, no eval",
+        "Bounds on operands, exponent and result; division by zero handled"
+      ],
+      "testing": "tests/unit/test_calculator.py",
+      "labels": [
+        "type: feature",
+        "priority: P0",
+        "subsystem: tools",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-014",
+      "title": "VAN-014 — Implement default-deny tool permission policy",
+      "subsystem": "security",
+      "priority": "P0",
+      "effort": "S",
+      "dependencies": [
+        "VAN-011"
+      ],
+      "status": "done",
+      "objective": "No tool runs without an explicit grant.",
+      "acceptance_criteria": [
+        "Empty AllowlistPolicy denies all",
+        "REQUIRE_APPROVAL path with the declining default approver",
+        "Runtime requires an explicit policy"
+      ],
+      "testing": "tests/unit/test_policy.py, tests/security",
+      "labels": [
+        "type: feature",
+        "priority: P0",
+        "subsystem: security",
+        "sprint: 001",
+        "type: security"
+      ]
+    },
+    {
+      "key": "VAN-015",
+      "title": "VAN-015 — Implement agent execution runtime",
+      "subsystem": "runtime",
+      "priority": "P0",
+      "effort": "M",
+      "dependencies": [
+        "VAN-009",
+        "VAN-011",
+        "VAN-014"
+      ],
+      "status": "done",
+      "objective": "AgentRuntime orchestrating context, model, tools and policy.",
+      "acceptance_criteria": [
+        "run() returns an Execution in a terminal state and never raises for runtime failures"
+      ],
+      "testing": "tests/integration/test_agent_loop.py",
+      "labels": [
+        "type: feature",
+        "priority: P0",
+        "subsystem: runtime",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-016",
+      "title": "VAN-016 — Implement bounded iterative agent loop",
+      "subsystem": "runtime",
+      "priority": "P0",
+      "effort": "M",
+      "dependencies": [
+        "VAN-015"
+      ],
+      "status": "done",
+      "objective": "Model → tool → model iteration with guaranteed termination.",
+      "acceptance_criteria": [
+        "Loop stops on final text or a limit",
+        "Tool errors returned to the model for recovery"
+      ],
+      "testing": "tests/integration/test_agent_loop.py",
+      "labels": [
+        "type: feature",
+        "priority: P0",
+        "subsystem: runtime",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-017",
+      "title": "VAN-017 — Implement runtime state transitions",
+      "subsystem": "runtime",
+      "priority": "P0",
+      "effort": "S",
+      "dependencies": [
+        "VAN-015"
+      ],
+      "status": "done",
+      "objective": "An explicit, table-driven state machine.",
+      "acceptance_criteria": [
+        "All states from FOUNDATION §6.1",
+        "Illegal transitions raise",
+        "Every transition emits an event"
+      ],
+      "testing": "tests/unit/test_state.py",
+      "labels": [
+        "type: feature",
+        "priority: P0",
+        "subsystem: runtime",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-018",
+      "title": "VAN-018 — Implement execution limits and timeout handling",
+      "subsystem": "runtime",
+      "priority": "P0",
+      "effort": "S",
+      "dependencies": [
+        "VAN-016"
+      ],
+      "status": "done",
+      "objective": "Hard bounds on every execution.",
+      "acceptance_criteria": [
+        "max_iterations, max_tool_calls, max_total_tokens, timeout_seconds",
+        "Per-tool timeouts",
+        "Bounded provider retries"
+      ],
+      "testing": "tests/integration/test_agent_loop.py",
+      "labels": [
+        "type: feature",
+        "priority: P0",
+        "subsystem: runtime",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-019",
+      "title": "VAN-019 — Implement structured execution logging",
+      "subsystem": "observability",
+      "priority": "P1",
+      "effort": "S",
+      "dependencies": [
+        "VAN-015"
+      ],
+      "status": "done",
+      "objective": "Every step observable as structured events.",
+      "acceptance_criteria": [
+        "Ordered Event stream per execution",
+        "Console, JSONL and memory sinks",
+        "Sink failures can't break execution"
+      ],
+      "testing": "tests/integration/test_agent_loop.py, test_cli.py",
+      "labels": [
+        "type: feature",
+        "priority: P1",
+        "subsystem: observability",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-020",
+      "title": "VAN-020 — Implement error handling and cancellation foundations",
+      "subsystem": "runtime",
+      "priority": "P1",
+      "effort": "S",
+      "dependencies": [
+        "VAN-015"
+      ],
+      "status": "done",
+      "objective": "Predictable failures and safe cancellation.",
+      "acceptance_criteria": [
+        "Error hierarchy with stable codes",
+        "CancellationToken plus task cancellation handled",
+        "Duplicate tool-call protection"
+      ],
+      "testing": "tests/integration/test_agent_loop.py",
+      "labels": [
+        "type: feature",
+        "priority: P1",
+        "subsystem: runtime",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-021",
+      "title": "VAN-021 — Establish automated unit testing framework",
+      "subsystem": "testing",
+      "priority": "P0",
+      "effort": "XS",
+      "dependencies": [
+        "VAN-007"
+      ],
+      "status": "done",
+      "objective": "pytest with unit/integration/security suites and coverage.",
+      "acceptance_criteria": [
+        "Warnings are errors",
+        "Coverage reported"
+      ],
+      "testing": "uv run pytest --cov",
+      "labels": [
+        "type: test",
+        "priority: P0",
+        "subsystem: testing",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-022",
+      "title": "VAN-022 — Test complete model-to-tool-to-model execution",
+      "subsystem": "testing",
+      "priority": "P0",
+      "effort": "XS",
+      "dependencies": [
+        "VAN-016"
+      ],
+      "status": "done",
+      "objective": "Prove the v0.1 release gate.",
+      "acceptance_criteria": [
+        "Happy path asserts result, messages and the full event sequence"
+      ],
+      "testing": "test_model_tool_model_cycle",
+      "labels": [
+        "type: test",
+        "priority: P0",
+        "subsystem: testing",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-023",
+      "title": "VAN-023 — Test denied tool execution",
+      "subsystem": "testing",
+      "priority": "P0",
+      "effort": "XS",
+      "dependencies": [
+        "VAN-014",
+        "VAN-016"
+      ],
+      "status": "done",
+      "objective": "Prove denied tools never run.",
+      "acceptance_criteria": [
+        "Handler is not invoked; permission_denied returned"
+      ],
+      "testing": "test_denied_tool_is_not_executed",
+      "labels": [
+        "type: test",
+        "priority: P0",
+        "subsystem: testing",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-024",
+      "title": "VAN-024 — Test invalid tool arguments",
+      "subsystem": "testing",
+      "priority": "P0",
+      "effort": "XS",
+      "dependencies": [
+        "VAN-012",
+        "VAN-016"
+      ],
+      "status": "done",
+      "objective": "Prove invalid arguments are rejected before policy.",
+      "acceptance_criteria": [
+        "invalid_arguments returned; no policy or execution events"
+      ],
+      "testing": "test_invalid_arguments_are_rejected_before_policy",
+      "labels": [
+        "type: test",
+        "priority: P0",
+        "subsystem: testing",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-025",
+      "title": "VAN-025 — Test maximum iteration enforcement",
+      "subsystem": "testing",
+      "priority": "P0",
+      "effort": "XS",
+      "dependencies": [
+        "VAN-018"
+      ],
+      "status": "done",
+      "objective": "Prove runaway loops end.",
+      "acceptance_criteria": [
+        "budget_exhausted / max_iterations after exactly N model calls"
+      ],
+      "testing": "test_max_iterations_enforced",
+      "labels": [
+        "type: test",
+        "priority: P0",
+        "subsystem: testing",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-026",
+      "title": "VAN-026 — Implement initial command-line interface",
+      "subsystem": "cli",
+      "priority": "P1",
+      "effort": "S",
+      "dependencies": [
+        "VAN-016"
+      ],
+      "status": "done",
+      "objective": "Demonstrate the harness from a terminal.",
+      "acceptance_criteria": [
+        "vanthor run with --deny-tool, --scenario, --json, --events-file",
+        "vanthor tools",
+        "Exit code reflects the outcome"
+      ],
+      "testing": "tests/integration/test_cli.py",
+      "labels": [
+        "type: feature",
+        "priority: P1",
+        "subsystem: cli",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-027",
+      "title": "VAN-027 — Configure GitHub Actions continuous integration",
+      "subsystem": "infrastructure",
+      "priority": "P1",
+      "effort": "S",
+      "dependencies": [
+        "VAN-002",
+        "VAN-021"
+      ],
+      "status": "open",
+      "objective": "Every push and PR is verified automatically.",
+      "acceptance_criteria": [
+        "Ruff, mypy, pytest with a coverage floor on Python 3.12 and 3.13",
+        "Windows smoke job",
+        "First run green on main"
+      ],
+      "testing": "Workflow run on GitHub.",
+      "labels": [
+        "type: infrastructure",
+        "priority: P1",
+        "subsystem: infrastructure",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-028",
+      "title": "VAN-028 — Establish validated application configuration",
+      "subsystem": "config",
+      "priority": "P1",
+      "effort": "S",
+      "dependencies": [
+        "VAN-007"
+      ],
+      "status": "done",
+      "objective": "Fail fast on bad configuration.",
+      "acceptance_criteria": [
+        "VANTHOR_* env settings validated by Pydantic",
+        ".env.example documented"
+      ],
+      "testing": "tests/unit/test_config.py",
+      "labels": [
+        "type: feature",
+        "priority: P1",
+        "subsystem: config",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-029",
+      "title": "VAN-029 — Establish initial FastAPI health endpoint if appropriate",
+      "subsystem": "api",
+      "priority": "P3",
+      "effort": "S",
+      "dependencies": [
+        "VAN-015"
+      ],
+      "status": "open",
+      "objective": "Decide on and, if justified, add /health.",
+      "acceptance_criteria": [
+        "Decision recorded: deferred to v0.2 to avoid unneeded dependencies in v0.1"
+      ],
+      "testing": "N/A until implemented.",
+      "labels": [
+        "type: feature",
+        "priority: P3",
+        "subsystem: api",
+        "sprint: 001"
+      ]
+    },
+    {
+      "key": "VAN-030",
+      "title": "VAN-030 — Complete foundation review and prepare v0.1.0",
+      "subsystem": "project-management",
+      "priority": "P1",
+      "effort": "M",
+      "dependencies": [
+        "VAN-002",
+        "VAN-003",
+        "VAN-027"
+      ],
+      "status": "open",
+      "objective": "Independent review, then release v0.1.0.",
+      "acceptance_criteria": [
+        "Independent review (Codex) of the harness",
+        "CHANGELOG finalized; version 0.1.0; tag v0.1.0"
+      ],
+      "testing": "Full CI green on the release commit.",
+      "labels": [
+        "type: infrastructure",
+        "priority: P1",
+        "subsystem: project-management",
+        "sprint: 001"
+      ]
+    }
+  ]
+}

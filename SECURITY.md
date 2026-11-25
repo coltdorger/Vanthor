@@ -1,0 +1,46 @@
+# Security policy
+
+Security is a foundational requirement of VANTHOR, not a later phase (FOUNDATION.md §15).
+
+## Reporting a vulnerability
+
+This is a private repository. Report suspected vulnerabilities **privately** to the repository
+owner, either through GitHub's *Report a vulnerability* (Security → Advisories) or by direct
+message. Don't open a public issue. Include reproduction steps and the affected commit.
+
+## Security model (v0.1)
+
+| Principle | How it is enforced today |
+|---|---|
+| **Least privilege / default deny** | Tools run only if a `PermissionPolicy` grants them. `AllowlistPolicy()` grants nothing. The runtime requires an explicit policy |
+| **Exposure ≠ permission** | A tool must be registered, exposed to the execution, *and* granted. Unexposed tools are invisible to the model |
+| **Human approval** | `REQUIRE_APPROVAL` decisions go to an `Approver`. With none configured, every request is declined. Destructive tools must require approval |
+| **No self-escalation** | Policies, limits and exposed tools are fixed when the execution starts. Nothing the model or a tool emits can change them |
+| **Untrusted content** | Model output is validated, and tool arguments are schema-checked. Tool results are returned as data, and the system prompt says so |
+| **Bounded execution** | Iteration, tool-call, token and wall-clock limits, per-tool timeouts and bounded retries |
+| **No dangerous primitives** | No `eval`/`exec`/`subprocess`/`pickle` in `src/` (enforced by `tests/security/`). No shell or filesystem tools exist |
+| **Contained failures** | Tool crashes return a generic error to the model, so internal details aren't leaked |
+| **Auditability** | Every decision (validated, allowed, denied, approval) is a structured event, and can be written to JSONL |
+| **Secrets** | Only from environment variables. `.env` is git-ignored, and `.env.example` holds placeholders only |
+
+## Hard rules for contributors and agents
+
+- Never commit secrets, tokens, personal data or employer data. If one is committed, rotate it
+  immediately. Removing it from history is not enough.
+- Agents must not grant themselves permissions, modify security policies, or bypass approvals.
+- Explicit founder approval is required for: spending money, new external systems, external
+  communications, destructive operations, production deployments, security-policy changes,
+  untrusted plugins, and new permissions.
+- No unrestricted shell or filesystem access. Future command execution will run in a sandbox
+  (see the roadmap, v0.4).
+- Household and enterprise environments stay strictly isolated. Employer systems are out of scope
+  until a separate authorization and security review.
+
+## Known limitations (v0.1)
+
+- No authentication or multi-user isolation yet. `user_id`/`workspace_id` are carried but not
+  enforced (v0.4).
+- Synchronous tool handlers can't be forcibly stopped after a timeout (a Python thread limitation).
+  Long-running tools must be async.
+- The approval channel is a programmatic interface only. There's no interactive UI yet.
+- Prompt-injection defense is structural (no self-escalation, data marking), not classifier-based.

@@ -1,0 +1,49 @@
+# --- Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.eggs/
+
+# --- Environments (never commit real configuration)
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# --- Tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# --- VANTHOR runtime output
+events*.jsonl
+*.log
+/var/
+/data/
+
+# --- Secrets and keys (defense in depth)
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*.json
+secrets*.json
+
+# --- Editors and OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- Local agent state (shared rules in AGENTS.md and .cursor/rules ARE committed)
+.claude/settings.local.json
+.codex/

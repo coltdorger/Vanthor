@@ -1,0 +1,162 @@
+"""The ``vanthor`` command-line interface (VAN-026).
+
+Examples::
+
+    vanthor run "Calculate 25 multiplied by 17"
+    vanthor run "Calculate 25 multiplied by 17" --deny-tool calculator
+    vanthor run "anything" --scenario unknown-tool
+    vanthor run "anything" --scenario runaway --max-iterations 3
+    vanthor tools
+
+Progress lines go to stderr and the final answer goes to stdout, so
+``vanthor run ... > answer.txt`` captures only the answer. The exit code is 0
+only when the execution completed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import TextIO
+
+from vanthor import __version__
+from vanthor.cli.scenarios import SCENARIOS, build_scenario
+from vanthor.config.settings import Settings
+from vanthor.core.errors import ConfigurationError
+from vanthor.gateway.mock import ArithmeticMockProvider
+from vanthor.gateway.provider import ModelProvider
+from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink
+from vanthor.runtime.agent import AgentRuntime
+from vanthor.security.policy import AllowlistPolicy
+from vanthor.tools.builtin import builtin_registry
+
+EXIT_OK, EXIT_EXECUTION_FAILED, EXIT_USAGE = 0, 1, 2
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="vanthor", description="VANTHOR agent harness")
+    parser.add_argument("--version", action="version", version=f"vanthor {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run = sub.add_parser("run", help="run one objective through the agent runtime")
+    run.add_argument("objective", help="what the agent should accomplish")
+    run.add_argument(
+        "--scenario",
+        choices=sorted(SCENARIOS),
+        help="replace the mock model with a scripted failure scenario",
+    )
+    run.add_argument(
+        "--deny-tool",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="remove a tool's grant from the permission policy (repeatable)",
+    )
+    run.add_argument("--max-iterations", type=int, help="override VANTHOR_MAX_ITERATIONS")
+    run.add_argument("--timeout", type=float, help="override VANTHOR_TIMEOUT_SECONDS")
+    run.add_argument("--events-file", type=Path, help="also write JSONL events to this file")
+    run.add_argument("--quiet", action="store_true", help="print only the final answer")
+    run.add_argument("--json", action="store_true", help="print a JSON execution summary")
+
+    sub.add_parser("tools", help="list registered tools and whether policy grants them")
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+) -> int:
+    out, err = stdout or sys.stdout, stderr or sys.stderr
+    args = build_parser().parse_args(argv)
+    try:
+        settings = Settings.from_env()
+    except ConfigurationError as exc:
+        print(f"error: {exc.message}", file=err)
+        return EXIT_USAGE
+
+    if args.command == "tools":
+        return _cmd_tools(settings, out)
+    return _cmd_run(args, settings, out, err)
+
+
+def _cmd_tools(settings: Settings, out: TextIO) -> int:
+    registry = builtin_registry()
+    for name in registry.names():
+        tool = registry.get(name)
+        if tool is None:  # pragma: no cover - names() and get() share one dict
+            continue
+        granted = "granted" if name in settings.allowed_tools else "denied"
+        print(f"{name:<16} {tool.risk.value:<12} {granted:<8} {tool.description}", file=out)
+    return EXIT_OK
+
+
+def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
+    overrides: dict[str, object] = {}
+    if args.max_iterations is not None:
+        overrides["max_iterations"] = args.max_iterations
+    if args.timeout is not None:
+        overrides["timeout_seconds"] = args.timeout
+    try:
+        if overrides:
+            settings = Settings.model_validate({**settings.model_dump(), **overrides})
+    except ValueError as exc:
+        print(f"error: invalid option: {exc}", file=err)
+        return EXIT_USAGE
+
+    events = EventBus()
+    if not args.quiet and not args.json:
+        events.add(ConsoleSink(err))
+    if args.events_file:
+        events.add(JsonlSink(args.events_file))
+
+    provider: ModelProvider = (
+        build_scenario(args.scenario) if args.scenario else ArithmeticMockProvider(settings.model)
+    )
+    granted = [t for t in settings.allowed_tools if t not in set(args.deny_tool)]
+    runtime = AgentRuntime(
+        provider=provider,
+        registry=builtin_registry(),
+        policy=AllowlistPolicy(granted),
+        model=settings.model,
+        limits=settings.limits(),
+        events=events,
+    )
+    if not args.quiet and not args.json:
+        print(
+            f"[VANTHOR] Runtime initialized (provider={provider.name}, "
+            f"granted tools={granted or 'none'})",
+            file=err,
+        )
+    execution = runtime.run_sync(args.objective)
+
+    if args.json:
+        summary = {
+            "execution_id": execution.id,
+            "session_id": execution.session_id,
+            "state": execution.state.value,
+            "result": execution.result,
+            "error_code": execution.error_code,
+            "error_message": execution.error_message,
+            "iterations": execution.iterations,
+            "tool_calls": execution.tool_calls,
+            "usage": execution.usage.model_dump(),
+        }
+        print(json.dumps(summary, indent=2), file=out)
+    elif execution.succeeded:
+        print(f"\nVANTHOR: {execution.result}", file=out)
+    else:
+        print(
+            f"\nVANTHOR: execution {execution.state.value} "
+            f"({execution.error_code}: {execution.error_message})",
+            file=out,
+        )
+    return EXIT_OK if execution.succeeded else EXIT_EXECUTION_FAILED
+
+
+def entrypoint() -> None:  # pragma: no cover - thin console-script shim
+    sys.exit(main())
