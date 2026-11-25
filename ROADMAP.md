@@ -23,8 +23,8 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 | Area | Item | Status |
 |---|---|---|
 | Infrastructure | Local environment inspected (VAN-001) | ✅ |
-| | Private GitHub repository (VAN-002) | ⬜ waiting on `gh auth login` |
-| | Mission Control board (VAN-003) | ⬜ waiting on the `project` scope |
+| | Private GitHub repository (VAN-002) | 🟡 repo live and private; laptop clone pending |
+| | Mission Control board (VAN-003) | ⬜ issues and labels done; board waits on the `project` scope |
 | | README, ADRs, architecture docs, agent instructions (VAN-004..006) | ✅ |
 | | Python package, uv, Ruff, mypy, pytest (VAN-007) | ✅ |
 | Harness | Messages, provider interface, mock providers (VAN-008..010) | ✅ |
@@ -32,9 +32,9 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 | | Runtime, bounded loop, states, limits, events, cancellation (VAN-015..020) | ✅ |
 | Verification | Test suites for the happy path and negative paths (VAN-021..025) | ✅ |
 | | CLI (VAN-026), configuration (VAN-028) | ✅ |
-| | GitHub Actions CI (VAN-027) | 🟡 workflow written, first run pending the push |
+| | GitHub Actions CI (VAN-027) | ✅ green on `main` |
 | | FastAPI health endpoint (VAN-029) | ⬜ deferred to v0.2 (see devlog) |
-| | Foundation review and v0.1.0 (VAN-030) | ⬜ |
+| | Foundation review and v0.1.0 (VAN-030) | 🟡 review done (#34), release PR open |
 
 ## v0.2 preview: what's next
 

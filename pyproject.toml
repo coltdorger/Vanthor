@@ -1,6 +1,6 @@
 [project]
 name = "vanthor"
-version = "0.1.0.dev0"
+version = "0.1.0"
 description = "VANTHOR: an independently engineered, model-agnostic AI agent harness."
 readme = "README.md"
 requires-python = ">=3.12"
