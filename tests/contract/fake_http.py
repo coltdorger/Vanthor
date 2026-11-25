@@ -35,6 +35,13 @@ class Reply:
     drip_seconds: float = 0.0  # pause this long between single body bytes
     declared_length: int | None = None  # lie about Content-Length
     omit_length: bool = False  # send no Content-Length (body ends at close)
+    # A streamed body: each part is sent as one HTTP chunk (Transfer-Encoding:
+    # chunked, which is what a streaming API uses) and flushed. When parts are
+    # given, ``body`` is ignored.
+    parts: tuple[bytes, ...] = ()
+    part_delay_seconds: float = 0.0  # pause after each part
+    cut_after_parts: bool = False  # drop the connection without ending the body
+    hang_after_parts: bool = False  # send the parts, then go silent (until shutdown)
 
 
 def json_reply(payload: Any, status: int = 200) -> Reply:
@@ -85,15 +92,21 @@ class _Handler(BaseHTTPRequestHandler):
             self.server.release.wait(timeout=10)
             return
         try:
+            if reply.parts:
+                self.protocol_version = "HTTP/1.1"  # chunked encoding needs 1.1
+                self.close_connection = True
             self.send_response(reply.status)
             self.send_header("Content-Type", "application/json")
-            if not reply.omit_length:
+            if not reply.omit_length and not reply.parts:
                 declared = reply.declared_length
                 self.send_header(
                     "Content-Length", str(len(reply.body) if declared is None else declared)
                 )
             for key, value in reply.headers.items():
                 self.send_header(key, value)
+            if reply.parts:
+                self._send_parts(reply)
+                return
             self.end_headers()
             if reply.drip_seconds:
                 for index in range(len(reply.body)):
@@ -105,6 +118,23 @@ class _Handler(BaseHTTPRequestHandler):
                 self.wfile.write(reply.body)
         except OSError:
             return  # the client gave up (timeout tests do this on purpose)
+
+    def _send_parts(self, reply: Reply) -> None:
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        for part in reply.parts:
+            self.wfile.write(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
+            self.wfile.flush()
+            if reply.part_delay_seconds and self.server.release.wait(
+                timeout=reply.part_delay_seconds
+            ):
+                return
+        if reply.hang_after_parts:
+            self.server.release.wait(timeout=10)
+            return
+        if not reply.cut_after_parts:
+            self.wfile.write(b"0\r\n\r\n")
 
     do_GET = _handle
     do_POST = _handle

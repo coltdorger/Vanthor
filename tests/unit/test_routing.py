@@ -5,9 +5,17 @@ import pytest
 from tests.conftest import run
 from vanthor.core.errors import ConfigurationError, InvalidModelResponse, ProviderError
 from vanthor.core.messages import Message
-from vanthor.gateway.mock import ScriptedMockProvider, final
-from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse
+from vanthor.gateway.mock import ScriptedMockProvider, ScriptedStream, final
+from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse, StopReason
 from vanthor.gateway.routing import Route, RoutingProvider
+from vanthor.gateway.streaming import (
+    StreamEvent,
+    StreamingModelProvider,
+    StreamStart,
+    StreamStop,
+    TextDelta,
+    collect_stream,
+)
 from vanthor.tools.builtin.calculator import calculator_tool
 
 TOOLS = (calculator_tool.spec(),)
@@ -168,3 +176,169 @@ def test_a_nested_router_keeps_the_innermost_provider_name():
 def test_invalid_route_sets_are_configuration_errors(routes, message):
     with pytest.raises(ConfigurationError, match=message):
         RoutingProvider([Route(name, Named("p"), model) for name, model in routes])
+
+
+# ------------------------------------------------------------------- streaming
+class CompleteOnly:
+    """A provider with no stream() of its own."""
+
+    def __init__(self, *steps: ModelResponse | Exception) -> None:
+        self._inner = ScriptedMockProvider(list(steps) or [final("answer from complete-only")])
+
+    @property
+    def name(self) -> str:
+        return "complete-only"
+
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        return await self._inner.complete(request)
+
+
+def events_of(router: RoutingProvider, **options: object) -> list[StreamEvent]:
+    async def drain() -> list[StreamEvent]:
+        return [event async for event in router.stream(request(**options))]  # type: ignore[arg-type]
+
+    result: list[StreamEvent] = run(drain())
+    return result
+
+
+def test_the_router_is_a_streaming_provider():
+    router, *_ = three_routes()
+    assert isinstance(router, StreamingModelProvider)
+
+
+def test_a_stream_goes_to_the_same_route_as_a_completion_and_names_who_answered():
+    router, cheap, mid, strong = three_routes()
+    for options, expected in (({}, "cheap"), ({"tools": True}, "mid"), ({"attempt": 3}, "strong")):
+        completed = run(router.complete(request(**options)))
+        streamed = run(collect_stream(router.stream(request(**options)), "auto"))
+        assert streamed == completed
+        assert streamed.provider == expected
+    # The route's model was requested, not the router's label.
+    assert cheap.requests[-1].model == "small-model"
+    assert strong.requests[-1].model == "big-model"
+    assert len(mid.requests) == 2
+
+
+def test_streamed_events_pass_through_with_only_the_provider_stamped():
+    inner = Named("local")
+    router = RoutingProvider([Route("only", inner, "m")])
+    events = events_of(router)
+    assert events[0] == StreamStart(model="mock-scripted-1", provider="local")
+    assert [e.text for e in events if isinstance(e, TextDelta)] == ["answe", "r fro", "m loc", "al"]
+    assert isinstance(events[-1], StreamStop)
+
+
+def test_a_route_that_cannot_stream_is_completed_and_delivered_whole():
+    router = RoutingProvider([Route("plain", CompleteOnly(), "m")])
+    events = events_of(router)
+    assert events[0] == StreamStart(model="mock-scripted-1", provider="complete-only")
+    assert [e.text for e in events if isinstance(e, TextDelta)] == ["answer from complete-only"]
+
+
+def test_a_nested_router_keeps_the_innermost_provider_name_when_streaming():
+    inner = RoutingProvider([Route("leaf", Named("leaf-provider"), "leaf-model")])
+    outer = RoutingProvider([Route("inner", inner, "ignored")])
+    assert run(collect_stream(outer.stream(request()), "auto")).provider == "leaf-provider"
+
+
+@pytest.mark.parametrize("retryable", [True, False])
+def test_stream_errors_keep_their_classification_and_name_the_route(retryable):
+    for provider in (
+        Named("p", ProviderError("down", retryable=retryable)),
+        CompleteOnly(ProviderError("down", retryable=retryable)),
+    ):
+        router = RoutingProvider([Route("primary", provider, "m")])
+        with pytest.raises(ProviderError, match=r"route 'primary' \(.*/m\): down") as caught:
+            events_of(router)
+        assert caught.value.retryable is retryable
+
+
+def test_an_error_in_the_middle_of_a_routed_stream_arrives_after_the_events_before_it():
+    cut = ScriptedStream(
+        (StreamStart(), TextDelta(text="par"), ProviderError("dropped", retryable=True))
+    )
+    router = RoutingProvider([Route("primary", Named("p", cut), "m")])
+    seen: list[StreamEvent] = []
+
+    async def drain() -> None:
+        async for event in router.stream(request()):
+            seen.append(event)
+
+    with pytest.raises(ProviderError, match=r"route 'primary'.*dropped") as caught:
+        run(drain())
+    assert caught.value.retryable is True
+    assert seen == [StreamStart(provider="p"), TextDelta(text="par")]
+
+
+def test_stream_only_makes_one_provider_call_and_never_falls_back_itself():
+    failing = Named("failing", ProviderError("down", retryable=True))
+    backup = Named("backup")
+    router = RoutingProvider([Route("a", failing, "m"), Route("b", backup, "m")])
+    with pytest.raises(ProviderError):
+        events_of(router)
+    assert (len(failing.requests), len(backup.requests)) == (1, 0)
+    # The runtime's next attempt is what reaches the fallback.
+    assert run(collect_stream(router.stream(request(attempt=2)), "auto")).provider == "backup"
+
+
+def test_unexpected_exceptions_and_wrong_types_never_leak_from_a_stream():
+    class Broken:
+        name = "broken"
+
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            raise AssertionError("unused")
+
+        async def stream(self, request: ModelRequest):
+            raise RuntimeError("bug")
+            yield  # pragma: no cover - makes this an async generator
+
+    class WrongType:
+        name = "wrong"
+
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            return "not a response"  # type: ignore[return-value]
+
+    with pytest.raises(ProviderError, match="unexpected RuntimeError") as caught:
+        events_of(RoutingProvider([Route("r", Broken(), "m")]))
+    assert caught.value.retryable is False
+    with pytest.raises(InvalidModelResponse, match=r"route 'r'.*non-ModelResponse"):
+        events_of(RoutingProvider([Route("r", WrongType(), "m")]))
+
+
+def test_no_eligible_route_fails_a_stream_like_a_completion():
+    router = RoutingProvider([Route("text", Named("t"), "m", supports_tools=False)])
+    with pytest.raises(ProviderError, match="no route supports tool calling") as caught:
+        events_of(router, tools=True)
+    assert caught.value.retryable is False
+
+
+def test_closing_the_routers_stream_closes_the_routes_stream():
+    closed: list[str] = []
+
+    class Tracked:
+        name = "tracked"
+
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            raise AssertionError("unused")
+
+        async def stream(self, request: ModelRequest):
+            try:
+                yield StreamStart()
+                yield TextDelta(text="one")
+                yield TextDelta(text="two")
+                yield StreamStop(stop_reason=StopReason.END_TURN)
+            finally:
+                closed.append("closed")
+
+    router = RoutingProvider([Route("r", Tracked(), "m")])
+
+    async def read_one_delta_then_leave() -> None:
+        stream = router.stream(request())
+        async for event in stream:
+            if isinstance(event, TextDelta):
+                break
+        assert closed == []
+        await stream.aclose()
+
+    run(read_one_delta_then_leave())
+    assert closed == ["closed"]

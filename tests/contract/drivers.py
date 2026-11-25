@@ -18,6 +18,14 @@ Adding an adapter to the contract suite
 3. Append the class to :data:`DRIVERS`.
 
 Every contract test then runs against the new adapter with no other change.
+
+Streaming (ADR-0013)
+--------------------
+A driver for a provider that can stream sets ``streams = True``. The streaming
+contract (``test_streaming_contract.py``) sets ``driver.streaming = True``
+before priming, and from then on the ``prime_*`` methods must script the
+*streamed* form of the same answers. For a provider scripted in Python that
+changes nothing. For an HTTP backend it changes the wire format of the reply.
 """
 
 from __future__ import annotations
@@ -31,10 +39,26 @@ from tests.contract import fake_ollama
 from tests.contract.fake_http import Reply, ScriptedHttpServer, json_reply, unused_local_url
 from vanthor.core.errors import ProviderError
 from vanthor.core.messages import ToolCall
-from vanthor.gateway.mock import ArithmeticMockProvider, ScriptedMockProvider, final, tool_use
+from vanthor.gateway.mock import (
+    ArithmeticMockProvider,
+    ScriptedMockProvider,
+    ScriptedStream,
+    ScriptStep,
+    final,
+    tool_use,
+)
 from vanthor.gateway.ollama import OllamaProvider
-from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse
+from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse, StopReason
 from vanthor.gateway.routing import Route, RoutingProvider
+from vanthor.gateway.streaming import (
+    StreamEvent,
+    StreamStart,
+    StreamStop,
+    TextDelta,
+    ToolCallArgumentsDelta,
+    ToolCallEnd,
+    ToolCallStart,
+)
 
 # The one workflow every provider is asked to perform.
 OBJECTIVE = "Calculate 25 multiplied by 17"
@@ -73,12 +97,31 @@ class Malformation(StrEnum):
     BAD_TOOL_ARGUMENTS = "bad_tool_arguments"  # tool arguments that are not an object
 
 
+class StreamFault(StrEnum):
+    """Ways a stream can go wrong after it has started (ADR-0013)."""
+
+    CUT_BEFORE_OUTPUT = "cut_before_output"  # the connection drops before any text
+    CUT_AFTER_OUTPUT = "cut_after_output"  # the connection drops part way through the text
+    BAD_TOOL_ARGUMENTS = "bad_tool_arguments"  # streamed arguments never form a JSON object
+
+
+# Text that has arrived before a CUT_AFTER_OUTPUT fault drops the connection.
+PARTIAL_TEXT = "The result is "
+
+
 class ProviderDriver(ABC):
     """Scripts one provider's backend for the contract tests."""
 
     id: ClassVar[str]
     failures: ClassVar[frozenset[Failure]] = frozenset()
     malformations: ClassVar[frozenset[Malformation]] = frozenset()
+    # Whether the provider offers stream(), and which stream faults the
+    # backend can simulate.
+    streams: ClassVar[bool] = False
+    stream_faults: ClassVar[frozenset[StreamFault]] = frozenset()
+    # Set by the streaming contract tests before priming: script the answers
+    # in their streamed form.
+    streaming: bool = False
 
     def __enter__(self) -> Self:
         return self
@@ -121,6 +164,9 @@ class ProviderDriver(ABC):
     def prime_malformed(self, malformation: Malformation) -> None:
         raise NotImplementedError(f"{self.id} cannot simulate {malformation}")
 
+    def prime_stream_fault(self, fault: StreamFault) -> None:
+        raise NotImplementedError(f"{self.id} cannot simulate {fault}")
+
 
 # --------------------------------------------------------------- mock drivers
 class _RecordingArithmeticMock(ArithmeticMockProvider):
@@ -143,6 +189,7 @@ class ArithmeticMockDriver(ProviderDriver):
     """The arithmetic mock decides from the prompt, so priming is choosing a prompt."""
 
     id = "mock-arithmetic"
+    streams = True
 
     def __init__(self) -> None:
         self._provider = _RecordingArithmeticMock()
@@ -167,12 +214,14 @@ class ArithmeticMockDriver(ProviderDriver):
 class ScriptedMockDriver(ProviderDriver):
     id = "mock-scripted"
     failures = frozenset(Failure)
+    streams = True
+    stream_faults = frozenset(StreamFault)
 
     def __init__(self) -> None:
         self._provider: ScriptedMockProvider | None = None
         self._calls = 0
 
-    def _script(self, step: ModelResponse | Exception) -> None:
+    def _script(self, step: ScriptStep) -> None:
         if self._provider is None:
             self._provider = ScriptedMockProvider([step])
         else:
@@ -206,6 +255,23 @@ class ScriptedMockDriver(ProviderDriver):
             ProviderError(f"simulated {failure.value}", retryable=EXPECTED_RETRYABLE[failure])
         )
 
+    def prime_stream_fault(self, fault: StreamFault) -> None:
+        dropped = ProviderError("simulated connection drop", retryable=True)
+        events: tuple[StreamEvent | Exception, ...]
+        if fault is StreamFault.CUT_BEFORE_OUTPUT:
+            events = (StreamStart(model="mock-scripted-1"), dropped)
+        elif fault is StreamFault.CUT_AFTER_OUTPUT:
+            events = (StreamStart(model="mock-scripted-1"), TextDelta(text=PARTIAL_TEXT), dropped)
+        else:
+            events = (
+                StreamStart(model="mock-scripted-1"),
+                ToolCallStart(index=0, id="scripted_bad", name=TOOL_NAME),
+                ToolCallArgumentsDelta(index=0, fragment='{"operation": "multiply", "a": 25'),
+                ToolCallEnd(index=0),
+                StreamStop(stop_reason=StopReason.TOOL_USE),
+            )
+        self._script(ScriptedStream(events))
+
 
 # -------------------------------------------------------------- Ollama driver
 class OllamaDriver(ProviderDriver):
@@ -214,6 +280,8 @@ class OllamaDriver(ProviderDriver):
     id = "ollama"
     failures = frozenset(Failure)
     malformations = frozenset(Malformation)
+    streams = True
+    stream_faults = frozenset(StreamFault)
 
     _STATUS: ClassVar[dict[Failure, int]] = {
         Failure.RATE_LIMITED: 429,
@@ -244,18 +312,29 @@ class OllamaDriver(ProviderDriver):
         assert self._provider is not None, "use the driver as a context manager"
         return self._provider
 
+    def _enqueue_text(self, text: str) -> None:
+        if self.streaming:
+            # Three pieces, cut at fixed places, the last one inside a word.
+            cuts = (len(text) // 3, 2 * len(text) // 3)
+            pieces = (text[: cuts[0]], text[cuts[0] : cuts[1]], text[cuts[1] :])
+            self._server.enqueue(fake_ollama.text_stream(*pieces))
+        else:
+            self._server.enqueue(fake_ollama.text_reply(text))
+
     def prime_text_answer(self) -> str:
-        self._server.enqueue(fake_ollama.text_reply("Hello from the fake Ollama server."))
+        self._enqueue_text("Hello from the fake Ollama server.")
         return "Say hello."
 
     def prime_tool_call(self) -> str:
-        self._server.enqueue(
-            fake_ollama.tool_call_reply({"name": TOOL_NAME, "arguments": TOOL_ARGUMENTS})
-        )
+        call = {"name": TOOL_NAME, "arguments": TOOL_ARGUMENTS}
+        if self.streaming:
+            self._server.enqueue(fake_ollama.tool_call_stream(call))
+        else:
+            self._server.enqueue(fake_ollama.tool_call_reply(call))
         return OBJECTIVE
 
     def prime_answer_after_tool(self) -> None:
-        self._server.enqueue(fake_ollama.text_reply(FINAL_ANSWER))
+        self._enqueue_text(FINAL_ANSWER)
 
     def tool_results_seen(self) -> list[str]:
         messages = self._server.last_request.json()["messages"]
@@ -279,6 +358,22 @@ class OllamaDriver(ProviderDriver):
             self._server.enqueue(
                 fake_ollama.tool_call_reply({"name": TOOL_NAME, "arguments": [1, 2, 3]})
             )
+
+    def prime_stream_fault(self, fault: StreamFault) -> None:
+        if fault is StreamFault.CUT_BEFORE_OUTPUT:
+            # Headers and an empty first line arrive, then the connection drops.
+            reply = fake_ollama.ndjson_reply(fake_ollama.stream_line(), cut_after_parts=True)
+        elif fault is StreamFault.CUT_AFTER_OUTPUT:
+            reply = fake_ollama.ndjson_reply(
+                *fake_ollama.text_lines(PARTIAL_TEXT), cut_after_parts=True
+            )
+        else:
+            # A string that is not a complete JSON object, as a compatibility
+            # layer that streams argument text might leave it.
+            reply = fake_ollama.tool_call_stream(
+                {"name": TOOL_NAME, "arguments": '{"operation": "multiply", "a": 25'}
+            )
+        self._server.enqueue(reply)
 
 
 # -------------------------------------------------------------- router drivers

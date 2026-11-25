@@ -22,18 +22,25 @@ Design notes:
   failures (provider down, malformed response, limits) end an execution.
 * **Every exit path goes through** :meth:`_finish`, so the execution always
   lands in exactly one terminal state with a matching event.
+* **Streaming changes how a response arrives, not what happens to it.** With
+  ``stream=True`` and a provider that can stream, step 2b consumes the stream
+  and emits ``model.delta`` events as text arrives. The stream is folded into
+  the same ``ModelResponse`` ``complete()`` returns, so steps 2c to 2f are one
+  code path either way (ADR-0013).
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 
 from vanthor.context.builder import ContextBuilder
 from vanthor.core.errors import InvalidModelResponse, ProviderError
 from vanthor.core.messages import Message, ToolCall, ToolResult
 from vanthor.gateway.accounting import PriceTable, format_money
-from vanthor.gateway.provider import ModelProvider, ModelResponse, StopReason
+from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse, StopReason
+from vanthor.gateway.streaming import StreamAccumulator, StreamingModelProvider, TextDelta
 from vanthor.observability.events import Event, EventBus, EventType
 from vanthor.runtime.execution import (
     CancellationToken,
@@ -78,6 +85,7 @@ class AgentRuntime:
         context: ContextBuilder | None = None,
         events: EventBus | None = None,
         prices: PriceTable | None = None,
+        stream: bool = False,
     ) -> None:
         self._provider = provider
         self._registry = registry
@@ -89,6 +97,9 @@ class AgentRuntime:
         self.events = events or EventBus()
         # No table means no prices are known, so costs are reported as unknown.
         self._prices = prices or PriceTable()
+        # Ask for streamed responses when the provider can stream. A provider
+        # that can't is called with complete(), exactly as without this flag.
+        self._stream = stream
         self._sequence: dict[str, int] = {}
 
     # ================================================================ public API
@@ -174,7 +185,7 @@ class AgentRuntime:
                 )
             execution.iterations += 1
 
-            response = await self._invoke_model(execution)
+            response = await self._invoke_model(execution, cancel)
             execution.messages.append(response.message)
             self._check_tokens(execution)
             self._check_cost(execution)
@@ -206,7 +217,7 @@ class AgentRuntime:
             self._transition(execution, _S.RUNNING)
 
     # ================================================================ model
-    async def _invoke_model(self, execution: Execution) -> ModelResponse:
+    async def _invoke_model(self, execution: Execution, cancel: CancellationToken) -> ModelResponse:
         request = self._context.build(
             model=execution.model,
             messages=execution.messages,
@@ -217,6 +228,8 @@ class AgentRuntime:
             ],
         )
         attempts = execution.limits.max_provider_retries + 1
+        provider = self._provider
+        streaming = self._stream and isinstance(provider, StreamingModelProvider)
         for attempt in range(1, attempts + 1):
             self._emit(
                 execution,
@@ -225,14 +238,21 @@ class AgentRuntime:
                 model=execution.model,
                 iteration=execution.iterations,
                 attempt=attempt,
+                stream=streaming,
             )
+            # The attempt number travels with the request so a routing
+            # provider can turn "the runtime is retrying" into "use the
+            # next route" without keeping a retry budget of its own.
+            attempt_request = request.model_copy(update={"attempt": attempt})
             try:
-                # The attempt number travels with the request so a routing
-                # provider can turn "the runtime is retrying" into "use the
-                # next route" without keeping a retry budget of its own.
-                response = await self._provider.complete(
-                    request.model_copy(update={"attempt": attempt})
-                )
+                if self._stream and isinstance(provider, StreamingModelProvider):
+                    response = await self._consume_stream(
+                        execution, provider, attempt_request, cancel
+                    )
+                else:
+                    response = await provider.complete(attempt_request)
+            except _Terminate:
+                raise  # cancelled between two stream events
             except ProviderError as exc:
                 if exc.retryable and attempt < attempts:
                     self._emit(execution, EventType.MODEL_RETRY, error=exc.message, attempt=attempt)
@@ -283,6 +303,75 @@ class AgentRuntime:
                 )
             return response
         raise AssertionError("unreachable")  # pragma: no cover
+
+    async def _consume_stream(
+        self,
+        execution: Execution,
+        provider: StreamingModelProvider,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> ModelResponse:
+        """Drain one streamed response into a ``ModelResponse`` (ADR-0013).
+
+        Text is published as ``model.delta`` events while it arrives. Nothing
+        else happens until the stream has ended properly: tool calls only
+        exist once the accumulator has built the full response, and the caller
+        then validates it exactly like a ``complete()`` result.
+        """
+        accumulator = StreamAccumulator(request.model)
+        events = None
+        try:
+            events = provider.stream(request)
+            async for event in events:
+                accumulator.add(event)
+                if isinstance(event, TextDelta) and event.text:
+                    self._emit(
+                        execution,
+                        EventType.MODEL_DELTA,
+                        text=event.text,
+                        iteration=execution.iterations,
+                    )
+                # Each await on the stream is also where the wall-clock limit
+                # can fire, so both limits apply between any two events.
+                self._check_cancel(execution, cancel)
+            return accumulator.result()
+        except ProviderError as exc:
+            self._record_interrupted(execution, accumulator)
+            if exc.retryable and accumulator.has_output:
+                # Part of an answer has already been published. A second
+                # attempt would start a new, possibly different answer (with a
+                # router, from a different model) behind text nobody can take
+                # back, so a stream is only retried while it is still silent.
+                raise ProviderError(
+                    f"the response stream was interrupted after output had started: {exc.message}",
+                    retryable=False,
+                ) from exc
+            raise
+        except BaseException:
+            # Cancellation, the wall-clock timeout, a malformed stream: the
+            # tokens reported so far were still spent.
+            self._record_interrupted(execution, accumulator)
+            raise
+        finally:
+            # Closing the stream is what lets a provider release its
+            # connection when the stream is abandoned half way.
+            close = getattr(events, "aclose", None)
+            if close is not None:
+                with contextlib.suppress(Exception):
+                    await close()
+
+    def _record_interrupted(self, execution: Execution, accumulator: StreamAccumulator) -> None:
+        """Account for a stream that never became a response."""
+        usage = accumulator.usage
+        if usage.total_tokens == 0:
+            return  # the provider had not reported anything yet
+        execution.ledger.record(
+            provider=accumulator.provider or self._provider.name,
+            model=accumulator.model,
+            usage=usage,
+            complete=False,
+        )
+        execution.cost = self._prices.cost_of(execution.ledger.by_model())
 
     # ================================================================ tools
     async def _handle_tool_call(self, execution: Execution, call: ToolCall) -> ToolResult:

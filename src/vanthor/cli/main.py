@@ -7,11 +7,16 @@ Examples::
     vanthor run "anything" --scenario unknown-tool
     vanthor run "anything" --scenario runaway --max-iterations 3
     vanthor run "What is 6 times 7?" --provider ollama --model llama3.2
+    vanthor run "Calculate 25 multiplied by 17" --stream
     vanthor tools
 
 Progress lines go to stderr and the final answer goes to stdout, so
 ``vanthor run ... > answer.txt`` captures only the answer. The exit code is 0
 only when the execution completed.
+
+``--stream`` asks the provider for a streamed response and shows the text as
+it arrives. That text is progress, so it goes to stderr with the other
+progress lines, and stdout is the same with and without the flag (ADR-0013).
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ from vanthor.config.settings import Settings
 from vanthor.core.errors import ConfigurationError
 from vanthor.gateway.factory import DEFAULT_MOCK_MODEL, PROVIDER_NAMES, build_provider
 from vanthor.gateway.provider import ModelProvider
+from vanthor.gateway.streaming import StreamingModelProvider
 from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import Execution
@@ -62,6 +68,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--max-iterations", type=int, help="override VANTHOR_MAX_ITERATIONS")
     run.add_argument("--timeout", type=float, help="override VANTHOR_TIMEOUT_SECONDS")
     run.add_argument("--events-file", type=Path, help="also write JSONL events to this file")
+    run.add_argument(
+        "--stream",
+        action="store_true",
+        help="stream the model's response and show its text live on stderr "
+        "(stdout, --quiet and --json output are unchanged)",
+    )
     run.add_argument("--quiet", action="store_true", help="print only the final answer")
     run.add_argument("--json", action="store_true", help="print a JSON execution summary")
 
@@ -133,7 +145,7 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
     events = EventBus()
     verbose = not args.quiet and not args.json
     if verbose:
-        events.add(ConsoleSink(err))
+        events.add(ConsoleSink(err, live_text=args.stream))
     if args.events_file:
         events.add(JsonlSink(args.events_file))
 
@@ -146,6 +158,7 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
         limits=settings.limits(),
         events=events,
         prices=prices,
+        stream=args.stream,
     )
     if verbose:
         print(
@@ -153,6 +166,11 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
             f"granted tools={granted or 'none'})",
             file=err,
         )
+        if args.stream and not isinstance(provider, StreamingModelProvider):
+            print(
+                f"[VANTHOR] Provider {provider.name} can't stream: responses will arrive whole",
+                file=err,
+            )
     execution = runtime.run_sync(args.objective)
 
     if args.json:

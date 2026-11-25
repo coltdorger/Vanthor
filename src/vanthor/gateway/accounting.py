@@ -71,7 +71,8 @@ class ModelUsage(_Frozen):
     output_tokens: int = Field(default=0, ge=0)
     # Calls whose provider reported zero input or zero output tokens. Adapters
     # map a missing count to 0 (ADR-0011), so 0 here means "not reported", and
-    # the cost of such a call can't be computed from the counts.
+    # the cost of such a call can't be computed from the counts. A streamed
+    # response that was cut off is counted here too (ADR-0013).
     unmetered_calls: int = Field(default=0, ge=0)
 
     @property
@@ -90,21 +91,29 @@ class UsageLedger:
     def __init__(self) -> None:
         self._entries: dict[tuple[str, str], ModelUsage] = {}
 
-    def record(self, *, provider: str, model: str, usage: Usage) -> ModelUsage:
+    def record(
+        self, *, provider: str, model: str, usage: Usage, complete: bool = True
+    ) -> ModelUsage:
         """Add one model response's usage and return that model's running entry.
 
         The entry's ``provider`` and ``model`` are the sanitized names, which
         is what callers should put in events.
+
+        ``complete=False`` is for a streamed response that was cut off
+        (ADR-0013). Its tokens are added, because they were spent. It is not
+        counted as a call, because no response was received. And it always
+        counts as unmetered: the counts stop where the stream stopped, so
+        they are a lower bound and a cost computed from them would be too.
         """
         # Names come from provider responses, so they are untrusted text that
         # ends up in events and console lines.
         key = (clip_detail(provider, MAX_NAME_CHARS), clip_detail(model, MAX_NAME_CHARS))
         current = self._entries.get(key) or ModelUsage(provider=key[0], model=key[1])
-        unmetered = usage.input_tokens == 0 or usage.output_tokens == 0
+        unmetered = not complete or usage.input_tokens == 0 or usage.output_tokens == 0
         entry = ModelUsage(
             provider=key[0],
             model=key[1],
-            calls=current.calls + 1,
+            calls=current.calls + (1 if complete else 0),
             input_tokens=current.input_tokens + usage.input_tokens,
             output_tokens=current.output_tokens + usage.output_tokens,
             unmetered_calls=current.unmetered_calls + (1 if unmetered else 0),

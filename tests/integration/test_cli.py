@@ -1,5 +1,6 @@
 import io
 import json
+import re
 
 import pytest
 
@@ -286,3 +287,120 @@ def test_router_without_routes_is_a_usage_error(monkeypatch):
     monkeypatch.setenv("VANTHOR_PROVIDER", "router")
     code, _, err = cli("run", "hi")
     assert code == EXIT_USAGE and "VANTHOR_ROUTES_FILE" in err
+
+
+# ------------------------------------------------------------------ streaming
+def without_ids(text: str) -> str:
+    return re.sub(r"\b(exe|ses)_[0-9a-f]{16}\b", r"\1_ID", text)
+
+
+def test_stream_shows_the_text_live_on_stderr_and_leaves_stdout_alone():
+    plain_code, plain_out, plain_err = cli("run", "Calculate 25 multiplied by 17")
+    code, out, err = cli("run", "Calculate 25 multiplied by 17", "--stream")
+
+    assert code == plain_code == EXIT_OK
+    assert out == plain_out == "\nVANTHOR: The result is 425.\n"
+    # The only difference on stderr is the streamed line.
+    extra = [line for line in without_ids(err).splitlines() if line not in without_ids(plain_err)]
+    assert extra == ["[STREAM] The result is 425."]
+    lines = err.splitlines()
+    position = lines.index("[STREAM] The result is 425.")
+    assert lines[position - 1] == "[MODEL] Invoking mock provider (iteration 2)"
+    assert lines[position + 1].startswith("[MODEL] mock/mock-arithmetic-1 responded: end_turn")
+
+
+def test_the_default_output_has_no_trace_of_streaming():
+    _, _, err = cli("run", "Calculate 25 multiplied by 17")
+    assert "[STREAM]" not in err and "stream" not in err.lower()
+
+
+@pytest.mark.parametrize("objective", ["Calculate 2 plus 2", "Tell me a story"])
+def test_quiet_output_is_identical_with_stream(objective):
+    assert cli("run", objective, "--quiet", "--stream") == cli("run", objective, "--quiet")
+
+
+def test_json_output_is_identical_with_stream():
+    code, out, err = cli("run", "Calculate 6 times 7", "--json", "--stream")
+    plain = json.loads(cli("run", "Calculate 6 times 7", "--json")[1])
+    summary = json.loads(out)
+    assert code == EXIT_OK and err == ""
+    for key in ("execution_id", "session_id"):
+        del summary[key], plain[key]
+    assert summary == plain
+
+
+def test_stream_writes_delta_events_to_the_events_file(tmp_path):
+    path = tmp_path / "events.jsonl"
+    cli("run", "Calculate 2 plus 2", "--quiet", "--stream", "--events-file", str(path))
+    events = [json.loads(line) for line in path.read_text().splitlines()]
+    assert [e["sequence"] for e in events] == list(range(len(events)))
+    text = "".join(e["data"]["text"] for e in events if e["type"] == "model.delta")
+    assert text == "The result is 4."
+    assert events[-1]["type"] == "execution.completed"
+
+
+def test_stream_cut_scenario_fails_when_streamed_and_recovers_when_not():
+    code, out, err = cli("run", "x", "--scenario", "stream-cut", "--stream")
+    assert code == EXIT_EXECUTION_FAILED
+    assert "[STREAM] The answer is \n[CORE] State: running -> failed" in err
+    assert "Retrying" not in err
+    assert "interrupted after output had started" in out
+
+    code, out, err = cli("run", "x", "--scenario", "stream-cut")
+    assert code == EXIT_OK and "Retrying" in err
+    assert out.strip() == "VANTHOR: Recovered after the stream was cut."
+
+
+def test_stream_through_ollama(monkeypatch):
+    call = {"name": "calculator", "arguments": {"operation": "multiply", "a": 25, "b": 17}}
+    with ScriptedHttpServer() as server:
+        server.enqueue(
+            fake_ollama.tool_call_stream(call),
+            fake_ollama.text_stream("The result", " is 425."),
+        )
+        monkeypatch.setenv("VANTHOR_OLLAMA_BASE_URL", server.url)
+        code, out, err = cli(
+            "run",
+            "Calculate 25 multiplied by 17",
+            "--provider",
+            "ollama",
+            "--model",
+            "llama3.2",
+            "--stream",
+        )
+        first, second = (r.json() for r in server.requests)
+
+    assert code == EXIT_OK
+    assert out.strip() == "VANTHOR: The result is 425."
+    assert "[STREAM] The result is 425.\n" in err
+    assert first["stream"] is True and second["stream"] is True
+    assert json.loads(second["messages"][-1]["content"])["result"] == 425
+
+
+def test_stream_through_the_router(tmp_path, monkeypatch):
+    routes = tmp_path / "routes.json"
+    routes.write_text(json.dumps({"routes": [{"provider": "mock"}]}))
+    monkeypatch.setenv("VANTHOR_PROVIDER", "router")
+    monkeypatch.setenv("VANTHOR_ROUTES_FILE", str(routes))
+    code, out, err = cli("run", "Calculate 25 multiplied by 17", "--stream")
+    assert code == EXIT_OK and out.strip() == "VANTHOR: The result is 425."
+    assert "[STREAM] The result is 425.\n" in err
+    assert "[MODEL] mock/mock-arithmetic-1 responded" in err
+
+
+def test_stream_with_a_provider_that_cannot_stream_says_so(monkeypatch):
+    class CompleteOnly:
+        name = "complete-only"
+
+        async def complete(self, request):
+            from vanthor.gateway.mock import final
+
+            return final("whole answer")
+
+    monkeypatch.setattr("vanthor.cli.main.build_provider", lambda config: CompleteOnly())
+    code, out, err = cli("run", "x", "--stream")
+    assert code == EXIT_OK and out.strip() == "VANTHOR: whole answer"
+    assert "Provider complete-only can't stream: responses will arrive whole" in err
+    assert "[STREAM]" not in err
+    # Nothing is said about it when streaming wasn't asked for.
+    assert "can't stream" not in cli("run", "x")[2]

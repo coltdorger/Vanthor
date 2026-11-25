@@ -41,7 +41,8 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 1. `gateway/anthropic.py`: first real provider (plain `anthropic` SDK), behind an optional extra.
 2. `gateway/ollama.py`: local models (Ollama is already installed on the dev laptop).
 3. A provider-contract test suite every adapter must pass (including the mock).
-4. Streaming events in the gateway interface.
+4. Streaming events in the gateway interface. ✅ (ADR-0013: an optional `stream()` capability,
+   one accumulator, `vanthor run --stream`)
 5. Cost tracking: a per-model price table, with `Usage` converted to currency per execution.
    ✅ (ADR-0012, with per-model token tracking and a `max_cost` limit)
 6. Basic model routing (a configurable choice by capability and cost). ✅ (ADR-0012: declared
