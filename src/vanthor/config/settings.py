@@ -9,6 +9,7 @@ Secrets will never have defaults and will never be logged.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from decimal import Decimal
 from pathlib import Path
@@ -50,6 +51,9 @@ from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
 from vanthor.runtime.execution import ExecutionLimits
 
 ENV_PREFIX = "VANTHOR_"
+# The same shape the plugin loader accepts. Written out here because config/
+# sits below cli/ and beside plugins/, and has no reason to import it.
+PLUGIN_MODULE_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 # Settings that are read from a variable without the VANTHOR_ prefix. A
 # provider's API key keeps the name the provider's own tools and docs use, so
 # there is one variable to set and one to rotate (ADR-0014).
@@ -138,6 +142,17 @@ class Settings(BaseModel):
     embedding_timeout_seconds: float = Field(
         default=DEFAULT_EMBEDDING_TIMEOUT_SECONDS, gt=0, le=600
     )
+    # --- Plugins, policy and audit (ADR-0018).
+    # Top-level Python packages that may be offered as plugins, besides the
+    # ones installed distributions advertise. Naming a package here makes it
+    # *available*. It is not imported until a person enables it in a
+    # workspace with `vanthor plugins enable`.
+    plugin_modules: tuple[str, ...] = ()
+    # Whether `vanthor run` records security decisions in the audit log even
+    # in a workspace with no stored policy. A workspace that has one (after
+    # the first `plugins enable` or `policy` change) is always recorded, and
+    # there is no setting that turns that off.
+    audit: bool = False
 
     @model_validator(mode="after")
     def _max_cost_needs_prices(self) -> Self:
@@ -146,6 +161,16 @@ class Settings(BaseModel):
             # run that has a cost limit. Say so now instead of after one call.
             raise ValueError("VANTHOR_MAX_COST needs VANTHOR_PRICE_TABLE: no prices are known")
         return self
+
+    @field_validator("plugin_modules")
+    @classmethod
+    def _check_plugin_modules(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for name in value:
+            if PLUGIN_MODULE_PATTERN.fullmatch(name) is None:
+                raise ValueError(
+                    f"{name!r} is not a top-level Python package name (one identifier, no dots)"
+                )
+        return value
 
     @field_validator("ollama_base_url")
     @classmethod
@@ -216,7 +241,7 @@ class Settings(BaseModel):
             value = env.get(env_name(field_name))
             if value is None or value == "":
                 continue
-            if field_name == "allowed_tools":
+            if field_name in {"allowed_tools", "plugin_modules"}:
                 raw[field_name] = tuple(t.strip() for t in value.split(",") if t.strip())
             else:
                 raw[field_name] = value

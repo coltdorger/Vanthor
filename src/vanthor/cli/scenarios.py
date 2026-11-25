@@ -86,6 +86,28 @@ def _stream_cut() -> ScriptedMockProvider:
     )
 
 
+def _plugin_demo() -> ScriptedMockProvider:
+    # The model reaches for the example plugin's two tools (examples/plugins/,
+    # ADR-0018). What happens next is the workspace's doing, not the script's:
+    # where the plugin isn't enabled both are unknown tools, where it is the
+    # first runs and the second waits for a person.
+    return ScriptedMockProvider(
+        [
+            tool_use(
+                ToolCall(
+                    id="c1",
+                    name="example_notes_word_count",
+                    arguments={"text": "controlled plugin execution"},
+                )
+            ),
+            tool_use(
+                ToolCall(id="c2", name="example_notes_remember", arguments={"note": "release gate"})
+            ),
+            final("The plugin demonstration is finished."),
+        ]
+    )
+
+
 SCENARIOS: dict[str, Callable[[], ScriptedMockProvider]] = {
     "unknown-tool": _unknown_tool,
     "invalid-args": _invalid_args,
@@ -93,6 +115,7 @@ SCENARIOS: dict[str, Callable[[], ScriptedMockProvider]] = {
     "provider-error": _provider_error,
     "flaky-provider": _flaky_provider,
     "stream-cut": _stream_cut,
+    "plugin-demo": _plugin_demo,
 }
 
 

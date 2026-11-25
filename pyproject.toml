@@ -50,7 +50,7 @@ packages = ["src/vanthor"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-src = ["src", "tests", "experimental"]
+src = ["src", "tests", "experimental", "examples/plugins"]
 
 [tool.ruff.lint]
 select = [
@@ -76,8 +76,9 @@ ignore = [
 [tool.mypy]
 python_version = "3.12"
 strict = true
-packages = ["vanthor", "vanthor_cli_bridge"]
-mypy_path = "src:experimental"
+# examples/plugins holds the example plugin (ADR-0018): type-checked like the rest, not shipped.
+packages = ["vanthor", "vanthor_cli_bridge", "vanthor_example_notes"]
+mypy_path = "src,experimental,examples/plugins"
 plugins = ["pydantic.mypy"]
 
 [tool.pydantic-mypy]
@@ -89,7 +90,8 @@ warn_required_dynamic_aliases = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # experimental/ is not an installed package (ADR-0015), so its tests need it on the path.
-pythonpath = ["experimental"]
+# examples/plugins holds the example plugin the plugin tests enable (ADR-0018).
+pythonpath = ["experimental", "examples/plugins"]
 addopts = "-ra --strict-markers"
 filterwarnings = ["error"]
 

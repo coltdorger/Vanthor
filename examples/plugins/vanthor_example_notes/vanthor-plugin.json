@@ -1,0 +1,28 @@
+{
+  "manifest_version": 1,
+  "name": "example-notes",
+  "version": "0.1.0",
+  "description": "A harmless example plugin: counts words, and keeps notes in memory until the process ends.",
+  "tools": [
+    {
+      "name": "example_notes_word_count",
+      "risk": "read_only",
+      "requires_approval": false,
+      "description": "Counts the words and characters of a text."
+    },
+    {
+      "name": "example_notes_remember",
+      "risk": "local_write",
+      "requires_approval": true,
+      "description": "Keeps a short note in memory for the rest of this process. Writes nothing to disk."
+    }
+  ],
+  "capabilities": [],
+  "config": {
+    "max_chars": {
+      "type": "integer",
+      "default": 2000,
+      "description": "The longest text either tool accepts."
+    }
+  }
+}

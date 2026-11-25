@@ -1,0 +1,217 @@
+"""The audit log interface and its hash chain (ADR-0018).
+
+Security-relevant events (policy decisions, approvals, plugin and policy
+changes) are appended here and nowhere else. This module says *what* an audit
+log does and has no SQL in it. The SQLite adapter is
+:mod:`vanthor.memory.sqlite_security`.
+
+Three rules hold for every adapter:
+
+* **Append-only.** There is no method that changes or removes a record.
+* **Scoped.** A record belongs to one user and workspace, each scope has its
+  own sequence and its own chain, and no call reads across scopes.
+* **No content.** A record names tools, decisions and digests. It never holds
+  tool arguments, tool results or conversation text: what can't be deleted
+  must not collect what a person may one day want deleted.
+
+**The hash chain.** Every record stores the hash of the record before it in
+its scope, and its own hash over all of its fields. Changing, removing or
+reordering a record breaks the chain at that point, and :func:`verify_chain`
+says where. The chain has no secret in it. It shows that the log was not
+edited by accident or by someone who didn't recompute the hashes. It does not
+stop someone who can write the file from rewriting the log and every hash
+after the change, and it can't see that the newest records were cut off
+unless the head hash was noted somewhere else.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Sequence
+from datetime import datetime
+from typing import Any, Protocol, runtime_checkable
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from vanthor.memory.store import Scope
+
+CHAIN_VERSION = 1
+# The "previous hash" of a scope's first record.
+GENESIS_HASH = "0" * 64
+HASH_PATTERN = r"^[0-9a-f]{64}$"
+EVENT_TYPE_PATTERN = r"^[a-z][a-z_]*(\.[a-z][a-z_]*)+$"
+MAX_ACTOR_CHARS = 80
+MAX_DATA_CHARS = 4000
+# An audit record is not tied to an execution when a person made the change
+# from the command line.
+NO_EXECUTION = ""
+
+# The event types VANTHOR writes. A record's type is not restricted to these
+# (a later version may add some, and an old log must still verify), so this
+# is documentation that the code can also use.
+POLICY_ALLOWED = "policy.allowed"
+POLICY_DENIED = "policy.denied"
+POLICY_CHANGED = "policy.changed"
+APPROVAL_GRANTED = "approval.granted"
+APPROVAL_DECLINED = "approval.declined"
+TOOL_REJECTED = "tool.rejected"
+PLUGIN_ENABLED = "plugin.enabled"
+PLUGIN_DISABLED = "plugin.disabled"
+PLUGIN_REFUSED = "plugin.refused"
+
+
+class _Frozen(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+def canonical_json(value: object) -> str:
+    """One spelling for one value: sorted keys, no spaces, ASCII only."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+class AuditEntry(_Frozen):
+    """What a caller hands to the log. The log adds the rest."""
+
+    type: str = Field(pattern=EVENT_TYPE_PATTERN, max_length=64)
+    # Who caused it: ``os:<account>`` for a person at the command line,
+    # ``runtime`` for a decision the policy made during a run. Recorded as
+    # given. Nothing here verifies it.
+    actor: str = Field(min_length=1, max_length=MAX_ACTOR_CHARS)
+    execution_id: str = Field(default=NO_EXECUTION, max_length=64)
+    data: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("data")
+    @classmethod
+    def _small_json(cls, value: dict[str, Any]) -> dict[str, Any]:
+        try:
+            text = canonical_json(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("audit data must be plain JSON") from exc
+        if len(text) > MAX_DATA_CHARS:
+            raise ValueError(f"audit data must fit in {MAX_DATA_CHARS} characters of JSON")
+        return value
+
+
+class AuditRecord(_Frozen):
+    """One stored record, with its place in the chain."""
+
+    scope: Scope
+    sequence: int = Field(ge=1)
+    timestamp: datetime
+    type: str
+    actor: str
+    execution_id: str
+    data: dict[str, Any]
+    previous_hash: str = Field(pattern=HASH_PATTERN)
+    hash: str = Field(pattern=HASH_PATTERN)
+
+
+class ChainStatus(_Frozen):
+    """The result of checking one scope's chain."""
+
+    ok: bool
+    records: int = Field(ge=0)
+    # The hash of the newest record (GENESIS_HASH for an empty log). Noting it
+    # somewhere else is the only way to notice later that the end was cut off.
+    head: str
+    # The first record that doesn't fit, and what is wrong with it.
+    broken_at: int | None = None
+    problem: str | None = None
+
+
+def record_hash(
+    scope: Scope,
+    *,
+    sequence: int,
+    timestamp: str,
+    type_: str,
+    actor: str,
+    execution_id: str,
+    data_json: str,
+    previous_hash: str,
+) -> str:
+    """The hash of one record: SHA-256 over every field, as stored.
+
+    The timestamp and the data are hashed as the exact strings that are
+    stored, so checking never depends on how a later version formats a date
+    or orders a dictionary. The fields go in as one JSON array, which keeps
+    them apart: no choice of values can make two different records produce
+    the same bytes.
+    """
+    material = canonical_json(
+        [
+            CHAIN_VERSION,
+            scope.user_id,
+            scope.workspace_id,
+            sequence,
+            timestamp,
+            type_,
+            actor,
+            execution_id,
+            data_json,
+            previous_hash,
+        ]
+    )
+    return hashlib.sha256(material.encode("ascii")).hexdigest()
+
+
+def verify_chain(
+    scope: Scope, rows: Sequence[tuple[int, str, str, str, str, str, str, str]]
+) -> ChainStatus:
+    """Check ``rows`` (in sequence order) as one scope's whole log.
+
+    Each row is ``(sequence, timestamp, type, actor, execution_id, data_json,
+    previous_hash, hash)`` exactly as stored.
+    """
+    previous = GENESIS_HASH
+    for index, row in enumerate(rows, start=1):
+        sequence, timestamp, type_, actor, execution_id, data_json, previous_hash, stored = row
+        problem: str | None = None
+        if sequence != index:
+            problem = f"expected record {index} and found record {sequence}: a record is missing"
+        elif previous_hash != previous:
+            problem = "it does not follow the record before it"
+        elif stored != record_hash(
+            scope,
+            sequence=sequence,
+            timestamp=timestamp,
+            type_=type_,
+            actor=actor,
+            execution_id=execution_id,
+            data_json=data_json,
+            previous_hash=previous_hash,
+        ):
+            problem = "its content does not match its hash: it was changed after it was written"
+        if problem is not None:
+            return ChainStatus(
+                ok=False, records=len(rows), head=previous, broken_at=index, problem=problem
+            )
+        previous = stored
+    return ChainStatus(ok=True, records=len(rows), head=previous)
+
+
+@runtime_checkable
+class AuditLog(Protocol):
+    """An append-only, scoped, hash-chained record of security events.
+
+    Every method raises :class:`~vanthor.core.errors.StorageError` when the
+    storage itself fails.
+    """
+
+    def append(self, scope: Scope, entry: AuditEntry) -> AuditRecord:
+        """Add one record to the end of the scope's log."""
+        ...
+
+    def list_records(
+        self, scope: Scope, *, limit: int = 50, type_prefix: str | None = None
+    ) -> tuple[AuditRecord, ...]:
+        """The scope's newest ``limit`` records, oldest of them first.
+
+        ``type_prefix`` keeps only the types that start with it (``policy.``).
+        """
+        ...
+
+    def verify(self, scope: Scope) -> ChainStatus:
+        """Recompute the scope's whole chain."""
+        ...

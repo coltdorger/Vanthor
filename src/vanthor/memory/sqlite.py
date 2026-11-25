@@ -167,6 +167,49 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 3",
         ),
     ),
+    Migration(
+        # Workspace policies and the audit log (ADR-0018). The triggers make
+        # the log append-only for anything that goes through SQL without
+        # first dropping them: an UPDATE or DELETE on it is an error.
+        version=4,
+        name="workspace policies and the audit log",
+        statements=(
+            """
+            CREATE TABLE workspace_policies (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                document     TEXT NOT NULL,
+                revision     TEXT NOT NULL,
+                updated_at   TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id)
+            )
+            """,
+            """
+            CREATE TABLE audit_log (
+                user_id       TEXT    NOT NULL,
+                workspace_id  TEXT    NOT NULL,
+                sequence      INTEGER NOT NULL CHECK (sequence >= 1),
+                created_at    TEXT    NOT NULL,
+                type          TEXT    NOT NULL,
+                actor         TEXT    NOT NULL,
+                execution_id  TEXT    NOT NULL,
+                data          TEXT    NOT NULL,
+                previous_hash TEXT    NOT NULL,
+                hash          TEXT    NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, sequence)
+            )
+            """,
+            """
+            CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log
+            BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END
+            """,
+            """
+            CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
+            BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END
+            """,
+            "PRAGMA user_version = 4",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

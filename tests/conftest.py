@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections.abc import Callable, Coroutine, Sequence
 from typing import Any
 
@@ -9,13 +10,30 @@ import pytest
 from vanthor.context.builder import ContextBuilder
 from vanthor.core.errors import EmbeddingError
 from vanthor.gateway.provider import ModelProvider
-from vanthor.memory import Retriever, SessionStore
+from vanthor.memory import AuditLog, Retriever, SessionStore
 from vanthor.observability.events import EventBus, MemorySink
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import Execution, ExecutionLimits
 from vanthor.security.policy import AllowlistPolicy, Approver, PermissionPolicy
 from vanthor.tools.builtin import builtin_registry
 from vanthor.tools.registry import ToolRegistry
+
+
+@pytest.fixture
+def plugin_factory(tmp_path, monkeypatch):
+    """Throwaway plugin packages in a directory that is on ``sys.path``."""
+    import importlib
+
+    from tests.plugin_helpers import PluginFactory
+
+    root = tmp_path / "plugin_packages"
+    root.mkdir()
+    monkeypatch.syspath_prepend(str(root))
+    factory = PluginFactory(root, monkeypatch)
+    yield factory
+    for module in factory.modules:
+        sys.modules.pop(module, None)
+    importlib.invalidate_caches()
 
 
 def run(coro: Coroutine[Any, Any, Any]) -> Any:
@@ -37,6 +55,7 @@ class Harness:
         sessions: SessionStore | None = None,
         context: ContextBuilder | None = None,
         knowledge: Retriever | None = None,
+        audit: AuditLog | None = None,
     ) -> None:
         self.sink = MemorySink()
         self.runtime = AgentRuntime(
@@ -50,6 +69,7 @@ class Harness:
             sessions=sessions,
             context=context,
             knowledge=knowledge,
+            audit=audit,
         )
 
     def run(self, objective: str = "Calculate 25 multiplied by 17", **kw: Any) -> Execution:
