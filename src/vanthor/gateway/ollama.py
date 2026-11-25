@@ -41,6 +41,7 @@ import http.client
 import json
 import socket
 import ssl
+import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -120,7 +121,8 @@ class _Call:
     it is connected. The event-loop side calls :meth:`abort`, which shuts the
     socket down so a blocked read returns immediately instead of waiting for
     the socket timeout. ``shutdown`` (unlike ``close``) is safe to call while
-    another thread is reading, and the worker still does the closing.
+    another thread is reading, and the worker still does the closing. Windows
+    is the exception: there only ``close`` wakes the blocked read.
     """
 
     def __init__(self) -> None:
@@ -147,6 +149,13 @@ class _Call:
                 # Already closed or never connected: there is nothing to end.
                 with contextlib.suppress(OSError):
                     self._socket.shutdown(socket.SHUT_RDWR)
+                if sys.platform == "win32":
+                    # On Windows, shutdown() does not wake a recv() blocked in
+                    # another thread; closesocket() does (it cancels pending
+                    # blocking calls on the handle). POSIX keeps the safer
+                    # shutdown-only path, where close() could race fd reuse.
+                    with contextlib.suppress(OSError):
+                        self._socket.close()
 
 
 def _start_worker(target: Callable[[], None]) -> None:
