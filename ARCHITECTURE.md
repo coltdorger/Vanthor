@@ -22,8 +22,8 @@ until a real need justifies them.
        ┌────────────┘  │  │  └───────────────┐
 ┌──────▼─────┐ ┌───────▼┐ ┌▼──────────┐ ┌────▼──────────┐
 │ context/   │ │gateway/│ │ tools/    │ │ security/     │   + observability/ (events)
-│ what model │ │ model  │ │ registry, │ │ default-deny  │   + config/ (settings)
-│ sees       │ │ calls  │ │ execution │ │ policy, appr. │
+│ what model │ │ model  │ │ registry, │ │ default-deny  │   + memory/ (stored sessions)
+│ sees       │ │ calls  │ │ execution │ │ policy, appr. │   + config/ (settings)
 └──────┬─────┘ └───┬────┘ └────┬──────┘ └───────┬───────┘
        └───────────┴───────────┴────────────────┘
                         │
@@ -32,7 +32,8 @@ until a real need justifies them.
                  └──────────────┘
 ```
 
-**Rule:** imports only flow downward. `gateway/`, `tools/` and `security/` never import `runtime/`.
+**Rule:** imports only flow downward. `gateway/`, `tools/`, `security/` and `memory/` never import
+`runtime/`, and `memory/` imports nothing but `core/`.
 That keeps the loop the *only* place where they meet, and keeps each one testable on its own.
 
 ## 2. Modules
@@ -43,13 +44,14 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 | `gateway/` | Gateway | The provider interface and its adapters, streaming, model routing, and usage and cost accounting. Only adapters may import provider SDKs | `ModelProvider`, `StreamingModelProvider`, `ModelRequest`, `ModelResponse`, `ToolSpec`, `StreamEvent`, `StreamAccumulator`, `OllamaProvider`, `AnthropicProvider`, `ArithmeticMockProvider`, `ScriptedMockProvider`, `RoutingProvider`, `Route`, `UsageLedger`, `PriceTable`, `CostReport`, `build_provider` |
 | `tools/` | Nexus (initial) | Tool definitions, registration, argument validation, timed execution, result normalization | `Tool`, `ToolRegistry`, `RiskLevel`, `calculator_tool` |
 | `security/` | Sentinel (initial) | Permission policy (default deny) and human approval | `PermissionPolicy`, `AllowlistPolicy`, `Approver`, `DenyingApprover` |
-| `context/` | Memory (initial) | Assembles each model request: system prompt, history, tools | `ContextBuilder` |
+| `context/` | Memory (initial) | Assembles each model request: system prompt, history, tools. Keeps a long history within a budget | `ContextBuilder`, `ContextBudget`, `fit_to_budget` |
+| `memory/` | Memory (initial) | Durable conversations, isolated by user and workspace: the storage protocol and its SQLite adapter, with schema migrations (section 7) | `SessionStore`, `Scope`, `SessionRecord`, `StoredMessage`, `SQLiteSessionStore` |
 | `runtime/` | Core | Execution lifecycle, explicit state machine, bounded loop, limits, cancellation | `AgentRuntime`, `Execution`, `ExecutionState`, `ExecutionLimits`, `CancellationToken` |
 | `observability/` | Sentinel / Command | Structured events and pluggable sinks | `Event`, `EventType`, `EventBus`, `ConsoleSink`, `JsonlSink`, `MemorySink` |
 | `config/` | — | Validated settings from `VANTHOR_*` environment variables | `Settings` |
 | `cli/` | Terminal (initial) | The `vanthor` command and demo scenarios | `main()` |
 
-*(planned)* `sessions/` and `memory/` (v0.3), `plugins/` (v0.4), `agents/`, `events/` bus and
+*(planned)* knowledge ingestion and retrieval in `memory/` (v0.3), `plugins/` (v0.4), `agents/`, `events/` bus and
 `scheduler/` (v0.5), `forge/` (v0.7), `api/` (v0.2). These get created when their first real
 code lands, not before.
 
@@ -261,10 +263,54 @@ it does. Every console line and the CLI's final answer go through the same sanit
 or a provider chose. `model.responded` carries the per-call tokens and who answered. `usage.reported` is emitted once,
 just before the terminal event, with the cumulative totals, the per-model breakdown and the cost.
 
-## 7. Deliberately not built yet
+## 7. Persistent sessions (ADR-0016)
+
+A conversation can outlive the process that had it. It is opt-in: `vanthor run` stores nothing
+unless asked (`--save`, `--session ID`, `--resume`, or `VANTHOR_PERSIST_SESSIONS=true`).
+
+```text
+AgentRuntime(sessions=store).run(objective, session_id, user_id, workspace_id)
+
+ RUNNING ─► store.load_messages(scope, session_id) ─► session.loaded
+              │   stored turns go in front of the new objective (Execution.history_length)
+              ▼
+            the loop, unchanged ─► ContextBuilder ─► fit_to_budget ─► context.trimmed (if any)
+              │                                      whole turns, newest first
+              ▼
+            final answer ─► store.append_messages(...) ─► session.saved ─► COMPLETED
+                             one transaction, only for a run that completes
+```
+
+- **A protocol and one adapter.** `memory/store.py` defines `SessionStore` (get, list, load,
+  append, rename, rewind, delete) with no SQL in it. `memory/sqlite.py` implements it with the
+  standard library's `sqlite3`. PostgreSQL will be a second adapter behind the same protocol.
+- **Scope is part of every key.** A `Scope` is `(user_id, workspace_id)`, from `VANTHOR_USER_ID`
+  and `VANTHOR_WORKSPACE_ID`. It is the first argument of every store method, part of both
+  primary keys and in every `WHERE` clause. Another scope's session is "not found".
+- **Whole turns only.** A run's messages are appended in one transaction when it completes. A run
+  that fails saves nothing, so stored history never ends in a tool call without its result.
+- **Fail closed.** History that can't be loaded ends the run before any model call
+  (`storage_error`). A turn that can't be saved ends it as `FAILED` (`storage_error`, or
+  `session_conflict` when another process wrote to the session meanwhile), with the answer still
+  on the record.
+- **Stored content is untrusted.** Rows are validated back into `Message` objects, system messages
+  are never stored or loaded, and the CLI prints stored text through `terminal_safe`.
+- **Migrations.** An ordered tuple of versioned migrations, tracked with `PRAGMA user_version`,
+  each applied in one transaction. A database from a newer VANTHOR is refused.
+- **Windows.** One connection per operation, closed before the call returns, and the default
+  rollback journal (no `-wal` files), so the file is never left open or locked.
+- **Where.** `VANTHOR_DB_PATH`, or `vanthor.db` in `VANTHOR_DATA_DIR`, or the per-user data
+  directory (`%LOCALAPPDATA%\vanthor`, `~/Library/Application Support/vanthor`,
+  `~/.local/share/vanthor`).
+- **Inspect, correct, delete.** `vanthor sessions list | show | rename | rewind | delete`.
+- **Context budget.** `ContextBudget` (`max_messages`, `max_chars`) keeps the newest whole turns
+  that fit and always sends the current turn. Older turns are dropped, not summarized.
+
+## 8. Deliberately not built yet
 
 More hosted providers (OpenAI), extended thinking, prompt caching and image input for the Anthropic
-adapter (ADR-0014 section 7), retry backoff, an async HTTP client for Ollama streaming, persistence, sessions across runs, memory retrieval, plugins, agents,
+adapter (ADR-0014 section 7), retry backoff, an async HTTP client for Ollama streaming, a PostgreSQL session store, knowledge ingestion and memory retrieval, summarizing or
+compacting old history, session retention and encryption at rest, plugins, agents,
 an HTTP API, a scheduler, multi-agent orchestration, sandboxed code execution, spending limits
 across executions (per user, workspace or day), routing with health memory. Each has a home in the
 roadmap, and none of them requires changing the loop's contract.

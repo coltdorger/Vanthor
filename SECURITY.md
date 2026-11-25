@@ -21,6 +21,7 @@ message. Don't open a public issue. Include reproduction steps and the affected 
 | **No dangerous primitives** | No `eval`/`exec`/`subprocess`/`pickle` in `src/` (enforced by `tests/security/`). No shell or filesystem tools exist |
 | **Contained failures** | Tool crashes return a generic error to the model, so internal details aren't leaked |
 | **Auditability** | Every decision (validated, allowed, denied, approval) is a structured event, and can be written to JSONL |
+| **Stored conversations** | Saved only when asked. Every record is keyed by user and workspace and no query crosses them. Stored rows are validated on load, system messages are never stored or replayed, and only conversation content is written (ADR-0016) |
 | **Secrets** | Only from environment variables. `.env` is git-ignored, and `.env.example` holds placeholders only |
 
 ## Hard rules for contributors and agents
@@ -38,8 +39,10 @@ message. Don't open a public issue. Include reproduction steps and the affected 
 
 ## Known limitations (v0.1)
 
-- No authentication or multi-user isolation yet. `user_id`/`workspace_id` are carried but not
-  enforced (v0.4).
+- No authentication yet. `user_id`/`workspace_id` separate stored sessions from each other, but
+  nothing checks who may use which ID (v0.4).
+- The session database is not encrypted. It is protected by the OS account that owns it, and
+  anything typed into a saved conversation, including a secret, is stored as text.
 - Synchronous tool handlers can't be forcibly stopped after a timeout (a Python thread limitation).
   Long-running tools must be async.
 - The approval channel is a programmatic interface only. There's no interactive UI yet.

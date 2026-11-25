@@ -79,8 +79,36 @@ All notable changes to VANTHOR are documented here. The format follows
 - Security tests: only `gateway/anthropic.py` may import the SDK, the harness runs without it,
   and a fake API that echoes the key can't make it appear in any event, error or `repr`.
 - CI: a `base-install` job that installs VANTHOR without extras and runs the demo.
+- ADR-0016: persistent sessions and resume (the first slice of v0.3).
+- `memory/`: a `SessionStore` protocol and `SQLiteSessionStore`, built on the standard library's
+  `sqlite3` (no new dependency). Every record is keyed by user and workspace, a turn is appended
+  in one transaction, and the schema has an ordered, versioned migration runner
+  (`PRAGMA user_version`).
+- Resume: `AgentRuntime(sessions=store)` loads a session's stored messages in front of the new
+  objective and appends the run's own messages when it completes. A run that doesn't complete
+  saves nothing. New events `session.loaded` and `session.saved`, and new error codes
+  `storage_error` and `session_conflict`.
+- CLI: `vanthor run --save`, `--session ID`, `--resume` and `--no-save`, and
+  `vanthor sessions list | show | rename | rewind | delete`. `vanthor run --json` gains
+  `session_saved` and `resumed_messages`.
+- Settings: `VANTHOR_PERSIST_SESSIONS` (off by default), `VANTHOR_DB_PATH`, `VANTHOR_DATA_DIR`,
+  `VANTHOR_USER_ID`, `VANTHOR_WORKSPACE_ID`, `VANTHOR_MAX_CONTEXT_MESSAGES` and
+  `VANTHOR_MAX_CONTEXT_CHARS`. The database defaults to the per-user data directory.
+- Context budget: `ContextBuilder(budget=ContextBudget(...))` sends the newest whole turns that
+  fit (200 messages and 200,000 characters by default) and always the current turn, so a tool
+  call is never separated from its result. A new `context.trimmed` event says when history was
+  left out.
+- The arithmetic mock can use earlier conversation: "What was the previous result?" and
+  "Now multiply that by 2".
+- Tests: resume across two separate `python -m vanthor` processes, and
+  `tests/security/test_session_isolation.py` (no scope can read, change or delete another's
+  sessions; every SQL statement names the scope and binds its values; no system message is
+  stored or replayed).
 
 ### Changed
+
+- `AGENTS.md` §5: `memory` joins the layer below the runtime
+  (`cli → runtime → {context, gateway, tools, security, observability, memory} → core`).
 
 - The SDK's own retries are disabled for the Anthropic adapter, so `VANTHOR_MAX_PROVIDER_RETRIES`
   stays the only retry budget.
