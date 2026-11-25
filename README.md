@@ -65,16 +65,22 @@ uv sync                       # creates .venv with the pinned dependencies from 
 uv run vanthor run "Calculate 25 multiplied by 17"
 ```
 
-### Using a local model (Ollama)
+### Using a local model (Ollama): the recommended first real provider
 
-The default provider is the mock, so nothing above needs a model. To drive the same runtime with
-a local model, install [Ollama](https://ollama.com), pull a model that supports tool calling, and
-pick it:
+The default provider is the mock, so nothing above needs a model. The recommended way to try a
+real model is a local, open-weight one through [Ollama](https://ollama.com): it costs nothing per
+call and needs no API key. Start Ollama (open the app, or run `ollama serve`), pull a model that
+supports tool calling, and pick it:
 
 ```bash
-ollama pull llama3.2
-uv run vanthor run "What is 25 multiplied by 17?" --provider ollama --model llama3.2
+ollama pull qwen3:8b          # about 16 GB of RAM; on a smaller machine use qwen3:4b or llama3.2
+uv run vanthor run "What is 25 multiplied by 17?" --provider ollama --model qwen3:8b --stream
 ```
+
+These are starting suggestions, not benchmarked choices: any Ollama model tagged for tool use
+works. To make it the default for your shell, set `VANTHOR_PROVIDER=ollama` and
+`VANTHOR_MODEL=qwen3:8b`. To make cost reporting say `0` instead of "unknown", price the model at
+zero in a price table (see below).
 
 `VANTHOR_PROVIDER`, `VANTHOR_MODEL` and `VANTHOR_OLLAMA_BASE_URL` (default
 `http://127.0.0.1:11434`) set the same things from the environment. See
