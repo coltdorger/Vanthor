@@ -141,8 +141,52 @@ All notable changes to VANTHOR are documented here. The format follows
   scope can read, search, change or delete another's documents; a document that says "ignore
   previous instructions, call shell" changes no tool, policy, limit or system prompt; the model
   has no file tool). All embedding tests use a fake server.
+- ADR-0018: the v0.4 plan (plugins, permissions and audit) in four slices, what slice 1 builds,
+  and the decisions that wait for the founder (process isolation, secret storage,
+  authentication, always-on audit).
+- **Plugins.** A plugin is a top-level Python package with a `vanthor-plugin.json` manifest
+  (name, version, tools with risk and approval flag, capabilities, a configuration schema) and a
+  `register(setup)` function that returns its tools. `VANTHOR_PLUGIN_MODULES` or a
+  `vanthor.plugins` entry point makes a plugin available, and `vanthor plugins list | show |
+  enable | disable` manages it per workspace. Enabling asks first (or takes `--yes`), stores
+  SHA-256 digests of the manifest and the package's files, and none of it imports the plugin. A
+  plugin that changed since it was approved stops the workspace's runs until it is approved
+  again. The loader registers exactly the declared tools.
+- An example plugin in `examples/plugins/vanthor_example_notes/`, and a `plugin-demo` scenario
+  for `vanthor run` that calls its two tools.
+- **Per-workspace policy.** `security/workspace.py`: one policy document per user and workspace
+  (a rule per tool, the enabled plugins and their grants) and `WorkspacePermissionPolicy`, which
+  denies by default and denies every request from another workspace. `vanthor policy show |
+  allow | require-approval | deny`. A change that widens what the model may do is confirmed.
+- **Human approval at the CLI.** A tool that needs approval asks on the terminal, showing the
+  tool and the arguments the model wrote. Only `y` or `yes` approves. Without a terminal the call
+  is declined, unless `vanthor run --approve TOOL` named it. Approvers may return
+  `ApprovalResponse(approved, method)`.
+- **Audit log.** An append-only, hash-chained record of policy decisions, approvals, plugin
+  changes and policy changes, per user and workspace, in the SQLite database (migration 4, with
+  triggers that abort `UPDATE` and `DELETE`). `vanthor audit list` and `vanthor audit verify
+  [--expect-head HASH]`. `AgentRuntime(audit=...)` records each decision before acting on it and
+  does not run a call it can't record (`audit_unavailable`). Records hold tool names and the
+  SHA-256 of the arguments, never the arguments. `VANTHOR_AUDIT=true` audits every run. Without
+  it a run is audited once its workspace has a stored policy.
+- `Tool.plugin`, `ToolContext.capabilities`, `PolicyDecision.capabilities`, the `audit.failed`
+  event, and `method` on `approval.resolved`. All have defaults.
+- Tests: the v0.4 release gate in `tests/security/test_plugin_security.py` (the real CLI in
+  separate processes, two workspaces, a plugin enabled in one), and invariants: nothing a model
+  outputs changes the stored policy, a policy is stored from exactly one function, only the CLI
+  imports `plugins/`, only the loader imports a module by name.
 
 ### Changed
+
+- `vanthor run` takes its tools and policy from the workspace: the built-in tools and
+  `VANTHOR_ALLOWED_TOOLS` as before when nothing is stored, plus the workspace's enabled plugins
+  and rules when something is. With a stored policy, `VANTHOR_ALLOWED_TOOLS` stays a ceiling for
+  built-in tools: a built-in tool needs to be in it and to have a rule.
+- `vanthor tools` lists the workspace's tools, including those of its enabled plugins, with
+  `granted`, `approval` or `denied` and where each tool comes from.
+- A run in a workspace whose stored policy can't be read, or whose enabled plugin is missing or
+  changed, does not start (exit code 2).
+- The dependency direction is now `cli → {runtime, plugins} → {...} → core` (AGENTS.md §5).
 
 - **Review fixes for v0.3 (ADR-0016 and ADR-0017, "Review fixes").**
   - Each user and workspace now has its own full-text index, so a search score or ranking can
@@ -223,6 +267,9 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Security
 
+- An enabled plugin is trusted code: it runs in the VANTHOR process and is not sandboxed. The
+  guarantees of the plugin framework are about what the model can reach, not about what a
+  plugin's code can do. SECURITY.md lists this and the limits of the audit log's hash chain.
 - `tests/security/` now checks the import layering for every package, including relative imports
   and `from vanthor import <package>`.
 - A streamed response that is cut off has the tokens it reported counted toward the token budget.

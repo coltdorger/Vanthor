@@ -14,8 +14,8 @@ until a real need justifies them.
 ```text
                  ┌──────────────┐
                  │   cli/       │  user interface (later: api/, dashboard)
-                 └──────┬───────┘
-                        │
+                 └──────┬───┬───┘
+                        │   └──────► plugins/  manifest, discovery, loading (section 9)
                  ┌──────▼───────┐
                  │  runtime/    │  VANTHOR CORE: execution record, state machine, agent loop
                  └──┬──┬──┬──┬──┘
@@ -36,7 +36,8 @@ until a real need justifies them.
 **Rule:** imports only flow downward. `gateway/`, `tools/`, `security/` and `memory/` never import
 `runtime/`, and `memory/` imports nothing but `core/`. `gateway/` and `memory/` don't import each
 other: the embedder that retrieval uses is defined as a protocol in `memory/`, implemented in
-`gateway/` and wired together in `cli/`.
+`gateway/` and wired together in `cli/`. `plugins/` sits beside the runtime: it imports only
+`tools/` and `core/`, and only `cli/` imports it.
 That keeps the loop the *only* place where they meet, and keeps each one testable on its own.
 
 ## 2. Modules
@@ -46,15 +47,16 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 | `core/` | Core | Provider-independent conversation primitives and the error hierarchy | `Message`, `ToolCall`, `ToolResult`, `Usage`, `VanthorError` |
 | `gateway/` | Gateway | The provider interface and its adapters, streaming, model routing, and usage and cost accounting. Only adapters may import provider SDKs | `ModelProvider`, `StreamingModelProvider`, `ModelRequest`, `ModelResponse`, `ToolSpec`, `StreamEvent`, `StreamAccumulator`, `OllamaProvider`, `AnthropicProvider`, `ArithmeticMockProvider`, `ScriptedMockProvider`, `RoutingProvider`, `Route`, `UsageLedger`, `PriceTable`, `CostReport`, `build_provider`, `OllamaEmbedder` |
 | `tools/` | Nexus (initial) | Tool definitions, registration, argument validation, timed execution, result normalization | `Tool`, `ToolRegistry`, `RiskLevel`, `calculator_tool` |
-| `security/` | Sentinel (initial) | Permission policy (default deny) and human approval | `PermissionPolicy`, `AllowlistPolicy`, `Approver`, `DenyingApprover` |
+| `security/` | Sentinel (initial) | Permission policy (default deny), the per-workspace policy document and its evaluator, and human approval. Pure decisions, no I/O | `PermissionPolicy`, `AllowlistPolicy`, `WorkspacePolicy`, `WorkspacePermissionPolicy`, `PluginGrant`, `ToolRule`, `Approver`, `ApprovalResponse`, `DenyingApprover` |
+| `plugins/` | Nexus | The plugin manifest, discovery of available plugins, and loading the ones a workspace enabled (section 9) | `PluginManifest`, `PluginCandidate`, `PluginSetup`, `discover`, `load`, `code_digest` |
 | `context/` | Memory (initial) | Assembles each model request: system prompt, history, tools, and retrieved knowledge as untrusted reference data. Keeps all of it within a budget | `ContextBuilder`, `ContextBudget`, `fit_to_budget`, `render_reference` |
-| `memory/` | Memory (initial) | Durable conversations and project knowledge, isolated by user and workspace: the storage protocols, their SQLite adapters with schema migrations, deterministic chunking, and retrieval (sections 7 and 8) | `SessionStore`, `Scope`, `SessionRecord`, `StoredMessage`, `SQLiteSessionStore`, `KnowledgeStore`, `DocumentRecord`, `SQLiteKnowledgeStore`, `chunk_text`, `KnowledgeRetriever`, `RetrievedChunk`, `Embedder` |
+| `memory/` | Memory (initial) | Durable conversations and project knowledge, isolated by user and workspace: the storage protocols, their SQLite adapters with schema migrations, deterministic chunking, and retrieval (sections 7 and 8). Also workspace policies and the audit log (section 9) | `AuditLog`, `AuditEntry`, `AuditRecord`, `PolicyStore`, `SQLiteSecurityStore`, `SessionStore`, `Scope`, `SessionRecord`, `StoredMessage`, `SQLiteSessionStore`, `KnowledgeStore`, `DocumentRecord`, `SQLiteKnowledgeStore`, `chunk_text`, `KnowledgeRetriever`, `RetrievedChunk`, `Embedder` |
 | `runtime/` | Core | Execution lifecycle, explicit state machine, bounded loop, limits, cancellation | `AgentRuntime`, `Execution`, `ExecutionState`, `ExecutionLimits`, `CancellationToken` |
 | `observability/` | Sentinel / Command | Structured events and pluggable sinks | `Event`, `EventType`, `EventBus`, `ConsoleSink`, `JsonlSink`, `MemorySink` |
 | `config/` | — | Validated settings from `VANTHOR_*` environment variables | `Settings` |
-| `cli/` | Terminal (initial) | The `vanthor` command and demo scenarios. The only place that reads user files (`knowledge add`) | `main()` |
+| `cli/` | Terminal (initial) | The `vanthor` command and demo scenarios. The only place that reads user files (`knowledge add`), loads plugins, stores a policy and asks a person (`ConsoleApprover`) | `main()` |
 
-*(planned)* `plugins/` (v0.4), `agents/`, `events/` bus and
+*(planned)* `agents/`, `events/` bus and
 `scheduler/` (v0.5), `forge/` (v0.7), `api/` (v0.2). These get created when their first real
 code lands, not before.
 
@@ -73,7 +75,8 @@ code lands, not before.
                 │                                     │   4. policy: DENY        → error result
                 │                                     │             REQUIRE_APPROVAL ─► AWAITING_APPROVAL
                 │                                     │                                  └─► approver
-                │                                     │   5. execute with timeout → result / error result
+                │                                     │   5. audit record (if a log is set): can't write → error result
+                │                                     │   6. execute with timeout → result / error result
                 │      ◄──────────── results appended ┘
                 │
    any step ────┴─► FAILED (provider / invalid response) | TIMED_OUT | CANCELLED
@@ -248,6 +251,9 @@ A hosted provider brings two things the local ones don't: a vendor SDK and a cre
   Destructive tools can't be registered without `requires_approval=True`.
 - **Tools get identity, not power.** Handlers receive a `ToolContext` (IDs only), never the
   runtime, policy or registry.
+- **Workspaces differ.** Each `(user, workspace)` has its own policy document, its own enabled
+  plugins and its own audit log (section 9). A policy denies any request that names another
+  workspace.
 - **Untrusted content.** The system prompt marks tool results as data, and nothing a model or tool
   emits can change policy, limits or exposed tools during a run. Retrieved project knowledge is
   the same kind of data: it reaches the model as a delimited reference message and reaches nothing
@@ -267,6 +273,10 @@ it does. Every console line and the CLI's final answer go through the same sanit
 (`terminal_safe`), because tool names, results, error messages and answers are all text a model
 or a provider chose. `model.responded` carries the per-call tokens and who answered. `usage.reported` is emitted once,
 just before the terminal event, with the cumulative totals, the per-model breakdown and the cost.
+`approval.resolved` says how an approval was decided (`method`), and `audit.failed` says that a
+decision could not be written to the audit log (the call it belonged to did not run). The event
+stream is observability: it carries arguments and results and can be switched off. The audit log
+of section 9 is a separate, durable record that carries neither.
 `knowledge.retrieved` names the chunks a run was shown by document ID, position, rank and score,
 and never carries their text. `knowledge.degraded` says why semantic search was skipped.
 
@@ -371,11 +381,81 @@ vanthor run "Which port does staging use?"       (another process, later)
 - **Inspect, correct, delete.** `vanthor knowledge list | show | search | remove`. Correcting is
   editing the file and adding it again.
 
-## 9. Deliberately not built yet
+## 9. Plugins, workspace policy, approval and audit (ADR-0018)
+
+```text
+a person, at the CLI                                   stored, per (user, workspace)
+  vanthor plugins enable example-notes ─► shows the manifest, asks ─► policy document
+  vanthor policy allow | require-approval | deny                       + audit record   one transaction
+
+vanthor run                    (cli/security.py, before the model is called)
+  policy store ─► WorkspacePolicy (or the default from VANTHOR_ALLOWED_TOOLS, nothing opened)
+  for each plugin the document enables:
+     discover: find the package, read vanthor-plugin.json           no plugin code runs
+     compare manifest digest + code digest with the grant           differs ─► the run does not start
+     load: import, register(setup) ─► Tools                         the plugin's code runs here
+     check against the manifest: same names, risk, approval flag    differs ─► nothing registered
+  ─► ToolRegistry (built-ins + this workspace's plugin tools)
+  ─► WorkspacePermissionPolicy  ─► AgentRuntime(registry, policy, approver, audit)
+```
+
+- **A plugin is a top-level package with a manifest.** `vanthor-plugin.json` declares the name,
+  version, tools (with risk and approval flag), capabilities and a small configuration schema.
+  It is data: `plugins list | show | enable` read it and import nothing.
+- **Available is not enabled.** A package named in `VANTHOR_PLUGIN_MODULES`, or advertised by an
+  installed distribution in the `vanthor.plugins` entry-point group, is *available*. VANTHOR
+  never adds to `sys.path`. A person *enables* a plugin in one workspace, and that stores a
+  grant: the tools, capabilities and configuration approved, and SHA-256 digests of the manifest
+  and of every file in the package.
+- **The loader enforces the declaration.** Exactly the declared tools, with the declared risk
+  and approval flag, each named with the plugin's prefix (`example-notes` owns
+  `example_notes_*`), stamped with `Tool.plugin`. One mismatch rejects the whole plugin.
+  `register` is given a `PluginSetup` (name and configuration) and nothing else.
+- **In-process plugins are trusted code.** Nothing above confines what an imported package does.
+  The guarantees are about the model: a plugin's tool exists only in a workspace that enabled
+  the plugin, and every call goes through validation, policy, approval, limits and the audit
+  log. Process isolation is a founder decision in ADR-0018.
+- **The policy document.** `tools` maps a tool to `allow` or `approval`. No rule is a denial.
+  `plugins` maps a plugin to its grant. `WorkspacePermissionPolicy` denies, in order: a request
+  from another user or workspace, a tool named by `--deny-tool`, a built-in tool that is not in
+  `VANTHOR_ALLOWED_TOOLS`, a plugin tool whose plugin is not enabled here or that the grant does
+  not list, and a tool with no rule. Evaluation is pure.
+- **One writer.** `cli/security.py:change_policy` is the only caller of `put_policy`, and only
+  the `plugins` and `policy` commands call it. A widening change is confirmed by a person
+  (typed, or `--yes`). `tests/security/` asserts the call graph.
+- **Capabilities** (`network`, `filesystem.read`, `filesystem.write`, `secrets`) are a closed
+  list. Today they are shown at enable time, pinned by the manifest digest, required for
+  consistency (an `external` tool needs `network`) and handed to the tool in
+  `ToolContext.capabilities` from the policy decision. They are not a sandbox.
+- **Approval.** `ConsoleApprover` asks on the terminal (input and error stream both terminals),
+  through `terminal_safe`, and only `y`/`yes` approves. Without a terminal it declines unless
+  `--approve TOOL` named the tool. The answer is read on a daemon thread so a timed-out run
+  exits. It returns `ApprovalResponse(approved, method)`.
+- **The audit log.** `audit_log` rows are keyed by user, workspace and a per-scope sequence.
+  Each stores the previous record's hash and its own SHA-256 over every field as stored. The
+  store has no update or delete, and triggers abort both. A policy change and its record are one
+  transaction. The runtime records `policy.allowed`, `policy.denied`, `approval.granted`,
+  `approval.declined` and `tool.rejected` (unknown tool) before acting, and a call whose record
+  can't be written returns `audit_unavailable` instead of running. Records carry tool names and
+  the SHA-256 of the arguments, never arguments or results.
+- **What the chain is worth.** It detects an edited, removed or reordered record and records
+  copied from another workspace. It has no secret, so it does not detect a full rewrite by
+  someone who can write the file, or a cut-off end unless the head hash was kept elsewhere
+  (`audit verify --expect-head`).
+- **When a run is audited.** When its workspace has a stored policy, or always with
+  `VANTHOR_AUDIT=true`. A plain run in a workspace nobody configured still writes nothing.
+- **Authentication.** None beyond the OS account. `VANTHOR_USER_ID` and `VANTHOR_WORKSPACE_ID`
+  are claims that partition data. The audit log's actor is `os:<account>` or `runtime`, recorded
+  and not verified.
+
+## 10. Deliberately not built yet
 
 More hosted providers (OpenAI), extended thinking, prompt caching and image input for the Anthropic
 adapter (ADR-0014 section 7), retry backoff, an async HTTP client for Ollama streaming, a PostgreSQL store for sessions and knowledge, a vector index (retrieval scans every stored vector), ingestion of PDF, HTML or code, retrieval that uses the conversation as well as the objective, a knowledge tool the model can call, summarizing or
-compacting old history, session and knowledge retention and encryption at rest, plugins, agents,
+compacting old history, session and knowledge retention and encryption at rest, agents,
 an HTTP API, a scheduler, multi-agent orchestration, sandboxed code execution, spending limits
-across executions (per user, workspace or day), routing with health memory. Each has a home in the
+across executions (per user, workspace or day), routing with health memory. From the v0.4 plan
+(ADR-0018): process isolation for plugins, a secrets broker, authentication, Ctrl-C and a stop
+file wired to cancellation, plugin event handlers and integrations, policy rules per agent or
+per argument, audit export and anchoring, and the security evaluation suite. Each has a home in the
 roadmap, and none of them requires changing the loop's contract.

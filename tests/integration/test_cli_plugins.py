@@ -524,6 +524,16 @@ def test_a_stored_policy_that_is_not_valid_stops_everything(db):
         assert code == expected and "can't be used" in err and "VANTHOR:" not in out, argv
 
 
+def test_a_change_that_cannot_be_recorded_is_not_made(db, monkeypatch):
+    from vanthor.cli import security
+
+    monkeypatch.setattr(security, "actor", lambda: "os:" + "x" * 200)  # too long for a record
+    code, _, err = cli("policy", "deny", "calculator")
+    assert code == EXIT_EXECUTION_FAILED and "can't be described in one audit record" in err
+    assert not db.exists()
+    assert json.loads(cli("policy", "show", "--json")[1])["source"] == "default"
+
+
 # ---------------------------------------------------------------- audit
 def test_an_empty_or_missing_log_is_empty_and_stays_missing(db):
     code, out, err = cli("audit", "list")

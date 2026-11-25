@@ -114,12 +114,14 @@ def change_policy(
     """
     loaded = load_policy(settings)
     updated = change(loaded.document)
+    try:
+        entry = AuditEntry(type=event, actor=actor(), data=data)
+    except ValueError as exc:
+        # No record, no change: a policy is never stored without one.
+        raise StorageError("this change can't be described in one audit record") from exc
     store = open_store(settings.database_path())
     _stored, record = store.put_policy(
-        settings.scope(),
-        updated.to_json(),
-        expected_revision=loaded.revision,
-        audit=AuditEntry(type=event, actor=actor(), data=data),
+        settings.scope(), updated.to_json(), expected_revision=loaded.revision, audit=entry
     )
     return updated, record
 

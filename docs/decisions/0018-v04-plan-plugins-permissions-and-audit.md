@@ -142,7 +142,7 @@ package with a `vanthor-plugin.json` next to its `__init__.py`:
   "description": "Counts words. A harmless example.",
   "tools": [
     {"name": "example_notes_word_count", "risk": "read_only", "requires_approval": false},
-    {"name": "example_notes_append", "risk": "local_write", "requires_approval": true}
+    {"name": "example_notes_remember", "risk": "local_write", "requires_approval": true}
   ],
   "capabilities": [],
   "config": {"max_chars": {"type": "integer", "default": 2000, "description": "..."}}
@@ -175,8 +175,10 @@ plugin *available*. It imports nothing.
 `vanthor plugins enable NAME` prints the manifest (tools, their risk, capabilities, the package
 and where it is on disk) and asks. On a terminal the answer is typed. Without a terminal the
 command refuses unless `--yes` is given. The answer is stored as a *grant* in that workspace's
-policy: the version, the capabilities, the configuration, and two SHA-256 digests, one of the
-manifest and one of every file in the plugin's package.
+policy: the version, the tools, the capabilities, the configuration, and two SHA-256 digests,
+one of the manifest and one of every file in the plugin's package. Each tool gets a starting
+rule: `allow` for a read-only tool that does not ask for approval itself, `approval` for
+everything else.
 
 **Loading verifies the grant before importing.** At `vanthor run`, for each plugin the
 workspace's policy has enabled:
@@ -222,9 +224,11 @@ Each `(user, workspace)` has at most one policy document, stored in the SQLite f
 ```json
 {"version": 1,
  "tools": {"calculator": "allow", "example_notes_word_count": "allow",
-           "example_notes_append": "approval"},
+           "example_notes_remember": "approval"},
  "plugins": {"example-notes": {"module": "vanthor_example_notes", "version": "0.1.0",
-             "manifest_digest": "…", "code_digest": "…", "capabilities": [], "config": {}}}}
+             "manifest_digest": "…", "code_digest": "…",
+             "tools": ["example_notes_word_count", "example_notes_remember"],
+             "capabilities": [], "config": {}}}}
 ```
 
 `WorkspacePermissionPolicy` evaluates a call in this order, and every step can only deny:
@@ -235,7 +239,7 @@ Each `(user, workspace)` has at most one policy document, stored in the SQLite f
    the wiring.
 2. `--deny-tool` for this run.
 3. A built-in tool must be in `VANTHOR_ALLOWED_TOOLS`, as before. A plugin tool's plugin must be
-   enabled in the document.
+   enabled in the document, and the tool must be one of those the grant lists.
 4. The tool needs a rule. No rule is a denial.
 5. `approval`, or a tool that declares `requires_approval`, goes to the human. `allow` runs.
 
@@ -269,8 +273,9 @@ come with agents (v0.5) through `PolicyRequest.agent_id`, which already exists.
   wall-clock limit keeps running during the wait, so interactive runs want a larger `--timeout`.
 
 An approver now returns `ApprovalResponse(approved, method)` (a plain `bool` still works). The
-method (`interactive`, `preapproved`, `non_interactive`, `timeout`) goes into the audit record,
-so "who said yes, and how" has an answer.
+method (`interactive`, `preapproved`, `non_interactive`) goes into the audit record, so "who
+said yes, and how" has an answer. A run that times out while it waits records nothing for that
+call, because the call never got an answer: the run's `timed_out` state is the record.
 
 ### 7. The audit log
 

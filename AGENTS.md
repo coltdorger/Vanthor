@@ -79,11 +79,13 @@ src/vanthor/
   gateway/        provider interface, adapters (mock, Ollama, Anthropic; OpenAI later), the factory,
                   streaming, model routing, usage and cost accounting, the embedding client
   tools/          Tool definition, registry, validation/execution, builtin/ tools
-  security/       permission policies and approvals (Sentinel)
+  security/       permission policies, per-workspace policy documents and approvals (Sentinel)
+  plugins/        the plugin manifest, discovery and loading. The only place that imports a
+                  module by a configured name, and only for a plugin a person enabled
   context/        context assembly: what the model sees, and the context budget
-  memory/         durable sessions and project knowledge: the storage protocols, their SQLite
-                  adapters (sqlite.py is the only module that may import sqlite3), chunking
-                  and retrieval
+  memory/         durable sessions, project knowledge, workspace policies and the audit log:
+                  the storage protocols, their SQLite adapters (sqlite.py is the only module
+                  that may import sqlite3), chunking and retrieval
   runtime/        execution record, state machine, the agent loop (Core)
   observability/  structured events and sinks
   config/         validated settings from VANTHOR_* env vars
@@ -92,13 +94,17 @@ tests/unit | integration | security | contract (every provider must pass tests/c
 ```
 
 **Dependency direction** (imports flow downward only):
-`cli → runtime → {context, gateway, tools, security, observability, memory} → core`.
+`cli → {runtime, plugins} → {context, gateway, tools, security, observability, memory} → core`.
 `gateway`, `tools`, `security` and `memory` must never import `runtime`.
+`plugins` imports only `tools` and `core`, and only `cli` imports `plugins`: the runtime is
+handed a registry and never loads code.
+Only `cli` stores a workspace policy (`cli/security.py`), and only from the `plugins` and
+`policy` commands. No tool may read or change policy, plugins or the audit log.
 `memory` imports only `core`, and `gateway` and `memory` never import each other: what one needs
 from the other (an embedder) is a protocol in `memory`, implemented in `gateway`, wired in `cli`.
 Only `cli` reads files a user names. The model gets no file or knowledge tool.
 
-Don't create empty packages for future subsystems (agents, plugins, …). Create them when
+Don't create empty packages for future subsystems (agents, scheduler, …). Create them when
 the first real code for them lands.
 
 ## 6. Multi-agent coordination
