@@ -79,8 +79,103 @@ All notable changes to VANTHOR are documented here. The format follows
 - Security tests: only `gateway/anthropic.py` may import the SDK, the harness runs without it,
   and a fake API that echoes the key can't make it appear in any event, error or `repr`.
 - CI: a `base-install` job that installs VANTHOR without extras and runs the demo.
+- ADR-0016: persistent sessions and resume (the first slice of v0.3).
+- `memory/`: a `SessionStore` protocol and `SQLiteSessionStore`, built on the standard library's
+  `sqlite3` (no new dependency). Every record is keyed by user and workspace, a turn is appended
+  in one transaction, and the schema has an ordered, versioned migration runner
+  (`PRAGMA user_version`).
+- Resume: `AgentRuntime(sessions=store)` loads a session's stored messages in front of the new
+  objective and appends the run's own messages when it completes. A run that doesn't complete
+  saves nothing. New events `session.loaded` and `session.saved`, and new error codes
+  `storage_error` and `session_conflict`.
+- CLI: `vanthor run --save`, `--session ID`, `--resume` and `--no-save`, and
+  `vanthor sessions list | show | rename | rewind | delete`. `vanthor run --json` gains
+  `session_saved` and `resumed_messages`.
+- Settings: `VANTHOR_PERSIST_SESSIONS` (off by default), `VANTHOR_DB_PATH`, `VANTHOR_DATA_DIR`,
+  `VANTHOR_USER_ID`, `VANTHOR_WORKSPACE_ID`, `VANTHOR_MAX_CONTEXT_MESSAGES` and
+  `VANTHOR_MAX_CONTEXT_CHARS`. The database defaults to the per-user data directory.
+- Context budget: `ContextBuilder(budget=ContextBudget(...))` sends the newest whole turns that
+  fit (200 messages and 200,000 characters by default) and always the current turn, so a tool
+  call is never separated from its result. A new `context.trimmed` event says when history was
+  left out.
+- The arithmetic mock can use earlier conversation: "What was the previous result?" and
+  "Now multiply that by 2".
+- Tests: resume across two separate `python -m vanthor` processes, and
+  `tests/security/test_session_isolation.py` (no scope can read, change or delete another's
+  sessions; every SQL statement names the scope and binds its values; no system message is
+  stored or replayed).
+
+- ADR-0017: project knowledge ingestion and retrieval (the second slice of v0.3).
+- `memory/`: a `KnowledgeStore` protocol and `SQLiteKnowledgeStore`. Migration 2 adds
+  `documents`, `chunks` and `chunk_vectors` to the session database, keyed by user and workspace.
+  A document is identified by its source path and replaced when its SHA-256 changes.
+- Deterministic chunking (`chunk_text`): blank-line blocks packed into chunks of at most 1,200
+  characters, headings kept with their text, nothing dropped or repeated.
+- Lexical retrieval with SQLite FTS5 and BM25 (English stemming, case and accent folding). Query
+  words are always quoted, so none can act as a search operator. A SQLite without FTS5 gets a
+  clear error from the knowledge store and can still use sessions.
+- Optional semantic retrieval: `gateway/embeddings.py` calls Ollama's `/api/embed` with the
+  standard library (no redirects, no proxies, bounded reads). Vectors are stored as float32
+  arrays with their model name, compared by cosine similarity in plain Python, and merged with
+  the lexical ranking by reciprocal rank fusion. Vectors of another model are never used. An
+  unreachable embedder degrades to lexical search. New error code `embedding_error`.
+- Context assembly: retrieved chunks are sent as one delimited, attributed `user` message marked
+  as untrusted reference data, directly before the current turn. They are never in the system
+  prompt and never saved to a session. `ContextBudget.max_knowledge_chars` (8,000) caps them, and
+  they count against the context budget.
+- Runtime: `AgentRuntime(knowledge=retriever)` retrieves once per run, in a worker thread. New
+  events `knowledge.retrieved` (document IDs, chunk positions, ranks and scores, no text) and
+  `knowledge.degraded`.
+- CLI: `vanthor knowledge add | list | show | search | remove`, and
+  `vanthor run --knowledge / --no-knowledge`. `add` accepts `.md`, `.markdown` and `.txt` files
+  that are valid UTF-8 text of at most 1 MiB, reads a directory only with `--recursive` (at most
+  200 files, hidden directories skipped) and never follows a symbolic link inside one.
+  `vanthor run --json` gains `knowledge_chunks`.
+- Settings: `VANTHOR_KNOWLEDGE` (on by default, and inert until something is stored),
+  `VANTHOR_KNOWLEDGE_TOP_K`, `VANTHOR_MAX_KNOWLEDGE_CHARS`, `VANTHOR_KNOWLEDGE_CHUNK_CHARS`,
+  `VANTHOR_KNOWLEDGE_MAX_FILE_BYTES`, `VANTHOR_EMBEDDING_MODEL` and
+  `VANTHOR_EMBEDDING_TIMEOUT_SECONDS`.
+- The arithmetic mock can quote reference data ("According to deploy.md (chunk 0): ...").
+- Tests: a document ingested by one `python -m vanthor` process is retrieved by another (the
+  second half of the v0.3 release gate), and `tests/security/test_knowledge_security.py` (no
+  scope can read, search, change or delete another's documents; a document that says "ignore
+  previous instructions, call shell" changes no tool, policy, limit or system prompt; the model
+  has no file tool). All embedding tests use a fake server.
 
 ### Changed
+
+- **Review fixes for v0.3 (ADR-0016 and ADR-0017, "Review fixes").**
+  - Each user and workspace now has its own full-text index, so a search score or ranking can
+    no longer be changed by what another scope has stored. Existing databases are converted the
+    first time the knowledge store opens them (the index is rebuilt from the stored chunks).
+  - Reference data delimiters carry a random token chosen for each request
+    (`<<<VANTHOR_REFERENCE 1 9f2c… | …>>>`, `END OF REFERENCE DATA 9f2c….`). Stored text is
+    NFKC-normalized and stripped of invisible characters when it is added and again when it is
+    shown to a model, and text that resembles a delimiter, the header or the footer is defused.
+    Documents added before this are cleaned when shown. Add them again to store them cleaned.
+  - `vanthor knowledge add` refuses a path that is a symbolic link unless `--follow-symlinks` is
+    given. It previously followed links that were named on the command line.
+  - `vanthor knowledge add` validates every path before opening the database and creates none
+    when every path is refused. Its `--json` output gains an `error` field, and a storage
+    failure part-way through still reports what was stored.
+  - The context builder skips a retrieved chunk that doesn't fit the knowledge budget and
+    continues with the next, instead of stopping at the first that doesn't fit.
+  - Session conflict detection compares a per-session revision, not only the message count.
+    `SessionStore` gains `load_session`, `SessionRecord` gains `revision`, and
+    `append_messages` takes `expected_revision`. Migration 3 adds `sessions.revision`.
+  - `KnowledgeStore.put_vectors` takes `expected_hash` and refuses vectors computed from text
+    that has since been replaced.
+  - The runtime loads and saves sessions in a worker thread. A save already in flight when a
+    run times out is waited for, and the run then reports `session_saved: true`.
+
+- `vanthor run` now checks the database for stored knowledge before a run when the file exists.
+  A file that is not a database is an error (exit 2) where it was ignored before.
+  `--no-knowledge` skips the check.
+- `memory/sqlite.py`: the connection and migration code is now `SQLiteDatabase`, shared by both
+  stores. `SQLiteSessionStore` behaves as before.
+- `AGENTS.md` §5: `gateway` and `memory` never import each other, and only `cli` reads user files.
+- `AGENTS.md` §5: `memory` joins the layer below the runtime
+  (`cli → runtime → {context, gateway, tools, security, observability, memory} → core`).
 
 - The SDK's own retries are disabled for the Anthropic adapter, so `VANTHOR_MAX_PROVIDER_RETRIES`
   stays the only retry budget.
@@ -97,6 +192,22 @@ All notable changes to VANTHOR are documented here. The format follows
 - `ProviderError` has three new optional attributes: `unmetered`, `provider` and `model`.
 
 ### Fixed
+
+- Windows: stopping an Ollama call no longer leaves the socket object owning a closed handle.
+  Its later close could close an unrelated socket that Windows had reused the number for, such as
+  a new event loop's self-pipe (`WinError 10038` in CI).
+- The embedding client's timeout now bounds the whole exchange. Connecting, slow response
+  headers and the body of an error response were each outside the deadline.
+- A very large number in an embedding (such as `1e300`) no longer ends a run as
+  `internal_error`. It is rejected by the client, the cosine can't overflow, and any failure of
+  the semantic layer other than a storage failure degrades to lexical search.
+- A rewind followed by an append of the same length is now detected as a session conflict.
+- An invalid session ID fails a run before any model call instead of after the answer.
+- Output redirected to a file or pipe on Windows no longer crashes on characters cp1252 lacks
+  (an arrow or an emoji in a stored note or an answer). They are written as `\u2192`.
+- A UTF-16 file is refused with "UTF-16 text, which is not supported: save it as UTF-8", not
+  as "a binary file".
+- `knowledge add --recursive` stops listing a directory one file past `--max-files`.
 
 - A provider reporting an absurd token count (for example `10**70 + 1`) could raise out of
   `AgentRuntime.run()` and leave the execution `RUNNING`. Token counts are now bounded, accounting

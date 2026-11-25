@@ -34,6 +34,7 @@ class Reply:
     content_type: str = "application/json"
     hang: bool = False  # accept the request, then never answer (until shutdown)
     drip_seconds: float = 0.0  # pause this long between single body bytes
+    header_drip_seconds: float = 0.0  # pause this long between single header bytes
     declared_length: int | None = None  # lie about Content-Length
     omit_length: bool = False  # send no Content-Length (body ends at close)
     # A streamed body: each part is sent as one HTTP chunk (Transfer-Encoding:
@@ -93,6 +94,21 @@ class _Handler(BaseHTTPRequestHandler):
             self.server.release.wait(timeout=10)
             return
         try:
+            if reply.header_drip_seconds:
+                # A server that is slow before the body: the status line and
+                # headers arrive one byte at a time, each inside any per-read
+                # socket timeout.
+                head = (
+                    f"HTTP/1.0 {reply.status} Scripted\r\nContent-Type: {reply.content_type}\r\n"
+                    f"Content-Length: {len(reply.body)}\r\n\r\n"
+                ).encode("ascii")
+                for index in range(len(head)):
+                    self.wfile.write(head[index : index + 1])
+                    self.wfile.flush()
+                    if self.server.release.wait(timeout=reply.header_drip_seconds):
+                        return
+                self._send_body(reply)
+                return
             if reply.parts:
                 self.protocol_version = "HTTP/1.1"  # chunked encoding needs 1.1
                 self.close_connection = True
@@ -109,16 +125,19 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_parts(reply)
                 return
             self.end_headers()
-            if reply.drip_seconds:
-                for index in range(len(reply.body)):
-                    self.wfile.write(reply.body[index : index + 1])
-                    self.wfile.flush()
-                    if self.server.release.wait(timeout=reply.drip_seconds):
-                        return
-            else:
-                self.wfile.write(reply.body)
+            self._send_body(reply)
         except OSError:
             return  # the client gave up (timeout tests do this on purpose)
+
+    def _send_body(self, reply: Reply) -> None:
+        if not reply.drip_seconds:
+            self.wfile.write(reply.body)
+            return
+        for index in range(len(reply.body)):
+            self.wfile.write(reply.body[index : index + 1])
+            self.wfile.flush()
+            if self.server.release.wait(timeout=reply.drip_seconds):
+                return
 
     def _send_parts(self, reply: Reply) -> None:
         self.send_header("Transfer-Encoding", "chunked")

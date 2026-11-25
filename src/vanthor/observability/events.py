@@ -38,6 +38,11 @@ class EventType(StrEnum):
     TOOL_COMPLETED = "tool.completed"
     TOOL_FAILED = "tool.failed"
     CONTEXT_APPENDED = "context.appended"
+    CONTEXT_TRIMMED = "context.trimmed"
+    SESSION_LOADED = "session.loaded"
+    SESSION_SAVED = "session.saved"
+    KNOWLEDGE_RETRIEVED = "knowledge.retrieved"
+    KNOWLEDGE_DEGRADED = "knowledge.degraded"
     LIMIT_REACHED = "limit.reached"
     USAGE_REPORTED = "usage.reported"
 
@@ -218,6 +223,32 @@ def _render(event: Event) -> str | None:
             return f"[TOOL] Execution failed ({d['code']}): {d['content']}"
         case EventType.CONTEXT_APPENDED:
             return f"[CONTEXT] {d['count']} tool result(s) appended"
+        case EventType.CONTEXT_TRIMMED:
+            return (
+                f"[CONTEXT] History over budget: the oldest {d['dropped']} message(s) "
+                f"are not sent ({d['sent']} sent)"
+            )
+        case EventType.SESSION_LOADED:
+            if d["messages"]:
+                return f"[SESSION] Resumed {d['session_id']} ({d['messages']} earlier message(s))"
+            return f"[SESSION] New session {d['session_id']}"
+        case EventType.SESSION_SAVED:
+            return (
+                f"[SESSION] Saved {d['messages']} message(s) to {d['session_id']} "
+                f"({d['total_messages']} in total)"
+            )
+        case EventType.KNOWLEDGE_RETRIEVED:
+            if not d["chunks"]:
+                return f"[KNOWLEDGE] No stored knowledge matched ({d['mode']} search)"
+            refs = ", ".join(f"{c['document_id']}#{c['chunk']}" for c in d["chunks"])
+            left_out = len(d["chunks"]) - d["injected"]
+            note = f", {left_out} left out by the budget" if left_out else ""
+            return (
+                f"[KNOWLEDGE] Retrieved {len(d['chunks'])} chunk(s) by {d['mode']} search, "
+                f"{d['injected']} sent as untrusted reference data{note}: {refs}"
+            )
+        case EventType.KNOWLEDGE_DEGRADED:
+            return f"[KNOWLEDGE] Semantic search unavailable, using lexical only: {d['reason']}"
         case EventType.LIMIT_REACHED:
             return f"[LIMIT] {d['limit']} reached ({d['detail']})"
         case EventType.USAGE_REPORTED:

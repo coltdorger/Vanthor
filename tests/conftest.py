@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Sequence
 from typing import Any
 
 import pytest
 
+from vanthor.context.builder import ContextBuilder
+from vanthor.core.errors import EmbeddingError
 from vanthor.gateway.provider import ModelProvider
+from vanthor.memory import Retriever, SessionStore
 from vanthor.observability.events import EventBus, MemorySink
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import Execution, ExecutionLimits
@@ -31,6 +34,9 @@ class Harness:
         limits: ExecutionLimits | None = None,
         approver: Approver | None = None,
         stream: bool = False,
+        sessions: SessionStore | None = None,
+        context: ContextBuilder | None = None,
+        knowledge: Retriever | None = None,
     ) -> None:
         self.sink = MemorySink()
         self.runtime = AgentRuntime(
@@ -41,10 +47,51 @@ class Harness:
             approver=approver,
             events=EventBus([self.sink]),
             stream=stream,
+            sessions=sessions,
+            context=context,
+            knowledge=knowledge,
         )
 
     def run(self, objective: str = "Calculate 25 multiplied by 17", **kw: Any) -> Execution:
         return self.runtime.run_sync(objective, **kw)
+
+
+class FakeEmbedder:
+    """A deterministic embedder: one axis per topic word, no network.
+
+    A text's vector counts how often each topic's words appear in it, so two
+    texts about the same topic point the same way even when they share no
+    word ("automobile" and "car"), which is what a real embedding model adds
+    over lexical search.
+    """
+
+    TOPICS: tuple[tuple[str, ...], ...] = (
+        ("car", "automobile", "vehicle", "engine"),
+        ("cat", "feline", "kitten", "purr"),
+        ("deploy", "release", "rollout", "ship"),
+    )
+
+    def __init__(self, model: str = "fake-embed-1", *, fail: str | None = None) -> None:
+        self._model = model
+        self.fail = fail
+        self.calls: list[list[str]] = []
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        self.calls.append(list(texts))
+        if self.fail is not None:
+            raise EmbeddingError(self.fail)
+        return [self.vector(text) for text in texts]
+
+    def vector(self, text: str) -> list[float]:
+        words = text.lower().replace(".", " ").replace("?", " ").split()
+        counts = [float(sum(words.count(word) for word in topic)) for topic in self.TOPICS]
+        # A constant last axis keeps a text with no topic word from being a
+        # zero vector, which has no direction.
+        return [*counts, 0.1]
 
 
 @pytest.fixture

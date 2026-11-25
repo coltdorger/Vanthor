@@ -2,7 +2,8 @@
 
 One call to :meth:`AgentRuntime.run` drives one execution:
 
-1. Create an execution record and enter ``RUNNING``.
+1. Create an execution record and enter ``RUNNING``. With a session store,
+   load the session's earlier messages and put them before the objective.
 2. Loop, bounded by iteration, tool-call, token, cost and wall-clock limits:
    a. Assemble context (``ContextBuilder``).
    b. Invoke the provider, with controlled retries for transient errors.
@@ -12,7 +13,8 @@ One call to :meth:`AgentRuntime.run` drives one execution:
       permission policy, request approval if needed, execute with a timeout,
       and capture the result or error.
    e. Append the tool results to context and return to ``RUNNING``.
-   f. Otherwise, take the text as the final answer and enter ``COMPLETED``.
+   f. Otherwise, take the text as the final answer, save the turn to the
+      session store if there is one, and enter ``COMPLETED``.
 3. Every step is emitted as a structured event; the record is returned.
 
 Design notes:
@@ -36,6 +38,27 @@ Design notes:
   and emits ``model.delta`` events as text arrives. The stream is folded into
   the same ``ModelResponse`` ``complete()`` returns, so steps 2c to 2f are one
   code path either way (ADR-0013).
+* **Knowledge is retrieved once, and it is data.** With ``knowledge=`` set,
+  the objective is used to look up stored project knowledge before the first
+  model call. The chunks go to the context builder, which shows them to the
+  model as delimited, untrusted reference data. They are never added to the
+  conversation, never saved, and nothing in them is read by the harness: the
+  tools, the policy and the limits of a run are fixed before retrieval
+  happens and no code path leads from retrieved text to any of them. If the
+  optional semantic layer is unavailable the run continues on lexical search
+  and says so in an event (ADR-0017).
+* **Sessions are loaded once and saved once.** With ``sessions=`` set, a run
+  starts from the stored conversation and appends its own messages in one
+  transaction when it completes. A run that ends any other way saves nothing,
+  so stored history never ends in a half-finished turn. A storage failure at
+  either end fails the run instead of quietly running without its history or
+  reporting success for a turn that was not kept (ADR-0016).
+* **Storage never runs on the event loop.** A store's calls block (a SQLite
+  writer waits up to five seconds for another process), and the event loop
+  is what enforces the wall-clock limit and cancellation. Loading, saving
+  and retrieval each run in a worker thread. A save that has started can't
+  be recalled, so the run waits for its outcome even when it is being
+  cancelled, and the record says truthfully whether the turn was stored.
 """
 
 from __future__ import annotations
@@ -45,13 +68,21 @@ import contextlib
 import json
 from datetime import UTC, datetime
 from decimal import Decimal
+from re import fullmatch
 
 from vanthor.context.builder import ContextBuilder
-from vanthor.core.errors import AccountingError, InvalidModelResponse, ProviderError
+from vanthor.core.errors import (
+    AccountingError,
+    InvalidModelResponse,
+    ProviderError,
+    StorageError,
+)
 from vanthor.core.messages import Message, ToolCall, ToolResult, Usage
 from vanthor.gateway.accounting import CostReport, ModelUsage, PriceTable, format_money
 from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse, StopReason
 from vanthor.gateway.streaming import StreamAccumulator, StreamingModelProvider, TextDelta
+from vanthor.memory.retrieval import Retriever
+from vanthor.memory.store import IDENTIFIER_PATTERN, Scope, SessionRecord, SessionStore
 from vanthor.observability.events import Event, EventBus, EventType
 from vanthor.runtime.execution import (
     CancellationToken,
@@ -100,6 +131,8 @@ class AgentRuntime:
         events: EventBus | None = None,
         prices: PriceTable | None = None,
         stream: bool = False,
+        sessions: SessionStore | None = None,
+        knowledge: Retriever | None = None,
     ) -> None:
         self._provider = provider
         self._registry = registry
@@ -114,6 +147,12 @@ class AgentRuntime:
         # Ask for streamed responses when the provider can stream. A provider
         # that can't is called with complete(), exactly as without this flag.
         self._stream = stream
+        # With a store, every run loads its session's history first and saves
+        # its own turn when it completes. Without one nothing is persisted.
+        self._sessions = sessions
+        # With a retriever, every run looks up stored project knowledge for
+        # its objective and shows the model what it finds, as reference data.
+        self._knowledge = knowledge
         self._sequence: dict[str, int] = {}
 
     # ================================================================ public API
@@ -162,6 +201,8 @@ class AgentRuntime:
         try:
             try:
                 async with asyncio.timeout(execution.limits.timeout_seconds) as deadline:
+                    await self._load_session(execution)
+                    await self._retrieve_knowledge(execution)
                     await self._loop(execution, token)
             except _Terminate as stop:
                 self._finish(execution, stop.state, stop.code, stop.message)
@@ -230,6 +271,9 @@ class AgentRuntime:
                         _S.FAILED, InvalidModelResponse.code, "model returned no text and no tools"
                     )
                 execution.result = text
+                # Saved before the run is declared complete: "completed" on a
+                # persisted run means the turn is in the session.
+                await self._save_session(execution)
                 self._finish(execution, _S.COMPLETED)
                 return
 
@@ -239,17 +283,177 @@ class AgentRuntime:
             self._emit(execution, EventType.CONTEXT_APPENDED, count=len(results))
             self._transition(execution, _S.RUNNING)
 
+    # ================================================================ sessions
+    def _session_scope(self, execution: Execution) -> Scope:
+        try:
+            return Scope(user_id=execution.user_id, workspace_id=execution.workspace_id)
+        except ValueError as exc:
+            raise _Terminate(
+                _S.FAILED,
+                StorageError.code,
+                "the user or workspace ID can't be used as a storage scope",
+            ) from exc
+
+    async def _load_session(self, execution: Execution) -> None:
+        """Put the session's stored messages in front of this run's objective.
+
+        What comes back is untrusted data that the store has validated into
+        messages. It becomes history the model reads. It changes nothing
+        about which tools exist, what policy allows or what the limits are.
+        """
+        if self._sessions is None:
+            return
+        scope = self._session_scope(execution)
+        if fullmatch(IDENTIFIER_PATTERN, execution.session_id) is None:
+            # The store would refuse this ID when the turn is saved, which is
+            # after the model has been called and paid for. Refuse it now.
+            raise _Terminate(
+                _S.FAILED,
+                StorageError.code,
+                "a session ID must be 1 to 64 letters, digits, dots, dashes or underscores, "
+                "and start with a letter or a digit",
+            )
+        try:
+            # In a worker thread: a read waits for a writer in another
+            # process, and the event loop must stay free to enforce the
+            # run's timeout. Abandoning a read on timeout is harmless.
+            loaded = await asyncio.to_thread(
+                self._sessions.load_session, scope, execution.session_id
+            )
+        except StorageError as exc:
+            # Running without the history would answer a different
+            # conversation from the one the caller asked to continue.
+            raise _Terminate(_S.FAILED, exc.code, exc.message) from exc
+        stored = loaded.messages
+        execution.messages[0:0] = [item.message for item in stored]
+        execution.history_length = len(stored)
+        execution.history_revision = loaded.revision
+        self._emit(
+            execution,
+            EventType.SESSION_LOADED,
+            session_id=execution.session_id,
+            messages=len(stored),
+        )
+
+    async def _save_session(self, execution: Execution) -> None:
+        """Append this run's messages to its session, all or none.
+
+        The write runs in a worker thread, and a thread can't be stopped. If
+        the run is cancelled or times out while the write is in flight, this
+        waits for the write to end before passing the cancellation on, and
+        records what it did: the run then ends as cancelled or timed out
+        *with* ``session_saved`` true, because that is what happened.
+        """
+        if self._sessions is None:
+            return
+        store = self._sessions
+        scope = self._session_scope(execution)
+        new = list(execution.new_messages)
+
+        def append() -> SessionRecord:
+            return store.append_messages(
+                scope,
+                execution.session_id,
+                execution_id=execution.id,
+                messages=new,
+                expected_count=execution.history_length,
+                expected_revision=execution.history_revision,
+                title=execution.objective,
+            )
+
+        write = asyncio.ensure_future(asyncio.to_thread(append))
+        try:
+            record = await asyncio.shield(write)
+        except StorageError as exc:
+            raise _Terminate(
+                _S.FAILED, exc.code, f"the answer was produced but not saved: {exc.message}"
+            ) from exc
+        except asyncio.CancelledError:
+            await asyncio.wait([write])
+            if not write.cancelled() and write.exception() is None:
+                self._session_saved(execution, len(new), write.result())
+            raise
+        self._session_saved(execution, len(new), record)
+
+    def _session_saved(self, execution: Execution, count: int, record: SessionRecord) -> None:
+        execution.session_saved = True
+        self._emit(
+            execution,
+            EventType.SESSION_SAVED,
+            session_id=execution.session_id,
+            messages=count,
+            total_messages=record.message_count,
+        )
+
+    # ================================================================ knowledge
+    async def _retrieve_knowledge(self, execution: Execution) -> None:
+        """Look up stored project knowledge for the objective, once per run.
+
+        The lookup runs in a worker thread: it reads a file and, with the
+        semantic layer on, makes one bounded HTTP call, and neither may stall
+        the event loop that enforces the run's timeout.
+
+        What comes back is untrusted text. It is handed to the context
+        builder and to nothing else.
+        """
+        if self._knowledge is None:
+            return
+        scope = self._session_scope(execution)
+        try:
+            result = await asyncio.to_thread(self._knowledge.retrieve, scope, execution.objective)
+        except StorageError as exc:
+            # The caller asked for a run that uses its stored knowledge.
+            # Answering without it, silently, would be a different run.
+            raise _Terminate(_S.FAILED, exc.code, exc.message) from exc
+        if result.degraded is not None:
+            self._emit(execution, EventType.KNOWLEDGE_DEGRADED, reason=result.degraded)
+        execution.knowledge = self._context.fit_knowledge(execution.messages, result.hits)
+        # IDs, ranks and scores: enough to audit what the model was shown
+        # and why. Never the text, which `vanthor knowledge show` can print.
+        self._emit(
+            execution,
+            EventType.KNOWLEDGE_RETRIEVED,
+            mode=result.mode,
+            injected=len(execution.knowledge),
+            chunks=[
+                {
+                    "document_id": hit.document_id,
+                    "chunk": hit.position,
+                    "score": round(hit.score, 6),
+                    "lexical_rank": hit.lexical_rank,
+                    "semantic_rank": hit.semantic_rank,
+                }
+                for hit in result.hits
+            ],
+        )
+
+    def _report_trimming(self, execution: Execution, request: ModelRequest) -> None:
+        """Say so when the context budget left part of the history out."""
+        # The reference message is in the request and not in the conversation.
+        sent = len(request.messages) - (1 if execution.knowledge else 0)
+        dropped = len(execution.messages) - sent
+        if dropped > 0 and dropped != execution.context_dropped:
+            self._emit(
+                execution,
+                EventType.CONTEXT_TRIMMED,
+                dropped=dropped,
+                sent=sent,
+            )
+        execution.context_dropped = max(dropped, 0)
+
     # ================================================================ model
     async def _invoke_model(self, execution: Execution, cancel: CancellationToken) -> ModelResponse:
         request = self._context.build(
             model=execution.model,
             messages=execution.messages,
+            knowledge=execution.knowledge,
             tools=[
                 tool.spec()
                 for name in sorted(execution.available_tools)
                 if (tool := self._registry.get(name)) is not None
             ],
         )
+        self._report_trimming(execution, request)
         attempts = execution.limits.max_provider_retries + 1
         provider = self._provider
         streaming = self._stream and isinstance(provider, StreamingModelProvider)

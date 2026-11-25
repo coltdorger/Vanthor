@@ -24,13 +24,29 @@ from pydantic import (
     model_validator,
 )
 
+from vanthor.config.paths import DATABASE_FILE_NAME, default_data_dir
+from vanthor.context.budget import (
+    DEFAULT_MAX_CHARS,
+    DEFAULT_MAX_KNOWLEDGE_CHARS,
+    DEFAULT_MAX_MESSAGES,
+    ContextBudget,
+)
 from vanthor.core.errors import ConfigurationError
 from vanthor.gateway.accounting import PriceTable, load_price_table
 from vanthor.gateway.adapter_support import normalize_base_url
 from vanthor.gateway.anthropic import DEFAULT_BASE_URL as DEFAULT_ANTHROPIC_BASE_URL
 from vanthor.gateway.anthropic import normalize_anthropic_base_url
+from vanthor.gateway.embeddings import DEFAULT_EMBEDDING_TIMEOUT_SECONDS
 from vanthor.gateway.factory import ProviderConfig, RouteConfig, load_routes
 from vanthor.gateway.ollama import DEFAULT_BASE_URL, DEFAULT_TIMEOUT_SECONDS
+from vanthor.memory.knowledge import (
+    DEFAULT_CHUNK_CHARS,
+    MAX_CHUNK_CHARS,
+    MAX_EMBEDDING_MODEL_CHARS,
+    MIN_CHUNK_CHARS,
+)
+from vanthor.memory.retrieval import DEFAULT_TOP_K
+from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
 from vanthor.runtime.execution import ExecutionLimits
 
 ENV_PREFIX = "VANTHOR_"
@@ -79,6 +95,49 @@ class Settings(BaseModel):
     price_table: Path | None = None
     # Stop a run once its cost passes this amount, in the price table's currency.
     max_cost: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)
+    # --- Persistent sessions (ADR-0016).
+    # Whose data this process reads and writes. Every stored record carries
+    # both, and no query crosses them. They are identifiers, not credentials:
+    # deciding who may use which one is authentication, which is v0.4.
+    user_id: str = Field(default="local", pattern=IDENTIFIER_PATTERN)
+    workspace_id: str = Field(default="personal", pattern=IDENTIFIER_PATTERN)
+    # Off by default: nothing is written to disk unless the user asks, here
+    # or with `vanthor run --save`.
+    persist_sessions: bool = False
+    # Where the database lives: db_path if set, otherwise vanthor.db inside
+    # data_dir, otherwise inside the platform's per-user data directory.
+    data_dir: Path | None = None
+    db_path: Path | None = None
+    # How much conversation one model request may carry. Whole turns are
+    # dropped from the old end of a resumed history to stay within both.
+    max_context_messages: int = Field(default=DEFAULT_MAX_MESSAGES, ge=1)
+    max_context_chars: int = Field(default=DEFAULT_MAX_CHARS, ge=1)
+    # --- Project knowledge (ADR-0017).
+    # Whether `vanthor run` looks up stored knowledge for its objective. On by
+    # default, and it does nothing until something has been stored with
+    # `vanthor knowledge add`: storing is the opt-in. `--no-knowledge` or
+    # false here turns the lookup off.
+    knowledge: bool = True
+    # How many chunks retrieval may return for one objective.
+    knowledge_top_k: int = Field(default=DEFAULT_TOP_K, ge=1, le=20)
+    # How much retrieved text one model request may carry. It is taken out of
+    # max_context_chars, not added to it. 0 retrieves but sends nothing.
+    max_knowledge_chars: int = Field(default=DEFAULT_MAX_KNOWLEDGE_CHARS, ge=0)
+    # The largest chunk `vanthor knowledge add` makes, in characters.
+    knowledge_chunk_chars: int = Field(
+        default=DEFAULT_CHUNK_CHARS, ge=MIN_CHUNK_CHARS, le=MAX_CHUNK_CHARS
+    )
+    # The largest file `vanthor knowledge add` accepts, in bytes.
+    knowledge_max_file_bytes: int = Field(default=1024 * 1024, ge=1, le=16 * 1024 * 1024)
+    # Setting an embedding model turns the semantic layer on: chunks are
+    # embedded when they are added and the objective when a run retrieves.
+    # The model is asked for at ollama_base_url. Unset means lexical only.
+    embedding_model: str | None = Field(
+        default=None, min_length=1, max_length=MAX_EMBEDDING_MODEL_CHARS
+    )
+    embedding_timeout_seconds: float = Field(
+        default=DEFAULT_EMBEDDING_TIMEOUT_SECONDS, gt=0, le=600
+    )
 
     @model_validator(mode="after")
     def _max_cost_needs_prices(self) -> Self:
@@ -119,6 +178,25 @@ class Settings(BaseModel):
     def prices(self) -> PriceTable:
         """The configured price table, or an empty one (every cost unknown)."""
         return PriceTable() if self.price_table is None else load_price_table(self.price_table)
+
+    def scope(self) -> Scope:
+        """The storage scope every session call of this process is limited to."""
+        return Scope(user_id=self.user_id, workspace_id=self.workspace_id)
+
+    def database_path(self, environ: Mapping[str, str] | None = None) -> Path:
+        """The session database file, as an absolute path. Nothing is created."""
+        if self.db_path is not None:
+            path = self.db_path
+        else:
+            path = (self.data_dir or default_data_dir(environ)) / DATABASE_FILE_NAME
+        return path.expanduser().absolute()
+
+    def context_budget(self) -> ContextBudget:
+        return ContextBudget(
+            max_messages=self.max_context_messages,
+            max_chars=self.max_context_chars,
+            max_knowledge_chars=self.max_knowledge_chars,
+        )
 
     def limits(self) -> ExecutionLimits:
         return ExecutionLimits(

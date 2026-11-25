@@ -77,10 +77,13 @@ uv run vanthor run "Calculate 25 multiplied by 17"   # smoke test
 src/vanthor/
   core/           messages, errors: shared primitives with no internal deps
   gateway/        provider interface, adapters (mock, Ollama, Anthropic; OpenAI later), the factory,
-                  streaming, model routing, usage and cost accounting
+                  streaming, model routing, usage and cost accounting, the embedding client
   tools/          Tool definition, registry, validation/execution, builtin/ tools
   security/       permission policies and approvals (Sentinel)
-  context/        context assembly: what the model sees
+  context/        context assembly: what the model sees, and the context budget
+  memory/         durable sessions and project knowledge: the storage protocols, their SQLite
+                  adapters (sqlite.py is the only module that may import sqlite3), chunking
+                  and retrieval
   runtime/        execution record, state machine, the agent loop (Core)
   observability/  structured events and sinks
   config/         validated settings from VANTHOR_* env vars
@@ -89,10 +92,13 @@ tests/unit | integration | security | contract (every provider must pass tests/c
 ```
 
 **Dependency direction** (imports flow downward only):
-`cli → runtime → {context, gateway, tools, security, observability} → core`.
-`gateway`, `tools` and `security` must never import `runtime`.
+`cli → runtime → {context, gateway, tools, security, observability, memory} → core`.
+`gateway`, `tools`, `security` and `memory` must never import `runtime`.
+`memory` imports only `core`, and `gateway` and `memory` never import each other: what one needs
+from the other (an embedder) is a protocol in `memory`, implemented in `gateway`, wired in `cli`.
+Only `cli` reads files a user names. The model gets no file or knowledge tool.
 
-Don't create empty packages for future subsystems (memory, agents, plugins, …). Create them when
+Don't create empty packages for future subsystems (agents, plugins, …). Create them when
 the first real code for them lands.
 
 ## 6. Multi-agent coordination

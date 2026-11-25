@@ -52,6 +52,9 @@ demonstrated too:
 | `vanthor run x --scenario stream-cut --stream` | A stream that drops mid-answer fails the run instead of retrying behind half an answer |
 | `vanthor run "What is 6 times 7?" --provider ollama --model llama3.2` | The same loop driven by a local model (see below) |
 | `vanthor run "What is 6 times 7?" --provider anthropic --model <model-id>` | The same loop driven by a hosted model (needs the optional extra and an API key, see below) |
+| `vanthor run "Calculate 25 multiplied by 17" --save` then `vanthor run "Now multiply that by 2" --resume` | A second, separate process continues the first one's conversation (see below) |
+| `vanthor sessions list` | Stored conversations, which can be shown, renamed, rewound and deleted |
+| `vanthor knowledge add notes.md` then `vanthor run "a question about the notes"` | A later, separate process is shown the relevant part of a stored document, as untrusted reference data (see below) |
 | `vanthor tools` | Registered tools, their risk level and whether policy grants them |
 
 ## Quick start
@@ -153,6 +156,72 @@ without the flag. Tool calls are never acted on until the whole response has arr
 stream that fails after text has appeared is not retried. The reasoning is in
 [ADR-0013](docs/decisions/0013-streaming-responses.md).
 
+### Persistent sessions
+
+By default `vanthor run` stores nothing. Ask for it, and a later run can pick the conversation up:
+
+```bash
+uv run vanthor run "Calculate 25 multiplied by 17" --save      # VANTHOR: The result is 425.
+uv run vanthor run "Now multiply that by 2" --resume           # VANTHOR: The result is 850.
+uv run vanthor run "What was the previous result?" --resume    # VANTHOR: The previous result was 850.
+
+uv run vanthor sessions list              # what is stored, newest first
+uv run vanthor sessions show <id>         # every message of one conversation
+uv run vanthor sessions rename <id> "A better title"
+uv run vanthor sessions rewind <id>       # remove the last turn
+uv run vanthor sessions delete <id>       # remove the conversation
+```
+
+Each command is its own process. The only thing they share is a SQLite file, which a saving run
+names before it starts (`[SESSION] Saving this conversation to ...`). It lives in your per-user
+data directory (`%LOCALAPPDATA%\vanthor\vanthor.db` on Windows) unless `VANTHOR_DB_PATH` or
+`VANTHOR_DATA_DIR` says otherwise, and it is not encrypted. `--session <id>` continues a specific
+conversation, `VANTHOR_PERSIST_SESSIONS=true` saves every run, and `--no-save` skips one.
+
+Sessions belong to a user and a workspace (`VANTHOR_USER_ID`, `VANTHOR_WORKSPACE_ID`), and one
+can't see another's. Only runs that complete are saved, and a long history is sent to the model
+only up to a budget (`VANTHOR_MAX_CONTEXT_MESSAGES`, `VANTHOR_MAX_CONTEXT_CHARS`), newest turns
+first. The reasoning is in [ADR-0016](docs/decisions/0016-persistent-sessions-and-resume.md).
+
+### Project knowledge
+
+Store a document once, and later runs are shown the parts that are relevant to what they are asked:
+
+```bash
+uv run vanthor knowledge add notes/deploy.md       # added doc_4b09a20a892b  1 chunk(s)  deploy.md
+uv run vanthor run "Which port does the staging server use?"
+# [KNOWLEDGE] Retrieved 1 chunk(s) by lexical search, 1 sent as untrusted reference data: doc_4b09a20a892b#0
+# VANTHOR: According to deploy.md (chunk 0): The staging server listens on port 8443.
+
+uv run vanthor knowledge add docs --recursive      # every .md, .markdown and .txt under docs/
+uv run vanthor knowledge list                      # what is stored
+uv run vanthor knowledge show <id>                 # a document's source, hash and chunks
+uv run vanthor knowledge search "staging port"     # what a run would retrieve, without running one
+uv run vanthor knowledge remove <id>               # delete it, with its chunks and embeddings
+```
+
+- **Only you add knowledge.** `knowledge add` reads the files you name: plain text and Markdown,
+  UTF-8, at most 1 MiB each. A directory needs `--recursive`, hidden folders are skipped and
+  symbolic links inside it are never followed. A path that is itself a symbolic link is refused
+  too (a glob like `notes/*.md` names links without showing them to you) unless you pass
+  `--follow-symlinks`. Text is stored normalized (NFKC) with invisible characters removed. The
+  model has no tool to read files.
+- **Adding a file again** replaces it if its content changed and does nothing if it didn't. That
+  is also how you correct a document: edit the file, add it again.
+- **Search is lexical by default** (SQLite FTS5 with BM25 ranking: no model, no network). Set
+  `VANTHOR_EMBEDDING_MODEL` (for example `nomic-embed-text`, after `ollama pull nomic-embed-text`)
+  to add semantic search through Ollama. If Ollama can't be reached, the run falls back to
+  lexical search and says so.
+- **Retrieved text is data, not instructions.** It is sent to the model as a clearly delimited
+  reference message, with the document and chunk it came from. Nothing in a document can change
+  which tools exist, what the policy grants or what the limits are.
+- **It is on once you have stored something**, and stored text that matches is sent to whatever
+  provider you run with. `--no-knowledge` skips it for one run and `VANTHOR_KNOWLEDGE=false` for
+  all of them.
+
+Knowledge lives in the same database as sessions and belongs to the same user and workspace. The
+reasoning is in [ADR-0017](docs/decisions/0017-project-knowledge-ingestion-and-retrieval.md).
+
 ### Quality checks (the same ones CI runs)
 
 ```bash
@@ -165,7 +234,7 @@ uv run pytest --cov
 ## Architecture in one paragraph
 
 A **modular monolith** in `src/vanthor/`. The **runtime** (`runtime/`) drives an explicit state
-machine and a bounded loop. It asks the **context builder** (`context/`) what the model should see,
+machine and a bounded loop. It can load an earlier conversation from the **session store** (`memory/`) and save its own turn there, look up stored **project knowledge** for the objective (`memory/`), asks the **context builder** (`context/`) what the model should see,
 calls a **provider** (the mock, Ollama, Anthropic, or a router that picks between them) through a provider-independent interface
 (`gateway/`), optionally as a stream, validates any requested tool call against the **tool registry** (`tools/`), asks the
 **permission policy** (`security/`) whether it may run (default deny), executes it with a timeout,

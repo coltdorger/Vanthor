@@ -131,8 +131,17 @@ class _Call:
                     # that file is open close() only drops a reference. So the
                     # handle itself is closed. POSIX keeps the shutdown-only
                     # path, where closing under a reader could race fd reuse.
+                    #
+                    # detach() first: it hands the handle over and leaves the
+                    # socket object owning nothing. Closing by fileno() alone
+                    # left the object believing it still owned the number, so
+                    # its later close() (from the worker, or garbage
+                    # collection) closed whatever socket Windows had since
+                    # given that number, such as a new event loop's self-pipe.
                     with contextlib.suppress(OSError):
-                        socket.close(self._socket.fileno())
+                        handle = self._socket.detach()
+                        if handle >= 0:
+                            socket.close(handle)
 
 
 def _start_worker(target: Callable[[], None]) -> None:

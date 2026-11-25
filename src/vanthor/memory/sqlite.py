@@ -1,0 +1,578 @@
+"""The SQLite session store (ADR-0016), and the database both stores share.
+
+Everything SQLite-specific about sessions is in this module, together with
+what every table in the file needs: the schema's history, the migration
+runner and the connection handling (:class:`SQLiteDatabase`). The knowledge
+store (``memory/sqlite_knowledge.py``, ADR-0017) builds on that class. This
+is the only module that imports ``sqlite3``.
+
+How it behaves, and why:
+
+* **One connection per operation.** Each method opens a connection, runs one
+  transaction and closes the connection again. Nothing keeps the file open
+  between calls, which matters on Windows (an open file can't be deleted or
+  replaced) and means there is nothing to remember to close.
+* **Explicit transactions.** The connection is in autocommit mode and every
+  write begins with ``BEGIN IMMEDIATE``, which takes the write lock before
+  anything is read. Two processes can therefore never both decide that the
+  next message is number 5.
+* **Parameters only.** Every statement is a module constant and every value
+  is bound with ``?``. ``tests/security/`` checks both.
+* **Every statement names the scope.** ``user_id`` and ``workspace_id`` are
+  part of both primary keys and of every ``WHERE`` clause.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import sqlite3
+import uuid
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from re import fullmatch
+
+from pydantic import ValidationError
+
+from vanthor.core.errors import SessionConflict, StorageError
+from vanthor.core.messages import Message, Role
+from vanthor.memory.store import (
+    IDENTIFIER_PATTERN,
+    NO_REVISION,
+    LoadedSession,
+    Scope,
+    SessionRecord,
+    StoredMessage,
+    title_from,
+)
+
+# How long a writer waits for another process to finish before giving up.
+DEFAULT_BUSY_TIMEOUT_SECONDS = 5.0
+
+
+@dataclass(frozen=True)
+class Migration:
+    """One step of the schema's history.
+
+    The last statement of every migration sets ``PRAGMA user_version`` to the
+    migration's own version, inside the same transaction as the rest, so a
+    migration is applied completely or not at all. A migration that has
+    shipped is never edited: a fix is a new migration.
+    """
+
+    version: int
+    name: str
+    statements: tuple[str, ...]
+
+
+MIGRATIONS: tuple[Migration, ...] = (
+    Migration(
+        version=1,
+        name="sessions and messages",
+        statements=(
+            """
+            CREATE TABLE sessions (
+                user_id       TEXT    NOT NULL,
+                workspace_id  TEXT    NOT NULL,
+                id            TEXT    NOT NULL,
+                title         TEXT    NOT NULL,
+                created_at    TEXT    NOT NULL,
+                updated_at    TEXT    NOT NULL,
+                touch_seq     INTEGER NOT NULL,
+                message_count INTEGER NOT NULL CHECK (message_count >= 0),
+                PRIMARY KEY (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE TABLE messages (
+                user_id      TEXT    NOT NULL,
+                workspace_id TEXT    NOT NULL,
+                session_id   TEXT    NOT NULL,
+                position     INTEGER NOT NULL CHECK (position >= 0),
+                execution_id TEXT    NOT NULL,
+                created_at   TEXT    NOT NULL,
+                role         TEXT    NOT NULL CHECK (role IN ('user', 'assistant', 'tool')),
+                content      TEXT    NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, session_id, position),
+                FOREIGN KEY (user_id, workspace_id, session_id)
+                    REFERENCES sessions (user_id, workspace_id, id) ON DELETE CASCADE
+            )
+            """,
+            "PRAGMA user_version = 1",
+        ),
+    ),
+    Migration(
+        # Project knowledge (ADR-0017). Plain tables only: the full-text index
+        # over ``chunks`` is derived data and is built by the knowledge store
+        # (``memory/sqlite_knowledge.py``), so a Python whose SQLite lacks
+        # FTS5 can still open the database and use its sessions.
+        version=2,
+        name="knowledge documents, chunks and vectors",
+        statements=(
+            """
+            CREATE TABLE documents (
+                user_id       TEXT    NOT NULL,
+                workspace_id  TEXT    NOT NULL,
+                id            TEXT    NOT NULL,
+                source        TEXT    NOT NULL,
+                title         TEXT    NOT NULL,
+                content_hash  TEXT    NOT NULL,
+                char_count    INTEGER NOT NULL CHECK (char_count >= 0),
+                chunk_count   INTEGER NOT NULL CHECK (chunk_count >= 0),
+                created_at    TEXT    NOT NULL,
+                updated_at    TEXT    NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, id),
+                UNIQUE (user_id, workspace_id, source)
+            )
+            """,
+            """
+            CREATE TABLE chunks (
+                user_id      TEXT    NOT NULL,
+                workspace_id TEXT    NOT NULL,
+                document_id  TEXT    NOT NULL,
+                position     INTEGER NOT NULL CHECK (position >= 0),
+                text         TEXT    NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, document_id, position),
+                FOREIGN KEY (user_id, workspace_id, document_id)
+                    REFERENCES documents (user_id, workspace_id, id) ON DELETE CASCADE
+            )
+            """,
+            """
+            CREATE TABLE chunk_vectors (
+                user_id      TEXT    NOT NULL,
+                workspace_id TEXT    NOT NULL,
+                document_id  TEXT    NOT NULL,
+                position     INTEGER NOT NULL,
+                model        TEXT    NOT NULL,
+                dimensions   INTEGER NOT NULL CHECK (dimensions > 0),
+                vector       BLOB    NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, document_id, position),
+                FOREIGN KEY (user_id, workspace_id, document_id, position)
+                    REFERENCES chunks (user_id, workspace_id, document_id, position)
+                    ON DELETE CASCADE
+            )
+            """,
+            "PRAGMA user_version = 2",
+        ),
+    ),
+    Migration(
+        # Conflict detection by revision instead of by message count alone
+        # (ADR-0016, review fixes). Existing sessions get the empty revision,
+        # which is replaced the first time their messages change.
+        version=3,
+        name="session revisions",
+        statements=(
+            "ALTER TABLE sessions ADD COLUMN revision TEXT NOT NULL DEFAULT ''",
+            "PRAGMA user_version = 3",
+        ),
+    ),
+)
+LATEST_VERSION = MIGRATIONS[-1].version
+
+_SQL_SESSION_COLUMNS = "id, title, created_at, updated_at, message_count, revision"
+_SQL_GET_SESSION = (
+    f"SELECT {_SQL_SESSION_COLUMNS} FROM sessions "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND id = ?"
+)
+_SQL_LIST_SESSIONS = (
+    f"SELECT {_SQL_SESSION_COLUMNS} FROM sessions "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? ORDER BY touch_seq DESC LIMIT ?"
+)
+# "Most recently used" is a counter, not a timestamp: two writes can share a
+# timestamp on a coarse clock, and a counter can't tie. It only ever orders
+# sessions inside one scope, so it is counted per scope.
+_SQL_NEXT_TOUCH = (
+    "SELECT COALESCE(MAX(touch_seq), 0) + 1 FROM sessions WHERE user_id = ? AND workspace_id = ?"
+)
+_SQL_INSERT_SESSION = (
+    "INSERT INTO sessions "
+    "(user_id, workspace_id, id, title, created_at, updated_at, touch_seq, message_count) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, 0)"
+)
+_SQL_TOUCH_SESSION = (
+    "UPDATE sessions SET updated_at = ?, touch_seq = ?, message_count = ?, revision = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND id = ?"
+)
+_SQL_RENAME_SESSION = (
+    "UPDATE sessions SET title = ? WHERE user_id = ? AND workspace_id = ? AND id = ?"
+)
+_SQL_DELETE_SESSION = "DELETE FROM sessions WHERE user_id = ? AND workspace_id = ? AND id = ?"
+_SQL_LOAD_MESSAGES = (
+    "SELECT position, execution_id, created_at, role, content FROM messages "
+    "WHERE user_id = ? AND workspace_id = ? AND session_id = ? ORDER BY position"
+)
+_SQL_MESSAGE_TURNS = (
+    "SELECT position, execution_id FROM messages "
+    "WHERE user_id = ? AND workspace_id = ? AND session_id = ? ORDER BY position"
+)
+_SQL_INSERT_MESSAGE = (
+    "INSERT INTO messages "
+    "(user_id, workspace_id, session_id, position, execution_id, created_at, role, content) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+)
+_SQL_DELETE_MESSAGES_FROM = (
+    "DELETE FROM messages "
+    "WHERE user_id = ? AND workspace_id = ? AND session_id = ? AND position >= ?"
+)
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _new_revision() -> str:
+    """A fresh revision token. Random, so it can't repeat.
+
+    A counter would: delete a session at revision 2, create it again, append
+    twice, and it is at revision 2 once more with different messages.
+    """
+    return uuid.uuid4().hex
+
+
+# What the other SQLite adapter (``memory/sqlite_knowledge.py``) annotates its
+# helpers with, so that this stays the only module that imports ``sqlite3``.
+Connection = sqlite3.Connection
+
+
+class SQLiteDatabase:
+    """One SQLite file: where it is, how it is opened, and its schema version.
+
+    Shared by the stores that keep their tables in the file. It never keeps a
+    connection open. ``label`` is how error messages name the file.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        busy_timeout_seconds: float = DEFAULT_BUSY_TIMEOUT_SECONDS,
+        label: str = "session database",
+    ) -> None:
+        self._path = Path(path)
+        self._busy_timeout = busy_timeout_seconds
+        self._label = label
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def prepare(self) -> None:
+        """Create the directory and file if needed and bring the schema up to date."""
+        try:
+            # Private to the user where the platform has file modes. An
+            # existing directory keeps the mode its owner gave it.
+            self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as exc:
+            raise StorageError(
+                f"can't create the data directory {self._path.parent}: {exc.strerror or exc}"
+            ) from exc
+        self._migrate()
+        with contextlib.suppress(OSError):
+            self._path.chmod(0o600)
+
+    @contextlib.contextmanager
+    def transaction(self, *, write: bool) -> Iterator[sqlite3.Connection]:
+        """One connection, one transaction, then closed: whatever happens.
+
+        Every ``sqlite3`` failure leaves here as a :class:`StorageError`. The
+        SQLite message is kept (``database is locked``, ``file is not a
+        database``): it names the problem and never contains stored text.
+        """
+        try:
+            # isolation_level=None is autocommit: transactions begin and end
+            # only where this module says so.
+            with contextlib.closing(
+                sqlite3.connect(self._path, timeout=self._busy_timeout, isolation_level=None)
+            ) as connection:
+                connection.execute("PRAGMA foreign_keys = ON")
+                connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                try:
+                    yield connection
+                except BaseException:
+                    with contextlib.suppress(sqlite3.Error):
+                        connection.execute("ROLLBACK")
+                    raise
+                connection.execute("COMMIT")
+        except sqlite3.Error as exc:
+            raise StorageError(f"the {self._label} at {self._path} failed: {exc}") from exc
+
+    def _migrate(self) -> None:
+        with self.transaction(write=False) as connection:
+            version = _user_version(connection)
+        if version > LATEST_VERSION:
+            # Written by a newer VANTHOR. Its tables may mean something this
+            # code doesn't know, so it is left alone.
+            raise StorageError(
+                f"the {self._label} at {self._path} has schema version {version}, and this "
+                f"VANTHOR only knows versions up to {LATEST_VERSION}: upgrade VANTHOR to use it"
+            )
+        for migration in MIGRATIONS:
+            if migration.version <= version:
+                continue
+            with self.transaction(write=True) as connection:
+                # Read again now that the write lock is held: another process
+                # may have applied this migration while this one waited.
+                if _user_version(connection) >= migration.version:
+                    continue
+                for statement in migration.statements:
+                    connection.execute(statement)
+                if _user_version(connection) != migration.version:
+                    raise StorageError(
+                        f"migration {migration.version} ({migration.name}) "
+                        "did not set its schema version"
+                    )
+
+
+class SQLiteSessionStore:
+    """A :class:`~vanthor.memory.store.SessionStore` in one SQLite file.
+
+    Creating the store creates the file (and its directory) if needed and
+    brings the schema up to date. It never keeps a connection open.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        busy_timeout_seconds: float = DEFAULT_BUSY_TIMEOUT_SECONDS,
+        clock: Callable[[], datetime] = _now,
+    ) -> None:
+        self._database = SQLiteDatabase(path, busy_timeout_seconds=busy_timeout_seconds)
+        self._clock = clock
+        self._database.prepare()
+
+    @property
+    def path(self) -> Path:
+        return self._database.path
+
+    # ================================================================ plumbing
+    def _transaction(self, *, write: bool) -> contextlib.AbstractContextManager[sqlite3.Connection]:
+        return self._database.transaction(write=write)
+
+    def _get(self, connection: sqlite3.Connection, scope: Scope, sid: str) -> SessionRecord | None:
+        row = connection.execute(
+            _SQL_GET_SESSION, (scope.user_id, scope.workspace_id, sid)
+        ).fetchone()
+        return None if row is None else _session_record(scope, row)
+
+    def _touch(
+        self, connection: sqlite3.Connection, scope: Scope, sid: str, *, message_count: int
+    ) -> None:
+        (touch,) = connection.execute(
+            _SQL_NEXT_TOUCH, (scope.user_id, scope.workspace_id)
+        ).fetchone()
+        connection.execute(
+            _SQL_TOUCH_SESSION,
+            (
+                self._clock().isoformat(),
+                touch,
+                message_count,
+                # Only ever called because the messages changed.
+                _new_revision(),
+                scope.user_id,
+                scope.workspace_id,
+                sid,
+            ),
+        )
+
+    # ================================================================ reading
+    def get_session(self, scope: Scope, session_id: str) -> SessionRecord | None:
+        with self._transaction(write=False) as connection:
+            return self._get(connection, scope, session_id)
+
+    def list_sessions(self, scope: Scope, *, limit: int = 50) -> tuple[SessionRecord, ...]:
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+        with self._transaction(write=False) as connection:
+            rows = connection.execute(
+                _SQL_LIST_SESSIONS, (scope.user_id, scope.workspace_id, limit)
+            ).fetchall()
+        return tuple(_session_record(scope, row) for row in rows)
+
+    def load_messages(self, scope: Scope, session_id: str) -> tuple[StoredMessage, ...]:
+        with self._transaction(write=False) as connection:
+            rows = connection.execute(
+                _SQL_LOAD_MESSAGES, (scope.user_id, scope.workspace_id, session_id)
+            ).fetchall()
+        return tuple(_stored_message(session_id, index, row) for index, row in enumerate(rows))
+
+    def load_session(self, scope: Scope, session_id: str) -> LoadedSession:
+        # One transaction, so the revision is the one these messages have.
+        with self._transaction(write=False) as connection:
+            record = self._get(connection, scope, session_id)
+            rows = connection.execute(
+                _SQL_LOAD_MESSAGES, (scope.user_id, scope.workspace_id, session_id)
+            ).fetchall()
+        return LoadedSession(
+            messages=tuple(
+                _stored_message(session_id, index, row) for index, row in enumerate(rows)
+            ),
+            revision=NO_REVISION if record is None else record.revision,
+        )
+
+    # ================================================================ writing
+    def append_messages(
+        self,
+        scope: Scope,
+        session_id: str,
+        *,
+        execution_id: str,
+        messages: Sequence[Message],
+        expected_count: int,
+        title: str,
+        expected_revision: str | None = None,
+    ) -> SessionRecord:
+        if not messages:
+            raise ValueError("a turn needs at least one message")
+        if fullmatch(IDENTIFIER_PATTERN, session_id) is None:
+            raise StorageError(
+                "a session ID must be 1 to 64 letters, digits, dots, dashes or underscores, "
+                "and start with a letter or a digit"
+            )
+        if any(message.role is Role.SYSTEM for message in messages):
+            # The system prompt is supplied per request by the context
+            # builder. It is not history, and stored data must never be able
+            # to speak in its place.
+            raise StorageError("system messages are never stored in a session")
+        key = (scope.user_id, scope.workspace_id, session_id)
+        with self._transaction(write=True) as connection:
+            existing = self._get(connection, scope, session_id)
+            current = 0 if existing is None else existing.message_count
+            if current != expected_count:
+                raise SessionConflict(
+                    f"session {session_id} has {current} message(s), not the {expected_count} "
+                    "this run started from: it was changed in the meantime"
+                )
+            revision = NO_REVISION if existing is None else existing.revision
+            if expected_revision is not None and revision != expected_revision:
+                # The same number of messages, and not the same messages: a
+                # turn was rewound and another appended, or the session was
+                # deleted and started again.
+                raise SessionConflict(
+                    f"session {session_id} is not the conversation this run started from: "
+                    "it was rewound or rewritten in the meantime"
+                )
+            now = self._clock().isoformat()
+            if existing is None:
+                connection.execute(_SQL_INSERT_SESSION, (*key, title_from(title), now, now, 0))
+            connection.executemany(
+                _SQL_INSERT_MESSAGE,
+                [
+                    (
+                        *key,
+                        current + offset,
+                        execution_id,
+                        now,
+                        message.role.value,
+                        message.model_dump_json(),
+                    )
+                    for offset, message in enumerate(messages)
+                ],
+            )
+            self._touch(connection, scope, session_id, message_count=current + len(messages))
+            saved = self._get(connection, scope, session_id)
+        if saved is None:  # pragma: no cover - it was written in this transaction
+            raise StorageError(f"session {session_id} disappeared while it was being saved")
+        return saved
+
+    def rename_session(self, scope: Scope, session_id: str, title: str) -> bool:
+        cleaned = title_from(title)
+        if not cleaned:
+            raise ValueError("a session title must not be empty")
+        with self._transaction(write=True) as connection:
+            cursor = connection.execute(
+                _SQL_RENAME_SESSION, (cleaned, scope.user_id, scope.workspace_id, session_id)
+            )
+            return cursor.rowcount > 0
+
+    def rewind_session(self, scope: Scope, session_id: str, *, turns: int = 1) -> int:
+        if turns < 1:
+            raise ValueError("turns must be at least 1")
+        key = (scope.user_id, scope.workspace_id, session_id)
+        with self._transaction(write=True) as connection:
+            rows = connection.execute(_SQL_MESSAGE_TURNS, key).fetchall()
+            cut = _turn_start(rows, turns)
+            if cut is None:
+                return 0
+            removed = connection.execute(_SQL_DELETE_MESSAGES_FROM, (*key, cut)).rowcount
+            self._touch(connection, scope, session_id, message_count=len(rows) - removed)
+            return removed
+
+    def delete_session(self, scope: Scope, session_id: str) -> bool:
+        key = (scope.user_id, scope.workspace_id, session_id)
+        with self._transaction(write=True) as connection:
+            # Deleted explicitly as well as by ON DELETE CASCADE, so removing
+            # a conversation doesn't depend on a pragma being switched on.
+            connection.execute(_SQL_DELETE_MESSAGES_FROM, (*key, 0))
+            return connection.execute(_SQL_DELETE_SESSION, key).rowcount > 0
+
+
+def _user_version(connection: sqlite3.Connection) -> int:
+    (version,) = connection.execute("PRAGMA user_version").fetchone()
+    return int(version)
+
+
+def _turn_start(rows: Sequence[tuple[int, str]], turns: int) -> int | None:
+    """The position where the last ``turns`` turns begin, or None with no rows.
+
+    A turn is a run of consecutive messages added by one execution.
+    """
+    cut: int | None = None
+    previous: str | None = None
+    remaining = turns
+    for position, execution_id in reversed(rows):
+        if execution_id != previous:
+            if remaining == 0:
+                break
+            remaining -= 1
+            previous = execution_id
+        cut = position
+    return cut
+
+
+def _timestamp(value: object) -> datetime:
+    try:
+        return datetime.fromisoformat(str(value))
+    except ValueError as exc:
+        raise StorageError("a stored timestamp is not a valid date and time") from exc
+
+
+def _session_record(scope: Scope, row: tuple[object, ...]) -> SessionRecord:
+    session_id, title, created_at, updated_at, message_count, revision = row
+    try:
+        return SessionRecord(
+            id=str(session_id),
+            scope=scope,
+            title=str(title),
+            created_at=_timestamp(created_at),
+            updated_at=_timestamp(updated_at),
+            message_count=message_count,  # type: ignore[arg-type]  # validated by the model
+            revision=revision,  # type: ignore[arg-type]  # validated by the model
+        )
+    except ValidationError as exc:
+        raise StorageError("a stored session record is not valid") from exc
+
+
+def _stored_message(session_id: str, index: int, row: tuple[object, ...]) -> StoredMessage:
+    """Turn a row back into a message, trusting nothing about it.
+
+    The file may have been edited since VANTHOR wrote it. The error names the
+    position and never the content.
+    """
+    position, execution_id, created_at, role, content = row
+    where = f"message {index} of session {session_id}"
+    if position != index:
+        raise StorageError(f"{where} is missing: the stored positions have a gap")
+    try:
+        message = Message.model_validate_json(str(content))
+    except ValidationError as exc:
+        raise StorageError(f"{where} is not a valid stored message") from exc
+    if message.role is Role.SYSTEM or message.role.value != role:
+        raise StorageError(f"{where} has a role that can't come from storage")
+    return StoredMessage(
+        position=index,
+        execution_id=str(execution_id),
+        created_at=_timestamp(created_at),
+        message=message,
+    )
