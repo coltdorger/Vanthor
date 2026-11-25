@@ -152,10 +152,13 @@ class _Call:
                 if sys.platform == "win32":
                     # On Windows, shutdown() does not wake a recv() blocked in
                     # another thread; closesocket() does (it cancels pending
-                    # blocking calls on the handle). POSIX keeps the safer
-                    # shutdown-only path, where close() could race fd reuse.
+                    # blocking calls on the handle). socket.close() is not
+                    # enough: http.client reads through makefile(), and while
+                    # that file is open close() only drops a reference. So the
+                    # handle itself is closed. POSIX keeps the shutdown-only
+                    # path, where closing under a reader could race fd reuse.
                     with contextlib.suppress(OSError):
-                        self._socket.close()
+                        socket.close(self._socket.fileno())
 
 
 def _start_worker(target: Callable[[], None]) -> None:
@@ -477,7 +480,9 @@ class OllamaProvider:
             raise self._transport_error(exc, sent=sent) from exc
         finally:
             call.detach()
-            connection.close()
+            # The handle may already be closed by abort() (Windows path).
+            with contextlib.suppress(OSError):
+                connection.close()
 
     def _read_capped(self, response: http.client.HTTPResponse, deadline: float) -> bytes:
         header = response.headers.get("Content-Length")
