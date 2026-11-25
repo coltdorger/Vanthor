@@ -34,7 +34,13 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     """The same parametrization as tests/contract/conftest.py, over the bridge drivers."""
     if "driver" not in metafunc.fixturenames:
         return
-    cases = {"failure": (Failure, "failures"), "malformation": (Malformation, "malformations")}
+    # The bridge classifies what the (fake) CLI really did, so it takes part in
+    # the classification test: its drivers leave failures_are_scripted False.
+    cases = {
+        "failure": (Failure, "failures"),
+        "classified_failure": (Failure, "failures"),
+        "malformation": (Malformation, "malformations"),
+    }
     for argument, (enum, supported) in cases.items():
         if argument in metafunc.fixturenames:
             pairs = [

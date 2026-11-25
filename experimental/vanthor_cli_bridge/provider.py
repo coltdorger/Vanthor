@@ -125,6 +125,8 @@ class CliBridgeProvider:
             raise ProviderError(
                 f"the {backend.name} CLI did not finish within {self._timeout:g}s and was stopped",
                 retryable=True,
+                # The prompt was sent, so work may have been done and billed.
+                unmetered=True,
             ) from exc
         except CliSpawnError as exc:
             raise ProviderError(
@@ -141,7 +143,9 @@ class CliBridgeProvider:
             message=message,
             stop_reason=stop_reason,
             usage=output.usage,
-            model=output.model or request.model,
+            # The model that was asked for, never a name from the CLI's output:
+            # the name selects the price (ADR-0011 amendment, ADR-0012).
+            model=request.model,
         )
 
     def _resolve_command(self) -> tuple[str, ...]:

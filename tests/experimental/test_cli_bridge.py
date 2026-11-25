@@ -355,6 +355,7 @@ def test_a_timeout_kills_the_whole_process_tree(cli: FakeCli):
         run(provider.complete(request_for()))
 
     assert caught.value.retryable is True
+    assert caught.value.unmetered is True  # the prompt was sent before the kill
     assert "did not finish within 1.5s" in caught.value.message
     assert time.monotonic() - started < 10
     grandchild = int((cli.state / "grandchild.pid").read_text())
@@ -454,6 +455,33 @@ def test_a_cli_killed_by_a_signal_is_retryable(backend: str):
     with pytest.raises(ProviderError) as caught:
         BACKENDS[backend]().interpret(ProcessResult(returncode=-9, stdout=b"", stderr=b""))
     assert caught.value.retryable is True
+    assert caught.value.unmetered is True
+
+
+@BOTH
+def test_an_impossible_token_count_rejects_the_reply(backend: str):
+    huge = 10**30
+    stdout = (
+        json.dumps(
+            {"type": "result", "is_error": False, "result": "hi", "usage": {"input_tokens": huge}}
+        )
+        if backend == "claude"
+        else json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "hi"}})
+        + "\n"
+        + json.dumps({"type": "turn.completed", "usage": {"output_tokens": huge}})
+    )
+    with pytest.raises(InvalidModelResponse):
+        BACKENDS[backend]().interpret(
+            ProcessResult(returncode=0, stdout=stdout.encode(), stderr=b"")
+        )
+
+
+@BOTH
+def test_a_failure_the_cli_reports_itself_is_not_unmetered(cli: FakeCli, backend: str):
+    cli.prime(error="API Error: 529 Overloaded")
+    with pytest.raises(ProviderError) as caught:
+        run(bridge(backend, cli).complete(request_for()))
+    assert (caught.value.retryable, caught.value.unmetered) == (True, False)
 
 
 @BOTH
@@ -542,7 +570,8 @@ def test_claude_usage_counts_cached_prompt_tokens_as_input(cli: FakeCli):
     cli.prime_reply(FINAL)
     response = run(CliBridgeProvider("claude", command=cli.command).complete(request_for()))
     assert response.usage == Usage(input_tokens=100, output_tokens=20)
-    assert response.model == "fake-claude-model"
+    # The requested model is reported, never the name in the CLI's output.
+    assert response.model == "default"
 
 
 def test_codex_usage_comes_from_the_turn_completed_event(cli: FakeCli):
@@ -681,7 +710,7 @@ def test_claude_output_printed_as_a_message_list_uses_the_result_entry():
         {"type": "result", "subtype": "success", "is_error": False, "result": "hi"},
     ]
     output = ClaudeBackend().interpret(_ok(json.dumps(listed)))
-    assert (output.text, output.usage, output.model) == ("hi", Usage(), None)
+    assert (output.text, output.usage) == ("hi", Usage())
 
 
 @pytest.mark.parametrize(

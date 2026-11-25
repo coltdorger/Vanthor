@@ -19,10 +19,10 @@ from __future__ import annotations
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import ClassVar
 
 from vanthor.core.errors import InvalidModelResponse, ProviderError
-from vanthor.core.messages import Usage
+from vanthor.core.messages import MAX_TOKEN_COUNT, Usage
 from vanthor.gateway.adapter_support import clip_detail, strict_json_loads
 from vanthor_cli_bridge.process import ProcessResult
 
@@ -50,7 +50,6 @@ class CliOutput:
 
     text: str
     usage: Usage
-    model: str | None = None
 
 
 class Backend(ABC):
@@ -83,8 +82,12 @@ class Backend(ABC):
         if detail:
             message += f": {detail}"
         # A negative code means the process was killed by a signal, which says
-        # nothing about the request.
-        return ProviderError(message, retryable=returncode < 0 or bool(_TRANSIENT.search(detail)))
+        # nothing about the request. The prompt had been sent by then, so the
+        # provider may have done work nobody saw the counts for (ADR-0012).
+        killed = returncode < 0
+        return ProviderError(
+            message, retryable=killed or bool(_TRANSIENT.search(detail)), unmetered=killed
+        )
 
     def _used_a_tool(self, what: str) -> ProviderError:
         return ProviderError(
@@ -99,6 +102,13 @@ def _token_count(value: object) -> int:
     if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
         return value
     return 0
+
+
+def _usage(input_tokens: int, output_tokens: int) -> Usage:
+    """Counts too large to be real reject the reply, as in every adapter (ADR-0011)."""
+    if input_tokens > MAX_TOKEN_COUNT or output_tokens > MAX_TOKEN_COUNT:
+        raise InvalidModelResponse("the CLI reported an impossible token count")
+    return Usage(input_tokens=input_tokens, output_tokens=output_tokens)
 
 
 def _stderr_text(result: ProcessResult) -> str:
@@ -174,7 +184,7 @@ class ClaudeBackend(Backend):
         if not isinstance(text, str):
             raise InvalidModelResponse("the claude CLI's result had no text")
 
-        return CliOutput(text=text, usage=self._usage(data.get("usage")), model=self._model(data))
+        return CliOutput(text=text, usage=self._usage(data.get("usage")))
 
     @staticmethod
     def _usage(usage: object) -> Usage:
@@ -182,21 +192,12 @@ class ClaudeBackend(Backend):
             return Usage()
         # The API reports cached prompt tokens separately from input_tokens.
         # All three were sent to the model, so all three count as input.
-        return Usage(
-            input_tokens=_token_count(usage.get("input_tokens"))
+        return _usage(
+            _token_count(usage.get("input_tokens"))
             + _token_count(usage.get("cache_creation_input_tokens"))
             + _token_count(usage.get("cache_read_input_tokens")),
-            output_tokens=_token_count(usage.get("output_tokens")),
+            _token_count(usage.get("output_tokens")),
         )
-
-    @staticmethod
-    def _model(data: dict[str, Any]) -> str | None:
-        models = data.get("modelUsage")
-        if isinstance(models, dict) and len(models) == 1:
-            (name,) = models
-            if isinstance(name, str) and name:
-                return name
-        return None
 
 
 class CodexBackend(Backend):
@@ -275,9 +276,9 @@ class CodexBackend(Backend):
             elif kind == "turn.completed":
                 counts = event.get("usage")
                 if isinstance(counts, dict):
-                    usage = Usage(
-                        input_tokens=_token_count(counts.get("input_tokens")),
-                        output_tokens=_token_count(counts.get("output_tokens")),
+                    usage = _usage(
+                        _token_count(counts.get("input_tokens")),
+                        _token_count(counts.get("output_tokens")),
                     )
             elif kind in ("turn.failed", "error"):
                 # "error" also announces reconnect attempts that then succeed,

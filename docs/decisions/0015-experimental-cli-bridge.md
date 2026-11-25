@@ -205,6 +205,11 @@ experiment:
 | Evidence that the CLI used its own tools | `ProviderError` | no |
 | Exit 0 but the output isn't the expected JSON, is over the cap, or the reply breaks the protocol | `InvalidModelResponse` | n/a |
 
+A timeout and a signal kill also set `ProviderError(unmetered=True)` (ADR-0011 amendment): the
+prompt had been sent, so the provider may have done work nobody saw the counts for. A failure the
+CLI reports itself is not unmetered. `ModelResponse.model` is always the requested model (or
+`default` when the CLI chooses), never a name taken from the CLI's output.
+
 The CLIs report failures as prose, so the transient check is a pattern match and is best effort.
 Unrecognized failures are treated as permanent, so that a real problem is shown rather than
 retried.
