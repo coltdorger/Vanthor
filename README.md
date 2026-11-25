@@ -6,7 +6,7 @@ It isn't a language model and it isn't a chatbot. It's the infrastructure *aroun
 runtime, tool layer, permissions, context and observability that let a model do bounded, useful,
 auditable work. See [FOUNDATION.md](FOUNDATION.md) for the full charter.
 
-> **Status:** `v0.1.0.dev0`, Sprint 001 "Genesis". The core harness runs end to end against a
+> **Status:** `v0.1.0`, Sprint 001 "Genesis". The core harness runs end to end against a
 > deterministic mock provider. Real model providers arrive in v0.2. See [ROADMAP.md](ROADMAP.md).
 
 ## What works today

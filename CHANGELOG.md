@@ -6,8 +6,15 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-11-25
+
+The Sprint 001 "Genesis" foundation: a model → tool → model cycle running end to end on a
+deterministic mock provider, with default-deny tool permissions and structured events.
+
 ### Fixed
 
+- `vanthor run --quiet` no longer prints a leading blank line, so its output can be compared
+  exactly (the CI smoke test relies on this).
 - The runtime now enforces `requires_approval` itself, so a custom policy that returns ALLOW can't
   skip the human. Only an explicit `True` from an approver approves.
 - A crashing policy denies and a crashing approver declines (fail closed), instead of escaping
@@ -42,3 +49,6 @@ All notable changes to VANTHOR are documented here. The format follows
 - `cli`: `vanthor run` (with `--deny-tool`, `--scenario`, `--json`, `--events-file`) and
   `vanthor tools`.
 - Unit, integration and security test suites; GitHub Actions CI on Python 3.12 and 3.13.
+
+[Unreleased]: https://github.com/coltdorger/Vanthor/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/coltdorger/Vanthor/releases/tag/v0.1.0
