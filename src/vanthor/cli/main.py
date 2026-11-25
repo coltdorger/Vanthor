@@ -30,6 +30,7 @@ from vanthor.gateway.mock import ArithmeticMockProvider
 from vanthor.gateway.provider import ModelProvider
 from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink
 from vanthor.runtime.agent import AgentRuntime
+from vanthor.runtime.execution import Execution
 from vanthor.security.policy import AllowlistPolicy
 from vanthor.tools.builtin import builtin_registry
 
@@ -109,7 +110,8 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
         return EXIT_USAGE
 
     events = EventBus()
-    if not args.quiet and not args.json:
+    verbose = not args.quiet and not args.json
+    if verbose:
         events.add(ConsoleSink(err))
     if args.events_file:
         events.add(JsonlSink(args.events_file))
@@ -126,7 +128,7 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
         limits=settings.limits(),
         events=events,
     )
-    if not args.quiet and not args.json:
+    if verbose:
         print(
             f"[VANTHOR] Runtime initialized (provider={provider.name}, "
             f"granted tools={granted or 'none'})",
@@ -147,15 +149,22 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
             "usage": execution.usage.model_dump(),
         }
         print(json.dumps(summary, indent=2), file=out)
-    elif execution.succeeded:
-        print(f"\nVANTHOR: {execution.result}", file=out)
+    else:
+        if verbose:
+            print(file=out)  # visually separate the event log from the answer
+        _print_outcome(execution, out)
+    return EXIT_OK if execution.succeeded else EXIT_EXECUTION_FAILED
+
+
+def _print_outcome(execution: Execution, out: TextIO) -> None:
+    if execution.succeeded:
+        print(f"VANTHOR: {execution.result}", file=out)
     else:
         print(
-            f"\nVANTHOR: execution {execution.state.value} "
+            f"VANTHOR: execution {execution.state.value} "
             f"({execution.error_code}: {execution.error_message})",
             file=out,
         )
-    return EXIT_OK if execution.succeeded else EXIT_EXECUTION_FAILED
 
 
 def entrypoint() -> None:  # pragma: no cover - thin console-script shim
