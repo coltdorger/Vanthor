@@ -166,6 +166,8 @@ guessed name would fail later as a confusing "model not found", so the user is a
   `invalid_model_response` (imprecise). The fix is a three-line `except InvalidModelResponse`
   clause in the runtime. It isn't made here so that this change demonstrates the release gate with
   the runtime byte-for-byte unmodified. The contract test accepts either code.
+  *Update, same day:* closed by the follow-up change. The runtime now reports
+  `invalid_model_response`, and the contract test requires it.
 
 ## Security implications
 

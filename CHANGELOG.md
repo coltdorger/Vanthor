@@ -20,11 +20,40 @@ All notable changes to VANTHOR are documented here. The format follows
 - Settings: `VANTHOR_PROVIDER` now accepts `ollama`, plus `VANTHOR_OLLAMA_BASE_URL` and
   `VANTHOR_PROVIDER_TIMEOUT_SECONDS`.
 - CLI: `vanthor run --provider {mock,ollama} --model NAME`.
+- ADR-0012: usage and cost accounting, and basic model routing.
+- Token tracking: every execution keeps a usage ledger broken down by provider and model
+  (`Execution.ledger`, `usage`, `model_calls`). A new `usage.reported` event carries the totals,
+  the breakdown and the cost, and `model.responded` now says which provider and model answered.
+- Cost tracking: a `PriceTable` (per-model input and output price per million tokens, `Decimal`,
+  one currency) loaded from the JSON file in `VANTHOR_PRICE_TABLE` or passed to
+  `AgentRuntime(prices=...)`. A model with no price makes the cost unknown (`null`), never `0`.
+  VANTHOR ships no prices. See `docs/examples/price-table.json`.
+- `max_cost` execution limit (`VANTHOR_MAX_COST`): ends a run as `budget_exhausted` when the cost
+  passes it, or when the cost can't be computed (`cost_unknown`).
+- Model routing: `gateway/routing.py` adds `RoutingProvider`, a provider that chooses among
+  configured routes by declared order and tool capability and falls back to the next route when
+  the runtime retries a transient failure. Select it with `VANTHOR_PROVIDER=router` and
+  `VANTHOR_ROUTES_FILE` (see `docs/examples/routes.json`). It passes the provider contract suite.
+- Settings: `VANTHOR_MAX_PROVIDER_RETRIES` (previously only settable in code).
+- `vanthor run --json` now includes `provider`, `model`, `model_calls`, `usage.total_tokens`,
+  `usage.by_model` and `cost`.
 
 ### Changed
 
 - `VANTHOR_MODEL` has no built-in default any more. The mock provider still defaults to
   `mock-arithmetic-1`, and a real provider reports a clear error when no model is chosen.
+- Console output: the `[MODEL] … responded` line names the provider and model, and a `[USAGE]`
+  line reports tokens and cost before the final `[CORE]` line. `--quiet` output is unchanged.
+- `ModelRequest` gains `attempt` and `ModelResponse` gains `provider`. Both have defaults, so
+  existing adapters are unaffected.
+- A response the runtime rejects (for example `tool_use` with no tool calls) now has its tokens
+  counted, because they were spent.
+
+### Fixed
+
+- An `InvalidModelResponse` raised by a provider adapter now ends the run as `failed` with the
+  code `invalid_model_response` instead of the generic `provider_error`. The provider contract
+  test requires that code for every provider.
 
 ## [0.1.0] - 2026-11-25
 

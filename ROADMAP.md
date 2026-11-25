@@ -43,6 +43,8 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 3. A provider-contract test suite every adapter must pass (including the mock).
 4. Streaming events in the gateway interface.
 5. Cost tracking: a per-model price table, with `Usage` converted to currency per execution.
-6. Basic model routing (a configurable choice by capability and cost).
+   ✅ (ADR-0012, with per-model token tracking and a `max_cost` limit)
+6. Basic model routing (a configurable choice by capability and cost). ✅ (ADR-0012: declared
+   order, tool capability, fallback on transient failures)
 7. FastAPI app with `/health` and `POST /executions` (local only, no public exposure).
 8. A Docker / Compose development environment (once Docker is installed).

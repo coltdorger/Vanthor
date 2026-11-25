@@ -38,6 +38,7 @@ class EventType(StrEnum):
     TOOL_FAILED = "tool.failed"
     CONTEXT_APPENDED = "context.appended"
     LIMIT_REACHED = "limit.reached"
+    USAGE_REPORTED = "usage.reported"
 
 
 class Event(BaseModel):
@@ -124,7 +125,7 @@ def render(event: Event) -> str | None:
             return f"[MODEL] Invoking {d['provider']} provider (iteration {d['iteration']})"
         case EventType.MODEL_RESPONDED:
             return (
-                f"[MODEL] Responded: {d['stop_reason']} "
+                f"[MODEL] {d['provider']}/{d['model']} responded: {d['stop_reason']} "
                 f"({d['input_tokens']} in / {d['output_tokens']} out tokens)"
             )
         case EventType.MODEL_RETRY:
@@ -151,8 +152,28 @@ def render(event: Event) -> str | None:
             return f"[CONTEXT] {d['count']} tool result(s) appended"
         case EventType.LIMIT_REACHED:
             return f"[LIMIT] {d['limit']} reached ({d['detail']})"
+        case EventType.USAGE_REPORTED:
+            return (
+                f"[USAGE] {d['model_calls']} model call(s), {d['input_tokens']} in / "
+                f"{d['output_tokens']} out tokens, cost {_render_cost(d['cost'])}"
+            )
         case EventType.EXECUTION_COMPLETED:
             return f"[CORE] Execution completed in {d['iterations']} iteration(s)"
         case EventType.EXECUTION_FAILED:
             return f"[CORE] Execution ended: {d['state']} ({d['code']}: {d['message']})"
     return None  # pragma: no cover - exhaustive match
+
+
+_UNKNOWN_COST_REASONS = {"no_price": "no price for", "usage_missing": "no token counts from"}
+
+
+def _render_cost(cost: dict[str, Any]) -> str:
+    """``0.0042 USD``, or ``unknown (...)`` with the reason. Never a guessed number."""
+    if cost["total"] is not None:
+        return f"{cost['total']} {cost['currency']}"
+    reasons = "; ".join(
+        f"{_UNKNOWN_COST_REASONS[entry['unknown_reason']]} {entry['provider']}/{entry['model']}"
+        for entry in cost["by_model"]
+        if entry["cost"] is None
+    )
+    return f"unknown ({reasons})"

@@ -177,8 +177,9 @@ def test_an_unusable_response_fails_the_run_closed(
     execution = harness.run("hello")
 
     assert execution.state is ExecutionState.FAILED
-    # Today the runtime reports an adapter-raised InvalidModelResponse under
-    # the generic provider_error code. ADR-0011 records the follow-up.
-    assert execution.error_code in {"invalid_model_response", "provider_error"}
+    # "The model answered with garbage" is not "the provider is down": it has
+    # its own code, and it is never retried.
+    assert execution.error_code == "invalid_model_response"
+    assert not any(e.type.value == "model.retry" for e in harness.sink.events)
     assert execution.result is None
     assert not any(e.type.value == "tool.completed" for e in harness.sink.events)
