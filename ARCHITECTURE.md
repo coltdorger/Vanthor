@@ -40,7 +40,7 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 | Module | Subsystem (FOUNDATION §5.2) | Responsibility | Key types |
 |---|---|---|---|
 | `core/` | Core | Provider-independent conversation primitives and the error hierarchy | `Message`, `ToolCall`, `ToolResult`, `Usage`, `VanthorError` |
-| `gateway/` | Gateway | The provider interface and its adapters. Only adapters may import provider SDKs | `ModelProvider`, `ModelRequest`, `ModelResponse`, `ToolSpec`, `ArithmeticMockProvider`, `ScriptedMockProvider` |
+| `gateway/` | Gateway | The provider interface and its adapters, streaming, model routing, and usage and cost accounting. Only adapters may import provider SDKs | `ModelProvider`, `StreamingModelProvider`, `ModelRequest`, `ModelResponse`, `ToolSpec`, `StreamEvent`, `StreamAccumulator`, `OllamaProvider`, `AnthropicProvider`, `ArithmeticMockProvider`, `ScriptedMockProvider`, `RoutingProvider`, `Route`, `UsageLedger`, `PriceTable`, `CostReport`, `build_provider` |
 | `tools/` | Nexus (initial) | Tool definitions, registration, argument validation, timed execution, result normalization | `Tool`, `ToolRegistry`, `RiskLevel`, `calculator_tool` |
 | `security/` | Sentinel (initial) | Permission policy (default deny) and human approval | `PermissionPolicy`, `AllowlistPolicy`, `Approver`, `DenyingApprover` |
 | `context/` | Memory (initial) | Assembles each model request: system prompt, history, tools | `ContextBuilder` |
@@ -72,7 +72,7 @@ code lands, not before.
                 │      ◄──────────── results appended ┘
                 │
    any step ────┴─► FAILED (provider / invalid response) | TIMED_OUT | CANCELLED
-                    | BUDGET_EXHAUSTED (iterations / tool calls / tokens)
+                    | BUDGET_EXHAUSTED (iterations / tool calls / tokens / cost)
 ```
 
 Key design choices:
@@ -83,28 +83,154 @@ Key design choices:
   machine-readable `error_code`.
 - **Bounded by construction.** `max_iterations`, `max_tool_calls`, `max_total_tokens` and a
   wall-clock `timeout_seconds` (via `asyncio.timeout`) together guarantee termination. Per-tool
-  timeouts sit inside the global one.
+  timeouts sit inside the global one. `max_cost` is an optional money-denominated bound on top
+  (section 4.2).
 - **Explicit state machine.** Legal transitions live in one table (`runtime/state.py`). An illegal
   transition raises, and every transition emits an event (ADR-0006).
 - **Validation before authorization.** Arguments are parsed into the tool's Pydantic model before
   the policy sees them, so policies decide on typed and validated data, never on raw model output.
-- **Async core.** The loop is `async`, so timeouts and cancellation are real and streaming
-  providers and the FastAPI interface (v0.2) fit naturally. Sync tool handlers run in a worker
+- **Async core.** The loop is `async`, so timeouts and cancellation are real, a streamed response
+  can be stopped between two chunks (section 4.3), and the FastAPI interface (v0.2) fits naturally. Sync tool handlers run in a worker
   thread. Python can't kill threads, so a timed-out sync handler finishes in the background, which
   is why long-running tools must be async.
 
-## 4. The gateway contract (ADR-0004)
+## 4. The gateway contract (ADR-0004, ADR-0011)
 
 The runtime only ever sees `ModelRequest` → `ModelResponse`. A provider adapter must:
 
-1. Translate `core.messages` types into the provider's wire format, and translate back.
+1. Translate `core.messages` types into the provider's wire format, and translate back. Tool-call
+   arguments always arrive as a `dict`.
 2. Map provider stop reasons onto `StopReason` and token counts onto `Usage`.
-3. Raise `ProviderError(retryable=True)` for transient failures (429, 5xx, timeouts), and
-   `ProviderError(retryable=False)` otherwise.
-4. Never leak SDK objects outside the adapter.
+3. Raise `ProviderError(retryable=True)` for transient failures (timeouts, refused or dropped
+   connections, 408/425/429, 5xx), and `ProviderError(retryable=False)` for the rest (other 4xx,
+   TLS failures, adapter bugs). Adapters classify failures. They never retry.
+4. Raise `InvalidModelResponse` when the call succeeded but the answer can't be mapped (not JSON,
+   wrong shape, over the size cap, malformed tool call).
+5. Give every tool call an ID, generating one (`new_tool_call_id()`) when the provider has none.
+6. Bound every network call with a timeout, and never leak SDK objects or raw exceptions.
+
+**The contract is executable.** `tests/contract/test_provider_contract.py` runs the same
+behavioral tests against every provider through a small per-provider *driver*
+(`tests/contract/drivers.py`). It includes the v0.2 release-gate test: the same
+model → tool → model workflow through the unmodified runtime, once per provider. A new adapter is
+done when it has a driver and passes that file unchanged.
+
+| Provider | Module | Backend | Notes |
+|---|---|---|---|
+| `mock` | `gateway/mock.py` | none | Deterministic. The default, used by CI and the demo. Streams in fixed 5-character pieces |
+| `ollama` | `gateway/ollama.py` | Ollama `POST /api/chat` | Standard library only (`http.client` in a daemon worker thread, ended from the caller's side when a run stops). Streams the NDJSON reply line by line. No redirects, no proxies, `http`/`https` only, response size capped |
+| `anthropic` | `gateway/anthropic.py` | Anthropic Messages API | The first hosted provider, on the plain `anthropic` SDK, which is an **optional extra** (section 4.4). The SDK's retries are off. Streams server-sent events. No redirects, no environment proxies, HTTPS unless the host is local |
+| `router` | `gateway/routing.py` | other providers | Not an adapter: it chooses one of the configured routes per request (section 4.1). Streams whatever its route streams |
+
+**Selection is configuration.** `gateway/factory.py` turns a `ProviderConfig` (built by
+`Settings.provider_config()` from `VANTHOR_PROVIDER`, `VANTHOR_MODEL`, `VANTHOR_OLLAMA_BASE_URL`, `VANTHOR_ANTHROPIC_BASE_URL`,
+`ANTHROPIC_API_KEY`, `VANTHOR_PROVIDER_TIMEOUT_SECONDS` and, for the router, `VANTHOR_ROUTES_FILE`, or the CLI's
+`--provider` and `--model`) into a provider.
+The factory takes its own config type rather than `Settings` because `config/` imports `runtime/`
+and `gateway/` must not.
 
 The runtime applies bounded retries (`max_provider_retries`) and treats every response as
 untrusted. It checks the role, rejects `tool_use` responses with no calls, and rejects empty answers.
+Each retry carries its number in `ModelRequest.attempt`.
+
+### 4.1 Model routing (ADR-0012)
+
+`RoutingProvider` is a `ModelProvider` built from an ordered list of routes
+(`name`, `provider`, `model`, `supports_tools`). The runtime can't tell it from an adapter, and it
+passes the same contract suite. Its rules are declared, not learned:
+
+1. **Order is preference.** The first route is the default.
+2. **Capability.** A request that offers tools only goes to routes with `supports_tools`. If none
+   qualifies, the call fails. Tools are never silently dropped.
+3. **Fallback follows the runtime's retry.** The router makes one provider call per `complete()`
+   and sends attempt *n* to the *n*-th eligible route (wrapping around). Because the runtime only
+   retries after a *retryable* `ProviderError`, that is the only thing that causes a fallback, and
+   `max_provider_retries` stays the single budget for attempts. The router keeps no state.
+
+The response's `provider` and `model` fields say who answered, and they appear in the
+`model.responded` event. A failed route is named in the `model.retry` event.
+
+### 4.2 Usage and cost accounting (ADR-0012)
+
+```text
+ModelResponse ──► UsageLedger.record(provider, model, usage)      one place, in the runtime
+                        │
+                        ├─► Execution.usage / model_calls          max_total_tokens reads this
+                        └─► PriceTable.cost_of(...) ─► CostReport  max_cost reads this
+```
+
+- The runtime records every response it receives, before validating it, keyed by the provider and
+  model that answered. `Execution.usage` is derived from the ledger, so the token budget, the
+  events and the summary can't disagree.
+- A `PriceTable` (per-model input and output price per million tokens, one currency) comes from
+  the operator: `VANTHOR_PRICE_TABLE` or `AgentRuntime(prices=...)`. VANTHOR ships no prices.
+- **Unknown is `None`, never zero.** A model with no price, or a paid model whose provider didn't
+  report token counts, makes the total unknown. Free has to be stated by pricing a model at `0`.
+- Money is `Decimal` end to end and a string in JSON.
+- `max_cost` ends a run as `BUDGET_EXHAUSTED` (`max_cost`) once the cost passes it, and as
+  `BUDGET_EXHAUSTED` (`cost_unknown`) if the cost can't be computed. It fails closed.
+
+### 4.3 Streaming (ADR-0013)
+
+Streaming is an optional capability. A provider that has it implements `StreamingModelProvider`:
+`complete()` plus `stream(request)`, which yields provider-independent events.
+
+```text
+provider.stream() ──► StreamStart
+                      TextDelta*                              ──► model.delta events (text only)
+                      ToolCallStart ArgumentsDelta* ToolCallEnd
+                      StreamUsage*
+                      StreamStop
+                          │
+                          ▼
+                  StreamAccumulator ──► ModelResponse ──► the same path as complete():
+                                                          ledger, checks, budgets, tools
+```
+
+- **One accumulator, one code path.** `StreamAccumulator` enforces the event order and builds the
+  same `ModelResponse` that `complete()` returns. The contract suite requires the two to be equal
+  for every streaming provider. Everything after "the model answered" is therefore unchanged.
+- **Opt-in.** `AgentRuntime(stream=True)` (the CLI's `--stream`) uses `stream()` when the provider
+  has it and `complete()` otherwise. Without it nothing streams.
+- **Partial tool calls are never acted on.** Argument fragments are text until the call's
+  `ToolCallEnd`, and no `ToolCall` exists until `StreamStop`. A stream that breaks the order, or
+  ends without its stop event, is an `InvalidModelResponse`.
+- **Limits still apply mid-stream.** The cancellation token is checked after every event and the
+  wall-clock limit can fire on every wait. An abandoned stream is closed so the adapter can
+  release its connection.
+- **Retry only while silent.** A retryable failure before any text or tool-call event is retried
+  as usual (and falls back to the next route). After output has started the run fails instead,
+  because a retry would start a second answer behind text that can't be taken back.
+- **A cut stream's tokens are counted** toward the token budget but not as a model call, and they
+  make that model's cost unknown unless it is free.
+
+### 4.4 Hosted providers and optional dependencies (ADR-0014)
+
+A hosted provider brings two things the local ones don't: a vendor SDK and a credential.
+
+- **The SDK is an optional extra.** `uv sync --extra anthropic` installs it. The base install is
+  still Pydantic only. `gateway/anthropic.py` is the only module that may import the SDK, and it
+  does so inside functions, so `import vanthor.gateway` works without it. Selecting the provider
+  without the SDK is a `ConfigurationError` with installation advice. `tests/security/` checks
+  the layering, and CI's `base-install` job checks a real environment without the SDK.
+- **One retry budget.** The SDK would retry by itself. It is built with `max_retries=0`, so a 429
+  or a 529 goes back to the runtime as a retryable `ProviderError`, shows up as a `model.retry`
+  event, and can move to the next route.
+- **The key.** `ANTHROPIC_API_KEY`, held as a `SecretStr` from `Settings` to the adapter. It
+  leaves only in the `Authorization` header. Provider text is scrubbed of it before being quoted,
+  and the adapter's errors don't keep the SDK exception (which references the request) as their
+  cause.
+- **Stop reasons.** `end_turn` and `stop_sequence` end the turn. `max_tokens` and
+  `model_context_window_exceeded` are `MAX_TOKENS`, and a truncated response never passes on a
+  tool call. A `refusal` is a non-retryable `ProviderError`, so it does not fall back to another
+  route. `pause_turn` and unknown reasons are `InvalidModelResponse`.
+- **Cost of lost answers.** A timeout, a connection cut after the request went out, a stream that
+  ends early and a refusal are raised as `unmetered`, so the run's cost becomes unknown instead of
+  too low. A refused connection and an HTTP error status are not. Usage is reported under the
+  requested model, and the non-streaming body is read under a size cap and parsed strictly.
+- **Streaming** maps the SDK's raw events onto the stream events of section 4.3 and uses the same
+  accumulator as every other provider. Tool-call events are held until the stop reason is known.
+- **Not yet:** extended thinking (reasoning blocks are dropped), prompt caching, images.
 
 ## 5. Security model (summary; see [SECURITY.md](SECURITY.md) and ADR-0008)
 
@@ -128,8 +254,17 @@ execution ID). Rendering is a sink concern. `ConsoleSink` prints the tagged line
 CLI, `JsonlSink` writes an audit log, and `MemorySink` drives tests. A failing sink can never break
 an execution. Later sinks will write to the database and feed Mission Control.
 
+`model.delta` carries a piece of streamed text and only appears when streaming is on (section
+4.3). `ConsoleSink` ignores it unless asked to show live text, and strips control characters when
+it does. Every console line and the CLI's final answer go through the same sanitizer
+(`terminal_safe`), because tool names, results, error messages and answers are all text a model
+or a provider chose. `model.responded` carries the per-call tokens and who answered. `usage.reported` is emitted once,
+just before the terminal event, with the cumulative totals, the per-model breakdown and the cost.
+
 ## 7. Deliberately not built yet
 
-Real providers, streaming, persistence, sessions across runs, memory retrieval, plugins, agents,
-an HTTP API, a scheduler, multi-agent orchestration, sandboxed code execution, cost tracking in
-currency. Each has a home in the roadmap, and none of them requires changing the loop's contract.
+More hosted providers (OpenAI), extended thinking, prompt caching and image input for the Anthropic
+adapter (ADR-0014 section 7), retry backoff, an async HTTP client for Ollama streaming, persistence, sessions across runs, memory retrieval, plugins, agents,
+an HTTP API, a scheduler, multi-agent orchestration, sandboxed code execution, spending limits
+across executions (per user, workspace or day), routing with health memory. Each has a home in the
+roadmap, and none of them requires changing the loop's contract.

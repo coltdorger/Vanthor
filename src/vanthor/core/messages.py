@@ -31,6 +31,13 @@ class _Frozen(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 
+# No real call, and no real execution, comes anywhere near this many tokens.
+# Token counts are numbers a provider's server sends, so they are untrusted,
+# and Python integers have no upper limit: without a bound a hostile count
+# flows into the budgets and the cost arithmetic as a 70-digit number.
+MAX_TOKEN_COUNT = 10**15
+
+
 class ToolCall(_Frozen):
     """A model's request to invoke a tool.
 
@@ -59,8 +66,8 @@ class ToolResult(_Frozen):
 class Usage(_Frozen):
     """Token accounting for a single model invocation."""
 
-    input_tokens: int = Field(default=0, ge=0)
-    output_tokens: int = Field(default=0, ge=0)
+    input_tokens: int = Field(default=0, ge=0, le=MAX_TOKEN_COUNT)
+    output_tokens: int = Field(default=0, ge=0, le=MAX_TOKEN_COUNT)
 
     @property
     def total_tokens(self) -> int:

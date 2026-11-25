@@ -7,7 +7,7 @@ import pytest
 from pydantic import BaseModel
 
 from tests.conftest import Harness, run
-from vanthor.core.errors import ProviderError
+from vanthor.core.errors import InvalidModelResponse, ProviderError
 from vanthor.core.messages import Message, Role, ToolCall
 from vanthor.gateway.mock import ArithmeticMockProvider, ScriptedMockProvider, final, tool_use
 from vanthor.gateway.provider import ModelRequest, ModelResponse, StopReason
@@ -50,6 +50,7 @@ def test_model_tool_model_cycle():
         E.MODEL_INVOKED,
         E.MODEL_RESPONDED,
         E.STATE_CHANGED,  # running -> completed
+        E.USAGE_REPORTED,
         E.EXECUTION_COMPLETED,
     ]
 
@@ -292,6 +293,16 @@ def test_retries_are_bounded():
     ex = Harness(provider, limits=ExecutionLimits(max_provider_retries=2)).run("x")
     assert ex.state is S.FAILED
     assert len(provider.requests) == 3
+
+
+def test_adapter_raised_invalid_response_keeps_its_own_code():
+    provider = ScriptedMockProvider([InvalidModelResponse("the reply was not JSON"), final("x")])
+    h = Harness(provider)
+    ex = h.run("x")
+    assert ex.state is S.FAILED
+    assert (ex.error_code, ex.error_message) == ("invalid_model_response", "the reply was not JSON")
+    # Not retried: the second scripted step is never requested.
+    assert len(provider.requests) == 1 and E.MODEL_RETRY not in h.sink.types()
 
 
 def test_empty_final_response_is_invalid():

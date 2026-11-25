@@ -21,7 +21,9 @@ Codex, Cursor and others. Tool-specific files ([CLAUDE.md](CLAUDE.md),
   Agent SDK, OpenClaw or any other agent framework as a dependency of the runtime (ADR-0001).
   Provider SDKs (`anthropic`, `openai`) are allowed, but **only inside `vanthor/gateway/` adapters**.
 - **Development tools aren't runtime dependencies.** Nothing in `src/` may require Claude Code,
-  Codex or Cursor to be installed (ADR-0010).
+  Codex or Cursor to be installed (ADR-0010). The one recorded exception is the experimental CLI
+  bridge in `experimental/` (ADR-0015): it is outside `src/` and the wheel, `src/vanthor` must
+  never import it, and it must not grow.
 - **Default deny.** Never add a code path that runs a tool without a policy decision. Never give the
   model a way to change its own policy, limits or exposed tools.
 - **No unrestricted shell or filesystem access.** No `eval`, `exec`, `subprocess`, `pickle` or
@@ -74,7 +76,8 @@ uv run vanthor run "Calculate 25 multiplied by 17"   # smoke test
 ```
 src/vanthor/
   core/           messages, errors: shared primitives with no internal deps
-  gateway/        provider interface + adapters (mock today; Anthropic/OpenAI/Ollama in v0.2)
+  gateway/        provider interface, adapters (mock, Ollama, Anthropic; OpenAI later), the factory,
+                  streaming, model routing, usage and cost accounting
   tools/          Tool definition, registry, validation/execution, builtin/ tools
   security/       permission policies and approvals (Sentinel)
   context/        context assembly: what the model sees
@@ -82,7 +85,7 @@ src/vanthor/
   observability/  structured events and sinks
   config/         validated settings from VANTHOR_* env vars
   cli/            the `vanthor` command
-tests/unit | integration | security
+tests/unit | integration | security | contract (every provider must pass tests/contract)
 ```
 
 **Dependency direction** (imports flow downward only):

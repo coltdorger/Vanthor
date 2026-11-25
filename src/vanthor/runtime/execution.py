@@ -5,10 +5,13 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from vanthor.core.messages import Message, Usage
+from vanthor.gateway.accounting import CostReport, PriceTable, UsageLedger
 from vanthor.runtime.state import ExecutionState, check_transition
 
 
@@ -26,6 +29,10 @@ class ExecutionLimits(BaseModel):
     timeout_seconds: float = Field(default=60.0, gt=0, le=3600)
     max_total_tokens: int | None = Field(default=None, gt=0)
     max_provider_retries: int = Field(default=1, ge=0, le=5)
+    # In the price table's currency. 0 means "free models only". Enforced only
+    # when the cost is known: a run whose cost can't be computed is stopped
+    # rather than allowed to spend an unknown amount (ADR-0012).
+    max_cost: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 class CancellationToken:
@@ -62,7 +69,10 @@ class Execution:
     messages: list[Message] = field(default_factory=list)
     iterations: int = 0
     tool_calls: int = 0
-    usage: Usage = field(default_factory=Usage)
+    # Every model response is recorded here once, by the runtime. Token totals
+    # and cost are both derived from it, so they can't disagree.
+    ledger: UsageLedger = field(default_factory=UsageLedger)
+    cost: CostReport = field(default_factory=lambda: PriceTable().cost_of(()))
     seen_tool_call_ids: set[str] = field(default_factory=set)
     result: str | None = None
     error_code: str | None = None
@@ -81,3 +91,28 @@ class Execution:
     @property
     def succeeded(self) -> bool:
         return self.state is ExecutionState.COMPLETED
+
+    @property
+    def usage(self) -> Usage:
+        """Cumulative tokens across every model response in this execution."""
+        return self.ledger.total
+
+    @property
+    def model_calls(self) -> int:
+        """Model responses received (failed attempts are not counted)."""
+        return self.ledger.calls
+
+    def usage_summary(self) -> dict[str, Any]:
+        """JSON-safe usage: totals plus the per-model breakdown."""
+        total = self.usage
+        return {
+            "model_calls": self.model_calls,
+            "input_tokens": total.input_tokens,
+            "output_tokens": total.output_tokens,
+            "total_tokens": total.total_tokens,
+            "by_model": [entry.model_dump(mode="json") for entry in self.ledger.by_model()],
+        }
+
+    def cost_summary(self) -> dict[str, Any]:
+        """JSON-safe cost. Amounts are strings, and unknown amounts are null."""
+        return self.cost.model_dump(mode="json")

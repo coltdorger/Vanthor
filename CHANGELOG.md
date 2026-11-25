@@ -6,6 +6,131 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- ADR-0011: what every provider adapter must do (message mapping, retryable versus non-retryable
+  errors, malformed responses, tool-call ID generation, timeouts, no leaked exceptions).
+- A provider contract test suite in `tests/contract/` that every provider must pass, including
+  the same model → tool → model workflow through the unmodified runtime for each provider. New
+  adapters plug in with a small driver.
+- `gateway/ollama.py`: an Ollama adapter (`/api/chat`, non-streaming, tool calling) built on the
+  standard library only. It refuses redirects, ignores proxy environment variables, accepts only
+  `http`/`https` base URLs and caps the response size.
+- `gateway/factory.py`: `build_provider()` selects a provider from configuration.
+- Settings: `VANTHOR_PROVIDER` now accepts `ollama`, plus `VANTHOR_OLLAMA_BASE_URL` and
+  `VANTHOR_PROVIDER_TIMEOUT_SECONDS`.
+- CLI: `vanthor run --provider {mock,ollama} --model NAME`.
+- ADR-0012: usage and cost accounting, and basic model routing.
+- Token tracking: every execution keeps a usage ledger broken down by provider and model
+  (`Execution.ledger`, `usage`, `model_calls`). A new `usage.reported` event carries the totals,
+  the breakdown and the cost, and `model.responded` now says which provider and model answered.
+- Cost tracking: a `PriceTable` (per-model input and output price per million tokens, `Decimal`,
+  one currency) loaded from the JSON file in `VANTHOR_PRICE_TABLE` or passed to
+  `AgentRuntime(prices=...)`. A model with no price makes the cost unknown (`null`), never `0`.
+  VANTHOR ships no prices. See `docs/examples/price-table.json`.
+- `max_cost` execution limit (`VANTHOR_MAX_COST`): ends a run as `budget_exhausted` when the cost
+  passes it, or when the cost can't be computed (`cost_unknown`).
+- Model routing: `gateway/routing.py` adds `RoutingProvider`, a provider that chooses among
+  configured routes by declared order and tool capability and falls back to the next route when
+  the runtime retries a transient failure. Select it with `VANTHOR_PROVIDER=router` and
+  `VANTHOR_ROUTES_FILE` (see `docs/examples/routes.json`). It passes the provider contract suite.
+- Settings: `VANTHOR_MAX_PROVIDER_RETRIES` (previously only settable in code).
+- `vanthor run --json` now includes `provider`, `model`, `model_calls`, `usage.total_tokens`,
+  `usage.by_model` and `cost`.
+
+- ADR-0013: streaming responses.
+- Streaming: `gateway/streaming.py` adds the optional `StreamingModelProvider` protocol
+  (`stream(request)` next to `complete()`), seven provider-independent stream event types, and
+  `StreamAccumulator`, which turns a stream into the same `ModelResponse` that `complete()`
+  returns. The mock providers, the Ollama adapter (`"stream": true`, NDJSON read line by line
+  under the existing size and time caps) and the router all stream.
+- `AgentRuntime(stream=True)` consumes streams when the provider offers them and emits a
+  `model.delta` event for each piece of text. Cancellation and the wall-clock limit apply between
+  chunks, a tool call is only acted on once the whole response has arrived and validated, and a
+  stream is retried only if it failed before producing any output.
+- CLI: `vanthor run --stream` shows the model's text live on stderr (`[STREAM]` lines). stdout,
+  `--quiet` and `--json` output are the same with and without it. New scenario
+  `--scenario stream-cut`.
+- The provider contract suite gains `tests/contract/test_streaming_contract.py`: for every
+  streaming provider the accumulated stream must equal the `complete()` result, and cut or
+  malformed streams must raise the right errors.
+- **Experimental, off by default, not part of the `vanthor` package:** a CLI bridge in
+  `experimental/vanthor_cli_bridge/` that uses a signed-in `claude` or `codex` CLI as the model, so
+  VANTHOR can be tried before an API key is set up. It is a recorded exception to ADR-0010, kept
+  out of the wheel and never imported by VANTHOR. See ADR-0015, which also lists when to remove it,
+  and note that a provider's terms may restrict this use.
+
+- ADR-0014: the Anthropic adapter and optional provider dependencies.
+- `gateway/anthropic.py`: `AnthropicProvider`, the first hosted provider, built on the plain
+  `anthropic` SDK. It implements `complete()` and `stream()`, maps system prompts, tool calls and
+  tool results to the Messages API and back, and passes the provider and streaming contract
+  suites against the real SDK and a fake API on `127.0.0.1`.
+  It marks a timeout, a cut connection, a cut stream and a refusal as unmetered (a refused
+  connection and an HTTP error status are not), reports usage under the requested model, rejects
+  token counts above `MAX_TOKEN_COUNT`, and reads the non-streaming body under a 4 MiB cap with
+  strict JSON parsing.
+- The SDK is an **optional extra** (`uv sync --extra anthropic`, pinned to `>=2.8.0,<2.9`). The
+  base install is unchanged and still imports and runs without it. Selecting the provider without
+  the SDK is a configuration error that says how to install it.
+- Settings: `VANTHOR_PROVIDER=anthropic`, `ANTHROPIC_API_KEY` (held as a secret, never logged)
+  and `VANTHOR_ANTHROPIC_BASE_URL`. There is no default model: set `VANTHOR_MODEL`.
+- CLI: `vanthor run --provider anthropic --model NAME`. A routes file can name the `anthropic`
+  provider.
+- Security tests: only `gateway/anthropic.py` may import the SDK, the harness runs without it,
+  and a fake API that echoes the key can't make it appear in any event, error or `repr`.
+- CI: a `base-install` job that installs VANTHOR without extras and runs the demo.
+
+### Changed
+
+- The SDK's own retries are disabled for the Anthropic adapter, so `VANTHOR_MAX_PROVIDER_RETRIES`
+  stays the only retry budget.
+- `normalize_base_url` moved from `gateway/ollama.py` to `gateway/adapter_support.py`, where both
+  HTTP adapters share it.
+- The `model.invoked` event has a `stream` field saying whether the response was streamed.
+- Cost: a model call that may have been served without becoming a response (a cut stream, a read
+  timeout, an unusable answer, a run stopped mid-call) is recorded as unmetered, so the cost of a
+  priced model becomes unknown instead of being reported too low. Free models stay at `0`.
+- Cost: usage is keyed by the model that was requested from the adapter, not by the model name in
+  the server's reply.
+- The Ollama adapter uses `http.client` in a daemon worker thread instead of `urllib` in the event
+  loop's default executor. Behaviour on the wire is unchanged.
+- `ProviderError` has three new optional attributes: `unmetered`, `provider` and `model`.
+
+### Fixed
+
+- A provider reporting an absurd token count (for example `10**70 + 1`) could raise out of
+  `AgentRuntime.run()` and leave the execution `RUNNING`. Token counts are now bounded, accounting
+  failures end the run as `failed` (`accounting_error`), and any unexpected exception in the
+  runtime ends it as `failed` (`internal_error`).
+- Terminal escape sequences in model output reached the terminal through tool names in console
+  lines and through the final answer on stdout. Every console line and the final answer are now
+  sanitized. `--json` and `--events-file` keep the original text, escaped by JSON. (#44)
+- After a timeout or cancellation during an Ollama call, `run_sync()` and the CLI could hang until
+  the provider's socket timeout. The call is now ended as soon as the run stops.
+- A stream of empty events was not bounded by the accumulator. Events are now capped and empty
+  pieces dropped.
+
+### Security
+
+- `tests/security/` now checks the import layering for every package, including relative imports
+  and `from vanthor import <package>`.
+- A streamed response that is cut off has the tokens it reported counted toward the token budget.
+  It is not counted as a model call, and it makes that model's cost unknown unless it is free.
+- `VANTHOR_MODEL` has no built-in default any more. The mock provider still defaults to
+  `mock-arithmetic-1`, and a real provider reports a clear error when no model is chosen.
+- Console output: the `[MODEL] … responded` line names the provider and model, and a `[USAGE]`
+  line reports tokens and cost before the final `[CORE]` line. `--quiet` output is unchanged.
+- `ModelRequest` gains `attempt` and `ModelResponse` gains `provider`. Both have defaults, so
+  existing adapters are unaffected.
+- A response the runtime rejects (for example `tool_use` with no tool calls) now has its tokens
+  counted, because they were spent.
+
+### Fixed
+
+- An `InvalidModelResponse` raised by a provider adapter now ends the run as `failed` with the
+  code `invalid_model_response` instead of the generic `provider_error`. The provider contract
+  test requires that code for every provider.
+
 ## [0.1.0] - 2026-11-25
 
 The Sprint 001 "Genesis" foundation: a model → tool → model cycle running end to end on a

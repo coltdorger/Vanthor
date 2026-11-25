@@ -1,0 +1,14 @@
+{
+  "routes": [
+    {
+      "name": "local",
+      "provider": "ollama",
+      "model": "llama3.2",
+      "supports_tools": true
+    },
+    {
+      "name": "offline-demo",
+      "provider": "mock"
+    }
+  ]
+}

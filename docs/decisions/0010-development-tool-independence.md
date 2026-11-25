@@ -20,3 +20,6 @@ them, for example by shelling out to a coding agent or using an agent SDK as the
 
 - VANTHOR runs on a clean machine with Python and its declared dependencies only.
 - Any future coding-agent integration is opt-in, permissioned and replaceable.
+- *Update, 2026-11-25:* ADR-0015 records one experimental exception, a CLI bridge that the founder
+  asked for. It lives outside `src/` and outside the wheel, so the rule above still holds for
+  everything this ADR covers.

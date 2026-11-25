@@ -7,7 +7,8 @@ runtime, tool layer, permissions, context and observability that let a model do 
 auditable work. See [FOUNDATION.md](FOUNDATION.md) for the full charter.
 
 > **Status:** `v0.1.0`, Sprint 001 "Genesis". The core harness runs end to end against a
-> deterministic mock provider. Real model providers arrive in v0.2. See [ROADMAP.md](ROADMAP.md).
+> deterministic mock provider, and v0.2 work has added real ones: local models through Ollama
+> and hosted models through Anthropic's API (an optional extra). See [ROADMAP.md](ROADMAP.md).
 
 ## What works today
 
@@ -17,7 +18,7 @@ $ vanthor run "Calculate 25 multiplied by 17"
 [VANTHOR] Execution exe_… created (session ses_…)
 [CORE] State: created -> running
 [MODEL] Invoking mock provider (iteration 1)
-[MODEL] Responded: tool_use (83 in / 12 out tokens)
+[MODEL] mock/mock-arithmetic-1 responded: tool_use (83 in / 12 out tokens)
 [CORE] State: running -> awaiting_tool
 [AGENT] Tool requested: calculator {"operation": "multiply", "a": 25, "b": 17}
 [TOOL] Arguments validated
@@ -26,8 +27,9 @@ $ vanthor run "Calculate 25 multiplied by 17"
 [CONTEXT] 1 tool result(s) appended
 [CORE] State: awaiting_tool -> running
 [MODEL] Invoking mock provider (iteration 2)
-[MODEL] Responded: end_turn (109 in / 4 out tokens)
+[MODEL] mock/mock-arithmetic-1 responded: end_turn (109 in / 4 out tokens)
 [CORE] State: running -> completed
+[USAGE] 2 model call(s), 192 in / 16 out tokens, cost unknown (no price for mock/mock-arithmetic-1)
 [CORE] Execution completed in 2 iteration(s)
 
 VANTHOR: The result is 425.
@@ -44,8 +46,12 @@ demonstrated too:
 | `vanthor run x --scenario runaway --max-iterations 3` | A model stuck in a tool loop ends in `budget_exhausted` |
 | `vanthor run x --scenario provider-error` | A provider outage ends in `failed` with a clear error code |
 | `vanthor run x --scenario flaky-provider` | A transient provider error is retried once, then the run succeeds |
-| `vanthor run "Calculate 6 times 7" --json` | A machine-readable execution summary |
+| `vanthor run "Calculate 6 times 7" --json` | A machine-readable execution summary, with per-model token usage and cost |
 | `vanthor run "..." --events-file events.jsonl` | Every structured event written as JSONL |
+| `vanthor run "Calculate 25 multiplied by 17" --stream` | The model's text shown live as it arrives (`[STREAM]` lines on stderr) |
+| `vanthor run x --scenario stream-cut --stream` | A stream that drops mid-answer fails the run instead of retrying behind half an answer |
+| `vanthor run "What is 6 times 7?" --provider ollama --model llama3.2` | The same loop driven by a local model (see below) |
+| `vanthor run "What is 6 times 7?" --provider anthropic --model <model-id>` | The same loop driven by a hosted model (needs the optional extra and an API key, see below) |
 | `vanthor tools` | Registered tools, their risk level and whether policy grants them |
 
 ## Quick start
@@ -58,6 +64,94 @@ cd vanthor
 uv sync                       # creates .venv with the pinned dependencies from uv.lock
 uv run vanthor run "Calculate 25 multiplied by 17"
 ```
+
+### Using a local model (Ollama): the recommended first real provider
+
+The default provider is the mock, so nothing above needs a model. The recommended way to try a
+real model is a local, open-weight one through [Ollama](https://ollama.com): it costs nothing per
+call and needs no API key. Start Ollama (open the app, or run `ollama serve`), pull a model that
+supports tool calling, and pick it:
+
+```bash
+ollama pull qwen3:8b          # about 16 GB of RAM; on a smaller machine use qwen3:4b or llama3.2
+uv run vanthor run "What is 25 multiplied by 17?" --provider ollama --model qwen3:8b --stream
+```
+
+These are starting suggestions, not benchmarked choices: any Ollama model tagged for tool use
+works. To make it the default for your shell, set `VANTHOR_PROVIDER=ollama` and
+`VANTHOR_MODEL=qwen3:8b`. To make cost reporting say `0` instead of "unknown", price the model at
+zero in a price table (see below).
+
+`VANTHOR_PROVIDER`, `VANTHOR_MODEL` and `VANTHOR_OLLAMA_BASE_URL` (default
+`http://127.0.0.1:11434`) set the same things from the environment. See
+[.env.example](.env.example). A small local model won't always choose to call the tool or phrase
+its answer the same way twice. The harness's behavior (validation, policy, limits, events) is
+identical either way.
+
+### Using a hosted model (Anthropic)
+
+The Anthropic adapter uses the vendor's Python SDK, which is an **optional extra**: the base
+install doesn't include it, and nothing else in VANTHOR needs it. Install it, set your API key
+and choose a model:
+
+```bash
+uv sync --extra anthropic            # plain `uv sync` (the dev setup) already includes it
+export ANTHROPIC_API_KEY=...         # from your Anthropic account. Never commit it
+export VANTHOR_MODEL=<model-id>      # a model your key can use. There is no default
+uv run vanthor run "What is 25 multiplied by 17?" --provider anthropic
+```
+
+On Windows PowerShell use `$env:ANTHROPIC_API_KEY = "..."` and `$env:VANTHOR_MODEL = "..."`.
+
+- **This costs money, and your prompts leave your machine.** Every other provider so far runs
+  locally. Set `VANTHOR_MAX_COST` with a price table (next section) if you want a hard stop.
+- The key is read only from `ANTHROPIC_API_KEY`. VANTHOR never prints it, logs it or puts it in
+  an event, and ignores proxy variables and redirects so it only goes to the API.
+- Without the extra installed, selecting the provider is a clear error telling you to install it.
+- `--stream` works, and a routes file can name `"provider": "anthropic"` next to a local model.
+- Not supported yet: extended thinking, prompt caching and image input.
+
+The reasoning is in
+[ADR-0014](docs/decisions/0014-anthropic-adapter-and-optional-provider-dependencies.md).
+
+### Token usage, cost and routing
+
+Every run reports its token usage per provider and model, in the `[USAGE]` line, in the
+`usage.reported` event and in `--json`. Cost needs prices, and VANTHOR ships none: point
+`VANTHOR_PRICE_TABLE` at a JSON file of your own
+([docs/examples/price-table.json](docs/examples/price-table.json) prices the mock and a local
+model at zero).
+
+```bash
+VANTHOR_PRICE_TABLE=docs/examples/price-table.json uv run vanthor run "Calculate 6 times 7"
+# ... [USAGE] 2 model call(s), 187 in / 16 out tokens, cost 0 USD
+```
+
+A model that isn't in the table makes the cost **unknown** (`null` in JSON), never `0`.
+`VANTHOR_MAX_COST` stops a run once it has cost more than that amount.
+
+To choose between several models, set `VANTHOR_PROVIDER=router` and list the routes in a file
+([docs/examples/routes.json](docs/examples/routes.json)) named by `VANTHOR_ROUTES_FILE`. The first
+route is preferred, a request that needs tools skips routes that can't use them, and a transient
+failure falls back to the next route. The reasoning is in
+[ADR-0012](docs/decisions/0012-usage-cost-accounting-and-model-routing.md).
+
+### Streaming
+
+`--stream` asks the provider for a streamed response and shows the text while it is being
+generated, which matters most with a slow local model (add `--provider ollama --model llama3.2`):
+
+```bash
+uv run vanthor run "Calculate 25 multiplied by 17" --stream
+# ... [MODEL] Invoking mock provider (iteration 2)
+# ... [STREAM] The result is 425.
+```
+
+The live text is progress, so it goes to stderr with the other tagged lines. stdout still gets
+only the final `VANTHOR: ...` line, and `--quiet` and `--json` print exactly what they print
+without the flag. Tool calls are never acted on until the whole response has arrived, and a
+stream that fails after text has appeared is not retried. The reasoning is in
+[ADR-0013](docs/decisions/0013-streaming-responses.md).
 
 ### Quality checks (the same ones CI runs)
 
@@ -72,9 +166,10 @@ uv run pytest --cov
 
 A **modular monolith** in `src/vanthor/`. The **runtime** (`runtime/`) drives an explicit state
 machine and a bounded loop. It asks the **context builder** (`context/`) what the model should see,
-calls a **provider** through a provider-independent interface (`gateway/`), validates any requested
-tool call against the **tool registry** (`tools/`), asks the **permission policy** (`security/`)
-whether it may run (default deny), executes it with a timeout, and feeds the result back. Every
+calls a **provider** (the mock, Ollama, Anthropic, or a router that picks between them) through a provider-independent interface
+(`gateway/`), optionally as a stream, validates any requested tool call against the **tool registry** (`tools/`), asks the
+**permission policy** (`security/`) whether it may run (default deny), executes it with a timeout,
+and feeds the result back. Every
 step is a structured **event** (`observability/`). Details: [ARCHITECTURE.md](ARCHITECTURE.md)
 and the decision records in [docs/decisions/](docs/decisions/).
 

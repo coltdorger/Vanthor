@@ -25,6 +25,7 @@ class EventType(StrEnum):
     EXECUTION_COMPLETED = "execution.completed"
     EXECUTION_FAILED = "execution.failed"
     MODEL_INVOKED = "model.invoked"
+    MODEL_DELTA = "model.delta"
     MODEL_RESPONDED = "model.responded"
     MODEL_RETRY = "model.retry"
     TOOL_REQUESTED = "tool.requested"
@@ -38,6 +39,7 @@ class EventType(StrEnum):
     TOOL_FAILED = "tool.failed"
     CONTEXT_APPENDED = "context.appended"
     LIMIT_REACHED = "limit.reached"
+    USAGE_REPORTED = "usage.reported"
 
 
 class Event(BaseModel):
@@ -102,18 +104,81 @@ class JsonlSink:
 
 
 class ConsoleSink:
-    """Human-readable, tagged progress lines, e.g. ``[TOOL] Result: 425``."""
+    """Human-readable, tagged progress lines, e.g. ``[TOOL] Result: 425``.
 
-    def __init__(self, stream: TextIO | None = None) -> None:
+    With ``live_text=True`` it also writes streamed model text as it arrives
+    (``model.delta`` events), on ``[STREAM]`` lines that grow piece by piece.
+    Without it those events are ignored, so the output is the same whether or
+    not the runtime streamed.
+    """
+
+    def __init__(self, stream: TextIO | None = None, *, live_text: bool = False) -> None:
         self._stream = stream
+        self._live_text = live_text
+        self._mid_line = False  # a [STREAM] line is open and has no newline yet
 
     def handle(self, event: Event) -> None:
+        out = self._stream or sys.stderr
+        if event.type is EventType.MODEL_DELTA:
+            if self._live_text:
+                self._write_delta(out, str(event.data.get("text", "")))
+            return
+        if self._mid_line:
+            print(file=out)  # finish the streamed line before the next tagged one
+            self._mid_line = False
         line = render(event)
         if line is not None:
-            print(line, file=self._stream or sys.stderr)
+            print(line, file=out)
+
+    def _write_delta(self, out: TextIO, text: str) -> None:
+        for number, part in enumerate(terminal_safe(text, keep="\n").split("\n")):
+            if number:
+                print(file=out)
+                self._mid_line = False
+            if part:
+                if not self._mid_line:
+                    out.write(f"{STREAM_TAG} ")
+                    self._mid_line = True
+                out.write(part)
+        out.flush()  # a delta that waits in a buffer isn't live
+
+
+STREAM_TAG = "[STREAM]"
+
+
+def terminal_safe(text: str, *, keep: str = "") -> str:
+    """Make untrusted text safe to write to a terminal.
+
+    Model output, tool names, tool results and provider messages all end up
+    on someone's screen. A terminal obeys what it is sent: an escape sequence
+    can clear the screen, move the cursor over earlier lines, recolor or
+    retitle the window. So every character that isn't printable is replaced
+    with a space. That covers the C0 and C1 control characters (ESC, BEL, CR,
+    backspace) and the invisible Unicode format characters that reorder text
+    (the bidirectional overrides). ``keep`` lists the exceptions a caller
+    wants, such as ``"\\n\\t"`` for text that is meant to span lines.
+
+    This is the one sanitizer for terminal output. Structured sinks (JSONL,
+    ``--json``) don't need it: JSON escapes control characters itself, and
+    they keep the original text.
+    """
+    return "".join(ch if ch in keep or ch.isprintable() else " " for ch in text)
 
 
 def render(event: Event) -> str | None:
+    """One console line for ``event``, safe to print, or None for no line.
+
+    Event data is full of text the model or a provider chose (tool names,
+    arguments, results, error messages, model names). The finished line is
+    sanitized as a whole instead of field by field, so a field added later
+    can't be forgotten, and a newline in a value can't start a second line
+    that looks like one of the harness's own.
+    """
+    line = _render(event)
+    return None if line is None else terminal_safe(line)
+
+
+def _render(event: Event) -> str | None:
     d = event.data
     match event.type:
         case EventType.EXECUTION_CREATED:
@@ -122,9 +187,13 @@ def render(event: Event) -> str | None:
             return f"[CORE] State: {d['from']} -> {d['to']}"
         case EventType.MODEL_INVOKED:
             return f"[MODEL] Invoking {d['provider']} provider (iteration {d['iteration']})"
+        case EventType.MODEL_DELTA:
+            # A piece of text is not a line. ConsoleSink writes these itself
+            # when asked to show streamed text.
+            return None
         case EventType.MODEL_RESPONDED:
             return (
-                f"[MODEL] Responded: {d['stop_reason']} "
+                f"[MODEL] {d['provider']}/{d['model']} responded: {d['stop_reason']} "
                 f"({d['input_tokens']} in / {d['output_tokens']} out tokens)"
             )
         case EventType.MODEL_RETRY:
@@ -151,8 +220,28 @@ def render(event: Event) -> str | None:
             return f"[CONTEXT] {d['count']} tool result(s) appended"
         case EventType.LIMIT_REACHED:
             return f"[LIMIT] {d['limit']} reached ({d['detail']})"
+        case EventType.USAGE_REPORTED:
+            return (
+                f"[USAGE] {d['model_calls']} model call(s), {d['input_tokens']} in / "
+                f"{d['output_tokens']} out tokens, cost {_render_cost(d['cost'])}"
+            )
         case EventType.EXECUTION_COMPLETED:
             return f"[CORE] Execution completed in {d['iterations']} iteration(s)"
         case EventType.EXECUTION_FAILED:
             return f"[CORE] Execution ended: {d['state']} ({d['code']}: {d['message']})"
     return None  # pragma: no cover - exhaustive match
+
+
+_UNKNOWN_COST_REASONS = {"no_price": "no price for", "usage_missing": "no token counts from"}
+
+
+def _render_cost(cost: dict[str, Any]) -> str:
+    """``0.0042 USD``, or ``unknown (...)`` with the reason. Never a guessed number."""
+    if cost["total"] is not None:
+        return f"{cost['total']} {cost['currency']}"
+    reasons = "; ".join(
+        f"{_UNKNOWN_COST_REASONS[entry['unknown_reason']]} {entry['provider']}/{entry['model']}"
+        for entry in cost["by_model"]
+        if entry["cost"] is None
+    )
+    return f"unknown ({reasons})" if reasons else "unknown"

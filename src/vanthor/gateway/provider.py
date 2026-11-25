@@ -40,6 +40,11 @@ class ModelRequest(BaseModel):
     messages: tuple[Message, ...]
     tools: tuple[ToolSpec, ...] = ()
     max_output_tokens: int = Field(default=1024, gt=0)
+    # Which try of this model invocation this is: 1 first, then 2, 3, ... as
+    # the runtime retries after a retryable ProviderError. Adapters ignore it.
+    # RoutingProvider uses it to pick the fallback route, which is what keeps
+    # the runtime's retry budget the only one (ADR-0012).
+    attempt: int = Field(default=1, ge=1)
 
 
 class ModelResponse(BaseModel):
@@ -56,6 +61,10 @@ class ModelResponse(BaseModel):
     stop_reason: StopReason
     usage: Usage = Usage()
     model: str = "unknown"
+    # The provider that produced this response, when that is not simply the
+    # provider the caller invoked. RoutingProvider sets it. Adapters leave it
+    # None and the runtime falls back to the name of the provider it called.
+    provider: str | None = None
 
     @model_validator(mode="after")
     def _check(self) -> ModelResponse:

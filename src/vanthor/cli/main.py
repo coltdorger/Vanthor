@@ -6,11 +6,17 @@ Examples::
     vanthor run "Calculate 25 multiplied by 17" --deny-tool calculator
     vanthor run "anything" --scenario unknown-tool
     vanthor run "anything" --scenario runaway --max-iterations 3
+    vanthor run "What is 6 times 7?" --provider ollama --model llama3.2
+    vanthor run "Calculate 25 multiplied by 17" --stream
     vanthor tools
 
 Progress lines go to stderr and the final answer goes to stdout, so
 ``vanthor run ... > answer.txt`` captures only the answer. The exit code is 0
 only when the execution completed.
+
+``--stream`` asks the provider for a streamed response and shows the text as
+it arrives. That text is progress, so it goes to stderr with the other
+progress lines, and stdout is the same with and without the flag (ADR-0013).
 """
 
 from __future__ import annotations
@@ -26,9 +32,10 @@ from vanthor import __version__
 from vanthor.cli.scenarios import SCENARIOS, build_scenario
 from vanthor.config.settings import Settings
 from vanthor.core.errors import ConfigurationError
-from vanthor.gateway.mock import ArithmeticMockProvider
+from vanthor.gateway.factory import DEFAULT_MOCK_MODEL, PROVIDER_NAMES, build_provider
 from vanthor.gateway.provider import ModelProvider
-from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink
+from vanthor.gateway.streaming import StreamingModelProvider
+from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink, terminal_safe
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import Execution
 from vanthor.security.policy import AllowlistPolicy
@@ -47,8 +54,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--scenario",
         choices=sorted(SCENARIOS),
-        help="replace the mock model with a scripted failure scenario",
+        help="replace the configured provider with a scripted failure scenario",
     )
+    run.add_argument("--provider", choices=PROVIDER_NAMES, help="override VANTHOR_PROVIDER")
+    run.add_argument("--model", help="override VANTHOR_MODEL")
     run.add_argument(
         "--deny-tool",
         action="append",
@@ -59,6 +68,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--max-iterations", type=int, help="override VANTHOR_MAX_ITERATIONS")
     run.add_argument("--timeout", type=float, help="override VANTHOR_TIMEOUT_SECONDS")
     run.add_argument("--events-file", type=Path, help="also write JSONL events to this file")
+    run.add_argument(
+        "--stream",
+        action="store_true",
+        help="stream the model's response and show its text live on stderr "
+        "(stdout, --quiet and --json output are unchanged)",
+    )
     run.add_argument("--quiet", action="store_true", help="print only the final answer")
     run.add_argument("--json", action="store_true", help="print a JSON execution summary")
 
@@ -98,6 +113,10 @@ def _cmd_tools(settings: Settings, out: TextIO) -> int:
 
 def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
     overrides: dict[str, object] = {}
+    if args.provider is not None:
+        overrides["provider"] = args.provider
+    if args.model is not None:
+        overrides["model"] = args.model
     if args.max_iterations is not None:
         overrides["max_iterations"] = args.max_iterations
     if args.timeout is not None:
@@ -109,24 +128,37 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
         print(f"error: invalid option: {exc}", file=err)
         return EXIT_USAGE
 
+    provider: ModelProvider
+    try:
+        if args.scenario:
+            # A scenario is a scripted mock, whatever provider is configured.
+            provider = build_scenario(args.scenario)
+            model = settings.model or DEFAULT_MOCK_MODEL
+        else:
+            provider_config = settings.provider_config()
+            provider, model = build_provider(provider_config), provider_config.resolved_model()
+        prices = settings.prices()
+    except ConfigurationError as exc:
+        print(f"error: {exc.message}", file=err)
+        return EXIT_USAGE
+
     events = EventBus()
     verbose = not args.quiet and not args.json
     if verbose:
-        events.add(ConsoleSink(err))
+        events.add(ConsoleSink(err, live_text=args.stream))
     if args.events_file:
         events.add(JsonlSink(args.events_file))
 
-    provider: ModelProvider = (
-        build_scenario(args.scenario) if args.scenario else ArithmeticMockProvider(settings.model)
-    )
     granted = [t for t in settings.allowed_tools if t not in set(args.deny_tool)]
     runtime = AgentRuntime(
         provider=provider,
         registry=builtin_registry(),
         policy=AllowlistPolicy(granted),
-        model=settings.model,
+        model=model,
         limits=settings.limits(),
         events=events,
+        prices=prices,
+        stream=args.stream,
     )
     if verbose:
         print(
@@ -134,9 +166,16 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
             f"granted tools={granted or 'none'})",
             file=err,
         )
+        if args.stream and not isinstance(provider, StreamingModelProvider):
+            print(
+                f"[VANTHOR] Provider {provider.name} can't stream: responses will arrive whole",
+                file=err,
+            )
     execution = runtime.run_sync(args.objective)
 
     if args.json:
+        usage = execution.usage_summary()
+        del usage["model_calls"]  # reported next to iterations and tool_calls
         summary = {
             "execution_id": execution.id,
             "session_id": execution.session_id,
@@ -144,9 +183,13 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
             "result": execution.result,
             "error_code": execution.error_code,
             "error_message": execution.error_message,
+            "provider": execution.provider,
+            "model": execution.model,
             "iterations": execution.iterations,
             "tool_calls": execution.tool_calls,
-            "usage": execution.usage.model_dump(),
+            "model_calls": execution.model_calls,
+            "usage": usage,
+            "cost": execution.cost_summary(),
         }
         print(json.dumps(summary, indent=2), file=out)
     else:
@@ -157,12 +200,19 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
 
 
 def _print_outcome(execution: Execution, out: TextIO) -> None:
+    # The answer is model output and the error message can quote a provider,
+    # so both are untrusted text on their way to a terminal. An answer may
+    # span lines and use tabs, and everything else that isn't printable is
+    # replaced. ``--json`` is the way to get the text exactly as it was: JSON
+    # escapes control characters instead of sending them.
     if execution.succeeded:
-        print(f"VANTHOR: {execution.result}", file=out)
+        print(f"VANTHOR: {terminal_safe(execution.result or '', keep='\n\t')}", file=out)
     else:
         print(
-            f"VANTHOR: execution {execution.state.value} "
-            f"({execution.error_code}: {execution.error_message})",
+            terminal_safe(
+                f"VANTHOR: execution {execution.state.value} "
+                f"({execution.error_code}: {execution.error_message})"
+            ),
             file=out,
         )
 

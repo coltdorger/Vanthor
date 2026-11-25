@@ -10,14 +10,39 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from typing import Literal
+from decimal import Decimal
+from pathlib import Path
+from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from vanthor.core.errors import ConfigurationError
+from vanthor.gateway.accounting import PriceTable, load_price_table
+from vanthor.gateway.adapter_support import normalize_base_url
+from vanthor.gateway.anthropic import DEFAULT_BASE_URL as DEFAULT_ANTHROPIC_BASE_URL
+from vanthor.gateway.anthropic import normalize_anthropic_base_url
+from vanthor.gateway.factory import ProviderConfig, RouteConfig, load_routes
+from vanthor.gateway.ollama import DEFAULT_BASE_URL, DEFAULT_TIMEOUT_SECONDS
 from vanthor.runtime.execution import ExecutionLimits
 
 ENV_PREFIX = "VANTHOR_"
+# Settings that are read from a variable without the VANTHOR_ prefix. A
+# provider's API key keeps the name the provider's own tools and docs use, so
+# there is one variable to set and one to rotate (ADR-0014).
+UNPREFIXED_ENV = {"anthropic_api_key": "ANTHROPIC_API_KEY"}
+
+
+def env_name(field_name: str) -> str:
+    """The environment variable a settings field is read from."""
+    return UNPREFIXED_ENV.get(field_name, ENV_PREFIX + field_name.upper())
 
 
 class Settings(BaseModel):
@@ -25,13 +50,75 @@ class Settings(BaseModel):
 
     environment: Literal["development", "test", "production"] = "development"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
-    provider: Literal["mock"] = "mock"  # real providers arrive in v0.2
-    model: str = Field(default="mock-arithmetic-1", min_length=1)
+    provider: Literal["mock", "ollama", "anthropic", "router"] = "mock"
+    # None means "the provider's default". Only the mock has one; a real
+    # provider reports a clear error when the model is missing (see
+    # ProviderConfig.resolved_model), at the point a run actually needs it.
+    model: str | None = Field(default=None, min_length=1)
+    ollama_base_url: str = DEFAULT_BASE_URL
+    # Read from ANTHROPIC_API_KEY. A SecretStr, so printing or logging the
+    # settings shows asterisks. It has no default and is never written anywhere.
+    anthropic_api_key: SecretStr | None = None
+    # The override exists for tests and gateways. It must be https, except for
+    # a local host, because every request carries the key.
+    anthropic_base_url: str = DEFAULT_ANTHROPIC_BASE_URL
+    # How long one model call may take. The execution-wide timeout_seconds
+    # below still bounds the whole run.
+    provider_timeout_seconds: float = Field(default=DEFAULT_TIMEOUT_SECONDS, gt=0, le=600)
     allowed_tools: tuple[str, ...] = ("calculator",)
     max_iterations: int = Field(default=8, ge=1, le=100)
     max_tool_calls: int = Field(default=16, ge=0, le=500)
     timeout_seconds: float = Field(default=60.0, gt=0, le=3600)
     max_total_tokens: int | None = Field(default=None, gt=0)
+    # How many times one model invocation may be retried after a retryable
+    # provider error. With the router, each retry goes to the next route.
+    max_provider_retries: int = Field(default=1, ge=0, le=5)
+    # A JSON file listing the router's routes. Read only when provider=router.
+    routes_file: Path | None = None
+    # A JSON file of per-model prices. Without one, costs are reported as unknown.
+    price_table: Path | None = None
+    # Stop a run once its cost passes this amount, in the price table's currency.
+    max_cost: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _max_cost_needs_prices(self) -> Self:
+        if self.max_cost is not None and self.price_table is None:
+            # Without prices every cost is unknown, and an unknown cost stops a
+            # run that has a cost limit. Say so now instead of after one call.
+            raise ValueError("VANTHOR_MAX_COST needs VANTHOR_PRICE_TABLE: no prices are known")
+        return self
+
+    @field_validator("ollama_base_url")
+    @classmethod
+    def _check_base_url(cls, value: str) -> str:
+        # Validated at startup so a typo fails here, not on the first model call.
+        return normalize_base_url(value)
+
+    @field_validator("anthropic_base_url")
+    @classmethod
+    def _check_anthropic_base_url(cls, value: str) -> str:
+        return normalize_anthropic_base_url(value)
+
+    def provider_config(self) -> ProviderConfig:
+        return ProviderConfig(
+            provider=self.provider,
+            model=self.model,
+            ollama_base_url=self.ollama_base_url,
+            anthropic_api_key=self.anthropic_api_key,
+            anthropic_base_url=self.anthropic_base_url,
+            timeout_seconds=self.provider_timeout_seconds,
+            routes=self.routes(),
+        )
+
+    def routes(self) -> tuple[RouteConfig, ...]:
+        """The router's routes. Empty unless the router is the selected provider."""
+        if self.provider != "router" or self.routes_file is None:
+            return ()
+        return load_routes(self.routes_file)
+
+    def prices(self) -> PriceTable:
+        """The configured price table, or an empty one (every cost unknown)."""
+        return PriceTable() if self.price_table is None else load_price_table(self.price_table)
 
     def limits(self) -> ExecutionLimits:
         return ExecutionLimits(
@@ -39,6 +126,8 @@ class Settings(BaseModel):
             max_tool_calls=self.max_tool_calls,
             timeout_seconds=self.timeout_seconds,
             max_total_tokens=self.max_total_tokens,
+            max_provider_retries=self.max_provider_retries,
+            max_cost=self.max_cost,
         )
 
     @classmethod
@@ -46,7 +135,7 @@ class Settings(BaseModel):
         env = os.environ if environ is None else environ
         raw: dict[str, object] = {}
         for field_name in cls.model_fields:
-            value = env.get(ENV_PREFIX + field_name.upper())
+            value = env.get(env_name(field_name))
             if value is None or value == "":
                 continue
             if field_name == "allowed_tools":
@@ -56,7 +145,10 @@ class Settings(BaseModel):
         try:
             return cls.model_validate(raw)
         except ValidationError as exc:
+            # A whole-settings check has no field location: its message names
+            # the variables itself.
             problems = "; ".join(
-                f"{ENV_PREFIX}{str(e['loc'][0]).upper()}: {e['msg']}" for e in exc.errors()
+                f"{env_name(str(e['loc'][0]))}: {e['msg']}" if e["loc"] else e["msg"]
+                for e in exc.errors()
             )
             raise ConfigurationError(f"invalid configuration: {problems}") from exc

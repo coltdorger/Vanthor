@@ -8,7 +8,7 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 | Version | Name | Target | Release gate | Status |
 |---|---|---|---|---|
 | v0.1 | **Genesis** | Nov 24 – Dec 6, 2026 | Complete model → tool → model cycle on our own harness | 🟡 |
-| v0.2 | Intelligence gateway | Dec 2026 | Same workflows across multiple providers with no core changes | ⬜ |
+| v0.2 | Intelligence gateway | Dec 2026 | Same workflows across multiple providers with no core changes | 🟡 |
 | v0.3 | Persistent memory | Jan 2027 | Resume conversations and retrieve project knowledge across sessions | ⬜ |
 | v0.4 | Extensibility & security | Feb 2027 | Controlled plugins, enforceable permissions across isolated workspaces | ⬜ |
 | v0.5 | Persistent agents | Mar 2027 | A background agent completes bounded tasks without an interactive session | ⬜ |
@@ -38,11 +38,20 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 
 ## v0.2 preview: what's next
 
-1. `gateway/anthropic.py`: first real provider (plain `anthropic` SDK), behind an optional extra.
-2. `gateway/ollama.py`: local models (Ollama is already installed on the dev laptop).
-3. A provider-contract test suite every adapter must pass (including the mock).
-4. Streaming events in the gateway interface.
+1. `gateway/anthropic.py`: first hosted provider (plain `anthropic` SDK), behind an optional
+   extra. ✅ (ADR-0014. Still needs a manual smoke test with a real API key before v0.2 ships)
+2. `gateway/ollama.py`: local models (Ollama is already installed on the dev laptop). ✅
+   (ADR-0011. The recommended first real provider. Still needs a smoke test against a real
+   Ollama server)
+3. A provider-contract test suite every adapter must pass (including the mock). ✅ (ADR-0011,
+   `tests/contract/`)
+4. Streaming events in the gateway interface. ✅ (ADR-0013: an optional `stream()` capability,
+   one accumulator, `vanthor run --stream`)
 5. Cost tracking: a per-model price table, with `Usage` converted to currency per execution.
-6. Basic model routing (a configurable choice by capability and cost).
+   ✅ (ADR-0012, with per-model token tracking and a `max_cost` limit)
+6. Basic model routing (a configurable choice by capability and cost). ✅ (ADR-0012: declared
+   order, tool capability, fallback on transient failures)
 7. FastAPI app with `/health` and `POST /executions` (local only, no public exposure).
 8. A Docker / Compose development environment (once Docker is installed).
+9. Experimental only: a CLI bridge to a signed-in Claude Code or Codex CLI, outside the product
+   package and off by default. ✅ (ADR-0015)
