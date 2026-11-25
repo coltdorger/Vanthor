@@ -85,6 +85,26 @@ def test_no_shell_or_unsafe_deserialization_modules():
     assert offenders == []
 
 
+def test_lower_layers_never_import_the_runtime():
+    # AGENTS.md §5: imports flow downward only. A provider adapter, a tool or a
+    # policy that could reach the runtime (or the settings and CLI above it)
+    # could reach the things that are supposed to constrain it.
+    forbidden = ("vanthor.runtime", "vanthor.config", "vanthor.cli")
+    offenders = []
+    for package in ("core", "gateway", "tools", "security"):
+        for path in sorted((SRC / package).rglob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                names = []
+                if isinstance(node, ast.Import):
+                    names = [a.name for a in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    names = [node.module]
+                offenders += [
+                    f"{package}/{path.name}: {n}" for n in names if n.startswith(forbidden)
+                ]
+    assert offenders == []
+
+
 def test_runtime_default_policy_must_be_explicit():
     # The runtime has no default policy: callers must pass one, so "forgot to
     # configure security" is a TypeError rather than an open door.

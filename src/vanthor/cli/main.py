@@ -6,6 +6,7 @@ Examples::
     vanthor run "Calculate 25 multiplied by 17" --deny-tool calculator
     vanthor run "anything" --scenario unknown-tool
     vanthor run "anything" --scenario runaway --max-iterations 3
+    vanthor run "What is 6 times 7?" --provider ollama --model llama3.2
     vanthor tools
 
 Progress lines go to stderr and the final answer goes to stdout, so
@@ -26,7 +27,7 @@ from vanthor import __version__
 from vanthor.cli.scenarios import SCENARIOS, build_scenario
 from vanthor.config.settings import Settings
 from vanthor.core.errors import ConfigurationError
-from vanthor.gateway.mock import ArithmeticMockProvider
+from vanthor.gateway.factory import DEFAULT_MOCK_MODEL, PROVIDER_NAMES, build_provider
 from vanthor.gateway.provider import ModelProvider
 from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink
 from vanthor.runtime.agent import AgentRuntime
@@ -47,8 +48,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--scenario",
         choices=sorted(SCENARIOS),
-        help="replace the mock model with a scripted failure scenario",
+        help="replace the configured provider with a scripted failure scenario",
     )
+    run.add_argument("--provider", choices=PROVIDER_NAMES, help="override VANTHOR_PROVIDER")
+    run.add_argument("--model", help="override VANTHOR_MODEL")
     run.add_argument(
         "--deny-tool",
         action="append",
@@ -98,6 +101,10 @@ def _cmd_tools(settings: Settings, out: TextIO) -> int:
 
 def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
     overrides: dict[str, object] = {}
+    if args.provider is not None:
+        overrides["provider"] = args.provider
+    if args.model is not None:
+        overrides["model"] = args.model
     if args.max_iterations is not None:
         overrides["max_iterations"] = args.max_iterations
     if args.timeout is not None:
@@ -109,6 +116,19 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
         print(f"error: invalid option: {exc}", file=err)
         return EXIT_USAGE
 
+    provider: ModelProvider
+    try:
+        if args.scenario:
+            # A scenario is a scripted mock, whatever provider is configured.
+            provider = build_scenario(args.scenario)
+            model = settings.model or DEFAULT_MOCK_MODEL
+        else:
+            provider_config = settings.provider_config()
+            provider, model = build_provider(provider_config), provider_config.resolved_model()
+    except ConfigurationError as exc:
+        print(f"error: {exc.message}", file=err)
+        return EXIT_USAGE
+
     events = EventBus()
     verbose = not args.quiet and not args.json
     if verbose:
@@ -116,15 +136,12 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
     if args.events_file:
         events.add(JsonlSink(args.events_file))
 
-    provider: ModelProvider = (
-        build_scenario(args.scenario) if args.scenario else ArithmeticMockProvider(settings.model)
-    )
     granted = [t for t in settings.allowed_tools if t not in set(args.deny_tool)]
     runtime = AgentRuntime(
         provider=provider,
         registry=builtin_registry(),
         policy=AllowlistPolicy(granted),
-        model=settings.model,
+        model=model,
         limits=settings.limits(),
         events=events,
     )

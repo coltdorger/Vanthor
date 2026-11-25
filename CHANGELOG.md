@@ -6,6 +6,26 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- ADR-0011: what every provider adapter must do (message mapping, retryable versus non-retryable
+  errors, malformed responses, tool-call ID generation, timeouts, no leaked exceptions).
+- A provider contract test suite in `tests/contract/` that every provider must pass, including
+  the same model → tool → model workflow through the unmodified runtime for each provider. New
+  adapters plug in with a small driver.
+- `gateway/ollama.py`: an Ollama adapter (`/api/chat`, non-streaming, tool calling) built on the
+  standard library only. It refuses redirects, ignores proxy environment variables, accepts only
+  `http`/`https` base URLs and caps the response size.
+- `gateway/factory.py`: `build_provider()` selects a provider from configuration.
+- Settings: `VANTHOR_PROVIDER` now accepts `ollama`, plus `VANTHOR_OLLAMA_BASE_URL` and
+  `VANTHOR_PROVIDER_TIMEOUT_SECONDS`.
+- CLI: `vanthor run --provider {mock,ollama} --model NAME`.
+
+### Changed
+
+- `VANTHOR_MODEL` has no built-in default any more. The mock provider still defaults to
+  `mock-arithmetic-1`, and a real provider reports a clear error when no model is chosen.
+
 ## [0.1.0] - 2026-11-25
 
 The Sprint 001 "Genesis" foundation: a model → tool → model cycle running end to end on a

@@ -40,7 +40,7 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 | Module | Subsystem (FOUNDATION §5.2) | Responsibility | Key types |
 |---|---|---|---|
 | `core/` | Core | Provider-independent conversation primitives and the error hierarchy | `Message`, `ToolCall`, `ToolResult`, `Usage`, `VanthorError` |
-| `gateway/` | Gateway | The provider interface and its adapters. Only adapters may import provider SDKs | `ModelProvider`, `ModelRequest`, `ModelResponse`, `ToolSpec`, `ArithmeticMockProvider`, `ScriptedMockProvider` |
+| `gateway/` | Gateway | The provider interface and its adapters. Only adapters may import provider SDKs | `ModelProvider`, `ModelRequest`, `ModelResponse`, `ToolSpec`, `OllamaProvider`, `ArithmeticMockProvider`, `ScriptedMockProvider`, `build_provider` |
 | `tools/` | Nexus (initial) | Tool definitions, registration, argument validation, timed execution, result normalization | `Tool`, `ToolRegistry`, `RiskLevel`, `calculator_tool` |
 | `security/` | Sentinel (initial) | Permission policy (default deny) and human approval | `PermissionPolicy`, `AllowlistPolicy`, `Approver`, `DenyingApprover` |
 | `context/` | Memory (initial) | Assembles each model request: system prompt, history, tools | `ContextBuilder` |
@@ -93,15 +93,37 @@ Key design choices:
   thread. Python can't kill threads, so a timed-out sync handler finishes in the background, which
   is why long-running tools must be async.
 
-## 4. The gateway contract (ADR-0004)
+## 4. The gateway contract (ADR-0004, ADR-0011)
 
 The runtime only ever sees `ModelRequest` → `ModelResponse`. A provider adapter must:
 
-1. Translate `core.messages` types into the provider's wire format, and translate back.
+1. Translate `core.messages` types into the provider's wire format, and translate back. Tool-call
+   arguments always arrive as a `dict`.
 2. Map provider stop reasons onto `StopReason` and token counts onto `Usage`.
-3. Raise `ProviderError(retryable=True)` for transient failures (429, 5xx, timeouts), and
-   `ProviderError(retryable=False)` otherwise.
-4. Never leak SDK objects outside the adapter.
+3. Raise `ProviderError(retryable=True)` for transient failures (timeouts, refused or dropped
+   connections, 408/425/429, 5xx), and `ProviderError(retryable=False)` for the rest (other 4xx,
+   TLS failures, adapter bugs). Adapters classify failures. They never retry.
+4. Raise `InvalidModelResponse` when the call succeeded but the answer can't be mapped (not JSON,
+   wrong shape, over the size cap, malformed tool call).
+5. Give every tool call an ID, generating one (`new_tool_call_id()`) when the provider has none.
+6. Bound every network call with a timeout, and never leak SDK objects or raw exceptions.
+
+**The contract is executable.** `tests/contract/test_provider_contract.py` runs the same
+behavioral tests against every provider through a small per-provider *driver*
+(`tests/contract/drivers.py`). It includes the v0.2 release-gate test: the same
+model → tool → model workflow through the unmodified runtime, once per provider. A new adapter is
+done when it has a driver and passes that file unchanged.
+
+| Provider | Module | Backend | Notes |
+|---|---|---|---|
+| `mock` | `gateway/mock.py` | none | Deterministic. The default, used by CI and the demo |
+| `ollama` | `gateway/ollama.py` | Ollama `POST /api/chat` | Standard library only (`urllib` in a worker thread). Non-streaming. No redirects, no proxies, `http`/`https` only, response size capped |
+
+**Selection is configuration.** `gateway/factory.py` turns a `ProviderConfig` (built by
+`Settings.provider_config()` from `VANTHOR_PROVIDER`, `VANTHOR_MODEL`, `VANTHOR_OLLAMA_BASE_URL`
+and `VANTHOR_PROVIDER_TIMEOUT_SECONDS`, or the CLI's `--provider` and `--model`) into a provider.
+The factory takes its own config type rather than `Settings` because `config/` imports `runtime/`
+and `gateway/` must not.
 
 The runtime applies bounded retries (`max_provider_retries`) and treats every response as
 untrusted. It checks the role, rejects `tool_use` responses with no calls, and rejects empty answers.
@@ -130,6 +152,6 @@ an execution. Later sinks will write to the database and feed Mission Control.
 
 ## 7. Deliberately not built yet
 
-Real providers, streaming, persistence, sessions across runs, memory retrieval, plugins, agents,
+Hosted providers (Anthropic, OpenAI), streaming, persistence, sessions across runs, memory retrieval, plugins, agents,
 an HTTP API, a scheduler, multi-agent orchestration, sandboxed code execution, cost tracking in
 currency. Each has a home in the roadmap, and none of them requires changing the loop's contract.
