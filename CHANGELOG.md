@@ -55,8 +55,28 @@ All notable changes to VANTHOR are documented here. The format follows
   streaming provider the accumulated stream must equal the `complete()` result, and cut or
   malformed streams must raise the right errors.
 
+- ADR-0014: the Anthropic adapter and optional provider dependencies.
+- `gateway/anthropic.py`: `AnthropicProvider`, the first hosted provider, built on the plain
+  `anthropic` SDK. It implements `complete()` and `stream()`, maps system prompts, tool calls and
+  tool results to the Messages API and back, and passes the provider and streaming contract
+  suites against the real SDK and a fake API on `127.0.0.1`.
+- The SDK is an **optional extra** (`uv sync --extra anthropic`, pinned to `>=2.8.0,<2.9`). The
+  base install is unchanged and still imports and runs without it. Selecting the provider without
+  the SDK is a configuration error that says how to install it.
+- Settings: `VANTHOR_PROVIDER=anthropic`, `ANTHROPIC_API_KEY` (held as a secret, never logged)
+  and `VANTHOR_ANTHROPIC_BASE_URL`. There is no default model: set `VANTHOR_MODEL`.
+- CLI: `vanthor run --provider anthropic --model NAME`. A routes file can name the `anthropic`
+  provider.
+- Security tests: only `gateway/anthropic.py` may import the SDK, the harness runs without it,
+  and a fake API that echoes the key can't make it appear in any event, error or `repr`.
+- CI: a `base-install` job that installs VANTHOR without extras and runs the demo.
+
 ### Changed
 
+- The SDK's own retries are disabled for the Anthropic adapter, so `VANTHOR_MAX_PROVIDER_RETRIES`
+  stays the only retry budget.
+- `normalize_base_url` moved from `gateway/ollama.py` to `gateway/adapter_support.py`, where both
+  HTTP adapters share it.
 - The `model.invoked` event has a `stream` field saying whether the response was streamed.
 - A streamed response that is cut off has the tokens it reported counted toward the token budget.
   It is not counted as a model call, and it makes that model's cost unknown unless it is free.
