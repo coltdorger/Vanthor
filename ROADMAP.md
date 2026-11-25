@@ -9,7 +9,7 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 |---|---|---|---|---|
 | v0.1 | **Genesis** | Nov 24 – Dec 6, 2026 | Complete model → tool → model cycle on our own harness | 🟡 |
 | v0.2 | Intelligence gateway | Dec 2026 | Same workflows across multiple providers with no core changes | 🟡 |
-| v0.3 | Persistent memory | Jan 2027 | Resume conversations and retrieve project knowledge across sessions | ⬜ |
+| v0.3 | Persistent memory | Jan 2027 | Resume conversations and retrieve project knowledge across sessions | 🟡 |
 | v0.4 | Extensibility & security | Feb 2027 | Controlled plugins, enforceable permissions across isolated workspaces | ⬜ |
 | v0.5 | Persistent agents | Mar 2027 | A background agent completes bounded tasks without an interactive session | ⬜ |
 | v0.6 | Multi-agent orchestration | Apr 2027 | Specialized agents collaborate with observable histories | ⬜ |
@@ -55,3 +55,19 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 8. A Docker / Compose development environment (once Docker is installed).
 9. Experimental only: a CLI bridge to a signed-in Claude Code or Codex CLI, outside the product
    package and off by default. ✅ (ADR-0015)
+
+## v0.3 Persistent memory: progress
+
+Both halves of the release gate have an end-to-end test that uses separate processes, with the
+mock provider. Nothing has been verified yet with a real model or a real embedding model.
+
+| Objective | Status |
+|---|---|
+| Persistent sessions, conversation storage, resume (`--save`, `--resume`, `vanthor sessions`) | ✅ ADR-0016 |
+| Database migrations (our own runner, `PRAGMA user_version`) | ✅ ADR-0016 |
+| Memory isolation by user and workspace | ✅ scope in every primary key, per-scope search index |
+| Context budgeting (whole turns, newest first, separate cap for reference data) | ✅ ADR-0016/0017 |
+| Document ingestion (`vanthor knowledge add`, text and Markdown) | ✅ ADR-0017 |
+| Semantic retrieval (FTS5/BM25, plus optional Ollama embeddings) | ✅ ADR-0017. Needs a real-model smoke test and floor tuning |
+| PostgreSQL integration | ⬜ deferred: SQLite first (founder's choice, 2026-11-25), Postgres needs a dependency approval |
+| User profiles | ⬜ only a `VANTHOR_USER_ID` scope so far |
