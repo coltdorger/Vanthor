@@ -18,7 +18,7 @@ $ vanthor run "Calculate 25 multiplied by 17"
 [VANTHOR] Execution exe_… created (session ses_…)
 [CORE] State: created -> running
 [MODEL] Invoking mock provider (iteration 1)
-[MODEL] Responded: tool_use (83 in / 12 out tokens)
+[MODEL] mock/mock-arithmetic-1 responded: tool_use (83 in / 12 out tokens)
 [CORE] State: running -> awaiting_tool
 [AGENT] Tool requested: calculator {"operation": "multiply", "a": 25, "b": 17}
 [TOOL] Arguments validated
@@ -27,8 +27,9 @@ $ vanthor run "Calculate 25 multiplied by 17"
 [CONTEXT] 1 tool result(s) appended
 [CORE] State: awaiting_tool -> running
 [MODEL] Invoking mock provider (iteration 2)
-[MODEL] Responded: end_turn (109 in / 4 out tokens)
+[MODEL] mock/mock-arithmetic-1 responded: end_turn (109 in / 4 out tokens)
 [CORE] State: running -> completed
+[USAGE] 2 model call(s), 192 in / 16 out tokens, cost unknown (no price for mock/mock-arithmetic-1)
 [CORE] Execution completed in 2 iteration(s)
 
 VANTHOR: The result is 425.
@@ -45,7 +46,7 @@ demonstrated too:
 | `vanthor run x --scenario runaway --max-iterations 3` | A model stuck in a tool loop ends in `budget_exhausted` |
 | `vanthor run x --scenario provider-error` | A provider outage ends in `failed` with a clear error code |
 | `vanthor run x --scenario flaky-provider` | A transient provider error is retried once, then the run succeeds |
-| `vanthor run "Calculate 6 times 7" --json` | A machine-readable execution summary |
+| `vanthor run "Calculate 6 times 7" --json` | A machine-readable execution summary, with per-model token usage and cost |
 | `vanthor run "..." --events-file events.jsonl` | Every structured event written as JSONL |
 | `vanthor run "What is 6 times 7?" --provider ollama --model llama3.2` | The same loop driven by a local model (see below) |
 | `vanthor tools` | Registered tools, their risk level and whether policy grants them |
@@ -78,6 +79,28 @@ uv run vanthor run "What is 25 multiplied by 17?" --provider ollama --model llam
 its answer the same way twice. The harness's behavior (validation, policy, limits, events) is
 identical either way.
 
+### Token usage, cost and routing
+
+Every run reports its token usage per provider and model, in the `[USAGE]` line, in the
+`usage.reported` event and in `--json`. Cost needs prices, and VANTHOR ships none: point
+`VANTHOR_PRICE_TABLE` at a JSON file of your own
+([docs/examples/price-table.json](docs/examples/price-table.json) prices the mock and a local
+model at zero).
+
+```bash
+VANTHOR_PRICE_TABLE=docs/examples/price-table.json uv run vanthor run "Calculate 6 times 7"
+# ... [USAGE] 2 model call(s), 187 in / 16 out tokens, cost 0 USD
+```
+
+A model that isn't in the table makes the cost **unknown** (`null` in JSON), never `0`.
+`VANTHOR_MAX_COST` stops a run once it has cost more than that amount.
+
+To choose between several models, set `VANTHOR_PROVIDER=router` and list the routes in a file
+([docs/examples/routes.json](docs/examples/routes.json)) named by `VANTHOR_ROUTES_FILE`. The first
+route is preferred, a request that needs tools skips routes that can't use them, and a transient
+failure falls back to the next route. The reasoning is in
+[ADR-0012](docs/decisions/0012-usage-cost-accounting-and-model-routing.md).
+
 ### Quality checks (the same ones CI runs)
 
 ```bash
@@ -91,7 +114,7 @@ uv run pytest --cov
 
 A **modular monolith** in `src/vanthor/`. The **runtime** (`runtime/`) drives an explicit state
 machine and a bounded loop. It asks the **context builder** (`context/`) what the model should see,
-calls a **provider** (the mock or Ollama today) through a provider-independent interface
+calls a **provider** (the mock, Ollama, or a router that picks between them) through a provider-independent interface
 (`gateway/`), validates any requested tool call against the **tool registry** (`tools/`), asks the
 **permission policy** (`security/`) whether it may run (default deny), executes it with a timeout,
 and feeds the result back. Every

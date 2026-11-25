@@ -40,7 +40,7 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 | Module | Subsystem (FOUNDATION §5.2) | Responsibility | Key types |
 |---|---|---|---|
 | `core/` | Core | Provider-independent conversation primitives and the error hierarchy | `Message`, `ToolCall`, `ToolResult`, `Usage`, `VanthorError` |
-| `gateway/` | Gateway | The provider interface and its adapters. Only adapters may import provider SDKs | `ModelProvider`, `ModelRequest`, `ModelResponse`, `ToolSpec`, `OllamaProvider`, `ArithmeticMockProvider`, `ScriptedMockProvider`, `build_provider` |
+| `gateway/` | Gateway | The provider interface and its adapters, model routing, and usage and cost accounting. Only adapters may import provider SDKs | `ModelProvider`, `ModelRequest`, `ModelResponse`, `ToolSpec`, `OllamaProvider`, `ArithmeticMockProvider`, `ScriptedMockProvider`, `RoutingProvider`, `Route`, `UsageLedger`, `PriceTable`, `CostReport`, `build_provider` |
 | `tools/` | Nexus (initial) | Tool definitions, registration, argument validation, timed execution, result normalization | `Tool`, `ToolRegistry`, `RiskLevel`, `calculator_tool` |
 | `security/` | Sentinel (initial) | Permission policy (default deny) and human approval | `PermissionPolicy`, `AllowlistPolicy`, `Approver`, `DenyingApprover` |
 | `context/` | Memory (initial) | Assembles each model request: system prompt, history, tools | `ContextBuilder` |
@@ -72,7 +72,7 @@ code lands, not before.
                 │      ◄──────────── results appended ┘
                 │
    any step ────┴─► FAILED (provider / invalid response) | TIMED_OUT | CANCELLED
-                    | BUDGET_EXHAUSTED (iterations / tool calls / tokens)
+                    | BUDGET_EXHAUSTED (iterations / tool calls / tokens / cost)
 ```
 
 Key design choices:
@@ -83,7 +83,8 @@ Key design choices:
   machine-readable `error_code`.
 - **Bounded by construction.** `max_iterations`, `max_tool_calls`, `max_total_tokens` and a
   wall-clock `timeout_seconds` (via `asyncio.timeout`) together guarantee termination. Per-tool
-  timeouts sit inside the global one.
+  timeouts sit inside the global one. `max_cost` is an optional money-denominated bound on top
+  (section 4.2).
 - **Explicit state machine.** Legal transitions live in one table (`runtime/state.py`). An illegal
   transition raises, and every transition emits an event (ADR-0006).
 - **Validation before authorization.** Arguments are parsed into the tool's Pydantic model before
@@ -118,15 +119,55 @@ done when it has a driver and passes that file unchanged.
 |---|---|---|---|
 | `mock` | `gateway/mock.py` | none | Deterministic. The default, used by CI and the demo |
 | `ollama` | `gateway/ollama.py` | Ollama `POST /api/chat` | Standard library only (`urllib` in a worker thread). Non-streaming. No redirects, no proxies, `http`/`https` only, response size capped |
+| `router` | `gateway/routing.py` | other providers | Not an adapter: it chooses one of the configured routes per request (section 4.1) |
 
 **Selection is configuration.** `gateway/factory.py` turns a `ProviderConfig` (built by
-`Settings.provider_config()` from `VANTHOR_PROVIDER`, `VANTHOR_MODEL`, `VANTHOR_OLLAMA_BASE_URL`
-and `VANTHOR_PROVIDER_TIMEOUT_SECONDS`, or the CLI's `--provider` and `--model`) into a provider.
+`Settings.provider_config()` from `VANTHOR_PROVIDER`, `VANTHOR_MODEL`, `VANTHOR_OLLAMA_BASE_URL`,
+`VANTHOR_PROVIDER_TIMEOUT_SECONDS` and, for the router, `VANTHOR_ROUTES_FILE`, or the CLI's
+`--provider` and `--model`) into a provider.
 The factory takes its own config type rather than `Settings` because `config/` imports `runtime/`
 and `gateway/` must not.
 
 The runtime applies bounded retries (`max_provider_retries`) and treats every response as
 untrusted. It checks the role, rejects `tool_use` responses with no calls, and rejects empty answers.
+Each retry carries its number in `ModelRequest.attempt`.
+
+### 4.1 Model routing (ADR-0012)
+
+`RoutingProvider` is a `ModelProvider` built from an ordered list of routes
+(`name`, `provider`, `model`, `supports_tools`). The runtime can't tell it from an adapter, and it
+passes the same contract suite. Its rules are declared, not learned:
+
+1. **Order is preference.** The first route is the default.
+2. **Capability.** A request that offers tools only goes to routes with `supports_tools`. If none
+   qualifies, the call fails. Tools are never silently dropped.
+3. **Fallback follows the runtime's retry.** The router makes one provider call per `complete()`
+   and sends attempt *n* to the *n*-th eligible route (wrapping around). Because the runtime only
+   retries after a *retryable* `ProviderError`, that is the only thing that causes a fallback, and
+   `max_provider_retries` stays the single budget for attempts. The router keeps no state.
+
+The response's `provider` and `model` fields say who answered, and they appear in the
+`model.responded` event. A failed route is named in the `model.retry` event.
+
+### 4.2 Usage and cost accounting (ADR-0012)
+
+```text
+ModelResponse ──► UsageLedger.record(provider, model, usage)      one place, in the runtime
+                        │
+                        ├─► Execution.usage / model_calls          max_total_tokens reads this
+                        └─► PriceTable.cost_of(...) ─► CostReport  max_cost reads this
+```
+
+- The runtime records every response it receives, before validating it, keyed by the provider and
+  model that answered. `Execution.usage` is derived from the ledger, so the token budget, the
+  events and the summary can't disagree.
+- A `PriceTable` (per-model input and output price per million tokens, one currency) comes from
+  the operator: `VANTHOR_PRICE_TABLE` or `AgentRuntime(prices=...)`. VANTHOR ships no prices.
+- **Unknown is `None`, never zero.** A model with no price, or a paid model whose provider didn't
+  report token counts, makes the total unknown. Free has to be stated by pricing a model at `0`.
+- Money is `Decimal` end to end and a string in JSON.
+- `max_cost` ends a run as `BUDGET_EXHAUSTED` (`max_cost`) once the cost passes it, and as
+  `BUDGET_EXHAUSTED` (`cost_unknown`) if the cost can't be computed. It fails closed.
 
 ## 5. Security model (summary; see [SECURITY.md](SECURITY.md) and ADR-0008)
 
@@ -150,8 +191,12 @@ execution ID). Rendering is a sink concern. `ConsoleSink` prints the tagged line
 CLI, `JsonlSink` writes an audit log, and `MemorySink` drives tests. A failing sink can never break
 an execution. Later sinks will write to the database and feed Mission Control.
 
+`model.responded` carries the per-call tokens and who answered. `usage.reported` is emitted once,
+just before the terminal event, with the cumulative totals, the per-model breakdown and the cost.
+
 ## 7. Deliberately not built yet
 
 Hosted providers (Anthropic, OpenAI), streaming, persistence, sessions across runs, memory retrieval, plugins, agents,
-an HTTP API, a scheduler, multi-agent orchestration, sandboxed code execution, cost tracking in
-currency. Each has a home in the roadmap, and none of them requires changing the loop's contract.
+an HTTP API, a scheduler, multi-agent orchestration, sandboxed code execution, spending limits
+across executions (per user, workspace or day), routing with health memory. Each has a home in the
+roadmap, and none of them requires changing the loop's contract.
