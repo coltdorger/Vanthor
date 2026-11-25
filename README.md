@@ -202,7 +202,10 @@ uv run vanthor knowledge remove <id>               # delete it, with its chunks 
 
 - **Only you add knowledge.** `knowledge add` reads the files you name: plain text and Markdown,
   UTF-8, at most 1 MiB each. A directory needs `--recursive`, hidden folders are skipped and
-  symbolic links inside it are never followed. The model has no tool to read files.
+  symbolic links inside it are never followed. A path that is itself a symbolic link is refused
+  too (a glob like `notes/*.md` names links without showing them to you) unless you pass
+  `--follow-symlinks`. Text is stored normalized (NFKC) with invisible characters removed. The
+  model has no tool to read files.
 - **Adding a file again** replaces it if its content changed and does nothing if it didn't. That
   is also how you correct a document: edit the file, add it again.
 - **Search is lexical by default** (SQLite FTS5 with BM25 ranking: no model, no network). Set

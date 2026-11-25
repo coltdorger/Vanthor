@@ -159,7 +159,8 @@ only tool is a calculator and is listed under "Decisions to confirm".
 Two processes continuing the same session at once are detected, not merged: `append_messages`
 takes the number of messages the run loaded (`expected_count`), and if the session has a different
 number now, it raises `SessionConflict`. Interleaving two conversations would produce a history
-neither user saw.
+neither user saw. (The count alone turned out not to be enough. See "Review fixes" at the end:
+the check is now on a per-session revision.)
 
 ### 6. Storage failures end the run, fail closed
 
@@ -367,3 +368,45 @@ against one database file and checks that the second answers from the first's co
   serialization. `pickle` stays banned in `src/`, and the invariant tests are unchanged apart
   from adding `memory` to the layering table.
 - **Terminal safety.** Stored text is printed through the same sanitizer as live output.
+
+## Review fixes (2026-11-25)
+
+From the independent review of the v0.3 pull request. Each has a regression test that fails on
+the code as it was.
+
+**Conflict detection only counted messages (M5).** A run loads four messages. Meanwhile the last
+turn is rewound and another run appends a different turn of the same length. The session has
+four messages again, the count matches, and the first run's answer is appended after a turn it
+never saw.
+
+- Sessions now have a **revision**: a random token (`uuid4`) replaced on every change to the
+  messages (append, rewind). `SessionStore.load_session` returns the messages and their revision
+  from one read, and `append_messages(expected_revision=...)` raises `SessionConflict` when the
+  session's revision is different. The count check stays, with its more specific message.
+- *Why a random token and not a counter.* A counter repeats: delete a session at revision 2,
+  create it again, append twice, and it is at revision 2 with different messages. A random token
+  has no such case. The last message's ID was the other candidate, but messages have no ID, only
+  a position, which is the count again.
+- Renaming a session does not change its revision: the title is not the conversation.
+- **Migration 3** adds `sessions.revision TEXT NOT NULL DEFAULT ''`, following the existing
+  pattern (one transaction, `PRAGMA user_version` last). A session from before has the empty
+  revision until its messages next change, and is checked against that.
+
+**Storage calls ran on the event loop (L7).** `_load_session` and `_save_session` called SQLite
+directly from the coroutine. A writer in another process holds the lock for up to the
+five-second busy timeout, and during that time the loop could not enforce the run's own timeout
+or cancellation. Both now run in a worker thread (`asyncio.to_thread`), like retrieval.
+
+One consequence needs saying out loud. A thread can't be stopped, so a save that has started
+will finish whether or not the run is still waiting for it. If the run's timeout fires during the
+save, the runtime waits for the write's outcome before ending the run, and records it: the run
+ends as `timed_out` **with** `session_saved` true and a `session.saved` event. That is an
+exception to "a run that doesn't complete saves nothing", limited to the moment the save is
+already in flight, and the alternative (reporting "not saved" for a turn that is in the
+database) would be a false record. The stored turn is a whole turn either way.
+
+**A bad session ID was only caught at save time (L8).** The store validated the ID in
+`append_messages`, which runs after the model has answered. An API caller passing
+`session_id="has space"` paid for a model call to be told the ID was bad. The runtime now
+checks the ID against the same pattern before it loads anything, and the run fails with
+`storage_error` and zero model calls.

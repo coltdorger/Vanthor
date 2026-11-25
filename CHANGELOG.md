@@ -144,6 +144,30 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Changed
 
+- **Review fixes for v0.3 (ADR-0016 and ADR-0017, "Review fixes").**
+  - Each user and workspace now has its own full-text index, so a search score or ranking can
+    no longer be changed by what another scope has stored. Existing databases are converted the
+    first time the knowledge store opens them (the index is rebuilt from the stored chunks).
+  - Reference data delimiters carry a random token chosen for each request
+    (`<<<VANTHOR_REFERENCE 1 9f2c… | …>>>`, `END OF REFERENCE DATA 9f2c….`). Stored text is
+    NFKC-normalized and stripped of invisible characters when it is added and again when it is
+    shown to a model, and text that resembles a delimiter, the header or the footer is defused.
+    Documents added before this are cleaned when shown. Add them again to store them cleaned.
+  - `vanthor knowledge add` refuses a path that is a symbolic link unless `--follow-symlinks` is
+    given. It previously followed links that were named on the command line.
+  - `vanthor knowledge add` validates every path before opening the database and creates none
+    when every path is refused. Its `--json` output gains an `error` field, and a storage
+    failure part-way through still reports what was stored.
+  - The context builder skips a retrieved chunk that doesn't fit the knowledge budget and
+    continues with the next, instead of stopping at the first that doesn't fit.
+  - Session conflict detection compares a per-session revision, not only the message count.
+    `SessionStore` gains `load_session`, `SessionRecord` gains `revision`, and
+    `append_messages` takes `expected_revision`. Migration 3 adds `sessions.revision`.
+  - `KnowledgeStore.put_vectors` takes `expected_hash` and refuses vectors computed from text
+    that has since been replaced.
+  - The runtime loads and saves sessions in a worker thread. A save already in flight when a
+    run times out is waited for, and the run then reports `session_saved: true`.
+
 - `vanthor run` now checks the database for stored knowledge before a run when the file exists.
   A file that is not a database is an error (exit 2) where it was ignored before.
   `--no-knowledge` skips the check.
@@ -168,6 +192,19 @@ All notable changes to VANTHOR are documented here. The format follows
 - `ProviderError` has three new optional attributes: `unmetered`, `provider` and `model`.
 
 ### Fixed
+
+- The embedding client's timeout now bounds the whole exchange. Connecting, slow response
+  headers and the body of an error response were each outside the deadline.
+- A very large number in an embedding (such as `1e300`) no longer ends a run as
+  `internal_error`. It is rejected by the client, the cosine can't overflow, and any failure of
+  the semantic layer other than a storage failure degrades to lexical search.
+- A rewind followed by an append of the same length is now detected as a session conflict.
+- An invalid session ID fails a run before any model call instead of after the answer.
+- Output redirected to a file or pipe on Windows no longer crashes on characters cp1252 lacks
+  (an arrow or an emoji in a stored note or an answer). They are written as `\u2192`.
+- A UTF-16 file is refused with "UTF-16 text, which is not supported: save it as UTF-8", not
+  as "a binary file".
+- `knowledge add --recursive` stops listing a directory one file past `--max-files`.
 
 - A provider reporting an absurd token count (for example `10**70 + 1`) could raise out of
   `AgentRuntime.run()` and leave the execution `RUNNING`. Token counts are now bounded, accounting
