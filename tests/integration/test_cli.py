@@ -3,6 +3,8 @@ import json
 
 import pytest
 
+from tests.contract import fake_ollama
+from tests.contract.fake_http import ScriptedHttpServer, unused_local_url
 from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK, EXIT_USAGE, main
 
 
@@ -99,3 +101,73 @@ def test_invalid_environment(monkeypatch):
 def test_invalid_override():
     code, _, err = cli("run", "x", "--max-iterations", "0")
     assert code == EXIT_USAGE and "invalid option" in err
+
+
+# ------------------------------------------------------------ provider choice
+def test_run_through_ollama(monkeypatch):
+    with ScriptedHttpServer() as server:
+        server.enqueue(
+            fake_ollama.tool_call_reply(
+                {"name": "calculator", "arguments": {"operation": "multiply", "a": 25, "b": 17}}
+            ),
+            fake_ollama.text_reply("The result is 425."),
+        )
+        monkeypatch.setenv("VANTHOR_OLLAMA_BASE_URL", server.url)
+        code, out, err = cli(
+            "run", "Calculate 25 multiplied by 17", "--provider", "ollama", "--model", "llama3.2"
+        )
+        first, second = (r.json() for r in server.requests)
+
+    assert code == EXIT_OK
+    assert out.strip() == "VANTHOR: The result is 425."
+    assert "provider=ollama" in err and "[MODEL] Invoking ollama provider" in err
+    assert first["model"] == "llama3.2"
+    assert [t["function"]["name"] for t in first["tools"]] == ["calculator"]
+    # The calculator really ran, and its result went back to the model.
+    assert json.loads(second["messages"][-1]["content"])["result"] == 425
+
+
+def test_provider_and_model_from_environment(monkeypatch):
+    with ScriptedHttpServer() as server:
+        server.enqueue(fake_ollama.text_reply("Hello."))
+        monkeypatch.setenv("VANTHOR_PROVIDER", "ollama")
+        monkeypatch.setenv("VANTHOR_MODEL", "llama3.2")
+        monkeypatch.setenv("VANTHOR_OLLAMA_BASE_URL", server.url)
+        code, out, _ = cli("run", "hi", "--quiet")
+    assert code == EXIT_OK and out == "VANTHOR: Hello.\n"
+
+
+def test_ollama_without_a_model_is_a_usage_error():
+    code, out, err = cli("run", "hi", "--provider", "ollama")
+    assert code == EXIT_USAGE and out == ""
+    assert "needs a model" in err and "--model" in err
+
+
+def test_unreachable_ollama_fails_the_execution_cleanly(monkeypatch):
+    monkeypatch.setenv("VANTHOR_OLLAMA_BASE_URL", unused_local_url())
+    code, out, _ = cli("run", "hi", "--provider", "ollama", "--model", "llama3.2", "--quiet")
+    assert code == EXIT_EXECUTION_FAILED
+    assert "provider_error" in out and "Is Ollama running?" in out
+
+
+def test_unknown_provider_flag_is_rejected():
+    with pytest.raises(SystemExit) as exit_info:
+        cli("run", "hi", "--provider", "skynet")
+    assert exit_info.value.code == EXIT_USAGE
+
+
+def test_unknown_provider_in_environment(monkeypatch):
+    monkeypatch.setenv("VANTHOR_PROVIDER", "skynet")
+    code, _, err = cli("run", "hi")
+    assert code == EXIT_USAGE and "VANTHOR_PROVIDER" in err
+
+
+def test_scenario_replaces_the_configured_provider():
+    # No server is running: the scripted scenario must be what answers.
+    code, _, err = cli("run", "x", "--scenario", "unknown-tool", "--provider", "ollama")
+    assert code == EXIT_OK and "provider=mock" in err
+
+
+def test_model_flag_applies_to_the_mock():
+    code, out, _ = cli("run", "Calculate 2 plus 2", "--model", "my-mock", "--json")
+    assert code == EXIT_OK and json.loads(out)["result"] == "The result is 4."

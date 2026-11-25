@@ -12,9 +12,11 @@ import os
 from collections.abc import Mapping
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from vanthor.core.errors import ConfigurationError
+from vanthor.gateway.factory import ProviderConfig
+from vanthor.gateway.ollama import DEFAULT_BASE_URL, DEFAULT_TIMEOUT_SECONDS, normalize_base_url
 from vanthor.runtime.execution import ExecutionLimits
 
 ENV_PREFIX = "VANTHOR_"
@@ -25,13 +27,34 @@ class Settings(BaseModel):
 
     environment: Literal["development", "test", "production"] = "development"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
-    provider: Literal["mock"] = "mock"  # real providers arrive in v0.2
-    model: str = Field(default="mock-arithmetic-1", min_length=1)
+    provider: Literal["mock", "ollama"] = "mock"
+    # None means "the provider's default". Only the mock has one; a real
+    # provider reports a clear error when the model is missing (see
+    # ProviderConfig.resolved_model), at the point a run actually needs it.
+    model: str | None = Field(default=None, min_length=1)
+    ollama_base_url: str = DEFAULT_BASE_URL
+    # How long one model call may take. The execution-wide timeout_seconds
+    # below still bounds the whole run.
+    provider_timeout_seconds: float = Field(default=DEFAULT_TIMEOUT_SECONDS, gt=0, le=600)
     allowed_tools: tuple[str, ...] = ("calculator",)
     max_iterations: int = Field(default=8, ge=1, le=100)
     max_tool_calls: int = Field(default=16, ge=0, le=500)
     timeout_seconds: float = Field(default=60.0, gt=0, le=3600)
     max_total_tokens: int | None = Field(default=None, gt=0)
+
+    @field_validator("ollama_base_url")
+    @classmethod
+    def _check_base_url(cls, value: str) -> str:
+        # Validated at startup so a typo fails here, not on the first model call.
+        return normalize_base_url(value)
+
+    def provider_config(self) -> ProviderConfig:
+        return ProviderConfig(
+            provider=self.provider,
+            model=self.model,
+            ollama_base_url=self.ollama_base_url,
+            timeout_seconds=self.provider_timeout_seconds,
+        )
 
     def limits(self) -> ExecutionLimits:
         return ExecutionLimits(

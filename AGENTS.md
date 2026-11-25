@@ -74,7 +74,7 @@ uv run vanthor run "Calculate 25 multiplied by 17"   # smoke test
 ```
 src/vanthor/
   core/           messages, errors: shared primitives with no internal deps
-  gateway/        provider interface + adapters (mock today; Anthropic/OpenAI/Ollama in v0.2)
+  gateway/        provider interface, adapters (mock, Ollama; Anthropic/OpenAI in v0.2) and the factory
   tools/          Tool definition, registry, validation/execution, builtin/ tools
   security/       permission policies and approvals (Sentinel)
   context/        context assembly: what the model sees
@@ -82,7 +82,7 @@ src/vanthor/
   observability/  structured events and sinks
   config/         validated settings from VANTHOR_* env vars
   cli/            the `vanthor` command
-tests/unit | integration | security
+tests/unit | integration | security | contract (every provider must pass tests/contract)
 ```
 
 **Dependency direction** (imports flow downward only):

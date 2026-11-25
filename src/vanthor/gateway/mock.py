@@ -151,6 +151,10 @@ class ScriptedMockProvider:
     def name(self) -> str:
         return "mock"
 
+    def append(self, step: ModelResponse | Exception) -> None:
+        """Add a step to the end of the script, for tests that build it as they go."""
+        self._steps.append(step)
+
     async def complete(self, request: ModelRequest) -> ModelResponse:
         self.requests.append(request)
         index = len(self.requests) - 1

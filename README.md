@@ -7,7 +7,8 @@ runtime, tool layer, permissions, context and observability that let a model do 
 auditable work. See [FOUNDATION.md](FOUNDATION.md) for the full charter.
 
 > **Status:** `v0.1.0`, Sprint 001 "Genesis". The core harness runs end to end against a
-> deterministic mock provider. Real model providers arrive in v0.2. See [ROADMAP.md](ROADMAP.md).
+> deterministic mock provider, and v0.2 work has added a first real one (local models through
+> Ollama). See [ROADMAP.md](ROADMAP.md).
 
 ## What works today
 
@@ -46,6 +47,7 @@ demonstrated too:
 | `vanthor run x --scenario flaky-provider` | A transient provider error is retried once, then the run succeeds |
 | `vanthor run "Calculate 6 times 7" --json` | A machine-readable execution summary |
 | `vanthor run "..." --events-file events.jsonl` | Every structured event written as JSONL |
+| `vanthor run "What is 6 times 7?" --provider ollama --model llama3.2` | The same loop driven by a local model (see below) |
 | `vanthor tools` | Registered tools, their risk level and whether policy grants them |
 
 ## Quick start
@@ -58,6 +60,23 @@ cd vanthor
 uv sync                       # creates .venv with the pinned dependencies from uv.lock
 uv run vanthor run "Calculate 25 multiplied by 17"
 ```
+
+### Using a local model (Ollama)
+
+The default provider is the mock, so nothing above needs a model. To drive the same runtime with
+a local model, install [Ollama](https://ollama.com), pull a model that supports tool calling, and
+pick it:
+
+```bash
+ollama pull llama3.2
+uv run vanthor run "What is 25 multiplied by 17?" --provider ollama --model llama3.2
+```
+
+`VANTHOR_PROVIDER`, `VANTHOR_MODEL` and `VANTHOR_OLLAMA_BASE_URL` (default
+`http://127.0.0.1:11434`) set the same things from the environment. See
+[.env.example](.env.example). A small local model won't always choose to call the tool or phrase
+its answer the same way twice. The harness's behavior (validation, policy, limits, events) is
+identical either way.
 
 ### Quality checks (the same ones CI runs)
 
@@ -72,9 +91,10 @@ uv run pytest --cov
 
 A **modular monolith** in `src/vanthor/`. The **runtime** (`runtime/`) drives an explicit state
 machine and a bounded loop. It asks the **context builder** (`context/`) what the model should see,
-calls a **provider** through a provider-independent interface (`gateway/`), validates any requested
-tool call against the **tool registry** (`tools/`), asks the **permission policy** (`security/`)
-whether it may run (default deny), executes it with a timeout, and feeds the result back. Every
+calls a **provider** (the mock or Ollama today) through a provider-independent interface
+(`gateway/`), validates any requested tool call against the **tool registry** (`tools/`), asks the
+**permission policy** (`security/`) whether it may run (default deny), executes it with a timeout,
+and feeds the result back. Every
 step is a structured **event** (`observability/`). Details: [ARCHITECTURE.md](ARCHITECTURE.md)
 and the decision records in [docs/decisions/](docs/decisions/).
 

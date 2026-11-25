@@ -1,0 +1,53 @@
+"""Helpers every provider adapter shares (ADR-0011).
+
+These encode the parts of the provider contract that would otherwise be
+re-decided, slightly differently, in each adapter: which HTTP statuses are
+worth retrying, what a generated tool-call ID looks like, and how provider
+supplied text is made safe to put in an error message.
+"""
+
+from __future__ import annotations
+
+import uuid
+
+# Statuses that describe a *temporary* condition on the provider's side.
+# 408 request timeout, 425 too early, 429 rate limited, 5xx server trouble.
+_RETRYABLE_STATUSES = frozenset({408, 425, 429})
+
+MAX_ERROR_DETAIL_CHARS = 300
+
+
+def is_retryable_status(status: int) -> bool:
+    """Whether an HTTP status is a transient failure the runtime may retry.
+
+    Everything else in the 4xx range means "the same request will fail the
+    same way" (bad credentials, bad request, unknown model), so retrying only
+    wastes the retry budget and delays the error the user needs to see.
+    """
+    return status in _RETRYABLE_STATUSES or 500 <= status <= 599
+
+
+def new_tool_call_id() -> str:
+    """Make an ID for a tool call whose provider did not supply one.
+
+    The runtime runs each tool-call ID at most once per execution and pairs
+    results with calls by ID, so an ID has to be unique for the whole
+    conversation, not just within one response. A random ID keeps that true
+    even after a restart or when one adapter instance serves several
+    executions, which a per-instance counter would not.
+    """
+    return f"call_{uuid.uuid4().hex[:24]}"
+
+
+def clip_detail(text: str, limit: int = MAX_ERROR_DETAIL_CHARS) -> str:
+    """Make provider-supplied text safe to embed in an error message.
+
+    Error messages end up in events and logs. Provider text is untrusted, so
+    control characters (including newlines, which could forge log lines) are
+    replaced with spaces and the length is bounded.
+    """
+    cleaned = "".join(ch if ch.isprintable() else " " for ch in text)
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > limit:
+        return cleaned[: limit - 1] + "…"
+    return cleaned
