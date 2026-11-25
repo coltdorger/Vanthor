@@ -73,7 +73,8 @@ def test_json_output():
 
 def test_quiet_output():
     _, out, err = cli("run", "Calculate 2 plus 2", "--quiet")
-    assert out.strip() == "VANTHOR: The result is 4." and err == ""
+    # Exact match: scripts and CI compare this output byte for byte.
+    assert out == "VANTHOR: The result is 4.\n" and err == ""
 
 
 def test_events_file(tmp_path):
