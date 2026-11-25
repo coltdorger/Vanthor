@@ -26,6 +26,12 @@ All notable changes to VANTHOR are documented here. The format follows
 - `VANTHOR_MODEL` has no built-in default any more. The mock provider still defaults to
   `mock-arithmetic-1`, and a real provider reports a clear error when no model is chosen.
 
+### Fixed
+
+- An `InvalidModelResponse` raised by a provider adapter now ends the run as `failed` with the
+  code `invalid_model_response` instead of the generic `provider_error`. The provider contract
+  test requires that code for every provider.
+
 ## [0.1.0] - 2026-11-25
 
 The Sprint 001 "Genesis" foundation: a model → tool → model cycle running end to end on a

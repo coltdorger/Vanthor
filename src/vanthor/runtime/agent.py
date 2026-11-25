@@ -228,6 +228,11 @@ class AgentRuntime:
                     self._emit(execution, EventType.MODEL_RETRY, error=exc.message, attempt=attempt)
                     continue
                 raise _Terminate(_S.FAILED, exc.code, exc.message) from exc
+            except InvalidModelResponse as exc:
+                # The call succeeded but the adapter could not map the answer.
+                # Asking again would spend the retry budget on the same garbage,
+                # so this fails the run under its own code (ADR-0011).
+                raise _Terminate(_S.FAILED, exc.code, exc.message) from exc
             except Exception as exc:
                 # An adapter bug or an SDK error it failed to map. Fail the run
                 # instead of escaping run() and leaving the record non-terminal.
