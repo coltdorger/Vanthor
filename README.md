@@ -48,6 +48,8 @@ demonstrated too:
 | `vanthor run x --scenario flaky-provider` | A transient provider error is retried once, then the run succeeds |
 | `vanthor run "Calculate 6 times 7" --json` | A machine-readable execution summary, with per-model token usage and cost |
 | `vanthor run "..." --events-file events.jsonl` | Every structured event written as JSONL |
+| `vanthor run "Calculate 25 multiplied by 17" --stream` | The model's text shown live as it arrives (`[STREAM]` lines on stderr) |
+| `vanthor run x --scenario stream-cut --stream` | A stream that drops mid-answer fails the run instead of retrying behind half an answer |
 | `vanthor run "What is 6 times 7?" --provider ollama --model llama3.2` | The same loop driven by a local model (see below) |
 | `vanthor tools` | Registered tools, their risk level and whether policy grants them |
 
@@ -101,6 +103,23 @@ route is preferred, a request that needs tools skips routes that can't use them,
 failure falls back to the next route. The reasoning is in
 [ADR-0012](docs/decisions/0012-usage-cost-accounting-and-model-routing.md).
 
+### Streaming
+
+`--stream` asks the provider for a streamed response and shows the text while it is being
+generated, which matters most with a slow local model (add `--provider ollama --model llama3.2`):
+
+```bash
+uv run vanthor run "Calculate 25 multiplied by 17" --stream
+# ... [MODEL] Invoking mock provider (iteration 2)
+# ... [STREAM] The result is 425.
+```
+
+The live text is progress, so it goes to stderr with the other tagged lines. stdout still gets
+only the final `VANTHOR: ...` line, and `--quiet` and `--json` print exactly what they print
+without the flag. Tool calls are never acted on until the whole response has arrived, and a
+stream that fails after text has appeared is not retried. The reasoning is in
+[ADR-0013](docs/decisions/0013-streaming-responses.md).
+
 ### Quality checks (the same ones CI runs)
 
 ```bash
@@ -115,7 +134,7 @@ uv run pytest --cov
 A **modular monolith** in `src/vanthor/`. The **runtime** (`runtime/`) drives an explicit state
 machine and a bounded loop. It asks the **context builder** (`context/`) what the model should see,
 calls a **provider** (the mock, Ollama, or a router that picks between them) through a provider-independent interface
-(`gateway/`), validates any requested tool call against the **tool registry** (`tools/`), asks the
+(`gateway/`), optionally as a stream, validates any requested tool call against the **tool registry** (`tools/`), asks the
 **permission policy** (`security/`) whether it may run (default deny), executes it with a timeout,
 and feeds the result back. Every
 step is a structured **event** (`observability/`). Details: [ARCHITECTURE.md](ARCHITECTURE.md)

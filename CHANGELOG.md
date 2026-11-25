@@ -38,8 +38,28 @@ All notable changes to VANTHOR are documented here. The format follows
 - `vanthor run --json` now includes `provider`, `model`, `model_calls`, `usage.total_tokens`,
   `usage.by_model` and `cost`.
 
+- ADR-0013: streaming responses.
+- Streaming: `gateway/streaming.py` adds the optional `StreamingModelProvider` protocol
+  (`stream(request)` next to `complete()`), seven provider-independent stream event types, and
+  `StreamAccumulator`, which turns a stream into the same `ModelResponse` that `complete()`
+  returns. The mock providers, the Ollama adapter (`"stream": true`, NDJSON read line by line
+  under the existing size and time caps) and the router all stream.
+- `AgentRuntime(stream=True)` consumes streams when the provider offers them and emits a
+  `model.delta` event for each piece of text. Cancellation and the wall-clock limit apply between
+  chunks, a tool call is only acted on once the whole response has arrived and validated, and a
+  stream is retried only if it failed before producing any output.
+- CLI: `vanthor run --stream` shows the model's text live on stderr (`[STREAM]` lines). stdout,
+  `--quiet` and `--json` output are the same with and without it. New scenario
+  `--scenario stream-cut`.
+- The provider contract suite gains `tests/contract/test_streaming_contract.py`: for every
+  streaming provider the accumulated stream must equal the `complete()` result, and cut or
+  malformed streams must raise the right errors.
+
 ### Changed
 
+- The `model.invoked` event has a `stream` field saying whether the response was streamed.
+- A streamed response that is cut off has the tokens it reported counted toward the token budget.
+  It is not counted as a model call, and it makes that model's cost unknown unless it is free.
 - `VANTHOR_MODEL` has no built-in default any more. The mock provider still defaults to
   `mock-arithmetic-1`, and a real provider reports a clear error when no model is chosen.
 - Console output: the `[MODEL] … responded` line names the provider and model, and a `[USAGE]`

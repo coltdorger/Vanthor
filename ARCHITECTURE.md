@@ -40,7 +40,7 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 | Module | Subsystem (FOUNDATION §5.2) | Responsibility | Key types |
 |---|---|---|---|
 | `core/` | Core | Provider-independent conversation primitives and the error hierarchy | `Message`, `ToolCall`, `ToolResult`, `Usage`, `VanthorError` |
-| `gateway/` | Gateway | The provider interface and its adapters, model routing, and usage and cost accounting. Only adapters may import provider SDKs | `ModelProvider`, `ModelRequest`, `ModelResponse`, `ToolSpec`, `OllamaProvider`, `ArithmeticMockProvider`, `ScriptedMockProvider`, `RoutingProvider`, `Route`, `UsageLedger`, `PriceTable`, `CostReport`, `build_provider` |
+| `gateway/` | Gateway | The provider interface and its adapters, streaming, model routing, and usage and cost accounting. Only adapters may import provider SDKs | `ModelProvider`, `StreamingModelProvider`, `ModelRequest`, `ModelResponse`, `ToolSpec`, `StreamEvent`, `StreamAccumulator`, `OllamaProvider`, `ArithmeticMockProvider`, `ScriptedMockProvider`, `RoutingProvider`, `Route`, `UsageLedger`, `PriceTable`, `CostReport`, `build_provider` |
 | `tools/` | Nexus (initial) | Tool definitions, registration, argument validation, timed execution, result normalization | `Tool`, `ToolRegistry`, `RiskLevel`, `calculator_tool` |
 | `security/` | Sentinel (initial) | Permission policy (default deny) and human approval | `PermissionPolicy`, `AllowlistPolicy`, `Approver`, `DenyingApprover` |
 | `context/` | Memory (initial) | Assembles each model request: system prompt, history, tools | `ContextBuilder` |
@@ -89,8 +89,8 @@ Key design choices:
   transition raises, and every transition emits an event (ADR-0006).
 - **Validation before authorization.** Arguments are parsed into the tool's Pydantic model before
   the policy sees them, so policies decide on typed and validated data, never on raw model output.
-- **Async core.** The loop is `async`, so timeouts and cancellation are real and streaming
-  providers and the FastAPI interface (v0.2) fit naturally. Sync tool handlers run in a worker
+- **Async core.** The loop is `async`, so timeouts and cancellation are real, a streamed response
+  can be stopped between two chunks (section 4.3), and the FastAPI interface (v0.2) fits naturally. Sync tool handlers run in a worker
   thread. Python can't kill threads, so a timed-out sync handler finishes in the background, which
   is why long-running tools must be async.
 
@@ -117,9 +117,9 @@ done when it has a driver and passes that file unchanged.
 
 | Provider | Module | Backend | Notes |
 |---|---|---|---|
-| `mock` | `gateway/mock.py` | none | Deterministic. The default, used by CI and the demo |
-| `ollama` | `gateway/ollama.py` | Ollama `POST /api/chat` | Standard library only (`urllib` in a worker thread). Non-streaming. No redirects, no proxies, `http`/`https` only, response size capped |
-| `router` | `gateway/routing.py` | other providers | Not an adapter: it chooses one of the configured routes per request (section 4.1) |
+| `mock` | `gateway/mock.py` | none | Deterministic. The default, used by CI and the demo. Streams in fixed 5-character pieces |
+| `ollama` | `gateway/ollama.py` | Ollama `POST /api/chat` | Standard library only (`urllib` in a worker thread). Streams the NDJSON reply line by line. No redirects, no proxies, `http`/`https` only, response size capped |
+| `router` | `gateway/routing.py` | other providers | Not an adapter: it chooses one of the configured routes per request (section 4.1). Streams whatever its route streams |
 
 **Selection is configuration.** `gateway/factory.py` turns a `ProviderConfig` (built by
 `Settings.provider_config()` from `VANTHOR_PROVIDER`, `VANTHOR_MODEL`, `VANTHOR_OLLAMA_BASE_URL`,
@@ -169,6 +169,40 @@ ModelResponse ──► UsageLedger.record(provider, model, usage)      one plac
 - `max_cost` ends a run as `BUDGET_EXHAUSTED` (`max_cost`) once the cost passes it, and as
   `BUDGET_EXHAUSTED` (`cost_unknown`) if the cost can't be computed. It fails closed.
 
+### 4.3 Streaming (ADR-0013)
+
+Streaming is an optional capability. A provider that has it implements `StreamingModelProvider`:
+`complete()` plus `stream(request)`, which yields provider-independent events.
+
+```text
+provider.stream() ──► StreamStart
+                      TextDelta*                              ──► model.delta events (text only)
+                      ToolCallStart ArgumentsDelta* ToolCallEnd
+                      StreamUsage*
+                      StreamStop
+                          │
+                          ▼
+                  StreamAccumulator ──► ModelResponse ──► the same path as complete():
+                                                          ledger, checks, budgets, tools
+```
+
+- **One accumulator, one code path.** `StreamAccumulator` enforces the event order and builds the
+  same `ModelResponse` that `complete()` returns. The contract suite requires the two to be equal
+  for every streaming provider. Everything after "the model answered" is therefore unchanged.
+- **Opt-in.** `AgentRuntime(stream=True)` (the CLI's `--stream`) uses `stream()` when the provider
+  has it and `complete()` otherwise. Without it nothing streams.
+- **Partial tool calls are never acted on.** Argument fragments are text until the call's
+  `ToolCallEnd`, and no `ToolCall` exists until `StreamStop`. A stream that breaks the order, or
+  ends without its stop event, is an `InvalidModelResponse`.
+- **Limits still apply mid-stream.** The cancellation token is checked after every event and the
+  wall-clock limit can fire on every wait. An abandoned stream is closed so the adapter can
+  release its connection.
+- **Retry only while silent.** A retryable failure before any text or tool-call event is retried
+  as usual (and falls back to the next route). After output has started the run fails instead,
+  because a retry would start a second answer behind text that can't be taken back.
+- **A cut stream's tokens are counted** toward the token budget but not as a model call, and they
+  make that model's cost unknown unless it is free.
+
 ## 5. Security model (summary; see [SECURITY.md](SECURITY.md) and ADR-0008)
 
 - **Default deny.** `AllowlistPolicy()` with no arguments grants nothing. The runtime has no default
@@ -191,12 +225,14 @@ execution ID). Rendering is a sink concern. `ConsoleSink` prints the tagged line
 CLI, `JsonlSink` writes an audit log, and `MemorySink` drives tests. A failing sink can never break
 an execution. Later sinks will write to the database and feed Mission Control.
 
-`model.responded` carries the per-call tokens and who answered. `usage.reported` is emitted once,
+`model.delta` carries a piece of streamed text and only appears when streaming is on (section
+4.3). `ConsoleSink` ignores it unless asked to show live text, and strips control characters when
+it does. `model.responded` carries the per-call tokens and who answered. `usage.reported` is emitted once,
 just before the terminal event, with the cumulative totals, the per-model breakdown and the cost.
 
 ## 7. Deliberately not built yet
 
-Hosted providers (Anthropic, OpenAI), streaming, persistence, sessions across runs, memory retrieval, plugins, agents,
+Hosted providers (Anthropic, OpenAI), an async HTTP client for streaming, persistence, sessions across runs, memory retrieval, plugins, agents,
 an HTTP API, a scheduler, multi-agent orchestration, sandboxed code execution, spending limits
 across executions (per user, workspace or day), routing with health memory. Each has a home in the
 roadmap, and none of them requires changing the loop's contract.
