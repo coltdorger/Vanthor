@@ -393,3 +393,50 @@ def test_a_scripted_stream_plays_its_events_and_raises_where_scripted():
     with pytest.raises(ProviderError, match="dropped"):
         run(provider.complete(request()))
     assert run(provider.complete(request())).message.text == "ok"
+
+
+# ----------------------------------------------------- review hardening (L2, L5)
+def test_empty_deltas_are_dropped_and_do_not_count_as_output():
+    accumulator = StreamAccumulator("m")
+    accumulator.add(START)
+    accumulator.add(TextDelta(text=""))
+    assert not accumulator.has_output
+    accumulator.add(ToolCallStart(index=0, id="c1", name="calculator"))
+    for _ in range(3):
+        accumulator.add(ToolCallArgumentsDelta(index=0, fragment=""))
+    accumulator.add(ToolCallEnd(index=0))
+    accumulator.add(TOOL_STOP)
+    assert accumulator.result().message.tool_calls[0].arguments == {}
+
+
+def test_the_number_of_events_is_capped():
+    # Empty events carry no characters, so the character cap never sees them.
+    accumulator = StreamAccumulator("m", max_events=10)
+    accumulator.add(START)
+    for _ in range(9):
+        accumulator.add(TextDelta(text=""))
+    with pytest.raises(InvalidModelResponse, match="limit of 10 events"):
+        accumulator.add(TextDelta(text=""))
+
+
+def test_usage_events_count_toward_the_event_cap():
+    with pytest.raises(InvalidModelResponse, match="events"):
+        fold(START, *[StreamUsage(input_tokens=1)] * 5, STOP, max_events=5)
+
+
+def test_an_event_built_without_validation_is_an_invalid_response_not_a_crash():
+    # Events validate themselves. A provider that skips that (model_construct)
+    # must still get the provider contract's error, not a ValidationError.
+    unvalidated = ToolCallStart.model_construct(index=0, id="c1", name="")
+    accumulator = StreamAccumulator("m")
+    for event in (START, unvalidated, ToolCallEnd(index=0), TOOL_STOP):
+        accumulator.add(event)
+    with pytest.raises(InvalidModelResponse, match="did not fit"):
+        accumulator.result()
+
+
+def test_a_stream_with_no_text_and_no_calls_is_a_response_with_neither():
+    # Not an error at this level: the runtime decides that an empty answer is
+    # not an answer, exactly as for complete().
+    response = fold(START, STOP)
+    assert response.message.text is None and response.message.tool_calls == ()

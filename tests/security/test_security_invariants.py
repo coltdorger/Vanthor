@@ -95,23 +95,107 @@ def test_no_shell_or_unsafe_deserialization_modules():
     assert offenders == []
 
 
-def test_lower_layers_never_import_the_runtime():
-    # AGENTS.md §5: imports flow downward only. A provider adapter, a tool or a
-    # policy that could reach the runtime (or the settings and CLI above it)
-    # could reach the things that are supposed to constrain it.
-    forbidden = ("vanthor.runtime", "vanthor.config", "vanthor.cli")
-    offenders = []
-    for package in ("core", "gateway", "tools", "security"):
-        for path in sorted((SRC / package).rglob("*.py")):
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-                names = []
-                if isinstance(node, ast.Import):
-                    names = [a.name for a in node.names]
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    names = [node.module]
-                offenders += [
-                    f"{package}/{path.name}: {n}" for n in names if n.startswith(forbidden)
-                ]
+def _imported_modules(source: str, module: str, *, is_package: bool = False) -> set[str]:
+    """Every module ``source`` imports, as absolute dotted names.
+
+    ``module`` is the dotted name of the file being read, which is what a
+    relative import is relative to. ``from vanthor import runtime`` is reported
+    as ``vanthor.runtime`` as well as ``vanthor``: the name after ``import``
+    may itself be a module, and a layering check has to assume it is.
+    """
+    package = module.split(".") if is_package else module.split(".")[:-1]
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            found.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                # One dot is the current package, each further dot one level up.
+                base = package[: len(package) - (node.level - 1)]
+                origin = ".".join([*base, *([node.module] if node.module else [])])
+            else:
+                origin = node.module or ""
+            found.add(origin)
+            found.update(f"{origin}.{alias.name}" for alias in node.names)
+    return found
+
+
+def _is_inside(name: str, package: str) -> bool:
+    return name == package or name.startswith(package + ".")
+
+
+def test_the_import_scanner_sees_every_way_of_writing_an_import():
+    scan = _imported_modules
+    assert "vanthor.runtime" in scan("import vanthor.runtime", "vanthor.gateway.x")
+    assert "vanthor.runtime.agent" in scan("import vanthor.runtime.agent as a", "vanthor.gateway.x")
+    assert "vanthor.runtime" in scan("from vanthor import runtime", "vanthor.gateway.x")
+    assert "vanthor.runtime.agent" in scan("from vanthor.runtime import agent", "vanthor.gateway.x")
+    assert "vanthor.runtime" in scan("from .. import runtime", "vanthor.gateway.x")
+    assert "vanthor.runtime.agent" in scan("from ..runtime import agent", "vanthor.gateway.x")
+    assert "vanthor.runtime.agent" in scan(
+        "from ...runtime import agent", "vanthor.tools.builtin.x"
+    )
+    assert "vanthor.gateway.mock" in scan("from . import mock", "vanthor.gateway.x")
+    assert "vanthor.gateway.mock" in scan("from .mock import final", "vanthor.gateway.x")
+    # In a package's __init__ one dot is the package itself, not its parent.
+    assert "vanthor.runtime" in scan("from .. import runtime", "vanthor.gateway", is_package=True)
+    # An import inside a function is still an import.
+    assert "vanthor.cli" in scan("def f():\n    from vanthor import cli\n", "vanthor.core.x")
+
+
+# AGENTS.md §5: `cli -> runtime -> {context, gateway, tools, security,
+# observability} -> core`, with imports flowing downward only. For each
+# package, the packages above it, which it must never import. A provider
+# adapter, a tool, a policy or an event sink that could reach the runtime (or
+# the settings and CLI above it) could reach the things that are supposed to
+# constrain it.
+_ABOVE_THE_RUNTIME = ("vanthor.config", "vanthor.cli")
+_LAYERS_ABOVE = {
+    package: ("vanthor.runtime", *_ABOVE_THE_RUNTIME)
+    for package in ("core", "gateway", "tools", "security", "observability", "context")
+}
+_LAYERS_ABOVE["runtime"] = _ABOVE_THE_RUNTIME
+_LAYERS_ABOVE["config"] = ("vanthor.cli",)
+
+
+def _source_imports(package: str) -> list[tuple[str, set[str]]]:
+    scanned = []
+    for path in sorted((SRC / package).rglob("*.py")):
+        parts = ["vanthor", *path.relative_to(SRC).with_suffix("").parts]
+        is_package = parts[-1] == "__init__"
+        module = ".".join(parts[:-1] if is_package else parts)
+        imports = _imported_modules(path.read_text(encoding="utf-8"), module, is_package=is_package)
+        scanned.append((module, imports))
+    return scanned
+
+
+def test_no_package_imports_a_layer_above_it():
+    offenders = [
+        f"{module}: {name}"
+        for package, forbidden in _LAYERS_ABOVE.items()
+        for module, imports in _source_imports(package)
+        for name in sorted(imports)
+        if any(_is_inside(name, layer) for layer in forbidden)
+    ]
+    assert offenders == []
+
+
+def test_every_source_package_has_a_layer_rule():
+    # A new package must be given a place in the layering, not skipped by it.
+    packages = {path.name for path in SRC.iterdir() if (path / "__init__.py").is_file()}
+    assert packages - {"cli"} == set(_LAYERS_ABOVE)
+
+
+def test_core_imports_nothing_else_from_vanthor():
+    # "Shared primitives with no internal deps": core is the bottom layer.
+    offenders = [
+        f"{module}: {name}"
+        for module, imports in _source_imports("core")
+        for name in sorted(imports)
+        if _is_inside(name, "vanthor")
+        and name != "vanthor"
+        and not _is_inside(name, "vanthor.core")
+    ]
     assert offenders == []
 
 

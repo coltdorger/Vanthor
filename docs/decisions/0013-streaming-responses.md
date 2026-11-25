@@ -112,8 +112,10 @@ result), with only the tool-call IDs allowed to differ, since IDs are never reus
 `tests/security/` holds the invariant: five streams that each carry a complete-looking tool call
 but stop short of a finished response, and the tool never runs.
 
-The accumulator also bounds what it will hold (4 Mi characters of text and arguments, 128 tool
-calls), so an endless stream can't grow memory without limit.
+The accumulator also bounds what it will take (4 Mi characters of text and arguments, 128 tool
+calls, one million events), so an endless stream can't grow memory or run without limit. The
+event cap is separate because an event can be empty: a stream of empty text pieces never reaches
+the character cap. Empty pieces are dropped rather than kept.
 
 ### 5. The runtime streams when asked to, and publishes text as `model.delta` events
 
@@ -146,8 +148,9 @@ When a stream is abandoned (limit, cancellation, error) the runtime closes it, w
 an adapter release its connection.
 
 One limitation, the same one `complete()` has: the token is a plain flag, so a stream that has
-gone *silent* notices a cancellation only when the next event or a timeout arrives. The provider's
-own timeout bounds that wait.
+gone *silent* notices a cancellation only when the next event or a timeout arrives. The
+execution's wall-clock limit bounds that wait, and when it fires the provider call is ended at
+once (section 9).
 
 ### 7. A stream is retried only while it is still silent
 
@@ -179,9 +182,9 @@ cut stream *is* retried on the non-streaming path, where nothing was shown.
 
 ### 8. Tokens of a cut stream are counted, and its cost is unknown
 
-If a stream ends early for any reason (error, cancellation, timeout, malformed), whatever token
-counts it had reported are recorded in the usage ledger under the provider and model from
-`StreamStart`.
+If a stream that has started ends early for any reason (error, cancellation, timeout, malformed),
+it is recorded in the usage ledger under the provider and model from `StreamStart`, with whatever
+token counts it had reported, which may be none.
 
 - They count toward `max_total_tokens`, because they were spent.
 - They do **not** count as a model call. `model_calls` means "responses received", and none was.
@@ -189,9 +192,13 @@ counts it had reported are recorded in the usage ledger under the provider and m
   (`usage_missing`) unless the model is priced at `0`. The counts stop where the stream stopped,
   so they are a lower bound, and a price multiplied by a lower bound would be a made-up number
   (ADR-0012 section 3). With `max_cost` set, the run then ends as `cost_unknown`: it fails closed.
-- If the provider had reported nothing yet, nothing is recorded. Ollama only reports counts on its
-  final line, so a cut Ollama stream leaves no trace in the ledger. This is the limitation
-  ADR-0012 already states: the cost covers what VANTHOR *received*.
+- A stream that had reported nothing yet is recorded all the same, with zero tokens. Ollama only
+  reports counts on its final line, so this is what *every* cut Ollama stream looks like. Leaving
+  it out (the original design) reported the cost of such a run as a known number, and let
+  `max_cost` miss every cut attempt that was retried.
+- A stream that failed before `StreamStart` follows the rule for `complete()` in ADR-0012
+  section 3: it is recorded only if the provider says the request went out and the answer was
+  lost (`ProviderError.unmetered`).
 
 ### 9. The Ollama adapter streams with the standard library
 
@@ -204,17 +211,28 @@ ADR-0011 said to revisit `urllib` "when streaming needs a real async client". It
 and `urllib` stays for now:
 
 - One worker thread owns the HTTP response from open to close. It splits the body into lines and
-  hands each to the event loop. The event-loop side only ever sets a stop flag, so the connection
-  is never touched from two threads.
+  hands each to the event loop. Only that thread reads from or closes the connection.
 - The existing caps apply unchanged: the socket timeout bounds each read, the provider timeout
   bounds the whole stream, and the 4 MiB cap bounds its size.
-- When the consumer leaves early, the thread notices after its current read, at the latest when
-  the socket timeout fires. That is the same bound a timed-out `complete()` call already has.
+- **The worker is a daemon thread of its own, not the event loop's default executor.**
+  `asyncio.run()` waits for the default executor's threads before it returns. With the read
+  parked there, `run()` returned on time after a timeout but `run_sync()` (and so the CLI) hung
+  until the socket timeout, up to ten minutes.
+- **When the consumer leaves, it ends the call.** The event-loop side shuts the socket down
+  (`socket.shutdown`), which makes the blocked read return at once, and the worker then closes
+  the connection. `shutdown`, unlike `close`, is safe while another thread is reading. The same
+  applies to `complete()` when its task is cancelled.
+- To have the socket to shut down, the adapter uses `http.client` directly instead of `urllib`.
+  That also removed the custom opener: `http.client` follows no redirects and reads no proxy
+  settings to begin with.
 
-The cost of staying on `urllib` is that thread. An async HTTP client would cancel instantly and
-hold no thread, but it is a new runtime dependency, which needs the founder's decision
-(AGENTS.md §2). The hosted adapters will bring their own SDK clients, so this question may answer
-itself.
+The cost of staying on the standard library is that thread. An async HTTP client would hold no
+thread, but it is a new runtime dependency, which needs the founder's decision (AGENTS.md §2).
+The hosted adapters will bring their own SDK clients, so this question may answer itself.
+
+The per-call provider timeout is not shortened to the execution's remaining time. With the call
+ended from the consumer side it isn't needed for correctness, and passing a deadline through
+`ModelRequest` would change the interface every adapter implements.
 
 A body that ends without the final `"done": true` line is a cut connection
 (`ProviderError`, retryable), not a malformed answer.
@@ -253,6 +271,11 @@ stdout is the same with and without `--stream`: the final `VANTHOR: ...` line. `
 - Streamed text is written to a terminal before anyone has looked at it, so control characters
   are replaced with spaces (an escape sequence could otherwise clear the screen or retitle the
   window), and every line of it carries the `[STREAM]` tag so it can't pass for a harness line.
+- The same sanitizer (`observability.events.terminal_safe`) is applied to everything else the CLI
+  prints that a model or provider chose: every console line `render()` produces, as a whole line,
+  and the final `VANTHOR: ...` answer on stdout, which keeps its newlines and tabs. Without that,
+  the answer on stdout repeated the escape sequences the `[STREAM]` line had just removed.
+  `--json` and the JSONL events file keep the text exactly as it was, escaped by JSON.
 
 ## Alternatives considered
 
@@ -286,7 +309,8 @@ stdout is the same with and without `--stream`: the final `VANTHOR: ...` line. `
 - The provider timeout bounds a whole stream, not the gap between chunks. A long answer from a
   slow local model can hit it while still producing text, exactly as it would without streaming.
   Raising `VANTHOR_PROVIDER_TIMEOUT_SECONDS` is the remedy today.
-- `ModelUsage.unmetered_calls` now also counts cut streams, and can exceed `calls`.
+- `ModelUsage.unmetered_calls` now also counts cut streams and other lost calls, and can exceed
+  `calls`.
 - The fake Ollama server reflects the documented streaming format. A real server may differ in
   details (for example, whether a tool call can be split over lines), so the manual smoke test
   ADR-0011 asks for should include `--stream`.
@@ -315,9 +339,31 @@ stdout is the same with and without `--stream`: the final `VANTHOR: ...` line. `
 - Deltas are untrusted model text that is displayed before validation. They are display-only: the
   runtime takes no decision from them, they are sanitized before reaching a terminal, and a
   response that is later rejected leaves no message in the execution's history.
-- Stream size, tool-call count, total read time and bytes are all bounded, so a hostile or broken
-  server can't use a stream to hold memory or a thread indefinitely.
+- Stream size, tool-call count, event count, total read time and bytes are all bounded, so a
+  hostile or broken server can't use a stream to hold memory or a thread indefinitely.
+- Tool names are model output. A name that matches no registered tool is rejected by the registry
+  and reported to the model as an error result, and it is displayed only through the sanitizer.
+  It is deliberately *not* rejected earlier, in the adapter or in `ToolCall`: a made-up tool name
+  is a mistake the model can recover from, and failing the whole run for it would turn a
+  recoverable error into a fatal one. What made it dangerous was the unsanitized display.
 - Provider-supplied text in stream errors goes through `clip_detail()`, as in ADR-0011.
 - The model still can't influence routing, retries or limits. Whether an attempt is retried
   depends on whether output had started, which a model controls only in the sense that it can
   answer.
+
+## Amendments
+
+### 2026-11-25: review hardening
+
+An independent review of the v0.2 milestone found these problems in this ADR's area. The sections
+above have been updated in place.
+
+1. **Model text reached the terminal unsanitized** in two places: tool names (and other fields)
+   in console lines, and the final answer on stdout (section 11, security implications).
+2. **A stopped run could hang on exit** for as long as the provider's socket timeout (section 9).
+3. **A cut stream with no usage report left no trace**, so its cost was reported as known
+   (section 8).
+4. **Empty events were unbounded** (section 4).
+
+Decision 6 under "Decisions to confirm" now covers every started stream, not only those that had
+reported usage.

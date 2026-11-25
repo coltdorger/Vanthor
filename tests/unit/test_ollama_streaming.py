@@ -87,7 +87,7 @@ def test_the_request_asks_for_a_stream_and_is_otherwise_the_same(server):
 def test_text_lines_become_text_deltas_between_start_and_stop(server):
     server.enqueue(fake_ollama.text_stream("The res", "ult is", " 425."))
     assert events_of(server) == [
-        StreamStart(model="contract-model"),
+        StreamStart(model="llama3.2"),
         TextDelta(text="The res"),
         TextDelta(text="ult is"),
         TextDelta(text=" 425."),
@@ -100,7 +100,7 @@ def test_a_tool_call_line_becomes_a_bracketed_call_with_a_generated_id(server):
     server.enqueue(fake_ollama.tool_call_stream({"name": "calculator", "arguments": CALC}))
     events = events_of(server, id_factory=lambda: "generated-1")
     assert events == [
-        StreamStart(model="contract-model"),
+        StreamStart(model="llama3.2"),
         ToolCallStart(index=0, id="generated-1", name="calculator"),
         ToolCallArgumentsDelta(index=0, fragment=json.dumps(CALC)),
         ToolCallEnd(index=0),
@@ -164,7 +164,7 @@ def test_the_final_line_carries_stop_reason_usage_and_model(server):
     response = collected(server)
     assert response.stop_reason is StopReason.MAX_TOKENS
     assert response.usage == Usage(input_tokens=11, output_tokens=256)
-    assert response.model == "llama3.2:latest"  # from the first line
+    assert response.model == "llama3.2"  # the requested model, not the server's claim
 
 
 def test_missing_token_counts_and_model_fall_back_like_complete(server):

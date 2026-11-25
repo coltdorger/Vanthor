@@ -21,7 +21,16 @@ Design notes:
   becomes an error *result* the model can recover from. Only harness-level
   failures (provider down, malformed response, limits) end an execution.
 * **Every exit path goes through** :meth:`_finish`, so the execution always
-  lands in exactly one terminal state with a matching event.
+  lands in exactly one terminal state with a matching event. That includes
+  the paths nobody planned for: anything unexpected that escapes the loop is
+  caught in :meth:`run` and ends the execution as ``FAILED`` with the code
+  ``internal_error``. A bug in the harness must not leave a record that says
+  ``RUNNING`` forever.
+* **Every model call is accounted for, or counted as unknown.** A response is
+  recorded in the usage ledger. A call that may have cost something without
+  becoming a response (a cut stream, a lost or unusable answer) is recorded
+  as unmetered, which makes the cost of a priced model unknown instead of
+  too low (ADR-0012).
 * **Streaming changes how a response arrives, not what happens to it.** With
   ``stream=True`` and a provider that can stream, step 2b consumes the stream
   and emits ``model.delta`` events as text arrives. The stream is folded into
@@ -34,11 +43,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from datetime import UTC, datetime
+from decimal import Decimal
 
 from vanthor.context.builder import ContextBuilder
-from vanthor.core.errors import InvalidModelResponse, ProviderError
-from vanthor.core.messages import Message, ToolCall, ToolResult
-from vanthor.gateway.accounting import PriceTable, format_money
+from vanthor.core.errors import AccountingError, InvalidModelResponse, ProviderError
+from vanthor.core.messages import Message, ToolCall, ToolResult, Usage
+from vanthor.gateway.accounting import CostReport, ModelUsage, PriceTable, format_money
 from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse, StopReason
 from vanthor.gateway.streaming import StreamAccumulator, StreamingModelProvider, TextDelta
 from vanthor.observability.events import Event, EventBus, EventType
@@ -62,6 +73,9 @@ from vanthor.tools.base import ToolContext
 from vanthor.tools.registry import ToolRegistry
 
 _S = ExecutionState
+
+# The code of an execution that ended because the harness itself failed.
+INTERNAL_ERROR = "internal_error"
 
 
 class _Terminate(Exception):
@@ -146,23 +160,32 @@ class AgentRuntime:
         self._transition(execution, _S.RUNNING)
 
         try:
-            async with asyncio.timeout(execution.limits.timeout_seconds) as deadline:
-                await self._loop(execution, token)
-        except _Terminate as stop:
-            self._finish(execution, stop.state, stop.code, stop.message)
-        except TimeoutError:
-            if not deadline.expired():  # a TimeoutError from deeper code is a bug
+            try:
+                async with asyncio.timeout(execution.limits.timeout_seconds) as deadline:
+                    await self._loop(execution, token)
+            except _Terminate as stop:
+                self._finish(execution, stop.state, stop.code, stop.message)
+            except TimeoutError as exc:
+                if deadline.expired():
+                    self._limit(execution, "timeout", f"{execution.limits.timeout_seconds:g}s")
+                    self._finish(
+                        execution,
+                        _S.TIMED_OUT,
+                        "timeout",
+                        f"execution exceeded {execution.limits.timeout_seconds:g}s",
+                    )
+                else:
+                    # A TimeoutError from deeper code is a bug, not the limit.
+                    self._abort(execution, exc)
+            except asyncio.CancelledError:
+                self._finish(execution, _S.CANCELLED, "cancelled", "task cancelled")
                 raise
-            self._limit(execution, "timeout", f"{execution.limits.timeout_seconds:g}s")
-            self._finish(
-                execution,
-                _S.TIMED_OUT,
-                "timeout",
-                f"execution exceeded {execution.limits.timeout_seconds:g}s",
-            )
-        except asyncio.CancelledError:
-            self._finish(execution, _S.CANCELLED, "cancelled", "task cancelled")
-            raise
+        except Exception as exc:
+            # The last resort. Nothing above is supposed to let an exception
+            # out, and this is here for the day something does (including a
+            # failure inside _finish itself): the caller still gets a record
+            # in a terminal state and the event log still gets its last event.
+            self._abort(execution, exc)
         finally:
             self._sequence.pop(execution.id, None)
         return execution
@@ -244,13 +267,20 @@ class AgentRuntime:
             # provider can turn "the runtime is retrying" into "use the
             # next route" without keeping a retry budget of its own.
             attempt_request = request.model_copy(update={"attempt": attempt})
+            accumulator = StreamAccumulator(attempt_request.model) if streaming else None
             try:
-                if self._stream and isinstance(provider, StreamingModelProvider):
-                    response = await self._consume_stream(
-                        execution, provider, attempt_request, cancel
-                    )
-                else:
-                    response = await provider.complete(attempt_request)
+                try:
+                    if accumulator is not None and isinstance(provider, StreamingModelProvider):
+                        response = await self._consume_stream(
+                            execution, provider, attempt_request, cancel, accumulator
+                        )
+                    else:
+                        response = await provider.complete(attempt_request)
+                except BaseException as exc:
+                    # Whatever happens to this attempt next (retry, failure,
+                    # cancellation), what it may have cost is settled first.
+                    self._record_lost_call(execution, exc, accumulator)
+                    raise
             except _Terminate:
                 raise  # cancelled between two stream events
             except ProviderError as exc:
@@ -272,17 +302,25 @@ class AgentRuntime:
                     f"provider raised an unexpected {type(exc).__name__}",
                 ) from exc
             if not isinstance(response, ModelResponse):
+                # Something answered, and what it used was never reported.
+                self._account(
+                    execution,
+                    provider=self._provider.name,
+                    model=execution.model,
+                    usage=Usage(),
+                    complete=False,
+                )
                 raise _Terminate(
                     _S.FAILED, InvalidModelResponse.code, "provider returned a non-ModelResponse"
                 )
             # Account for the response before judging it: the tokens were
             # spent even if the answer turns out to be unusable.
-            entry = execution.ledger.record(
+            entry = self._account(
+                execution,
                 provider=response.provider or self._provider.name,
                 model=response.model,
                 usage=response.usage,
             )
-            execution.cost = self._prices.cost_of(execution.ledger.by_model())
             self._emit(
                 execution,
                 EventType.MODEL_RESPONDED,
@@ -310,6 +348,7 @@ class AgentRuntime:
         provider: StreamingModelProvider,
         request: ModelRequest,
         cancel: CancellationToken,
+        accumulator: StreamAccumulator,
     ) -> ModelResponse:
         """Drain one streamed response into a ``ModelResponse`` (ADR-0013).
 
@@ -317,8 +356,10 @@ class AgentRuntime:
         else happens until the stream has ended properly: tool calls only
         exist once the accumulator has built the full response, and the caller
         then validates it exactly like a ``complete()`` result.
+
+        The caller owns ``accumulator``, so when the stream fails it can see
+        how far it got and account for it.
         """
-        accumulator = StreamAccumulator(request.model)
         events = None
         try:
             events = provider.stream(request)
@@ -336,7 +377,6 @@ class AgentRuntime:
                 self._check_cancel(execution, cancel)
             return accumulator.result()
         except ProviderError as exc:
-            self._record_interrupted(execution, accumulator)
             if exc.retryable and accumulator.has_output:
                 # Part of an answer has already been published. A second
                 # attempt would start a new, possibly different answer (with a
@@ -345,12 +385,10 @@ class AgentRuntime:
                 raise ProviderError(
                     f"the response stream was interrupted after output had started: {exc.message}",
                     retryable=False,
+                    unmetered=exc.unmetered,
+                    provider=exc.provider,
+                    model=exc.model,
                 ) from exc
-            raise
-        except BaseException:
-            # Cancellation, the wall-clock timeout, a malformed stream: the
-            # tokens reported so far were still spent.
-            self._record_interrupted(execution, accumulator)
             raise
         finally:
             # Closing the stream is what lets a provider release its
@@ -360,18 +398,72 @@ class AgentRuntime:
                 with contextlib.suppress(Exception):
                     await close()
 
-    def _record_interrupted(self, execution: Execution, accumulator: StreamAccumulator) -> None:
-        """Account for a stream that never became a response."""
-        usage = accumulator.usage
-        if usage.total_tokens == 0:
-            return  # the provider had not reported anything yet
-        execution.ledger.record(
-            provider=accumulator.provider or self._provider.name,
-            model=accumulator.model,
-            usage=usage,
-            complete=False,
-        )
-        execution.cost = self._prices.cost_of(execution.ledger.by_model())
+    # ================================================================ accounting
+    def _account(
+        self,
+        execution: Execution,
+        *,
+        provider: str,
+        model: str,
+        usage: Usage,
+        complete: bool = True,
+    ) -> ModelUsage:
+        """Record one call in the ledger and re-price the execution.
+
+        The only place the runtime does accounting. If it fails, the run ends
+        as ``FAILED`` with the code ``accounting_error``: carrying on would
+        mean budgets and a cost report built on numbers known to be wrong.
+        """
+        try:
+            entry = execution.ledger.record(
+                provider=provider, model=model, usage=usage, complete=complete
+            )
+            execution.cost = self._prices.cost_of(execution.ledger.by_model())
+        except Exception as exc:
+            # Whatever the last good report said, it no longer covers the run.
+            execution.cost = CostReport(
+                currency=self._prices.currency, total=None, known_subtotal=Decimal(0)
+            )
+            raise _Terminate(
+                _S.FAILED,
+                AccountingError.code,
+                f"usage and cost accounting failed ({type(exc).__name__})",
+            ) from exc
+        return entry
+
+    def _record_lost_call(
+        self, execution: Execution, error: BaseException, accumulator: StreamAccumulator | None
+    ) -> None:
+        """Account for a model call that ended in ``error`` instead of a response.
+
+        "Unknown is never zero" (ADR-0012): if the provider may have done work
+        for this call, the call is recorded as unmetered, so a priced model's
+        cost becomes unknown rather than silently too low. It is recorded when
+
+        * a stream had started (with whatever counts it had reported);
+        * the provider says the request went out and the answer was lost
+          (``ProviderError.unmetered``);
+        * an answer arrived but was unusable, the provider failed in a way
+          nobody classified, or the run was stopped while the call was in
+          flight.
+
+        It is not recorded when the provider says nothing can have happened: a
+        refused connection, an error status, a configuration problem.
+        """
+        name, model, usage = self._provider.name, execution.model, Usage()
+        if accumulator is not None and accumulator.started:
+            name, model, usage = accumulator.provider or name, accumulator.model, accumulator.usage
+        elif isinstance(error, ProviderError):
+            if not error.unmetered:
+                return
+            name, model = error.provider or name, error.model or model
+        try:
+            self._account(execution, provider=name, model=model, usage=usage, complete=False)
+        except _Terminate:
+            if isinstance(error, Exception):
+                raise
+            # A cancellation has to stay a cancellation. _account has already
+            # marked the cost as unknown, so nothing is being hidden.
 
     # ================================================================ tools
     async def _handle_tool_call(self, execution: Execution, call: ToolCall) -> ToolResult:
@@ -598,6 +690,40 @@ class AgentRuntime:
                 message=message,
                 **summary,
             )
+
+    def _abort(self, execution: Execution, error: BaseException) -> None:
+        """End an execution after an unexpected failure of the harness itself.
+
+        The message names the exception type and nothing else. The details
+        are internals, and they may contain untrusted text.
+        """
+        message = f"the runtime failed unexpectedly ({type(error).__name__})"
+        if not execution.state.is_terminal:
+            with contextlib.suppress(Exception):
+                self._finish(execution, _S.FAILED, INTERNAL_ERROR, message)
+                return
+        # Reaching this line means _finish itself failed, now or in the
+        # handler that called it: the state may or may not have changed, and
+        # the terminal event was not published. Do the least that keeps the
+        # two promises, a terminal state and a terminal event.
+        if not execution.state.is_terminal:
+            execution.state, execution.finished_at = _S.FAILED, datetime.now(UTC)
+            execution.error_code, execution.error_message = INTERNAL_ERROR, message
+        counters = {"iterations": execution.iterations, "tool_calls": execution.tool_calls}
+        with contextlib.suppress(Exception):
+            if execution.state is _S.COMPLETED:
+                self._emit(
+                    execution, EventType.EXECUTION_COMPLETED, result=execution.result, **counters
+                )
+            else:
+                self._emit(
+                    execution,
+                    EventType.EXECUTION_FAILED,
+                    state=execution.state.value,
+                    code=execution.error_code,
+                    message=execution.error_message,
+                    **counters,
+                )
 
     def _emit(self, execution: Execution, type_: EventType, **data: object) -> None:
         seq = self._sequence.get(execution.id, 0)

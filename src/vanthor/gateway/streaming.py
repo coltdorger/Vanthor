@@ -28,8 +28,8 @@ Three rules worth knowing before reading the code:
   :class:`~vanthor.core.errors.InvalidModelResponse`, the same error a
   malformed ``complete()`` body gets. A stream whose *transport* fails raises
   :class:`~vanthor.core.errors.ProviderError` from the provider, as usual.
-* **Size is bounded.** The accumulator stops at a character and a tool-call
-  cap, so an endless stream cannot grow memory without limit.
+* **Size is bounded.** The accumulator stops at a character, a tool-call and
+  an event cap, so an endless stream cannot grow memory or run without limit.
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ from typing import Protocol, runtime_checkable
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from vanthor.core.errors import InvalidModelResponse
-from vanthor.core.messages import Message, ToolCall, Usage
+from vanthor.core.messages import MAX_TOKEN_COUNT, Message, ToolCall, Usage
 from vanthor.gateway.adapter_support import strict_json_loads
 from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse, StopReason
 
@@ -49,6 +49,11 @@ from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse,
 # same order of magnitude as the Ollama adapter's 4 MiB body cap.
 DEFAULT_MAX_STREAM_CHARS = 4 * 1024 * 1024
 DEFAULT_MAX_STREAM_TOOL_CALLS = 128
+# Events one response may consist of. The character cap does not bound this:
+# an event can carry no characters at all, so a stream of empty events would
+# otherwise never reach any limit. A real answer is one event per token or
+# so, which is orders of magnitude below this.
+DEFAULT_MAX_STREAM_EVENTS = 1_000_000
 
 
 class _Event(BaseModel):
@@ -105,8 +110,8 @@ class StreamUsage(_Event):
     """Token counts so far. Cumulative, not incremental: the latest value of
     each field replaces the previous one. ``None`` means "no news"."""
 
-    input_tokens: int | None = Field(default=None, ge=0)
-    output_tokens: int | None = Field(default=None, ge=0)
+    input_tokens: int | None = Field(default=None, ge=0, le=MAX_TOKEN_COUNT)
+    output_tokens: int | None = Field(default=None, ge=0, le=MAX_TOKEN_COUNT)
 
 
 class StreamStop(_Event):
@@ -171,10 +176,13 @@ class StreamAccumulator:
         *,
         max_chars: int = DEFAULT_MAX_STREAM_CHARS,
         max_tool_calls: int = DEFAULT_MAX_STREAM_TOOL_CALLS,
+        max_events: int = DEFAULT_MAX_STREAM_EVENTS,
     ) -> None:
         self._request_model = request_model
         self._max_chars = max_chars
         self._max_tool_calls = max_tool_calls
+        self._max_events = max_events
+        self._events = 0
         self._started = False
         self._stop_reason: StopReason | None = None
         self._model: str | None = None
@@ -220,6 +228,11 @@ class StreamAccumulator:
     def add(self, event: StreamEvent) -> None:
         if self.stopped:
             raise InvalidModelResponse("stream continued after its stop event")
+        self._events += 1
+        if self._events > self._max_events:
+            raise InvalidModelResponse(
+                f"streamed response exceeded the limit of {self._max_events} events"
+            )
         if isinstance(event, StreamStart):
             if self._started:
                 raise InvalidModelResponse("stream started twice")
@@ -230,14 +243,16 @@ class StreamAccumulator:
             raise InvalidModelResponse("stream did not begin with a start event")
 
         if isinstance(event, TextDelta):
-            self._grow(len(event.text))
-            self._text.append(event.text)
+            if event.text:  # an empty piece adds nothing and is not kept
+                self._grow(len(event.text))
+                self._text.append(event.text)
         elif isinstance(event, ToolCallStart):
             self._start_call(event)
         elif isinstance(event, ToolCallArgumentsDelta):
             call = self._open_call(event.index)
-            self._grow(len(event.fragment))
-            call.fragments.append(event.fragment)
+            if event.fragment:
+                self._grow(len(event.fragment))
+                call.fragments.append(event.fragment)
         elif isinstance(event, ToolCallEnd):
             call = self._open_call(event.index)
             call.ended = True
@@ -304,7 +319,10 @@ class StreamAccumulator:
                 model=self.model,
                 provider=self._provider,
             )
-        except ValidationError as exc:  # pragma: no cover - events are already validated
+        except ValidationError as exc:
+            # Events validate themselves, so this takes a provider that built
+            # one without validation. It is still the provider's answer that
+            # is unusable, not a crash.
             raise InvalidModelResponse(
                 "streamed response did not fit the provider-independent response shape"
             ) from exc

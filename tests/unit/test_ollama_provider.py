@@ -122,11 +122,13 @@ def test_tool_history_is_encoded_as_one_tool_message_per_result(server):
 
 
 # ----------------------------------------------------------- response decoding
-def test_usage_and_model_are_mapped(server):
-    server.enqueue(fake_ollama.text_reply("hello", model="llama3.2:latest"))
+def test_usage_is_mapped_and_the_model_is_the_one_requested(server):
+    # The server's "model" field is not used: the name selects the price, and
+    # a server must not be able to choose the price it is charged at.
+    server.enqueue(fake_ollama.text_reply("hello", model="some-free-model"))
     response = ask(server)
     assert (response.usage.input_tokens, response.usage.output_tokens) == (21, 7)
-    assert response.model == "llama3.2:latest"
+    assert response.model == "llama3.2"
 
 
 @pytest.mark.parametrize("bad", [None, -5, "12", True, 1.5])
@@ -134,7 +136,7 @@ def test_missing_or_nonsense_token_counts_become_zero(server, bad):
     server.enqueue(fake_ollama.text_reply("hello", prompt_eval_count=bad, eval_count=bad, model=""))
     response = ask(server)
     assert response.usage.total_tokens == 0
-    assert response.model == "llama3.2"  # falls back to the requested model
+    assert response.model == "llama3.2"
 
 
 def test_length_maps_to_max_tokens(server):

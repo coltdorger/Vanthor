@@ -114,6 +114,12 @@ class ProviderDriver(ABC):
 
     id: ClassVar[str]
     failures: ClassVar[frozenset[Failure]] = frozenset()
+    # True when prime_failure() scripts a ready-made ProviderError instead of
+    # producing a real transport failure (a status code, a hung socket, a
+    # refused connection). Such a driver chooses the retryable flag itself, so
+    # it can't show that anything is *classified* correctly, and the
+    # classification test leaves it out. Real adapters keep the default.
+    failures_are_scripted: ClassVar[bool] = False
     malformations: ClassVar[frozenset[Malformation]] = frozenset()
     # Whether the provider offers stream(), and which stream faults the
     # backend can simulate.
@@ -214,6 +220,7 @@ class ArithmeticMockDriver(ProviderDriver):
 class ScriptedMockDriver(ProviderDriver):
     id = "mock-scripted"
     failures = frozenset(Failure)
+    failures_are_scripted = True
     streams = True
     stream_faults = frozenset(StreamFault)
 

@@ -131,7 +131,7 @@ class ConsoleSink:
             print(line, file=out)
 
     def _write_delta(self, out: TextIO, text: str) -> None:
-        for number, part in enumerate(_terminal_safe(text).split("\n")):
+        for number, part in enumerate(terminal_safe(text, keep="\n").split("\n")):
             if number:
                 print(file=out)
                 self._mid_line = False
@@ -146,14 +146,39 @@ class ConsoleSink:
 STREAM_TAG = "[STREAM]"
 
 
-def _terminal_safe(text: str) -> str:
-    """Model text goes to a terminal while it is still arriving, so it can't
-    be allowed to carry control characters (an escape sequence can move the
-    cursor, recolor or retitle the terminal). Newlines are kept."""
-    return "".join(ch if ch == "\n" or ch.isprintable() else " " for ch in text)
+def terminal_safe(text: str, *, keep: str = "") -> str:
+    """Make untrusted text safe to write to a terminal.
+
+    Model output, tool names, tool results and provider messages all end up
+    on someone's screen. A terminal obeys what it is sent: an escape sequence
+    can clear the screen, move the cursor over earlier lines, recolor or
+    retitle the window. So every character that isn't printable is replaced
+    with a space. That covers the C0 and C1 control characters (ESC, BEL, CR,
+    backspace) and the invisible Unicode format characters that reorder text
+    (the bidirectional overrides). ``keep`` lists the exceptions a caller
+    wants, such as ``"\\n\\t"`` for text that is meant to span lines.
+
+    This is the one sanitizer for terminal output. Structured sinks (JSONL,
+    ``--json``) don't need it: JSON escapes control characters itself, and
+    they keep the original text.
+    """
+    return "".join(ch if ch in keep or ch.isprintable() else " " for ch in text)
 
 
 def render(event: Event) -> str | None:
+    """One console line for ``event``, safe to print, or None for no line.
+
+    Event data is full of text the model or a provider chose (tool names,
+    arguments, results, error messages, model names). The finished line is
+    sanitized as a whole instead of field by field, so a field added later
+    can't be forgotten, and a newline in a value can't start a second line
+    that looks like one of the harness's own.
+    """
+    line = _render(event)
+    return None if line is None else terminal_safe(line)
+
+
+def _render(event: Event) -> str | None:
     d = event.data
     match event.type:
         case EventType.EXECUTION_CREATED:
@@ -219,4 +244,4 @@ def _render_cost(cost: dict[str, Any]) -> str:
         for entry in cost["by_model"]
         if entry["cost"] is None
     )
-    return f"unknown ({reasons})"
+    return f"unknown ({reasons})" if reasons else "unknown"

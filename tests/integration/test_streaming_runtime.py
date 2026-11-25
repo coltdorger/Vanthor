@@ -509,11 +509,31 @@ def test_a_free_model_stays_free_when_its_stream_is_cut():
     assert execution.usage.total_tokens == 53
 
 
-def test_a_cut_stream_that_reported_nothing_records_nothing():
+def test_a_cut_stream_that_reported_nothing_makes_the_cost_unknown():
+    # Ollama reports counts only on the last line, so this is what every cut
+    # Ollama stream looks like. Nothing was reported, but something was spent:
+    # the cost of a priced model is unknown, never zero (ADR-0012).
     _, runtime = priced(scripted((START, TextDelta(text="par"), DROPPED)), "2")
     execution = runtime.run_sync("x")
-    assert execution.ledger.by_model() == ()
+    (entry,) = execution.ledger.by_model()
+    assert (entry.calls, entry.unmetered_calls, entry.total_tokens) == (0, 1, 0)
     assert execution.usage == Usage()
+    assert execution.cost.total is None
+    assert execution.cost.unknown[0].unknown_reason == "usage_missing"
+
+
+def test_a_free_model_stays_free_when_its_stream_is_cut_before_any_usage():
+    _, runtime = priced(scripted((START, TextDelta(text="par"), DROPPED)), "0")
+    assert runtime.run_sync("x").cost.total == Decimal(0)
+
+
+def test_a_stream_that_fails_before_it_starts_records_nothing():
+    # Nothing arrived and the provider did not say the request was lost in
+    # flight (ProviderError.unmetered), so no work can be assumed.
+    _, runtime = priced(scripted((DROPPED,)), "2")
+    execution = runtime.run_sync("x")
+    assert execution.ledger.by_model() == ()
+    assert execution.cost.total == Decimal(0)
 
 
 def test_tokens_of_a_silent_failed_attempt_are_added_to_the_retry():

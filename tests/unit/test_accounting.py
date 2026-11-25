@@ -270,3 +270,41 @@ def test_missing_oversized_or_non_utf8_files_are_configuration_errors(tmp_path):
     deep.write_text("[" * 100_000, encoding="utf-8")
     with pytest.raises(ConfigurationError, match="not valid JSON"):
         load_price_table(deep)
+
+
+# ------------------------------------------------- review hardening (H1, M3)
+def test_the_ledger_refuses_counts_it_cannot_account_for():
+    from vanthor.core.errors import AccountingError
+    from vanthor.core.messages import MAX_TOKEN_COUNT
+
+    ledger = UsageLedger()
+    ledger.record(provider="p", model="m", usage=Usage(input_tokens=MAX_TOKEN_COUNT - 5))
+    with pytest.raises(AccountingError):
+        ledger.record(provider="p", model="other", usage=Usage(input_tokens=6))
+    absurd = Usage.model_construct(input_tokens=0, output_tokens=10**70 + 1)
+    with pytest.raises(AccountingError):
+        ledger.record(provider="p", model="m", usage=absurd)
+    # A refused call leaves the ledger as it was, and its total still valid.
+    assert ledger.total == Usage(input_tokens=MAX_TOKEN_COUNT - 5)
+    assert len(ledger.by_model()) == 1
+
+
+def test_the_largest_ledger_at_the_highest_price_is_still_exact():
+    from vanthor.core.messages import MAX_TOKEN_COUNT
+
+    ledger = UsageLedger()
+    full = Usage(input_tokens=MAX_TOKEN_COUNT, output_tokens=MAX_TOKEN_COUNT)
+    ledger.record(provider="p", model="m", usage=full)
+    top = "999999999.999999999"  # 18 digits, 9 of them decimals: the most a price can hold
+    report = PriceTable(prices=(price("m", top, top),)).cost_of(ledger.by_model())
+    assert report.total == Decimal(top) * 2 * MAX_TOKEN_COUNT / 10**6
+
+
+def test_a_call_with_no_response_and_no_counts_is_unmetered():
+    ledger = UsageLedger()
+    entry = ledger.record(provider="p", model="m", usage=Usage(), complete=False)
+    assert (entry.calls, entry.unmetered_calls, entry.total_tokens) == (0, 1, 0)
+    paid = PriceTable(prices=(price("m", "1", "1"),)).cost_of(ledger.by_model())
+    free = PriceTable(prices=(price("m", "0", "0"),)).cost_of(ledger.by_model())
+    assert (paid.total, paid.by_model[0].unknown_reason) == (None, "usage_missing")
+    assert free.total == Decimal(0)
