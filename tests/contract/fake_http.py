@@ -31,6 +31,7 @@ class Reply:
     status: int = 200
     body: bytes = b"{}"
     headers: Mapping[str, str] = field(default_factory=dict)
+    content_type: str = "application/json"
     hang: bool = False  # accept the request, then never answer (until shutdown)
     drip_seconds: float = 0.0  # pause this long between single body bytes
     declared_length: int | None = None  # lie about Content-Length
@@ -96,7 +97,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self.protocol_version = "HTTP/1.1"  # chunked encoding needs 1.1
                 self.close_connection = True
             self.send_response(reply.status)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", reply.content_type)
             if not reply.omit_length and not reply.parts:
                 declared = reply.declared_length
                 self.send_header(

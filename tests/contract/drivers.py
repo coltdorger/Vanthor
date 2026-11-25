@@ -30,15 +30,17 @@ changes nothing. For an HTTP backend it changes the wire format of the reply.
 
 from __future__ import annotations
 
+import json
 from abc import ABC, abstractmethod
 from enum import StrEnum
 from types import TracebackType
 from typing import ClassVar, Self
 
-from tests.contract import fake_ollama
+from tests.contract import fake_anthropic, fake_ollama
 from tests.contract.fake_http import Reply, ScriptedHttpServer, json_reply, unused_local_url
 from vanthor.core.errors import ProviderError
 from vanthor.core.messages import ToolCall
+from vanthor.gateway.anthropic import AnthropicProvider
 from vanthor.gateway.mock import (
     ArithmeticMockProvider,
     ScriptedMockProvider,
@@ -383,6 +385,134 @@ class OllamaDriver(ProviderDriver):
         self._server.enqueue(reply)
 
 
+# ----------------------------------------------------------- Anthropic driver
+class AnthropicDriver(ProviderDriver):
+    """The Anthropic adapter and the real SDK against a fake Messages API on 127.0.0.1.
+
+    Only the server is fake. The SDK builds the request, speaks HTTP over a
+    real socket, and parses the JSON or server-sent events that come back.
+    """
+
+    id = "anthropic"
+    failures = frozenset(Failure)
+    malformations = frozenset(Malformation)
+    streams = True
+    stream_faults = frozenset(StreamFault)
+
+    _STATUS: ClassVar[dict[Failure, int]] = {
+        Failure.RATE_LIMITED: 429,
+        Failure.SERVER_ERROR: 529,  # "overloaded", the API's own transient status
+        Failure.UNAUTHORIZED: 401,
+        Failure.BAD_REQUEST: 400,
+    }
+
+    def __init__(self) -> None:
+        self._server = ScriptedHttpServer()
+        self._provider: AnthropicProvider | None = None
+        self._calls = 0
+
+    def _build(self, base_url: str, timeout_seconds: float = 5) -> AnthropicProvider:
+        return AnthropicProvider(
+            api_key=fake_anthropic.FAKE_API_KEY, base_url=base_url, timeout_seconds=timeout_seconds
+        )
+
+    def __enter__(self) -> Self:
+        self._server.__enter__()
+        self._provider = self._build(self._server.url)
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self._server.__exit__(exc_type, exc, tb)
+
+    @property
+    def provider(self) -> ModelProvider:
+        assert self._provider is not None, "use the driver as a context manager"
+        return self._provider
+
+    def _enqueue_text(self, text: str) -> None:
+        if self.streaming:
+            cuts = (len(text) // 3, 2 * len(text) // 3)
+            pieces = (text[: cuts[0]], text[cuts[0] : cuts[1]], text[cuts[1] :])
+            self._server.enqueue(fake_anthropic.text_stream(*pieces))
+        else:
+            self._server.enqueue(fake_anthropic.text_reply(text))
+
+    def prime_text_answer(self) -> str:
+        self._enqueue_text("Hello from the fake Messages API.")
+        return "Say hello."
+
+    def prime_tool_call(self) -> str:
+        # The API gives every call its own ID, and the adapter keeps it.
+        self._calls += 1
+        call_id = f"toolu_test_{self._calls:04d}"
+        if self.streaming:
+            # The arguments arrive as JSON text cut at arbitrary places.
+            text = json.dumps(TOOL_ARGUMENTS)
+            fragments = ("", text[:9], text[9:23], text[23:])
+            reply = fake_anthropic.tool_call_stream(TOOL_NAME, *fragments, call_id=call_id)
+        else:
+            reply = fake_anthropic.tool_call_reply(
+                fake_anthropic.tool_use_block(TOOL_NAME, TOOL_ARGUMENTS, call_id)
+            )
+        self._server.enqueue(reply)
+        return OBJECTIVE
+
+    def prime_answer_after_tool(self) -> None:
+        self._enqueue_text(FINAL_ANSWER)
+
+    def tool_results_seen(self) -> list[str]:
+        # Tool results travel as tool_result blocks inside a user message.
+        return [
+            block["content"]
+            for message in self._server.last_request.json()["messages"]
+            if isinstance(message["content"], list)
+            for block in message["content"]
+            if block["type"] == "tool_result"
+        ]
+
+    def prime_failure(self, failure: Failure) -> None:
+        if failure is Failure.CONNECTION_REFUSED:
+            self._provider = self._build(unused_local_url())
+        elif failure is Failure.TIMEOUT:
+            self._provider = self._build(self._server.url, timeout_seconds=0.3)
+            self._server.enqueue(Reply(hang=True))
+        else:
+            self._server.enqueue(fake_anthropic.error_reply(self._STATUS[failure]))
+
+    def prime_malformed(self, malformation: Malformation) -> None:
+        if malformation is Malformation.NOT_JSON:
+            self._server.enqueue(Reply(body=b"<html>not json</html>"))
+        elif malformation is Malformation.WRONG_SHAPE:
+            self._server.enqueue(json_reply({"unexpected": ["shape"]}))
+        elif self.streaming:
+            self.prime_stream_fault(StreamFault.BAD_TOOL_ARGUMENTS)
+        else:
+            self._server.enqueue(
+                fake_anthropic.tool_call_reply(fake_anthropic.tool_use_block(TOOL_NAME, [1, 2, 3]))
+            )
+
+    def prime_stream_fault(self, fault: StreamFault) -> None:
+        if fault is StreamFault.CUT_BEFORE_OUTPUT:
+            reply = fake_anthropic.sse_reply(
+                fake_anthropic.message_start(), fake_anthropic.ping(), cut_after_parts=True
+            )
+        elif fault is StreamFault.CUT_AFTER_OUTPUT:
+            reply = fake_anthropic.sse_reply(
+                fake_anthropic.message_start(),
+                *fake_anthropic.text_block_events(0, PARTIAL_TEXT, stop=False),
+                cut_after_parts=True,
+            )
+        else:
+            # The block ends, but its JSON text never closed.
+            reply = fake_anthropic.tool_call_stream(TOOL_NAME, '{"operation": "multiply", "a": 25')
+        self._server.enqueue(reply)
+
+
 # -------------------------------------------------------------- router drivers
 class _TextOnlyProvider:
     """A route that can't use tools. Every contract request offers the
@@ -427,11 +557,23 @@ class RouterOverOllamaDriver(OllamaDriver):
         return RoutingProvider([Route("local", super().provider, "routed-model")])
 
 
+class RouterOverAnthropicDriver(AnthropicDriver):
+    """The router in front of the Anthropic adapter: a routes file may name it."""
+
+    id = "router-anthropic"
+
+    @property
+    def provider(self) -> ModelProvider:
+        return RoutingProvider([Route("hosted", super().provider, "routed-model")])
+
+
 # Every provider VANTHOR ships must be listed here.
 DRIVERS: tuple[type[ProviderDriver], ...] = (
     ArithmeticMockDriver,
     ScriptedMockDriver,
     OllamaDriver,
+    AnthropicDriver,
     RouterOverMockDriver,
     RouterOverOllamaDriver,
+    RouterOverAnthropicDriver,
 )

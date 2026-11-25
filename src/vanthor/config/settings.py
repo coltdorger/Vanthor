@@ -18,6 +18,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SecretStr,
     ValidationError,
     field_validator,
     model_validator,
@@ -25,11 +26,23 @@ from pydantic import (
 
 from vanthor.core.errors import ConfigurationError
 from vanthor.gateway.accounting import PriceTable, load_price_table
+from vanthor.gateway.adapter_support import normalize_base_url
+from vanthor.gateway.anthropic import DEFAULT_BASE_URL as DEFAULT_ANTHROPIC_BASE_URL
+from vanthor.gateway.anthropic import normalize_anthropic_base_url
 from vanthor.gateway.factory import ProviderConfig, RouteConfig, load_routes
-from vanthor.gateway.ollama import DEFAULT_BASE_URL, DEFAULT_TIMEOUT_SECONDS, normalize_base_url
+from vanthor.gateway.ollama import DEFAULT_BASE_URL, DEFAULT_TIMEOUT_SECONDS
 from vanthor.runtime.execution import ExecutionLimits
 
 ENV_PREFIX = "VANTHOR_"
+# Settings that are read from a variable without the VANTHOR_ prefix. A
+# provider's API key keeps the name the provider's own tools and docs use, so
+# there is one variable to set and one to rotate (ADR-0014).
+UNPREFIXED_ENV = {"anthropic_api_key": "ANTHROPIC_API_KEY"}
+
+
+def env_name(field_name: str) -> str:
+    """The environment variable a settings field is read from."""
+    return UNPREFIXED_ENV.get(field_name, ENV_PREFIX + field_name.upper())
 
 
 class Settings(BaseModel):
@@ -37,12 +50,18 @@ class Settings(BaseModel):
 
     environment: Literal["development", "test", "production"] = "development"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
-    provider: Literal["mock", "ollama", "router"] = "mock"
+    provider: Literal["mock", "ollama", "anthropic", "router"] = "mock"
     # None means "the provider's default". Only the mock has one; a real
     # provider reports a clear error when the model is missing (see
     # ProviderConfig.resolved_model), at the point a run actually needs it.
     model: str | None = Field(default=None, min_length=1)
     ollama_base_url: str = DEFAULT_BASE_URL
+    # Read from ANTHROPIC_API_KEY. A SecretStr, so printing or logging the
+    # settings shows asterisks. It has no default and is never written anywhere.
+    anthropic_api_key: SecretStr | None = None
+    # The override exists for tests and gateways. It must be https, except for
+    # a local host, because every request carries the key.
+    anthropic_base_url: str = DEFAULT_ANTHROPIC_BASE_URL
     # How long one model call may take. The execution-wide timeout_seconds
     # below still bounds the whole run.
     provider_timeout_seconds: float = Field(default=DEFAULT_TIMEOUT_SECONDS, gt=0, le=600)
@@ -75,11 +94,18 @@ class Settings(BaseModel):
         # Validated at startup so a typo fails here, not on the first model call.
         return normalize_base_url(value)
 
+    @field_validator("anthropic_base_url")
+    @classmethod
+    def _check_anthropic_base_url(cls, value: str) -> str:
+        return normalize_anthropic_base_url(value)
+
     def provider_config(self) -> ProviderConfig:
         return ProviderConfig(
             provider=self.provider,
             model=self.model,
             ollama_base_url=self.ollama_base_url,
+            anthropic_api_key=self.anthropic_api_key,
+            anthropic_base_url=self.anthropic_base_url,
             timeout_seconds=self.provider_timeout_seconds,
             routes=self.routes(),
         )
@@ -109,7 +135,7 @@ class Settings(BaseModel):
         env = os.environ if environ is None else environ
         raw: dict[str, object] = {}
         for field_name in cls.model_fields:
-            value = env.get(ENV_PREFIX + field_name.upper())
+            value = env.get(env_name(field_name))
             if value is None or value == "":
                 continue
             if field_name == "allowed_tools":
@@ -122,7 +148,7 @@ class Settings(BaseModel):
             # A whole-settings check has no field location: its message names
             # the variables itself.
             problems = "; ".join(
-                f"{ENV_PREFIX}{str(e['loc'][0]).upper()}: {e['msg']}" if e["loc"] else e["msg"]
+                f"{env_name(str(e['loc'][0]))}: {e['msg']}" if e["loc"] else e["msg"]
                 for e in exc.errors()
             )
             raise ConfigurationError(f"invalid configuration: {problems}") from exc
