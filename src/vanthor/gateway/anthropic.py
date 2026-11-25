@@ -25,9 +25,13 @@ Two things are different from Ollama, and both are deliberate:
   put in a message, an event or a ``repr``, and is scrubbed from any text the
   API sends back before that text is quoted.
 
-``complete()`` uses the non-streaming API. ``stream()`` (ADR-0013) reads the
-API's server-sent events through the SDK and maps them to VANTHOR's stream
-events. The SDK is async, so neither path needs a worker thread.
+``complete()`` uses the non-streaming API. The SDK builds and sends the
+request and classifies failures. The reply body is read by this module, under
+a size cap, and parsed with the same strict JSON rules as every adapter, and
+its fields are checked one by one (the SDK would not validate them either).
+``stream()`` (ADR-0013) reads the API's server-sent events through the SDK and
+maps them to VANTHOR's stream events. The SDK is async, so neither path needs
+a worker thread.
 """
 
 from __future__ import annotations
@@ -47,13 +51,14 @@ from vanthor.core.errors import (
     ProviderError,
     VanthorError,
 )
-from vanthor.core.messages import Message, Role, ToolCall, Usage
+from vanthor.core.messages import MAX_TOKEN_COUNT, Message, Role, ToolCall, Usage
 from vanthor.gateway.adapter_support import (
     MAX_ERROR_DETAIL_CHARS,
     clip_detail,
     is_retryable_status,
     new_tool_call_id,
     normalize_base_url,
+    strict_json_loads,
 )
 from vanthor.gateway.provider import ModelRequest, ModelResponse, StopReason
 from vanthor.gateway.streaming import (
@@ -81,6 +86,9 @@ if TYPE_CHECKING:
 PROVIDER_NAME = "anthropic"
 DEFAULT_BASE_URL = "https://api.anthropic.com"
 DEFAULT_TIMEOUT_SECONDS = 60.0
+# A Messages reply is a few kilobytes. The cap exists so a broken or hostile
+# server (or gateway) cannot make the harness buffer an unbounded body.
+DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 INSTALL_HINT = (
     "the anthropic provider needs the Anthropic SDK, which is an optional extra: "
     "install it with `uv sync --extra anthropic` (or `pip install 'vanthor[anthropic]'`)"
@@ -99,6 +107,8 @@ _IGNORED_BLOCKS = frozenset({"thinking", "redacted_thinking"})
 _RETRYABLE_STREAM_ERRORS = frozenset(
     {"overloaded_error", "api_error", "rate_limit_error", "timeout_error"}
 )
+# HTTP-library failures that happen before a request is sent.
+_BEFORE_SENDING = frozenset({"ConnectError", "ConnectTimeout", "PoolTimeout"})
 _PROXY_SCHEMES = ("all://", "http://", "https://")
 _TRANSPORT_PACKAGES = frozenset({"httpx2", "httpcore2", "httpx", "httpcore"})
 
@@ -138,6 +148,7 @@ class AnthropicProvider:
         api_key: str | SecretStr,
         base_url: str = DEFAULT_BASE_URL,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
         id_factory: Callable[[], str] = new_tool_call_id,
     ) -> None:
         require_sdk()
@@ -150,7 +161,10 @@ class AnthropicProvider:
             raise ConfigurationError(f"invalid Anthropic base URL: {exc}") from exc
         if timeout_seconds <= 0:
             raise ConfigurationError("the Anthropic timeout must be greater than zero")
+        if max_response_bytes <= 0:
+            raise ConfigurationError("the Anthropic response size cap must be greater than zero")
         self._api_key = secret
+        self._max_response_bytes = max_response_bytes
         self._timeout = float(timeout_seconds)
         self._id_factory = id_factory
 
@@ -170,9 +184,15 @@ class AnthropicProvider:
         failure: VanthorError
         try:
             params = self._encode_request(request)
-            async with self._client() as client, asyncio.timeout(self._timeout):
-                message = await client.messages.create(**params)
-            return self._decode_message(message, request)
+            # The SDK hands over the reply before reading its body, so the
+            # body can be read here under the size cap.
+            async with (
+                self._client() as client,
+                asyncio.timeout(self._timeout),
+                client.messages.with_streaming_response.create(**params) as reply,
+            ):
+                raw = await self._read_capped(reply)
+            return self._decode_message(self._parse_body(raw), request)
         except VanthorError:
             raise
         except Exception as exc:
@@ -192,7 +212,7 @@ class AnthropicProvider:
         failure: VanthorError
         try:
             params = self._encode_request(request)
-            decoder = _StreamDecoder(self._id_factory, self._label)
+            decoder = _StreamDecoder(self._id_factory, self._label, request.model)
             deadline = asyncio.get_running_loop().time() + self._timeout
             async with self._client() as client:
                 async with asyncio.timeout_at(deadline):
@@ -224,13 +244,43 @@ class AnthropicProvider:
             # The body ended without message_stop. That is a cut connection,
             # not a malformed answer.
             raise ProviderError(
-                "anthropic closed the stream before the response was complete", retryable=True
+                "anthropic closed the stream before the response was complete",
+                retryable=True,
+                unmetered=True,  # the request was answered, and the answer was lost
             )
         except VanthorError:
             raise
         except Exception as exc:
             failure = self._map_error(exc)
         raise failure
+
+    async def _read_capped(self, reply: Any) -> bytes:
+        """Read a reply body, refusing one that is larger than the cap."""
+        declared = reply.headers.get("content-length")
+        if declared is not None and declared.isdigit() and int(declared) > self._max_response_bytes:
+            raise self._too_large()
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in reply.iter_bytes():
+            total += len(chunk)
+            if total > self._max_response_bytes:
+                raise self._too_large()
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    def _too_large(self) -> InvalidModelResponse:
+        return InvalidModelResponse(
+            f"anthropic response exceeded the {self._max_response_bytes}-byte limit"
+        )
+
+    @staticmethod
+    def _parse_body(raw: bytes) -> object:
+        # Strict JSON, as for every adapter (ADR-0011): no NaN or Infinity,
+        # and a nesting bomb is an invalid response, not a RecursionError.
+        try:
+            return strict_json_loads(raw)
+        except ValueError as exc:
+            raise InvalidModelResponse("anthropic response was not valid JSON") from exc
 
     # -------------------------------------------------------------- client
     def _client(self) -> AsyncAnthropic:
@@ -326,9 +376,9 @@ class AnthropicProvider:
 
     # ------------------------------------------------------------ decoding
     def _decode_message(self, message: object, request: ModelRequest) -> ModelResponse:
-        # The SDK builds its response objects without validating them, so a
-        # 200 with the wrong shape arrives here as an object with missing or
-        # mistyped fields. Every field is checked before it is used.
+        # `message` is parsed JSON from the network (or, in a stream, an SDK
+        # object built without validation). Either way nothing about its
+        # shape is known yet, so every field is checked before it is used.
         if _field(message, "type") != "message" or _field(message, "role") != "assistant":
             raise InvalidModelResponse("anthropic response was not an assistant message")
         content = _field(message, "content")
@@ -373,7 +423,6 @@ class AnthropicProvider:
             calls = []
         text = "".join(texts)
         usage = _field(message, "usage")
-        model = _field(message, "model")
         try:
             return ModelResponse(
                 message=Message.assistant(
@@ -384,7 +433,10 @@ class AnthropicProvider:
                     input_tokens=_input_tokens(usage) or 0,
                     output_tokens=_token_count(_field(usage, "output_tokens")),
                 ),
-                model=model if isinstance(model, str) and model else request.model,
+                # The model that was asked for, not the "model" field of the
+                # reply. The name selects the price (ADR-0012), and a server
+                # must not be able to pick the price it is charged at.
+                model=request.model,
             )
         except ValidationError as exc:
             raise InvalidModelResponse(
@@ -396,8 +448,14 @@ class AnthropicProvider:
         """Classify an SDK, transport or timeout failure (ADR-0011 section 3)."""
         import anthropic
 
+        # A request that never reached the API did no work. Any other
+        # transport failure may have: the request went out and the answer was
+        # lost, so the attempt is unmetered rather than free (ADR-0012).
+        sent = not _never_connected(exc)
         timed_out = ProviderError(
-            f"anthropic request timed out after {self._timeout:g}s", retryable=True
+            f"anthropic request timed out after {self._timeout:g}s",
+            retryable=True,
+            unmetered=sent,
         )
         if isinstance(exc, TimeoutError | anthropic.APITimeoutError):
             return timed_out
@@ -414,6 +472,7 @@ class AnthropicProvider:
                 f"connection to anthropic at {self._base_url} failed "
                 f"({type(_root_cause(exc)).__name__})",
                 retryable=True,
+                unmetered=sent,
             )
         if isinstance(exc, anthropic.APIStatusError):
             return self._status_error(exc)
@@ -431,11 +490,14 @@ class AnthropicProvider:
         detail = self._scrub(exc.api_message) if isinstance(exc.api_message, str) else ""
         if status == 200:
             # An error event inside a stream that had already answered 200.
+            # The API had started on the request, so work may have been done.
             message = f"anthropic reported an error during the stream ({self._label(error_type)})"
             retryable = error_type in _RETRYABLE_STREAM_ERRORS
+            unmetered = True
         else:
             message = f"anthropic returned HTTP {status}"
             retryable = is_retryable_status(status)
+            unmetered = False  # an error status: no work was done (ADR-0012)
         if exc.response.headers.get("x-should-retry") == "false":
             retryable = False  # the API says the same request will fail again
         if detail:
@@ -444,7 +506,7 @@ class AnthropicProvider:
             message += " (check ANTHROPIC_API_KEY)"
         elif status == 404:
             message += " (is VANTHOR_MODEL a model this API key can use?)"
-        return ProviderError(message, retryable=retryable)
+        return ProviderError(message, retryable=retryable, unmetered=unmetered)
 
     def _scrub(self, text: str, limit: int = MAX_ERROR_DETAIL_CHARS) -> str:
         """Provider text, made safe to quote: no key, no control characters, bounded.
@@ -469,8 +531,11 @@ class _StreamDecoder:
     shown to anyone (ADR-0013 section 4).
     """
 
-    def __init__(self, id_factory: Callable[[], str], label: Callable[[object], str]) -> None:
+    def __init__(
+        self, id_factory: Callable[[], str], label: Callable[[object], str], model: str
+    ) -> None:
         self._id_factory = id_factory
+        self._model = model  # the model that was asked for (ADR-0012)
         self._label = label  # makes an untrusted identifier safe to quote
         self.started = False
         self._blocks: dict[int, str] = {}  # API block index -> "text" | "tool" | "ignored"
@@ -493,11 +558,9 @@ class _StreamDecoder:
             if self.started:
                 raise InvalidModelResponse("anthropic stream started twice")
             self.started = True
-            message = _field(event, "message")
-            model = _field(message, "model")
             return [
-                StreamStart(model=model if isinstance(model, str) and model else None),
-                _usage_event(_field(message, "usage")),
+                StreamStart(model=self._model),
+                _usage_event(_field(_field(event, "message"), "usage")),
             ]
         if not self.started:
             raise InvalidModelResponse("anthropic stream did not begin with message_start")
@@ -644,7 +707,11 @@ def _decode_stop_reason(
         # malformed answer, and it must not silently move to another route.
         category = _field(_field(source, "stop_details"), "category")
         suffix = f" (category: {quote(category)})" if isinstance(category, str) else ""
-        raise ProviderError(f"anthropic declined the request{suffix}", retryable=False)
+        # The API answered, and may bill for it, but the answer's token counts
+        # are discarded with it. So the attempt is unmetered, not free.
+        raise ProviderError(
+            f"anthropic declined the request{suffix}", retryable=False, unmetered=True
+        )
     if has_calls:
         # What the response contains decides, as for every adapter (ADR-0011).
         return StopReason.TOOL_USE
@@ -656,10 +723,17 @@ def _decode_stop_reason(
 
 
 def _token_count(value: object) -> int:
-    """A missing or nonsensical count becomes 0 rather than failing the run."""
-    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-        return value
-    return 0
+    """A missing or nonsensical count becomes 0 rather than failing the run.
+
+    A count too large to be real is different (ADR-0011): no number could
+    stand in for it, and a server that sends one is broken or hostile, so the
+    response is rejected.
+    """
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        return 0
+    if value > MAX_TOKEN_COUNT:
+        raise InvalidModelResponse("anthropic reported an impossibly large token count")
+    return value
 
 
 def _input_tokens(usage: object) -> int | None:
@@ -671,10 +745,11 @@ def _input_tokens(usage: object) -> int | None:
     """
     if not isinstance(_field(usage, "input_tokens"), int):
         return None
-    return sum(
+    total = sum(
         _token_count(_field(usage, name))
         for name in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
     )
+    return _token_count(total)  # three plausible counts can still add up to an absurd one
 
 
 def _usage_event(usage: object) -> StreamUsage:
@@ -698,6 +773,25 @@ def _caused_by(exc: BaseException, kind: type[BaseException]) -> bool:
     seen: set[int] = set()
     while current is not None and id(current) not in seen:
         if isinstance(current, kind):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _never_connected(exc: BaseException) -> bool:
+    """Whether ``exc`` shows that the request was never sent.
+
+    True for a refused connection, a connection or pool timeout and a TLS
+    failure: all of them happen before any byte of the request leaves. The
+    HTTP library's classes are recognized by name, as below.
+    """
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        if isinstance(current, ConnectionRefusedError | ssl.SSLCertVerificationError):
+            return True
+        if type(current).__name__ in _BEFORE_SENDING:
             return True
         seen.add(id(current))
         current = current.__cause__ or current.__context__

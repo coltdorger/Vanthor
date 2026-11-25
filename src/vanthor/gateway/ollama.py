@@ -6,32 +6,47 @@ This is the first real provider adapter, and it follows ADR-0011:
   and back. Nothing Ollama-shaped leaves this module.
 * Every failure leaves as a :class:`ProviderError` (the call failed) or an
   :class:`InvalidModelResponse` (the call worked but the answer is unusable).
-  Raw ``urllib``/``socket``/``json`` exceptions never escape.
+  Raw ``http.client``/``socket``/``json`` exceptions never escape.
 * It has no dependencies beyond the standard library. The blocking HTTP call
-  runs in a worker thread (``asyncio.to_thread``) so the event loop, and with
-  it the runtime's timeout and cancellation, keeps working while a slow local
-  model thinks.
+  runs in a worker thread so the event loop, and with it the runtime's timeout
+  and cancellation, keeps working while a slow local model thinks.
 
 ``complete()`` uses the non-streaming API. ``stream()`` (ADR-0013) asks for
 ``"stream": true`` and reads the newline-delimited JSON reply line by line.
-The socket is still read by a blocking ``urllib`` call, in one worker thread
-that owns the connection from open to close and hands each line to the event
-loop. Both paths share the request encoding, the transport error mapping and
-the size and time caps.
+Both paths share the request encoding, the transport error mapping and the
+size and time caps.
+
+Two rules about the worker thread, both there so that a stopped execution
+stops (ADR-0013 section 9):
+
+* It is a **daemon thread of its own**, never the event loop's default
+  executor. ``asyncio.run`` waits for the default executor's threads when it
+  shuts down, so a read blocked there would hold ``run_sync`` (and the CLI)
+  until the socket timeout, long after ``run()`` had returned.
+* The caller can **end the call from its side**. When the awaiting task is
+  cancelled or a stream's consumer leaves, the socket is shut down, which
+  makes the blocked read return at once. Only the worker ever reads from or
+  closes the connection: the other side's single action is that shutdown.
+
+The transport is ``http.client`` used directly. It follows no redirects and
+uses no proxy, and it gives this module the socket, which is what the second
+rule needs.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import http.client
 import json
+import socket
 import ssl
+import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
+from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
@@ -41,7 +56,7 @@ from vanthor.core.errors import (
     ProviderError,
     VanthorError,
 )
-from vanthor.core.messages import Message, Role, ToolCall, Usage
+from vanthor.core.messages import MAX_TOKEN_COUNT, Message, Role, ToolCall, Usage
 from vanthor.gateway.adapter_support import (
     clip_detail,
     is_retryable_status,
@@ -73,28 +88,93 @@ _READ_CHUNK_BYTES = 64 * 1024
 _MAX_ID_CHARS = 128
 
 
-def _build_opener() -> urllib.request.OpenerDirector:
-    """An opener that can do exactly one thing: plain HTTP(S) requests.
+class _Call:
+    """One HTTP call in flight, and the only thing its caller may do to it: end it.
 
-    ``urllib.request.urlopen`` installs handlers for ``file:``, ``ftp:`` and
-    ``data:`` URLs, follows redirects, and routes through whatever proxy the
-    environment names. None of that is wanted here:
-
-    * no redirect handler, so a 3xx is an error instead of a silent hop to a
-      different host or scheme;
-    * no proxy handler, so prompts go straight to the configured base URL and
-      a stray ``HTTP_PROXY`` variable cannot reroute them;
-    * no ``file``/``ftp``/``data`` handlers at all.
+    The worker thread owns the connection. It registers the socket here once
+    it is connected. The event-loop side calls :meth:`abort`, which shuts the
+    socket down so a blocked read returns immediately instead of waiting for
+    the socket timeout. ``shutdown`` (unlike ``close``) is safe to call while
+    another thread is reading, and the worker still does the closing. Windows
+    is the exception: there only ``close`` wakes the blocked read.
     """
-    opener = urllib.request.OpenerDirector()
-    for handler in (
-        urllib.request.HTTPHandler(),
-        urllib.request.HTTPSHandler(),
-        urllib.request.HTTPDefaultErrorHandler(),
-        urllib.request.HTTPErrorProcessor(),
-    ):
-        opener.add_handler(handler)
-    return opener
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._socket: socket.socket | None = None
+        self._aborted = False
+
+    def attach(self, sock: socket.socket) -> bool:
+        """Register the connected socket. False if the call was already ended."""
+        with self._lock:
+            if self._aborted:
+                return False
+            self._socket = sock
+            return True
+
+    def detach(self) -> None:
+        with self._lock:
+            self._socket = None
+
+    def abort(self) -> None:
+        with self._lock:
+            self._aborted = True
+            if self._socket is not None:
+                # Already closed or never connected: there is nothing to end.
+                with contextlib.suppress(OSError):
+                    self._socket.shutdown(socket.SHUT_RDWR)
+                if sys.platform == "win32":
+                    # On Windows, shutdown() does not wake a recv() blocked in
+                    # another thread; closesocket() does (it cancels pending
+                    # blocking calls on the handle). socket.close() is not
+                    # enough: http.client reads through makefile(), and while
+                    # that file is open close() only drops a reference. So the
+                    # handle itself is closed. POSIX keeps the shutdown-only
+                    # path, where closing under a reader could race fd reuse.
+                    with contextlib.suppress(OSError):
+                        socket.close(self._socket.fileno())
+
+
+def _start_worker(target: Callable[[], None]) -> None:
+    # A daemon thread, not the event loop's default executor: see the module
+    # docstring. `target` must not raise, because nobody joins the thread.
+    threading.Thread(target=target, name="vanthor-ollama-http", daemon=True).start()
+
+
+async def _await_in_worker[T](work: Callable[[], T], call: _Call) -> T:
+    """Run blocking ``work`` in a worker thread and wait for its result.
+
+    If the waiting task is cancelled (the execution timed out or was
+    cancelled), the call is ended from this side and the worker is left to
+    finish by itself. Nothing waits for it.
+    """
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[T] = loop.create_future()
+
+    def settle(result: T | None, error: BaseException | None) -> None:
+        if future.done():
+            return  # the caller has gone
+        if error is not None:
+            future.set_exception(error)
+        else:
+            future.set_result(result)  # type: ignore[arg-type]
+
+    def run() -> None:
+        result: T | None = None
+        error: BaseException | None = None
+        try:
+            result = work()
+        except BaseException as exc:
+            error = exc
+        # The event loop may already be closed, in which case nobody is waiting.
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(settle, result, error)
+
+    _start_worker(run)
+    try:
+        return await future
+    finally:
+        call.abort()
 
 
 class OllamaProvider:
@@ -116,11 +196,14 @@ class OllamaProvider:
             raise ConfigurationError("the Ollama timeout must be greater than zero")
         if max_response_bytes <= 0:
             raise ConfigurationError("the Ollama response size cap must be greater than zero")
-        self._chat_url = f"{self._base_url}/api/chat"
+        parts = urlsplit(f"{self._base_url}/api/chat")
+        self._host, self._port, self._path = parts.hostname or "", parts.port, parts.path
+        # Only built for https. Certificates are verified against the system
+        # trust store.
+        self._tls = ssl.create_default_context() if parts.scheme == "https" else None
         self._timeout = float(timeout_seconds)
         self._max_response_bytes = max_response_bytes
         self._id_factory = id_factory
-        self._opener = _build_opener()
 
     @property
     def name(self) -> str:
@@ -133,7 +216,10 @@ class OllamaProvider:
     async def complete(self, request: ModelRequest) -> ModelResponse:
         try:
             body = json.dumps(self._encode_request(request), allow_nan=False).encode("utf-8")
-            raw = await asyncio.to_thread(self._post, body)
+            call = _Call()
+            raw = await _await_in_worker(
+                lambda: self._exchange(body, self._read_capped, call), call
+            )
             return self._decode_response(raw, request)
         except VanthorError:
             raise
@@ -160,6 +246,7 @@ class OllamaProvider:
             loop = asyncio.get_running_loop()
             queue: asyncio.Queue[bytes | VanthorError | None] = asyncio.Queue()
             stop = threading.Event()
+            call = _Call()
 
             def deliver(item: bytes | VanthorError | None) -> None:
                 try:
@@ -167,13 +254,12 @@ class OllamaProvider:
                 except RuntimeError:
                     stop.set()  # the event loop is gone, so nobody is listening
 
-            # One thread owns the HTTP response from open to close. This side
-            # only ever sets `stop`, so the connection is never touched from
-            # two threads. Nothing awaits the thread: when the consumer walks
-            # away it notices `stop` after its current read (at the latest
-            # when the socket timeout fires) and closes the connection.
-            loop.run_in_executor(None, self._pump_lines, body, deliver, stop)
-            decoder = _StreamDecoder(self._id_factory)
+            # One thread owns the HTTP response from open to close. Nothing
+            # awaits it. When the consumer walks away, this side sets `stop`
+            # and shuts the socket down, so the thread's current read returns
+            # at once and it closes the connection.
+            _start_worker(lambda: self._pump_lines(body, deliver, stop, call))
+            decoder = _StreamDecoder(self._id_factory, request.model)
             try:
                 while not decoder.done:
                     item = await queue.get()
@@ -185,11 +271,14 @@ class OllamaProvider:
                         yield event
             finally:
                 stop.set()
+                call.abort()
             if not decoder.done:
                 # The body ended without the final "done" line. That is a cut
                 # connection, not a malformed answer.
                 raise ProviderError(
-                    "ollama closed the stream before the response was complete", retryable=True
+                    "ollama closed the stream before the response was complete",
+                    retryable=True,
+                    unmetered=True,
                 )
         except VanthorError:
             raise
@@ -249,15 +338,12 @@ class OllamaProvider:
         return [encoded]
 
     # ----------------------------------------------------------- transport
-    def _post(self, body: bytes) -> bytes:
-        """Blocking POST to ``/api/chat``. Runs in a worker thread."""
-        return self._exchange(body, self._read_capped)
-
     def _pump_lines(
         self,
         body: bytes,
         deliver: Callable[[bytes | VanthorError | None], None],
         stop: threading.Event,
+        call: _Call,
     ) -> None:
         """Blocking streamed POST. Runs in a worker thread for the whole stream.
 
@@ -267,7 +353,9 @@ class OllamaProvider:
         """
         try:
             self._exchange(
-                body, lambda response, deadline: self._read_lines(response, deadline, deliver, stop)
+                body,
+                lambda response, deadline: self._read_lines(response, deadline, deliver, stop),
+                call,
             )
         except VanthorError as exc:
             deliver(exc)
@@ -295,7 +383,9 @@ class OllamaProvider:
         while not stop.is_set():
             if time.monotonic() > deadline:
                 raise ProviderError(
-                    f"ollama did not finish responding within {self._timeout:g}s", retryable=True
+                    f"ollama did not finish responding within {self._timeout:g}s",
+                    retryable=True,
+                    unmetered=True,
                 )
             chunk = response.read1(_READ_CHUNK_BYTES)
             if not chunk:
@@ -311,34 +401,62 @@ class OllamaProvider:
             deliver(buffer)  # a last line with no newline after it
 
     def _exchange[T](
-        self, body: bytes, consume: Callable[[http.client.HTTPResponse, float], T]
+        self, body: bytes, consume: Callable[[http.client.HTTPResponse, float], T], call: _Call
     ) -> T:
         """POST ``body`` and let ``consume`` read the reply, mapping every
-        transport failure to a :class:`ProviderError`."""
-        # The scheme was restricted to http/https in the constructor, and the
-        # opener has no handler for anything else.
-        http_request = urllib.request.Request(  # noqa: S310
-            self._chat_url,
-            data=body,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "User-Agent": "vanthor",
-            },
-        )
+        transport failure to a :class:`ProviderError`. Blocking: runs in a
+        worker thread, which owns the connection from open to close.
+
+        ``http.client`` does exactly one thing here, a plain HTTP(S) request
+        to the configured host. It has no handlers for other URL schemes,
+        follows no redirects (a 3xx is an error status like any other, never
+        a silent hop to another host) and reads no proxy settings, so a stray
+        ``HTTP_PROXY`` variable can't reroute prompts.
+        """
         deadline = time.monotonic() + self._timeout
+        connection: http.client.HTTPConnection
+        if self._tls is not None:
+            connection = http.client.HTTPSConnection(
+                self._host, self._port, timeout=self._timeout, context=self._tls
+            )
+        else:
+            connection = http.client.HTTPConnection(self._host, self._port, timeout=self._timeout)
+        # Until the request is on the wire a failure means no work was done.
+        # After that the server may have generated (and a paid one billed)
+        # an answer nobody received.
+        sent = False
         try:
-            with self._opener.open(http_request, timeout=self._timeout) as response:
+            connection.connect()
+            if not call.attach(connection.sock):
+                raise ProviderError("the ollama call was abandoned before it was sent")
+            connection.request(
+                "POST",
+                self._path,
+                body=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "User-Agent": "vanthor",
+                    "Connection": "close",
+                },
+            )
+            sent = True
+            # With "Connection: close" the response takes over the socket, so
+            # it has to be closed as well as the connection.
+            with connection.getresponse() as response:
+                if not 200 <= response.status <= 299:
+                    raise self._status_error(response.status, response)
                 return consume(response, deadline)
-        except urllib.error.HTTPError as exc:
-            with exc:
-                raise self._status_error(exc.code, exc) from exc
         except VanthorError:
             raise
         except (OSError, http.client.HTTPException) as exc:
-            # URLError, timeouts, refused and reset connections are all OSError.
-            raise self._transport_error(exc) from exc
+            # Timeouts, refused and reset connections are all OSError.
+            raise self._transport_error(exc, sent=sent) from exc
+        finally:
+            call.detach()
+            # The handle may already be closed by abort() (Windows path).
+            with contextlib.suppress(OSError):
+                connection.close()
 
     def _read_capped(self, response: http.client.HTTPResponse, deadline: float) -> bytes:
         header = response.headers.get("Content-Length")
@@ -352,7 +470,9 @@ class OllamaProvider:
             # so a server that trickles bytes cannot hold the thread forever.
             if time.monotonic() > deadline:
                 raise ProviderError(
-                    f"ollama did not finish responding within {self._timeout:g}s", retryable=True
+                    f"ollama did not finish responding within {self._timeout:g}s",
+                    retryable=True,
+                    unmetered=True,
                 )
             # read1 returns as soon as some bytes are available, so the
             # deadline above is checked between network reads.
@@ -365,7 +485,9 @@ class OllamaProvider:
             chunks.append(chunk)
         if declared is not None and total < declared:
             raise ProviderError(
-                "ollama closed the connection before the response was complete", retryable=True
+                "ollama closed the connection before the response was complete",
+                retryable=True,
+                unmetered=True,
             )
         return b"".join(chunks)
 
@@ -374,10 +496,10 @@ class OllamaProvider:
             f"ollama response exceeded the {self._max_response_bytes}-byte limit"
         )
 
-    def _status_error(self, status: int, error: urllib.error.HTTPError) -> ProviderError:
+    def _status_error(self, status: int, response: http.client.HTTPResponse) -> ProviderError:
         detail = ""
         try:
-            parsed = strict_json_loads(error.read(_MAX_ERROR_BODY_BYTES))
+            parsed = strict_json_loads(response.read(_MAX_ERROR_BODY_BYTES))
             if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
                 detail = clip_detail(parsed["error"])
         except (OSError, ValueError, http.client.HTTPException):
@@ -389,34 +511,36 @@ class OllamaProvider:
             message += " (is the model pulled? try `ollama pull <model>`)"
         return ProviderError(message, retryable=is_retryable_status(status))
 
-    def _transport_error(self, exc: Exception) -> ProviderError:
-        cause: object = exc
-        if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException):
-            cause = exc.reason
-        if isinstance(cause, ssl.SSLCertVerificationError):
+    def _transport_error(self, exc: Exception, *, sent: bool) -> ProviderError:
+        if isinstance(exc, ssl.SSLCertVerificationError):
             # A certificate problem does not fix itself between attempts.
             return ProviderError(
                 f"ollama TLS certificate verification failed for {self._base_url}",
                 retryable=False,
             )
-        if isinstance(cause, http.client.IncompleteRead):
+        if isinstance(exc, http.client.IncompleteRead):
             # A chunked body (every streamed reply) that ended mid-way.
             return ProviderError(
-                "ollama closed the connection before the response was complete", retryable=True
+                "ollama closed the connection before the response was complete",
+                retryable=True,
+                unmetered=True,
             )
-        if isinstance(cause, TimeoutError):
+        if isinstance(exc, TimeoutError):
             return ProviderError(
-                f"ollama request timed out after {self._timeout:g}s", retryable=True
+                f"ollama request timed out after {self._timeout:g}s",
+                retryable=True,
+                unmetered=sent,
             )
-        if isinstance(cause, ConnectionRefusedError):
+        if isinstance(exc, ConnectionRefusedError):
             return ProviderError(
                 f"cannot connect to ollama at {self._base_url} (connection refused). "
                 "Is Ollama running?",
                 retryable=True,
             )
         return ProviderError(
-            f"connection to ollama at {self._base_url} failed ({type(cause).__name__})",
+            f"connection to ollama at {self._base_url} failed ({type(exc).__name__})",
             retryable=True,
+            unmetered=sent,
         )
 
     # ------------------------------------------------------------ decoding
@@ -446,7 +570,6 @@ class OllamaProvider:
         text = content if content and content.strip() else None
         calls = self._decode_tool_calls(wire_message.get("tool_calls"))
         stop_reason = self._decode_stop_reason(data.get("done_reason"), has_calls=bool(calls))
-        model = data.get("model")
         try:
             return ModelResponse(
                 message=Message.assistant(text=text, tool_calls=calls),
@@ -455,7 +578,10 @@ class OllamaProvider:
                     input_tokens=_token_count(data.get("prompt_eval_count")),
                     output_tokens=_token_count(data.get("eval_count")),
                 ),
-                model=model if isinstance(model, str) and model else request.model,
+                # The model that was asked for, not the "model" field of the
+                # reply. The name selects the price (ADR-0012), and a server
+                # must not be able to pick the price it is charged at.
+                model=request.model,
             )
         except ValidationError as exc:
             raise InvalidModelResponse(
@@ -518,8 +644,9 @@ def _wire_tool_calls(
 class _StreamDecoder:
     """Turns the lines of a streamed ``/api/chat`` reply into stream events."""
 
-    def __init__(self, id_factory: Callable[[], str]) -> None:
+    def __init__(self, id_factory: Callable[[], str], model: str) -> None:
         self._id_factory = id_factory
+        self._model = model
         self._started = False
         self._seen_ids: set[str] = set()
         self._calls = 0
@@ -556,8 +683,8 @@ class _StreamDecoder:
                 raise InvalidModelResponse("ollama stream message was not from the assistant")
         if not self._started:
             self._started = True
-            model = data.get("model")
-            yield StreamStart(model=model if isinstance(model, str) and model else None)
+            # The requested model, as in complete(): never the server's claim.
+            yield StreamStart(model=self._model)
         if wire_message is not None:
             content = wire_message.get("content")
             if content is not None and not isinstance(content, str):
@@ -611,8 +738,15 @@ def _token_count(value: object) -> int:
     """Ollama omits counts in some cases (for example a cached prompt).
 
     A missing or nonsensical count becomes 0 rather than failing the run: a
-    wrong token total is a smaller problem than a discarded answer.
+    wrong token total is a smaller problem than a discarded answer. Zero is
+    also the honest value, because accounting reads it as "not reported".
+
+    A count too large to be real is different. No number could stand in for
+    it, and a server that sends one is broken or hostile, so the response is
+    rejected.
     """
-    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-        return value
-    return 0
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        return 0
+    if value > MAX_TOKEN_COUNT:
+        raise InvalidModelResponse("ollama reported an impossibly large token count")
+    return value

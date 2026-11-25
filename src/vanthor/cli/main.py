@@ -35,7 +35,7 @@ from vanthor.core.errors import ConfigurationError
 from vanthor.gateway.factory import DEFAULT_MOCK_MODEL, PROVIDER_NAMES, build_provider
 from vanthor.gateway.provider import ModelProvider
 from vanthor.gateway.streaming import StreamingModelProvider
-from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink
+from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink, terminal_safe
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import Execution
 from vanthor.security.policy import AllowlistPolicy
@@ -200,12 +200,19 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
 
 
 def _print_outcome(execution: Execution, out: TextIO) -> None:
+    # The answer is model output and the error message can quote a provider,
+    # so both are untrusted text on their way to a terminal. An answer may
+    # span lines and use tabs, and everything else that isn't printable is
+    # replaced. ``--json`` is the way to get the text exactly as it was: JSON
+    # escapes control characters instead of sending them.
     if execution.succeeded:
-        print(f"VANTHOR: {execution.result}", file=out)
+        print(f"VANTHOR: {terminal_safe(execution.result or '', keep='\n\t')}", file=out)
     else:
         print(
-            f"VANTHOR: execution {execution.state.value} "
-            f"({execution.error_code}: {execution.error_message})",
+            terminal_safe(
+                f"VANTHOR: execution {execution.state.value} "
+                f"({execution.error_code}: {execution.error_message})"
+            ),
             file=out,
         )
 

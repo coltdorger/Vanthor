@@ -35,13 +35,25 @@ the moment `_invoke_model` receives a `ModelResponse`, *before* the response is 
 
 - **Before validation**, because the tokens were spent even if the runtime then rejects the answer
   (for example `tool_use` with no tool calls). Counting only accepted responses would under-report.
-- **Keyed by what answered**, not by what was requested. With routing the runtime asks "router" for
-  the model "auto", and something else does the work. The price depends on who did the work.
+- **Keyed by what answered**, not by what the runtime asked for. With routing the runtime asks
+  "router" for the model "auto", and something else does the work. The price depends on who did
+  the work.
+- **"What answered" is the model the adapter was asked for, never a name the server sends back.**
+  The router rewrites the request to the route's model, the adapter reports that model, and the
+  ledger is keyed by it. The Ollama adapter ignores the `model` field of the reply. The name
+  selects the price, and a server that could choose the name could choose its own price: answer
+  as a model the operator priced at `0`, and a paid call is reported as free and passes
+  `max_cost = 0`. Every adapter for a remote server must follow this rule (see Amendments).
 - **`Execution.usage` is now derived from the ledger** (a read-only property) instead of being a
   second counter. The `max_total_tokens` budget, the events, the JSON summary and the cost all
   read the same numbers, so they can't drift apart.
-- `model_calls` counts responses received. A failed attempt has no usage to record and isn't
-  counted. `iterations` still counts loop turns.
+- `model_calls` counts responses received. A failed attempt isn't counted as a call, but if it may
+  have cost something it is recorded as *unmetered* (section 3). `iterations` still counts loop
+  turns.
+- **Accounting never ends a run with an exception.** Token counts are bounded (`MAX_TOKEN_COUNT`,
+  10^15, on `Usage` and on the ledger as a whole). An adapter that is sent a larger count rejects
+  the response (`invalid_model_response`), and if recording or pricing fails anyway the run ends
+  as `failed` with the code `accounting_error` and an unknown cost.
 
 The types live in `gateway/` and the *recording* lives in `runtime/`. Token accounting and cost
 tracking are gateway responsibilities (FOUNDATION §5.2), and `config/` needs to load a price table.
@@ -75,6 +87,7 @@ the JSON file named by `VANTHOR_PRICE_TABLE`, or built in code and passed to
 | Model has a price, all token counts reported | exact amount | sum, if every model is known |
 | Model has no entry in the table | `None`, reason `no_price` | `None` |
 | Model is priced above zero, and a call reported zero input or output tokens | `None`, reason `usage_missing` | `None` |
+| Model is priced above zero, and a call may have been served without becoming a response | `None`, reason `usage_missing` | `None` |
 | Model is explicitly priced at `0` | `0` (even if counts are missing) | unaffected |
 | No model responded at all | n/a | `0` |
 
@@ -90,8 +103,29 @@ said what it costs.
 call has at least one input token and one output token, so a zero on either side means "not
 reported". Multiplying a price by a count we know is wrong would be a made-up number.
 
-The cost covers responses VANTHOR *received*. A call that timed out may still have been billed by
-the provider, and nothing on this side can know that.
+**A call that may have cost something without becoming a response is unknown too.** The runtime
+records an *unmetered* entry (no call counted, `unmetered_calls` + 1) when:
+
+- a stream had started and never finished (ADR-0013 section 8), with whatever counts it reported;
+- the provider says the request went out and the answer was lost: a read timeout, a connection
+  cut after the request was sent. Adapters mark these with `ProviderError(unmetered=True)`;
+- an answer arrived but couldn't be used (`invalid_model_response`), or the provider failed in a
+  way nobody classified;
+- the run was stopped (time limit, cancellation) while a call was in flight.
+
+It records nothing when the provider says no work can have happened: the connection was refused,
+or the server answered with an error status. Whether a provider bills for a 429 or a 500 is not
+something VANTHOR can know, and these are the cases where the common answer is "no".
+
+The alternative, the original wording of this section, was "the cost covers responses VANTHOR
+*received*". It had the wrong failure mode. A paid call that timed out and was retried would show
+up as the cost of the retry alone, reported as a plain number, and `max_cost` would never see the
+lost attempts. An unmetered entry makes the total unknown instead, and `max_cost` fails closed on
+unknown. For a free model nothing changes: free is free, however many calls went unmetered.
+
+Behind a router, a lost call is recorded under the *route's* provider and model (the router adds
+them to the error it re-raises), not under `router/auto`, which has no price and would make even
+an all-local configuration report an unknown cost after one timeout.
 
 ### 4. `Decimal`, not `float`
 
@@ -106,6 +140,10 @@ Prices and costs are `decimal.Decimal` from the file to the report.
 - Arithmetic runs in a `decimal.Context` with 60 digits and the `Inexact` trap set. A result that
   would need rounding raises instead of being rounded quietly. Dividing by a million is done with
   `scaleb(-6)`, which moves the decimal point and can't round.
+- "Raises instead of rounding" is only safe if it can't be triggered from outside. Prices are
+  bounded by the table's validation (18 digits). Token counts come from a provider's server, and
+  Python integers have no upper limit, so they are bounded too (section 1). With both bounded, the
+  largest possible product has under 40 digits and the trap can't fire.
 - In JSON and events, amounts are **strings** (`"0.00016"`), never numbers. A JSON number is read
   back as a float by most consumers, which would reintroduce the problem at the last step.
 
@@ -235,9 +273,9 @@ Consequences worth knowing:
   fields. Consumers that matched the exact sequence need updating (one test did).
 - The console output changes: the `[MODEL] … responded` line names the provider and model, and
   there is a `[USAGE]` line. `--quiet` output is unchanged.
-- Exact matching means a provider that reports a different model name than the one requested (a
-  resolved alias) shows up as unpriced until that name is added. That is noisy but safe, and the
-  report says which name to add.
+- Exact matching is against the model name in the configuration (`VANTHOR_MODEL` or the route's
+  `model`), because that is the name adapters report. An alias the server resolves to a dated
+  name is priced under the alias. Two aliases for one model need two entries.
 - `max_cost` with a provider that omits token counts ends runs as `cost_unknown` unless the model
   is priced at `0`. That is the fail-closed behaviour working, but it will surprise someone.
 - Routing has no health memory. A route that is down costs one failed attempt per iteration until
@@ -259,9 +297,12 @@ Consequences worth knowing:
 
 ## Security implications
 
-- Model and provider names in the ledger come from provider responses, so they are untrusted text
-  that reaches events and the console. They are passed through `clip_detail()` (control characters
-  removed, length bounded) when recorded.
+- Model and provider names in the ledger are passed through `clip_detail()` (control characters
+  removed, length bounded) when recorded, whatever their source.
+- A provider's server controls two things that reach accounting: the token counts and, if an
+  adapter let it, the model name. Counts are bounded and an absurd one rejects the response. The
+  name is not taken from the server at all. A server can still under-report its counts, which no
+  client can detect, and a zero is treated as "not reported".
 - The price table and routes file are operator configuration. They are still read with a size cap
   and strict JSON, unknown keys are rejected, and validation errors name the location of a problem
   without echoing the file's contents.
@@ -270,3 +311,35 @@ Consequences worth knowing:
   the router reads are "are tools offered" and the attempt number, and both are set by the runtime.
 - `max_cost` failing closed means a missing price can stop work but can't cause unbounded spending.
 - Nothing here gives the model a way to change limits, prices or routes during a run.
+
+## Amendments
+
+### 2026-11-25: review hardening
+
+An independent review of the v0.2 milestone found four problems in this ADR's area. The sections
+above have been updated in place, and this is the list of what changed and why.
+
+1. **A hostile token count could crash a run.** `prompt_eval_count: 10**70 + 1` for a priced model
+   made the exact-arithmetic context raise `decimal.Inexact` outside any handler, so the exception
+   left `AgentRuntime.run()` and the execution stayed `RUNNING`. Token counts now have an upper
+   bound, accounting failures end the run as `failed` / `accounting_error`, and `run()` has a
+   last-resort handler (`internal_error`) so no exception can leave an execution non-terminal
+   (sections 1 and 4).
+2. **A call with no reported usage looked free.** See "A call that may have cost something" in
+   section 3. This replaces "the cost covers responses VANTHOR received".
+3. **The server could choose its price** by naming a model that is priced at zero. The ledger is
+   now keyed by the model the adapter was asked for (section 1).
+4. `ProviderError` gained `unmetered`, `provider` and `model`. All three have defaults, so existing
+   adapters are unchanged, but **an adapter for a paid provider must set `unmetered=True` on
+   timeouts and cut connections**, and the contract suite checks it for every driver that produces
+   real transport failures.
+
+Decisions the founder should confirm:
+
+- An unusable answer and a run stopped mid-call make a priced model's cost unknown. That is the
+  cautious reading. It means `max_cost` can end a run as `cost_unknown` after a single provider
+  timeout on a paid model.
+- Error statuses (429, 5xx, 4xx) and refused connections are treated as "nothing was spent".
+- The server-reported model name is ignored for accounting rather than compared with the request
+  and flagged on a mismatch. Ignoring it is simpler and can't be got wrong per adapter. The cost
+  is that the name a server resolved an alias to is no longer visible in the report.

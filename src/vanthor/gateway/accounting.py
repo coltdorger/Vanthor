@@ -29,17 +29,21 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, ValidationError, model_validator
 
-from vanthor.core.errors import ConfigurationError
-from vanthor.core.messages import Usage
+from vanthor.core.errors import AccountingError, ConfigurationError
+from vanthor.core.messages import MAX_TOKEN_COUNT, Usage
 from vanthor.gateway.adapter_support import clip_detail
 from vanthor.gateway.config_files import describe_validation_error, read_json_object
 
 TOKENS_PER_PRICE_UNIT_EXPONENT = 6  # prices are quoted per 10**6 tokens
 MAX_NAME_CHARS = 128
 
-# Cost arithmetic is exact or it is an error. Token counts times a bounded
-# price fit easily in 60 digits, and trapping Inexact means a result that
-# would need rounding raises instead of being silently rounded.
+# Cost arithmetic is exact or it is an error. Trapping Inexact means a result
+# that would need rounding raises instead of being silently rounded. 60 digits
+# are enough because both factors are bounded: a ledger holds at most
+# MAX_TOKEN_COUNT tokens (16 digits) and a price has at most 18 digits, so no
+# product or sum of them comes near the precision. The token bound is what
+# keeps that true: counts come from a provider's server, and an unbounded one
+# would turn "exact or an error" into an exception in the middle of a run.
 _EXACT = Context(prec=60, traps=[Inexact])
 
 
@@ -84,8 +88,15 @@ class UsageLedger:
     """Cumulative usage for one execution, broken down by provider and model.
 
     The breakdown is keyed by what *answered* (``ModelResponse.provider`` and
-    ``.model``), not by what was requested, because with routing those differ
-    and the price depends on who actually did the work.
+    ``.model``), not by what the runtime asked for, because with routing those
+    differ and the price depends on who actually did the work. "What answered"
+    is the model the adapter was asked for, never a name a remote server
+    chose: see ADR-0012 section 1.
+
+    The ledger as a whole holds at most ``MAX_TOKEN_COUNT`` tokens in each
+    direction. A call that would take it past that is refused with an
+    :class:`AccountingError` and nothing is recorded, so the totals always fit
+    a :class:`Usage` and the cost arithmetic stays exact.
     """
 
     def __init__(self) -> None:
@@ -99,16 +110,26 @@ class UsageLedger:
         The entry's ``provider`` and ``model`` are the sanitized names, which
         is what callers should put in events.
 
-        ``complete=False`` is for a streamed response that was cut off
-        (ADR-0013). Its tokens are added, because they were spent. It is not
-        counted as a call, because no response was received. And it always
-        counts as unmetered: the counts stop where the stream stopped, so
-        they are a lower bound and a cost computed from them would be too.
+        ``complete=False`` is for a call that may have cost something but
+        never became a response: a stream that was cut off, a request whose
+        answer was lost or unusable (ADR-0012 section 3, ADR-0013 section 8).
+        Whatever tokens were reported are added, because they were spent. It
+        is not counted as a call, because no response was received. And it
+        always counts as unmetered: the counts are a lower bound at best, so
+        a cost computed from them would be too.
         """
         # Names come from provider responses, so they are untrusted text that
         # ends up in events and console lines.
         key = (clip_detail(provider, MAX_NAME_CHARS), clip_detail(model, MAX_NAME_CHARS))
         current = self._entries.get(key) or ModelUsage(provider=key[0], model=key[1])
+        total = self.total
+        if (
+            not 0 <= usage.input_tokens <= MAX_TOKEN_COUNT - total.input_tokens
+            or not 0 <= usage.output_tokens <= MAX_TOKEN_COUNT - total.output_tokens
+        ):
+            # Usage validates its own fields, so this takes either an object
+            # built without validation or an absurd number of absurd calls.
+            raise AccountingError("token counts are outside the range the ledger can account for")
         unmetered = not complete or usage.input_tokens == 0 or usage.output_tokens == 0
         entry = ModelUsage(
             provider=key[0],
@@ -179,7 +200,8 @@ class ModelCost(_Frozen):
     model: str
     cost: Money | None
     # Why ``cost`` is None: the table has no entry for this model, or the
-    # provider reported no token counts for at least one call.
+    # token counts of at least one call are missing or incomplete (not
+    # reported, or the call never became a response).
     unknown_reason: UnknownReason | None = None
 
 

@@ -198,17 +198,42 @@ field it reads.
 
 **Errors** (ADR-0011 section 3), from the SDK's exception types:
 
-| SDK raises | Becomes |
-|---|---|
-| `APITimeoutError`, or the adapter's own deadline | `ProviderError`, retryable |
-| `APIConnectionError` (refused, reset, DNS), and the HTTP library's errors while reading a stream | `ProviderError`, retryable |
-| ...caused by a TLS certificate failure | `ProviderError`, not retryable |
-| `APIStatusError` 408, 425, 429, 5xx (including 529 "overloaded") | `ProviderError`, retryable |
-| `APIStatusError` 400, 401, 403, 404, other 4xx, an unfollowed 3xx | `ProviderError`, not retryable |
-| any status with the header `x-should-retry: false` | `ProviderError`, not retryable |
-| an `error` event inside a stream | `ProviderError`, retryable for `overloaded_error`, `api_error`, `rate_limit_error`, `timeout_error` |
-| `APIResponseValidationError`, a 200 that isn't JSON or isn't a stream | `InvalidModelResponse` |
-| anything else | `ProviderError`, not retryable, naming the exception type |
+| SDK raises | Becomes | Unmetered? |
+|---|---|---|
+| `APITimeoutError`, or the adapter's own deadline | `ProviderError`, retryable | yes |
+| the connection was never made (refused, DNS, a timeout while connecting) | `ProviderError`, retryable | no |
+| the connection broke after the request went out, including the HTTP library's errors while reading a stream, and a stream that ends before `message_stop` | `ProviderError`, retryable | yes |
+| ...caused by a TLS certificate failure | `ProviderError`, not retryable | no |
+| `APIStatusError` 408, 425, 429, 5xx (including 529 "overloaded") | `ProviderError`, retryable | no |
+| `APIStatusError` 400, 401, 403, 404, other 4xx, an unfollowed 3xx | `ProviderError`, not retryable | no |
+| any status with the header `x-should-retry: false` | `ProviderError`, not retryable | no |
+| an `error` event inside a stream | `ProviderError`, retryable for `overloaded_error`, `api_error`, `rate_limit_error`, `timeout_error` | yes |
+| a `refusal` stop reason | `ProviderError`, not retryable | yes |
+| `APIResponseValidationError`, a 200 that isn't strict JSON or isn't a stream, a body over the size cap, a token count above `MAX_TOKEN_COUNT` | `InvalidModelResponse` | (the runtime records these itself) |
+| anything else | `ProviderError`, not retryable, naming the exception type | no |
+
+**Unmetered** (added when this branch met the review fixes, see the ADR-0012 amendments) answers
+one question: may the provider have done billable work whose token counts VANTHOR never received?
+The adapter says yes when the request can have gone out and the answer was lost, and no when the
+API never got the request or answered with an error status, which is the API saying it did not do
+the work. The runtime turns a yes into an unmetered ledger entry, which makes the cost unknown
+instead of too low. This matters more here than for a local model, because these calls are paid.
+A connection that was never made is told apart by the HTTP library's error type (`ConnectError`,
+`ConnectTimeout`, `PoolTimeout`). Anything the adapter cannot place is counted as sent, because
+an unknown cost is the safe mistake and an understated one is not.
+
+**The model that is reported is the one that was requested.** `ModelResponse.model` and
+`StreamStart.model` carry `request.model`, not the `model` field of the response. Prices are
+looked up by that name, so a response that could choose it could choose its own price
+(ADR-0012 amendments).
+
+**The non-streaming body is read and parsed by the adapter.** `complete()` asks the SDK for the
+raw reply (`with_streaming_response`), reads it under a size cap (4 MiB by default, the same as
+Ollama's, checked against `Content-Length` first and then while reading) and parses it with the
+strict JSON parser every adapter uses, which rejects `NaN`, `Infinity` and nesting bombs. The SDK
+still builds and signs the request, applies the timeout and turns error statuses into its
+exception types. Only the 200 body is taken out of its hands, because the SDK would read a body
+of any size into memory and its parser accepts `NaN`.
 
 ### 6. Streaming uses the SDK's raw events and VANTHOR's accumulator
 
@@ -294,13 +319,17 @@ goes stale, and which model to pay for is the operator's decision.
 - Runs with this provider cost money. `VANTHOR_MAX_COST` and a price table (ADR-0012) are the
   guard, and VANTHOR still ships no prices. A model that isn't in the table makes the cost
   unknown, which with `VANTHOR_MAX_COST` set stops the run.
-- A provider may report a more specific model name than the one requested. Price-table lookup is
-  exact (ADR-0012), so the table needs the name the API reports. The `[USAGE]` line shows it.
-- Tokens of a refused request are not recorded, because the refusal leaves the adapter as an
-  error rather than a response. The same is true of any failed call (ADR-0012 section 3).
-- The non-streaming path has no response size cap of its own, unlike Ollama's. The SDK reads the
-  body before the adapter sees it. The whole-call timeout still applies, and streams are bounded
-  by the accumulator and by the adapter's cap on held tool-call text.
+- A provider may answer with a more specific model name than the one requested. VANTHOR ignores
+  it: usage and prices are keyed by the requested name, so the price table needs the name in
+  `VANTHOR_MODEL`. If a requested alias is billed as a different model, the table entry for the
+  alias is the operator's to keep right.
+- Token counts of a refused request, a cut stream or a lost answer are not known. They are
+  recorded as unmetered calls, so the run's cost is reported as unknown rather than as a number
+  that leaves them out, and a run with `VANTHOR_MAX_COST` set stops there.
+- `complete()` reads the 200 body itself instead of letting the SDK parse it. That is a little
+  more adapter code and one more SDK interface to depend on (`with_streaming_response`), in
+  exchange for a size cap and strict JSON. Streams are bounded by the accumulator and by the
+  adapter's cap on held tool-call text.
 - Retries happen immediately, without backoff, and ignore `retry-after`. Against a rate limit the
   single default retry will often fail too. A runtime-level backoff would fix this for every
   provider.

@@ -118,7 +118,7 @@ done when it has a driver and passes that file unchanged.
 | Provider | Module | Backend | Notes |
 |---|---|---|---|
 | `mock` | `gateway/mock.py` | none | Deterministic. The default, used by CI and the demo. Streams in fixed 5-character pieces |
-| `ollama` | `gateway/ollama.py` | Ollama `POST /api/chat` | Standard library only (`urllib` in a worker thread). Streams the NDJSON reply line by line. No redirects, no proxies, `http`/`https` only, response size capped |
+| `ollama` | `gateway/ollama.py` | Ollama `POST /api/chat` | Standard library only (`http.client` in a daemon worker thread, ended from the caller's side when a run stops). Streams the NDJSON reply line by line. No redirects, no proxies, `http`/`https` only, response size capped |
 | `anthropic` | `gateway/anthropic.py` | Anthropic Messages API | The first hosted provider, on the plain `anthropic` SDK, which is an **optional extra** (section 4.4). The SDK's retries are off. Streams server-sent events. No redirects, no environment proxies, HTTPS unless the host is local |
 | `router` | `gateway/routing.py` | other providers | Not an adapter: it chooses one of the configured routes per request (section 4.1). Streams whatever its route streams |
 
@@ -224,6 +224,10 @@ A hosted provider brings two things the local ones don't: a vendor SDK and a cre
   `model_context_window_exceeded` are `MAX_TOKENS`, and a truncated response never passes on a
   tool call. A `refusal` is a non-retryable `ProviderError`, so it does not fall back to another
   route. `pause_turn` and unknown reasons are `InvalidModelResponse`.
+- **Cost of lost answers.** A timeout, a connection cut after the request went out, a stream that
+  ends early and a refusal are raised as `unmetered`, so the run's cost becomes unknown instead of
+  too low. A refused connection and an HTTP error status are not. Usage is reported under the
+  requested model, and the non-streaming body is read under a size cap and parsed strictly.
 - **Streaming** maps the SDK's raw events onto the stream events of section 4.3 and uses the same
   accumulator as every other provider. Tool-call events are held until the stop reason is known.
 - **Not yet:** extended thinking (reasoning blocks are dropped), prompt caching, images.
@@ -252,7 +256,9 @@ an execution. Later sinks will write to the database and feed Mission Control.
 
 `model.delta` carries a piece of streamed text and only appears when streaming is on (section
 4.3). `ConsoleSink` ignores it unless asked to show live text, and strips control characters when
-it does. `model.responded` carries the per-call tokens and who answered. `usage.reported` is emitted once,
+it does. Every console line and the CLI's final answer go through the same sanitizer
+(`terminal_safe`), because tool names, results, error messages and answers are all text a model
+or a provider chose. `model.responded` carries the per-call tokens and who answered. `usage.reported` is emitted once,
 just before the terminal event, with the cumulative totals, the per-model breakdown and the cost.
 
 ## 7. Deliberately not built yet

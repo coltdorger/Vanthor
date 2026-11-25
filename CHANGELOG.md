@@ -60,6 +60,10 @@ All notable changes to VANTHOR are documented here. The format follows
   `anthropic` SDK. It implements `complete()` and `stream()`, maps system prompts, tool calls and
   tool results to the Messages API and back, and passes the provider and streaming contract
   suites against the real SDK and a fake API on `127.0.0.1`.
+  It marks a timeout, a cut connection, a cut stream and a refusal as unmetered (a refused
+  connection and an HTTP error status are not), reports usage under the requested model, rejects
+  token counts above `MAX_TOKEN_COUNT`, and reads the non-streaming body under a 4 MiB cap with
+  strict JSON parsing.
 - The SDK is an **optional extra** (`uv sync --extra anthropic`, pinned to `>=2.8.0,<2.9`). The
   base install is unchanged and still imports and runs without it. Selecting the provider without
   the SDK is a configuration error that says how to install it.
@@ -78,6 +82,33 @@ All notable changes to VANTHOR are documented here. The format follows
 - `normalize_base_url` moved from `gateway/ollama.py` to `gateway/adapter_support.py`, where both
   HTTP adapters share it.
 - The `model.invoked` event has a `stream` field saying whether the response was streamed.
+- Cost: a model call that may have been served without becoming a response (a cut stream, a read
+  timeout, an unusable answer, a run stopped mid-call) is recorded as unmetered, so the cost of a
+  priced model becomes unknown instead of being reported too low. Free models stay at `0`.
+- Cost: usage is keyed by the model that was requested from the adapter, not by the model name in
+  the server's reply.
+- The Ollama adapter uses `http.client` in a daemon worker thread instead of `urllib` in the event
+  loop's default executor. Behaviour on the wire is unchanged.
+- `ProviderError` has three new optional attributes: `unmetered`, `provider` and `model`.
+
+### Fixed
+
+- A provider reporting an absurd token count (for example `10**70 + 1`) could raise out of
+  `AgentRuntime.run()` and leave the execution `RUNNING`. Token counts are now bounded, accounting
+  failures end the run as `failed` (`accounting_error`), and any unexpected exception in the
+  runtime ends it as `failed` (`internal_error`).
+- Terminal escape sequences in model output reached the terminal through tool names in console
+  lines and through the final answer on stdout. Every console line and the final answer are now
+  sanitized. `--json` and `--events-file` keep the original text, escaped by JSON. (#44)
+- After a timeout or cancellation during an Ollama call, `run_sync()` and the CLI could hang until
+  the provider's socket timeout. The call is now ended as soon as the run stops.
+- A stream of empty events was not bounded by the accumulator. Events are now capped and empty
+  pieces dropped.
+
+### Security
+
+- `tests/security/` now checks the import layering for every package, including relative imports
+  and `from vanthor import <package>`.
 - A streamed response that is cut off has the tokens it reported counted toward the token budget.
   It is not counted as a model call, and it makes that model's cost unknown unless it is free.
 - `VANTHOR_MODEL` has no built-in default any more. The mock provider still defaults to

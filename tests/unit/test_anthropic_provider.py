@@ -20,7 +20,7 @@ from tests.conftest import run
 from tests.contract import fake_anthropic as wire
 from tests.contract.fake_http import Reply, ScriptedHttpServer, unused_local_url
 from vanthor.core.errors import ConfigurationError, InvalidModelResponse, ProviderError
-from vanthor.core.messages import Message, ToolCall, ToolResult, Usage
+from vanthor.core.messages import MAX_TOKEN_COUNT, Message, ToolCall, ToolResult, Usage
 from vanthor.gateway.anthropic import (
     DEFAULT_BASE_URL,
     INSTALL_HINT,
@@ -889,3 +889,161 @@ def test_transport_failures_are_classified_by_their_cause():
     assert "timed out" in classify(None, httpx2.ReadTimeout("slow")).message
     reset = classify(None, httpx2.ReadError("connection reset"))
     assert reset.retryable and reset.message.endswith("failed (ReadError)")
+
+    # Whether an answer may have been produced and lost (ADR-0012): only when
+    # the request can have gone out.
+    assert certificate.unmetered is False
+    assert reset.unmetered is True
+    assert classify(None, httpx2.ReadTimeout("slow")).unmetered is True
+    assert classify(None, anthropic.APITimeoutError(request=request)).unmetered is True
+    assert classify(httpx2.ConnectError("refused")).unmetered is False
+    assert classify(httpx2.ConnectTimeout("no route")).unmetered is False
+    assert classify(None, httpx2.PoolTimeout("busy")).unmetered is False
+
+
+# ------------------------------------------------- what an attempt may have cost
+def test_a_refused_connection_cost_nothing():
+    provider = AnthropicProvider(api_key=KEY, base_url=unused_local_url(), timeout_seconds=5)
+    with pytest.raises(ProviderError) as caught:
+        run(provider.complete(REQUEST))
+    assert caught.value.retryable and caught.value.unmetered is False
+
+
+def test_a_timeout_after_the_request_went_out_is_unmetered(server: ScriptedHttpServer):
+    server.enqueue(Reply(body=b" " * 500, drip_seconds=0.05))
+    with pytest.raises(ProviderError) as caught:
+        run(provider_for(server, timeout_seconds=0.4).complete(REQUEST))
+    assert caught.value.unmetered is True
+
+
+@pytest.mark.parametrize("status", [400, 401, 429, 500, 529])
+def test_an_http_error_status_is_not_unmetered(server: ScriptedHttpServer, status: int):
+    # The API answered and said it did not do the work.
+    server.enqueue(wire.error_reply(status))
+    error = complete_error(server)
+    assert isinstance(error, ProviderError) and error.unmetered is False
+
+
+def test_a_refusal_is_unmetered(server: ScriptedHttpServer):
+    # A refusal is a completed response the runtime never receives: the
+    # model ran, and its usage goes down with the error.
+    server.enqueue(wire.reply(wire.message_body([], stop_reason="refusal")))
+    error = complete_error(server)
+    assert isinstance(error, ProviderError) and error.unmetered is True
+
+
+def test_failures_after_a_stream_began_are_unmetered(server: ScriptedHttpServer):
+    server.enqueue(
+        wire.sse_reply(wire.message_start(), *wire.text_block_events(0, "half")),
+        wire.sse_reply(wire.message_start(), wire.error_event("overloaded_error")),
+        wire.sse_reply(wire.message_start(), *wire.message_end("refusal")),
+        wire.sse_reply(wire.message_start(), hang_after_parts=True),
+    )
+    for options in ({}, {}, {}, {"timeout_seconds": 0.4}):
+        error = stream_error(server, **options)
+        assert isinstance(error, ProviderError) and error.unmetered is True, error
+
+
+def test_an_http_error_on_a_streamed_request_is_not_unmetered(server: ScriptedHttpServer):
+    server.enqueue(wire.error_reply(529))
+    error = stream_error(server)
+    assert isinstance(error, ProviderError) and error.unmetered is False
+
+
+# ------------------------------------------------- the model that is priced
+def test_the_requested_model_is_reported_not_the_one_the_server_names(
+    server: ScriptedHttpServer,
+):
+    # Prices are looked up by this name (ADR-0012). A server that could pick
+    # it could pick its own price.
+    server.enqueue(
+        wire.text_reply("ok", model="some-other-model"),
+        wire.sse_reply(
+            wire.message_start(model="some-other-model"),
+            *wire.text_block_events(0, "ok"),
+            *wire.message_end("end_turn"),
+        ),
+    )
+    assert complete(server).model == wire.MODEL
+    start = events_of(server)[0]
+    assert isinstance(start, StreamStart) and start.model == wire.MODEL
+
+
+# ------------------------------------------------- absurd token counts
+@pytest.mark.parametrize(
+    "usage",
+    [
+        {"input_tokens": MAX_TOKEN_COUNT + 1, "output_tokens": 1},
+        {"input_tokens": 1, "output_tokens": MAX_TOKEN_COUNT + 1},
+        {"input_tokens": 1, "output_tokens": 10**400},
+        # Each count is believable; their sum is not.
+        {
+            "input_tokens": MAX_TOKEN_COUNT,
+            "cache_read_input_tokens": MAX_TOKEN_COUNT,
+            "output_tokens": 1,
+        },
+    ],
+)
+def test_token_counts_too_large_to_be_real_are_invalid_responses(
+    server: ScriptedHttpServer, usage: dict[str, int]
+):
+    server.enqueue(
+        wire.text_reply("ok", usage=usage),
+        wire.sse_reply(
+            wire.message_start(usage=usage),
+            *wire.text_block_events(0, "ok"),
+            *wire.message_end("end_turn"),
+        ),
+    )
+    assert isinstance(complete_error(server), InvalidModelResponse)
+    assert isinstance(stream_error(server), InvalidModelResponse)
+
+
+def test_the_largest_believable_token_count_is_accepted(server: ScriptedHttpServer):
+    server.enqueue(wire.text_reply("ok", usage={"input_tokens": MAX_TOKEN_COUNT}))
+    assert complete(server).usage.input_tokens == MAX_TOKEN_COUNT
+
+
+# ------------------------------------------------- response size
+def test_a_non_positive_response_cap_is_rejected():
+    with pytest.raises(ConfigurationError, match="response size cap must be greater than zero"):
+        AnthropicProvider(api_key=KEY, max_response_bytes=0)
+
+
+def test_a_response_that_declares_itself_too_large_is_refused_unread(
+    server: ScriptedHttpServer,
+):
+    server.enqueue(wire.text_reply("x" * 5000))
+    with pytest.raises(InvalidModelResponse, match="exceeded the 1000-byte limit"):
+        run(provider_for(server, max_response_bytes=1000).complete(REQUEST))
+
+
+def test_a_response_of_undeclared_length_is_cut_off_at_the_cap(server: ScriptedHttpServer):
+    body = json.dumps(wire.message_body([wire.text_block("x" * 5000)])).encode()
+    server.enqueue(Reply(body=body, omit_length=True))
+    with pytest.raises(InvalidModelResponse, match="exceeded the 1000-byte limit"):
+        run(provider_for(server, max_response_bytes=1000).complete(REQUEST))
+
+
+def test_a_response_at_the_cap_is_accepted(server: ScriptedHttpServer):
+    reply = wire.text_reply("ok")
+    server.enqueue(reply)
+    provider = provider_for(server, max_response_bytes=len(reply.body))
+    assert run(provider.complete(REQUEST)).message.text == "ok"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"type": "message", "usage": {"input_tokens": NaN}}',
+        b'{"type": "message", "content": Infinity}',
+        b"[" * 200_000,
+    ],
+)
+def test_json_that_is_not_strict_is_an_invalid_response(server: ScriptedHttpServer, body: bytes):
+    # The SDK's own parser accepts NaN and Infinity. The adapter parses the
+    # body itself, with the same strict parser every adapter uses.
+    server.enqueue(Reply(body=body))
+    error = complete_error(server)
+    assert isinstance(error, InvalidModelResponse)
+    assert error.message == "anthropic response was not valid JSON"

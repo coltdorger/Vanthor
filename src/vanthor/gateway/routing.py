@@ -146,7 +146,16 @@ def _route_errors(route: Route) -> Iterator[None]:
     except ProviderError as exc:
         # Same classification, plus which route failed, so a model.retry
         # event shows what the fallback is falling back *from*.
-        raise ProviderError(f"{route.describe()}: {exc.message}", retryable=exc.retryable) from exc
+        # The route is also recorded as who was asked: if the answer was lost
+        # (exc.unmetered), the runtime accounts for it under this route's
+        # provider and model, not under "router/auto", which has no price.
+        raise ProviderError(
+            f"{route.describe()}: {exc.message}",
+            retryable=exc.retryable,
+            unmetered=exc.unmetered,
+            provider=exc.provider or route.provider.name,
+            model=exc.model or route.model,
+        ) from exc
     except InvalidModelResponse as exc:
         raise InvalidModelResponse(f"{route.describe()}: {exc.message}") from exc
     except Exception as exc:
