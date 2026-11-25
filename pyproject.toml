@@ -42,13 +42,15 @@ requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
+# Only the vanthor package ships. experimental/ (ADR-0015) is deliberately left out,
+# and tests/security/test_experimental_containment.py checks that it stays out.
 packages = ["src/vanthor"]
 
 # ---------------------------------------------------------------- Ruff
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-src = ["src", "tests"]
+src = ["src", "tests", "experimental"]
 
 [tool.ruff.lint]
 select = [
@@ -74,8 +76,8 @@ ignore = [
 [tool.mypy]
 python_version = "3.12"
 strict = true
-packages = ["vanthor"]
-mypy_path = "src"
+packages = ["vanthor", "vanthor_cli_bridge"]
+mypy_path = "src:experimental"
 plugins = ["pydantic.mypy"]
 
 [tool.pydantic-mypy]
@@ -86,11 +88,13 @@ warn_required_dynamic_aliases = true
 # ---------------------------------------------------------------- pytest
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# experimental/ is not an installed package (ADR-0015), so its tests need it on the path.
+pythonpath = ["experimental"]
 addopts = "-ra --strict-markers"
 filterwarnings = ["error"]
 
 [tool.coverage.run]
-source = ["vanthor"]
+source = ["vanthor", "vanthor_cli_bridge"]
 branch = true
 
 [tool.coverage.report]

@@ -54,6 +54,11 @@ All notable changes to VANTHOR are documented here. The format follows
 - The provider contract suite gains `tests/contract/test_streaming_contract.py`: for every
   streaming provider the accumulated stream must equal the `complete()` result, and cut or
   malformed streams must raise the right errors.
+- **Experimental, off by default, not part of the `vanthor` package:** a CLI bridge in
+  `experimental/vanthor_cli_bridge/` that uses a signed-in `claude` or `codex` CLI as the model, so
+  VANTHOR can be tried before an API key is set up. It is a recorded exception to ADR-0010, kept
+  out of the wheel and never imported by VANTHOR. See ADR-0015, which also lists when to remove it,
+  and note that a provider's terms may restrict this use.
 
 - ADR-0014: the Anthropic adapter and optional provider dependencies.
 - `gateway/anthropic.py`: `AnthropicProvider`, the first hosted provider, built on the plain
