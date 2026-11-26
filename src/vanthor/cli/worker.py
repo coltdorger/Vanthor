@@ -90,6 +90,7 @@ from vanthor.memory.agents import (
     MAX_RESULT_CHARS,
     MIN_LEASE_SECONDS,
     STOPPED_CODE,
+    TREE_CANCELLED,
     AgentConfig,
     AgentRecord,
     Claim,
@@ -481,6 +482,9 @@ class _Report:
     said: set[str] = field(default_factory=set)
     # The message of the last run's error, for a line that explains it.
     last_error: str = ""
+    # For a last run that an agent's budget refused: which agent's, as the
+    # reservation said ("" when it did not say).
+    last_refused: str = ""
     interrupted: bool = False
     # True: nothing more is claimed in this start (``problems`` says why).
     halted: bool = False
@@ -491,7 +495,14 @@ class _Report:
     def failed(self) -> bool:
         return (
             bool(self.problems)
-            or any(task["status"] not in {COMPLETED, DELEGATED} for task in self.tasks)
+            or any(
+                task["status"] not in {COMPLETED, DELEGATED}
+                # A run that completed, and whose task was cancelled instead
+                # of queued again because nobody waits for it any more, did
+                # not fail (ADR-0021, "Review fixes (slice 2)").
+                and not (task["status"] == "cancelled" and task["state"] == COMPLETED)
+                for task in self.tasks
+            )
             # A task that was taken back and has no attempts left has failed,
             # in this start, even though this worker never ran it.
             or any(task["status"] == "failed" for task in self.recovered)
@@ -758,14 +769,24 @@ def _work(
             report.interrupted = True
             return
         for lost in queue.recover_expired(scope):
-            what = "back in the queue" if lost.requeued else "failed: it has no attempts left"
+            what = (
+                "back in the queue"
+                if lost.requeued
+                else f"cancelled, not queued again: {_orphan_text(lost.orphaned)}"
+                if lost.orphaned
+                else "failed: it has no attempts left"
+            )
             say(
                 f"Task {lost.task.id} of agent {lost.task.agent_id} was taken back from worker "
                 f"{lost.worker}, whose lease ran out ({what})"
             )
-            report.recovered.append(
-                {"task": lost.task.id, "agent": lost.task.agent_id, "status": lost.task.status}
-            )
+            taken: dict[str, object] = {
+                "task": lost.task.id,
+                "agent": lost.task.agent_id,
+                "status": lost.task.status,
+            }
+            report.recovered.append(taken)
+            _report_below(say, taken, lost.task.id, lost.abandoned, lost.left_running)
             _report_triggers(report, say, lost.fired, lost.trigger_notices)
         # What the schedules owe becomes tasks before the queue is looked
         # at, so a firing that is due runs in the start that notices it.
@@ -955,7 +976,13 @@ def _work(
                         why = report.last_error or (
                             "the reservation refused it for the agent's budget"
                         )
-                        if origin is None or _own_budget_is_out(settings, scope, agent, origin):
+                        # Whose budget it was is what the reservation
+                        # said (``AgentBudgetExceeded.agent_id``, carried by
+                        # the outcome), not a second look at the ledger: by
+                        # now another run may have settled and both may have
+                        # room. A refusal that names nobody is taken to be
+                        # the payer's.
+                        if origin is None or report.last_refused == agent.id:
                             # The agent's own budget (for a delegated task:
                             # the one of the agent that runs it, which is
                             # counted too). None of its tasks would be
@@ -1013,21 +1040,37 @@ def _switched_off(
         say(f"Task {task_id} of agent {agent_id} waits and was not started: {why}")
 
 
-def _own_budget_is_out(
-    settings: Settings, scope: Scope, agent: AgentRecord, origin: DelegationRecord
-) -> bool:
-    """After a delegated task's reservation was refused for an agent's
-    budget: whether it was the budget of the agent that ran it. Read from
-    the ledger, not guessed from the refusal's words. When the look can't
-    tell (both have room again by now), it is taken to be the payer's, as
-    before a run could be counted against two."""
-    if origin.payer_agent_id == agent.id:
-        return True
-    try:
-        _look_at_budget(settings, scope, agent)
-    except AgentOverBudget:
-        return True
-    return False
+def _orphan_text(reason: str) -> str:
+    """Why a task was cancelled instead of queued again, for a line."""
+    if reason == TREE_CANCELLED:
+        return "its tree was cancelled while it was running"
+    return "the task that delegated it completed without waiting for it any longer"
+
+
+def _report_below(
+    say: Callable[[str], None],
+    entry: dict[str, object],
+    task_id: str,
+    abandoned: tuple[str, ...],
+    left_running: tuple[str, ...],
+) -> None:
+    """Say what the end of ``task_id`` did to the tasks below it. The task
+    stopped waiting for them, so nobody would read what they answer: the
+    queued ones were cancelled in the same write, and the running ones,
+    which can't be stopped from the store, will not be queued again."""
+    if abandoned:
+        entry["abandoned"] = list(abandoned)
+        say(
+            f"Task {task_id} ended while {len(abandoned)} task(s) below it were still "
+            f"queued and nobody waits for them: cancelled with it ({', '.join(abandoned)})"
+        )
+    if left_running:
+        entry["left_running"] = list(left_running)
+        say(
+            f"Task {task_id} ended while {len(left_running)} task(s) below it were running "
+            f"({', '.join(left_running)}): a running task can't be stopped, so each ends "
+            "its run, and is cancelled instead of queued again if that run does not finish it"
+        )
 
 
 def _held_back(report: _Report, task_id: str, agent_id: str, why: str) -> None:
@@ -1500,6 +1543,7 @@ def _run_claim(
         keeper.stop()
     report.interrupted = token.source == "interrupt" or handler.count > 0 or late_interrupt
     report.last_error = outcome.error_message or ""
+    report.last_refused = outcome.refused_agent
     entry: dict[str, object] = {
         "task": task.id,
         "agent": claim.agent.id,
@@ -1543,9 +1587,18 @@ def _run_claim(
             f"({outcome.state}): nothing was recorded for it"
         )
         return
-    entry["status"] = DELEGATED if finished.delegated else finished.task.status
+    entry["status"] = (
+        DELEGATED if finished.delegated and not finished.orphaned else finished.task.status
+    )
     report.tasks.append(entry)
-    if finished.delegated:
+    if finished.orphaned:
+        # It would have gone back to the queue, and nobody waits for it.
+        entry["cancelled_because"] = finished.orphaned
+        say(
+            f"Task {task.id} was cancelled instead of queued again "
+            f"({outcome.state}): {_orphan_text(finished.orphaned)}"
+        )
+    elif finished.delegated:
         say(
             f"Task {task.id} delegated {finished.delegated} task(s) and is back in the queue: "
             "it is run again when they are over, and is shown what they answered "
@@ -1553,14 +1606,7 @@ def _run_claim(
         )
     else:
         say(_ending(finished.task, outcome, handed_back=finished.handed_back))
-    if finished.abandoned:
-        # The task completed without waiting any longer for these: nobody
-        # would read what they answer, so they were cancelled with it.
-        entry["abandoned"] = list(finished.abandoned)
-        say(
-            f"Task {task.id} completed while {len(finished.abandoned)} task(s) it delegated "
-            f"were still queued: cancelled with it ({', '.join(finished.abandoned)})"
-        )
+    _report_below(say, entry, task.id, finished.abandoned, finished.left_running)
     _report_triggers(report, say, finished.fired, finished.trigger_notices)
     if finished.handed_back and outcome.error_code in _HALTING_CODES:
         # The budget has no room, or the stop file is there. The next task
@@ -1765,6 +1811,7 @@ def _outcome(execution: Execution) -> TaskOutcome:
         result=None if execution.result is None else execution.result[:MAX_RESULT_CHARS],
         error_code=(execution.error_code or "")[:64],
         error_message=(execution.error_message or "")[:MAX_ERROR_CHARS],
+        refused_agent=(execution.refused_agent or "")[:64],
         iterations=execution.iterations,
         tool_calls=execution.tool_calls,
         model_calls=execution.model_calls,

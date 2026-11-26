@@ -122,9 +122,19 @@ _SQL_AGENT_RUNS_OF_MONTH_BEFORE_12 = (
 # in ``also_agent_id``. A row is counted once per agent it names: no row
 # names one agent twice (the reservation writes '' for a second name that
 # equals the first).
+#
+# Two statements joined, not one with ``agent_id = ? OR also_agent_id = ?``:
+# the index on the second name is partial (``WHERE also_agent_id != ''``,
+# migration 12), and SQLite uses a partial index only when the statement
+# itself proves the index's condition. A parameter proves nothing, so the
+# second half says ``also_agent_id != ''`` in words. With the ``OR`` the
+# index was never chosen (review of slice 2, checked with EXPLAIN QUERY
+# PLAN in tests/unit/test_parallel_review.py).
 _SQL_AGENT_RUNS_OF_MONTH = (
     f"SELECT {_SQL_RUN_COLUMNS} FROM usage_runs "  # noqa: S608 - constants only
-    "WHERE user_id = ? AND workspace_id = ? AND (agent_id = ? OR also_agent_id = ?) "
+    "WHERE user_id = ? AND workspace_id = ? AND agent_id = ? AND month = ? "
+    f"UNION ALL SELECT {_SQL_RUN_COLUMNS} FROM usage_runs "
+    "WHERE user_id = ? AND workspace_id = ? AND also_agent_id = ? AND also_agent_id != '' "
     "AND month = ? ORDER BY started_at, execution_id"
 )
 _SQL_INSERT_RUN = (
@@ -687,7 +697,7 @@ def _agent_periods(
     rows = (
         connection.execute(
             _SQL_AGENT_RUNS_OF_MONTH,
-            (*key, allowance.agent_id, allowance.agent_id, month_key(now)),
+            (*key, allowance.agent_id, month_key(now), *key, allowance.agent_id, month_key(now)),
         ).fetchall()
         if also
         else connection.execute(
@@ -722,7 +732,8 @@ def _admit_agent(
                 f"the {status.period} budget of {who} is counted in {currency}, and its runs "
                 f"of {status.key} (UTC) were counted in {', '.join(status.other_currencies)}: "
                 "amounts in two currencies can't be added, so nothing is admitted until "
-                f"that {status.period} is over (or the agent's budget is removed)"
+                f"that {status.period} is over (or the agent's budget is removed)",
+                agent_id=allowance.agent_id,
             )
         available = status.available
         if available < 0 or (available == 0 and status.amount > 0):
@@ -733,7 +744,8 @@ def _admit_agent(
             )
             raise AgentBudgetExceeded(
                 f"the {status.period} budget of {_text(status.amount)} {currency} of {who} "
-                f"has nothing left for {status.key} (UTC): {_text(status.spent)} spent{held}"
+                f"has nothing left for {status.key} (UTC): {_text(status.spent)} spent{held}",
+                agent_id=allowance.agent_id,
             )
         caps.append(available)
     admitted = min(caps)
@@ -741,7 +753,8 @@ def _admit_agent(
         raise AgentBudgetExceeded(
             f"{who} may spend 0 {currency}, which admits only a run whose every model is "
             "priced at 0, and a model that may answer this run has a price above 0 or no "
-            "price"
+            "price",
+            agent_id=allowance.agent_id,
         )
     return admitted
 

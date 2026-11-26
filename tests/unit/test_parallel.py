@@ -309,7 +309,8 @@ def test_a_task_that_completes_without_waiting_takes_its_queued_children_with_it
 ):
     parent, (queued, running) = delegating(agents, store)
     # `writer` is running and has delegated in its turn: nothing of that is
-    # touched. `math` is queued: nobody will read what it answers.
+    # touched while it runs. `math` is queued: nobody will read what it
+    # answers.
     writer_run = claim_task(agents, running)
     below_running = ask(store, writer_run).task_id
     clock.advance(seconds=WAIT)
@@ -317,7 +318,7 @@ def test_a_task_that_completes_without_waiting_takes_its_queued_children_with_it
     log = len(records(db))
     done = end(agents, again)
     assert done.task is not None and done.task.status == "completed"
-    assert done.abandoned == (queued,)
+    assert done.abandoned == (queued,) and done.left_running == (running,)
     assert status(agents, queued) == "cancelled"
     assert status(agents, running) == "running" and status(agents, below_running) == "queued"
     new = records(db)[log:]
@@ -331,8 +332,13 @@ def test_a_task_that_completes_without_waiting_takes_its_queued_children_with_it
     }
     # In the write that ended the parent: its record is the next one.
     assert [r.type for r in new][:2] == ["task.finished", "task.cancelled"]
-    # The run that was not stopped ends as it would have.
-    assert end(agents, writer_run, result=INTERIM).delegated == 1
+    # The run that was not stopped ends. Its task would have gone back to
+    # the queue to wait for what it delegated, for a parent that is over:
+    # it is cancelled instead, with what it delegated (review of slice 2).
+    ended = end(agents, writer_run, result=INTERIM)
+    assert (ended.delegated, ended.orphaned) == (1, "parent_completed")
+    assert ended.abandoned == (below_running,)
+    assert [status(agents, t) for t in (running, below_running)] == ["cancelled", "cancelled"]
 
 
 def test_what_was_abandoned_is_cancelled_all_the_way_down(db, agents, store, clock):
@@ -427,9 +433,15 @@ def test_a_running_task_below_is_not_stopped_and_nothing_below_it_is_touched(db,
     parent, (math_task, writer_task) = delegating(agents, store, "patient")
     writer_run = claim_task(agents, writer_task)
     grandchild = ask(store, writer_run).task_id
+    log = len(records(db))
     done = agents.cancel_tree(SCOPE, parent, actor=ACTOR)
     assert done.cancelled == (parent, math_task) and done.running == (writer_task,)
     assert status(agents, writer_task) == "running" and status(agents, grandchild) == "queued"
+    # It is marked, which is not a cancellation and has no record of its
+    # own: the two records are the two tasks that were cancelled. What
+    # becomes of it is in tests/unit/test_parallel_review.py.
+    assert [r.data["task"] for r in records(db)[log:]] == [parent, math_task]
+    assert agents.get_task(SCOPE, writer_task).error_code == "tree_cancelled"
 
 
 def test_a_running_task_can_not_be_the_one_whose_tree_is_cancelled(db, agents, store):

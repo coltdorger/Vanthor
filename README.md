@@ -382,7 +382,7 @@ vanthor agents update lead --no-delegates  # it can ask nobody any more
   beginning once the answer is there: the answer is shown to it as data from another
   agent, not as instructions. A task waits for everything it asked for, however long,
   unless its agent has `--wait-at-most`: then it is run again when that time is up and is
-  told what is not finished. An agent with a budget of its own can be asked too: its work
+  told what is not finished (work that is queued and can be started is started first). An agent with a budget of its own can be asked too: its work
   for others counts against both budgets. Tried with the mock provider only (ADR-0021).
 
 - **Nobody is asked anything in a background run.** A tool that needs approval is declined,

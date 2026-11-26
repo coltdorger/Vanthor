@@ -352,3 +352,175 @@ def test_a_reservation_refused_for_the_specialists_budget_holds_the_specialist(
     assert [o["agent"] for o in summary["over_budget"]] == ["math"]
     assert f"agent math was passed over after task {child['task']} was handed back" in err
     assert raw(db, "SELECT COUNT(*) FROM usage_runs WHERE also_agent_id = 'math'") == [(0,)]
+
+
+def test_a_reservation_refused_for_the_payers_budget_holds_the_task_and_not_the_specialist(
+    db, tmp_path, monkeypatch
+):
+    """The other branch (review of slice 2): the specialist has a budget of
+    its own with room, and it is the paying agent's that refuses. Whose it
+    was is what the reservation said, so only the delegated task waits and
+    the specialist's own work goes on."""
+    prices(tmp_path, monkeypatch)
+    team("--budget-day", "5", "--max-cost", "1")
+    ok("agents", "update", "math", "--budget-day", "5", "--max-cost", "1", "--yes")
+    lead = enqueue(objective="Ask math to calculate 25 multiplied by 17")
+    assert run_due("--max-tasks", "1")[0] == EXIT_OK
+    (child,) = shown("agents", "task", lead)["delegated"]
+    own = enqueue("math", "Calculate 2 multiplied by 3")
+    ok("agents", "update", "lead", "--budget-day", "0", "--max-cost", "1", "--yes")
+    # As if this worker had looked a moment before the budget changed: the
+    # looks see nothing, and the reservation decides.
+    monkeypatch.setattr(worker, "_look_at_budget", lambda settings, scope, agent: None)
+
+    def without_the_look(parts, scope, agent, *, also=None):
+        if also is None:
+            return replace(parts, spending=parts.spending.for_agent(worker._allowance(agent)))
+        return replace(
+            parts,
+            spending=parts.spending.for_agent(
+                worker._allowance(agent), also=worker._allowance(also)
+            ),
+        )
+
+    monkeypatch.setattr(worker, "_for_agent", without_the_look)
+    code, summary, err = run_due()
+    assert code == EXIT_EXECUTION_FAILED
+    assert [(t["task"], t["error_code"], t["status"]) for t in summary["tasks"]] == [
+        (child["task"], "agent_budget", "queued"),
+        (own, None, "completed"),
+    ]
+    assert summary["over_budget"] == []
+    assert f"task {child['task']} of agent math was not started and is still queued" in err
+    assert "agent math was passed over" not in err
+    assert shown("agents", "task", own)["result"] == "The result is 6."
+
+
+def test_a_run_two_levels_down_is_counted_against_the_top_and_the_agent_that_ran_it(
+    db, tmp_path, monkeypatch
+):
+    prices(tmp_path, monkeypatch)
+    ok("agents", "create", "math", "--tool", "calculator", "--yes")
+    ok(
+        "agents", "create", "writer", "--tool", "delegate", "--tool", "calculator",
+        "--delegate-to", "math", "--yes",
+    )  # fmt: skip
+    ok(
+        "agents", "create", "lead", "--tool", "delegate", "--tool", "calculator",
+        "--delegate-to", "writer", "--budget-day", "5", "--max-cost", "1", "--yes",
+    )  # fmt: skip
+    lead = enqueue(objective="Ask writer to ask math to calculate 6 times 7")
+    code, _summary, err = run_due()
+    assert code == EXIT_OK, err
+    tree = shown("agents", "tree", lead)["tasks"]
+    assert [(n["agent"], n["depth"], n["status"]) for n in tree] == [
+        ("lead", 0, "completed"),
+        ("writer", 1, "completed"),
+        ("math", 2, "completed"),
+    ]
+    # Who pays is the task at the top, however deep the work is, and the
+    # second name is the agent that ran it, not the one that asked.
+    execution = shown("agents", "task", tree[2]["task"])["execution_id"]
+    assert raw(
+        db, "SELECT agent_id, also_agent_id FROM usage_runs WHERE execution_id = ?", execution
+    ) == [("lead", "math")]
+    rows = raw(db, "SELECT agent_id, also_agent_id, COUNT(*) FROM usage_runs GROUP BY 1, 2")
+    assert sorted(rows) == [("lead", "", 2), ("lead", "math", 1), ("lead", "writer", 2)]
+
+
+# ================================================================ work for nobody
+def other_worker_claims(db: Path, task_id: str) -> None:
+    """Another worker has the task: claimed through the store, in this
+    process, with the store's own clock."""
+    from vanthor.memory import Scope
+    from vanthor.memory.sqlite_agents import SQLiteAgentStore
+
+    store, scope = SQLiteAgentStore(db), Scope(user_id="local", workspace_id="default")
+    (found,) = raw(db, "SELECT user_id, workspace_id FROM agent_tasks WHERE id = ?", task_id)
+    scope = Scope(user_id=found[0], workspace_id=found[1])
+    task = store.get_task(scope, task_id)
+    assert task is not None
+    agent = store.get_agent(scope, task.agent_id)
+    assert agent is not None
+    assert store.claim(scope, task_id, worker="wrk_other", agent_revision=agent.revision)
+
+
+def test_a_child_left_running_is_reported_and_is_not_queued_again_when_its_worker_dies(db):
+    team("--wait-at-most", "1h")
+    ok("agents", "update", "math", "--max-attempts", "3", "--yes")
+    lead = enqueue(objective="Ask math to calculate 25 multiplied by 17")
+    assert run_due("--max-tasks", "1")[0] == EXIT_OK
+    (child,) = shown("agents", "task", lead)["delegated"]
+    other_worker_claims(db, child["task"])
+    raw(db, "UPDATE agent_delegations SET wait_until = ?", LONG_AGO)
+    code, summary, err = run_due()
+    assert code == EXIT_OK, err
+    (entry,) = summary["tasks"]
+    assert (entry["agent"], entry["status"]) == ("lead", "completed")
+    assert entry["left_running"] == [child["task"]] and "abandoned" not in entry
+    assert shown("agents", "task", child["task"])["status"] == "running"
+    # The other worker never reports. Its lease runs out.
+    raw(db, "UPDATE agent_tasks SET lease_expires_at = ? WHERE id = ?", LONG_AGO, child["task"])
+    code, out, err = cli("agents", "run-due")
+    # Taken back with attempts left, and not queued again: its parent is
+    # over. Nothing failed that anybody waits for, so the start exits 0.
+    assert code == EXIT_OK, err
+    assert "cancelled, not queued again: the task that delegated it completed" in out + err
+    task = shown("agents", "task", child["task"])
+    assert (task["status"], task["error_code"]) == ("cancelled", "parent_completed")
+    last = [r for r in audit() if r["type"] == "task.cancelled"][-1]
+    assert last["data"]["because"] == "parent_completed" and last["data"]["above"] == lead
+    assert cli("audit", "verify")[0] == EXIT_OK
+
+
+def test_cancelling_a_tree_says_what_becomes_of_a_task_that_is_running(db):
+    team()
+    lead = enqueue()
+    assert run_due("--max-tasks", "1")[0] == EXIT_OK
+    math, writer = shown("agents", "task", lead)["delegated"]
+    other_worker_claims(db, writer["task"])
+    out = ok("agents", "cancel", lead, "--tree")
+    assert "Cancelled 2 queued task(s)" in out and math["task"] in out
+    assert f"still running and not stopped: {writer['task']}" in out
+    assert "cancelled instead of queued again" in out
+    tree = {n["task"]: n for n in shown("agents", "tree", lead)["tasks"]}
+    assert tree[writer["task"]]["status"] == "running"
+    assert tree[writer["task"]]["error_code"] == "tree_cancelled"
+
+
+def test_a_run_that_delegates_for_a_parent_that_is_over_ends_its_task_and_is_no_failure(db):
+    ok("agents", "create", "math", "--tool", "calculator", "--yes")
+    ok(
+        "agents", "create", "writer", "--tool", "delegate", "--tool", "calculator",
+        "--delegate-to", "math", "--yes",
+    )  # fmt: skip
+    ok(
+        "agents", "create", "lead", "--tool", "delegate", "--tool", "calculator",
+        "--delegate-to", "writer", "--wait-at-most", "1h", "--yes",
+    )  # fmt: skip
+    lead = enqueue(objective="Ask writer to ask math to calculate 6 times 7")
+    assert run_due("--max-tasks", "1")[0] == EXIT_OK
+    (child,) = shown("agents", "task", lead)["delegated"]
+    # `writer` is off and the hour goes by: `lead` answers without it.
+    ok("agents", "disable", "writer")
+    raw(db, "UPDATE agent_delegations SET wait_until = ?", LONG_AGO)
+    code, summary, err = run_due()
+    assert code == EXIT_OK, err
+    assert summary["tasks"][0]["abandoned"] == [child["task"]]
+    # A person puts the cancelled task back. It gets its run, and the run
+    # delegates. Its task would wait for an answer nobody will read: it is
+    # cancelled instead, with what it delegated, and nothing failed.
+    ok("agents", "enable", "writer", "--yes")
+    ok("agents", "retry", child["task"])
+    code, summary, err = run_due()
+    assert code == EXIT_OK, err
+    (entry,) = summary["tasks"]
+    assert (entry["agent"], entry["state"], entry["status"]) == ("writer", "completed", "cancelled")
+    assert entry["cancelled_because"] == "parent_completed"
+    (grandchild,) = entry["abandoned"]
+    statuses = [n["status"] for n in shown("agents", "tree", lead)["tasks"]]
+    assert statuses == ["completed", "cancelled", "cancelled"]
+    assert shown("agents", "task", grandchild)["status"] == "cancelled"
+    code, summary, _err = run_due()
+    assert code == EXIT_OK and summary["tasks"] == []
+    assert cli("audit", "verify")[0] == EXIT_OK

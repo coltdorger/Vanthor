@@ -761,12 +761,25 @@ vanthor agents run-due                                  (cli/worker.py)
   `wait_at_most_seconds` when the child is queued, and nothing updates the row afterwards.
   The due query and the claim hold a parent only for a child that is unfinished *and* still
   waited for. Nothing wakes a parent: the question returns it once the moment has passed.
+  Past the deadline the look (`next_due`) still hands out a queued task below the parent
+  first if it could start it: a deadline is for work that is stuck or running, not for
+  work that stands behind its parent in the queue (section 16, M2). That is an order of
+  the look, not a rule of the claim.
 - **Cancelling down a tree.** `cancel_queued_below` (`memory/sqlite_agents.py`) walks
-  `agent_delegations` from a task, cancels every queued task with its audit record, walks
-  through tasks that are over, and stops at a running one. Two callers, both in that
-  module: `cancel_tree` (a person's `agents cancel --tree`) and `finish`, for a task that
-  completed while children of it were still queued. A task that failed leaves its children
+  `agent_delegations` from a task and cancels queued tasks, each with its audit record. A
+  running task can't be stopped: it is marked (`_SQL_MARK_RUNNING` writes the reason into
+  its `error_code` for as long as the run lasts), and nothing below it is touched yet.
+  Two callers, both in that module. `cancel_tree` (a person's `agents cancel --tree`)
+  walks everything, through tasks that are over. `_end_below`, called by `finish` and
+  `recover_expired`, is narrow: for a task that completed, only the tasks it delegated
+  itself whose deadline has passed and that nobody wrote to since its run was claimed,
+  and never through a task that is over. A task that failed leaves its children
   (decision 12).
+- **Not queued again for nobody.** When `finish` or `recover_expired` would put a
+  delegated task back in the queue, it is cancelled instead, in the same write and with a
+  `task.cancelled` record, if it carries a mark or if the task that delegated it has
+  completed and its deadline has passed. What it delegated is cancelled with it (section
+  16, M1).
 - **Two names on a ledger row.** A delegated run's row has the paying agent in `agent_id`
   and the agent that ran it in `also_agent_id` (migration 12). An agent's budget is the sum
   of the rows that name it in either column, and the reservation admits a run against both

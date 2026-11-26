@@ -730,7 +730,8 @@ no `delegate` tool. Neither can happen through the worker. Both are checked.
 Slice 1 let one run hand one piece of work to one agent and wait for it for ever. Slice 2
 is about what "several" and "for ever" should become. This section says what was built,
 what was left out on purpose, and what each choice costs. Eight new decisions for the
-founder are at the end of the list (19 to 26).
+founder are at the end of the list (19 to 26, and 27 and 28 from the review in section
+16).
 
 **What slice 2 is, in one table:**
 
@@ -804,7 +805,9 @@ now than when it was written, and it is built.
 **It is off by default.** Decision 11 is the founder's and still open, so an agent without
 `--wait-at-most` behaves exactly as in slice 1: its tasks wait until every child is over.
 An agent stored by slice 1 is written byte for byte as before (the field is left out of the
-document when it is not set), so the SHA-256 in its audit records still matches.
+document when it is not set), so the SHA-256 in its audit records still matches. (The first
+version of this slice did not keep that promise in two cases. Section 16, M3, says which,
+and what was changed so that it is true.)
 
 **How it works.** `agents create lead --wait-at-most 30m` stores
 `wait_at_most_seconds` with the agent (1 minute to 7 days). When a run of `lead` delegates,
@@ -821,6 +824,17 @@ Nothing wakes the parent when the deadline passes. The question simply returns i
 on, and the claim asks again under the write lock. That is the same shape as the waiting
 itself (section 8), for the same reason: a wake-up is a write that can be lost, and a
 question asked at every look can't be.
+
+**A child that only stands in line goes first** (added by the review, section 16, M2). The
+parent was queued before its children, so it is ahead of them in the queue. With one worker
+and a child that takes longer than the deadline, the parent would be handed out before
+children that were never started, answer without them and cancel them. A deadline is for
+work that is stuck or still running, not for work that only stands behind its parent. So
+the look does not hand out a task past its deadline while a queued task below it could be
+started by that same look. It hands out that task first, and the parent when nothing below
+it is left to start. A child the look can't start does not hold the parent: its agent is
+switched off, it waits for its next attempt, the worker serves another agent (`--agent`),
+or it was passed over in this start. That is the case the deadline exists for.
 
 The parent's next run is then shown every child as it stands. One that is not over has its
 status (`queued` or `running`), what it was asked, and `answer: none`. The model decides
@@ -854,9 +868,12 @@ and a change of the agent all leave `wait_until` as it was written. This is the 
 as for the bounds: what limits work is counted from rows that the work itself can't change.
 
 **What a deadline does not bound.** It bounds how long a parent *waits*. It does not stop
-the child. A child that is running when its parent stops waiting runs to its end, under its
-own limits, and nobody reads its answer (15.3 says what happens to one that is still
-queued). And a deadline is no finer than the worker: with `run-due` from cron every five
+the child. A child that is running when its parent stops waiting finishes the run it is in,
+under its own limits, and nobody reads its answer. It gets no *further* run: if that run
+does not end the task (it failed with attempts left, or it delegated), the task is
+cancelled instead of queued again (section 16, M1. The first version of this slice queued
+it again, and it ran for nobody). 15.3 says what happens to a child that is still queued.
+And a deadline is no finer than the worker: with `run-due` from cron every five
 minutes, "wait at most 1m" means "at the first start after a minute".
 
 **It does not make more work.** A parent that is run again after a deadline either answers
@@ -879,24 +896,35 @@ left and how to cancel them too.
 |---|---|
 | queued | Cancels it, and goes on below it |
 | over (completed, failed, cancelled) | Nothing to it, and goes on below it: what it left queued has nobody to answer to |
-| **running** | **Nothing, and nothing below it either.** It is named in the command's answer |
+| **running** | **Does not stop it, and touches nothing below it yet.** It is marked and named in the command's answer. When its run ends without finishing it, it is cancelled instead of queued again, and what is queued below it is cancelled in that write (section 16, M1) |
 
-*Why a running task is left alone.* A run can't be stopped from another process (ADR-0020:
+*Why a running task is not stopped.* A run can't be stopped from another process (ADR-0020:
 `vanthor stop` ends every run before its next step, and that is the only way). And the
-tasks below a running task are what that run, or its next one, is about to read. Cancelling
-them would hand a live run a tree that changed under it. The command says which tasks are
-still running, so that a person can stop the workers and cancel again.
+tasks below a running task are what that run is about to read. Cancelling them would hand a
+live run a tree that changed under it. So the cancel waits for the run to end, and then
+happens. The command says which tasks are still running, and what will become of them.
 
 *Why the named task may already be over.* Decision 12 leaves the children of a failed
 parent in the queue. `agents cancel FAILED_TASK --tree` is how a person ends them: the task
 named is not touched, and what is queued below it is cancelled.
 
-**A task completed without waiting any longer.** This can only happen since 15.2: the
-deadline passed, the parent was run again, and it answered. A child of it that is still
-*queued* would now run for nobody, on the delegating agent's budget. So in the write that
-completes the parent, the queued tasks below it are cancelled (`because:
-parent_completed`), by the same walk, with their records. The worker says so, and the
-task's entry in `run-due --json` lists them (`abandoned`).
+**A task completed without waiting any longer.** The deadline passed, the parent was run
+again, and it answered. A child of it that is still *queued* would now run for nobody, on
+the delegating agent's budget. So in the write that completes the parent, the tasks it
+stopped waiting for are cancelled (`because: parent_completed`), with their records. The
+worker says so, and the task's entry in `run-due --json` lists them (`abandoned`, and
+`left_running` for those that could not be stopped).
+
+This is deliberately narrow (section 16, M3, has the reasons and what the first version did
+instead). The write that completes a task cancels:
+
+- only tasks that task delegated *itself*, whose stored deadline has passed. A task that
+  was delegated without a deadline is never cancelled this way, so an agent without
+  `--wait-at-most` cancels nothing;
+- only tasks nobody wrote to since the completing run was claimed. A task a person put
+  back in the queue while that run was going is the person's;
+- below such a task, what is queued, but never *through* a task that is over. What a
+  failed task left queued is decision 12's, and stays.
 
 **A parent failed.** Decision 12: "they run, and their answers are shown only if a person
 retries the parent". It is open, so nothing changed. A task that fails, with or without a
@@ -951,15 +979,22 @@ for others.
   purpose. The **payer** has no room: only that task waits, and the specialist's own tasks
   go on (review M1). The **specialist** has no room: none of its tasks would be admitted,
   so the agent is passed over, as for any agent over its budget (ADR-0020). When a
-  reservation is refused after a look saw room, the worker reads the ledger again to learn
-  which of the two it was. It does not parse the refusal's sentence.
+  reservation is refused after a look saw room, the refusal itself says whose budget it
+  was (`AgentBudgetExceeded.agent_id`, carried to the worker with the run's outcome). The
+  worker does not parse the refusal's sentence, and does not look at the ledger a second
+  time: by then another run may have settled, and the second look could name the wrong
+  agent (section 16, L1).
 - *A specialist's budget can be used up by other agents' work.* A person who gives `math`
   a budget of 1 a day and lets `lead` delegate to it may find `math` out of budget for its
   own tasks at noon. `--delegate-to` says, next to such an agent, that delegated work is
   counted against its budget as well.
-- *The second name is written even when the specialist has no budget.* A budget it is
-  given later then counts what it already ran this month, as it does for the runs under its
-  own name.
+- *The second name is written whenever a usage ledger is open, even when the specialist
+  has no budget.* A budget it is given later then counts what it already ran this month,
+  as it does for the runs under its own name. A ledger is open when prices are configured
+  or any budget in play is set. With neither there is no ledger and no row at all, for the
+  first name or the second, exactly as for a run that nobody delegated (ADR-0018): there
+  is nothing to count a later budget against. (The first version of this sentence left
+  the condition out: section 16, L3.)
 - *The word `target_budget` stays* in the list of refusal reasons. It is not given any
   more, and audit records of slice 1 hold it.
 
@@ -1062,12 +1097,165 @@ there is a stored moment set into the past: no test waits.
 `tests/security/test_parallel_gate.py` reads the source: nothing updates a delegation's
 row, only `cli/agents.py` cancels a tree, only the worker binds a ledger to a second agent,
 and the model's arguments are still a name and a text.
+`tests/unit/test_parallel_review.py` holds the review's scenarios (section 16), each as a
+test with a clock handed in.
 
 Not shown: **a real model**, as before. Whether a model uses three calls sensibly, and what
 it does when it is shown "status: queued, answer: none", is not known. Also not shown: two
 workers in separate processes on the children of one run (the store's tests interleave by
 hand), and the reservation's refusal for the specialist's budget with two real workers (one
 test replaces the look to reach it).
+
+### 16. Review fixes (slice 2)
+
+An independent review of slice 2 found no way to break a bound and no widening of
+authority. It found three places where the slice did work for nobody or changed slice 1
+without saying so, and six smaller things. Each is fixed, and each of the reviewer's
+scenarios is a test in `tests/unit/test_parallel_review.py` with its clock handed in. What
+follows is what was wrong, what was chosen, and what the choice costs.
+
+**M1. A child that was running when its parent completed could be queued again, for
+nobody.** 15.3 cancelled the *queued* children of a parent that stopped waiting, and left a
+*running* one alone, because a run can't be stopped from the store. That part was right.
+What was missed is what happens when that run ends without ending the task: it failed with
+attempts left, or its lease ran out, or it delegated. `finish` and `recover_expired` then
+put the task back in the queue, as for any task. It was run again, could delegate again,
+and its children ran too, all under a parent that was over. The bounds held (attempts,
+delegations per task, the tree's size), so this was waste and not a loop. But it is exactly
+the waste 15.3 was written to prevent, and it spends the delegating agent's budget.
+
+*The fix.* A delegated task that would go back to the queue is cancelled instead, in the
+write that ends its run, when nobody waits for it:
+
+| How the store knows | Written as |
+|---|---|
+| The task that delegated it has **completed**, and the deadline stored with the delegation has passed | `because: parent_completed` |
+| A walk down the tree found it running and **marked** it: the parent's completion, or a person's `cancel --tree` | `because: parent_completed` or `tree_cancelled` |
+
+The run's own record is unchanged: the history still says the run failed, or completed, or
+was abandoned. The task gets a second record, `task.cancelled`, with the reason and the
+task above it, in the same transaction. Then what the task had delegated is cancelled by
+the same walk, so nothing is left queued below it. No trigger fires: a cancelled task sets
+off none (15.3). A run that *answers* is kept. Work that is done is not thrown away, only
+another run is refused.
+
+*What the mark is.* A running row can't be cancelled, but it can be written to. The walk
+writes the reason into the running task's `error_code` (one statement,
+`_SQL_MARK_RUNNING`, which only matches a row that is `running`). `finish` and
+`recover_expired` read it under the write lock. The write that ends a claim always replaces
+`error_code`, and a new claim clears the two words, so a mark never outlives the run it is
+about: a task a person retries afterwards is an ordinary task again. Two other designs were
+weighed. A new column would have needed a migration for one bit that lives as long as one
+run. Reading the audit log to learn whether a tree was cancelled would have made the queue
+depend on the log's content, which nothing else does. The cost of the choice: for the time
+of one run, `agents task` shows `tree_cancelled` or `parent_completed` as the running
+task's last error. That is true information in an unusual place, and the tree view shows
+it next to `running`.
+
+*What a person sees.* The worker's line and the JSON entry of the parent now list the
+tasks that were left running (`left_running`), next to the ones that were cancelled
+(`abandoned`). `cancel --tree` says that a running task is marked and what will become of
+it. A run that completed by delegating and whose task was then cancelled is not a failed
+start: the exit code does not count it.
+
+*What is left.* One case can't be told apart from the rows. A child that a *worker* queues
+again while its parent's last run is still going on looks exactly like one a *person* put
+back in that time: both were written after the parent's claim, and M3 says a person's
+retry is never cancelled by the parent's completion. So that child is spared, and is run
+once more. That run is its last: when it ends without finishing the task, the first row of
+the table applies. A test holds the bound (one run, then cancelled). Closing the gap would
+need the row to say who queued it last, which is a column, and is not worth a migration
+for one run.
+
+**M2. Past the deadline a parent overtook its own children.** The parent is queued before
+its children, so the queue's order puts it first. With one worker: child 1 runs for longer
+than the deadline, the look then finds the parent due and ahead of children 2 and 3, the
+parent answers without them, and they are cancelled without ever having been started. A
+deadline that cancels work nobody tried is not what `--wait-at-most` promises.
+
+Two fixes were possible.
+
+| | (a) The look orders the parent behind its startable children. **Chosen** | (b) A queued child keeps holding its parent, in the due question and in the claim |
+|---|---|---|
+| A child that is queued and could be started | Goes first | Goes first |
+| A child that can't be started (agent off, waiting for its next attempt, another worker's `--agent`) | Does not hold the parent | Holds the parent for ever, unless "can be started" is written into SQL |
+| Where it lives | `next_due`, in Python, after the SQL | The statement every look runs, and the claim |
+| Two workers | The second worker may take the parent while the first has just taken the last child. That child is then *running*, which is what the deadline is for | The same |
+
+(b) is the reviewer's first preference and (a) is the minimum the review asked for. They
+give the same order whenever a child can be started. They differ for a child that can't
+be: (b) as a rule in SQL has to say what "claimable" means (the agent's status, one task
+at a time, the worker's own filters), and the last of these the store can't know. A child
+of a disabled agent would hold its parent without limit, which is the stuck parent the
+deadline was built against. (a) asks the question where all of that is known: in the look,
+with the same filters the look itself uses. It is an order, not a bound, so the claim does
+not repeat it, and rows that point at each other in a loop (which no delegation writes)
+can't make the queue stand still: a look that would defer everything hands out the first
+task it deferred.
+
+*What it costs.* One more statement per candidate task in a look, and only for the first
+candidates. And decision 27: with one worker and many queued children, a parent can answer
+later than its deadline, because its children are tried first.
+
+**M3. A completing task cancelled more than it had stopped waiting for, also without any
+deadline.** 15.2 said an agent without `--wait-at-most` behaves exactly as in slice 1, and
+15.3 said the cancel on completion "can only happen since 15.2". Both were wrong, because
+the walk was the same one `cancel --tree` uses, and there are two ways a task completes
+over queued work with no deadline anywhere:
+
+- *(a)* A child failed for good and left a grandchild queued (decision 12 leaves it
+  there). The parent is run, shown the failure, and answers. The walk went *through* the
+  failed child and cancelled the grandchild. Slice 1 ran it. That is decision 12's
+  question, answered the other way without asking.
+- *(b)* A child failed. The parent is claimed and running. A person retries the child.
+  The parent completes, and the walk cancelled what the person had just put back.
+
+*The fix* is to make the automatic walk as narrow as its reason. A completing task cancels
+only tasks it delegated itself, only past their stored deadline, only if nothing was
+written to them since the completing run was claimed, and it does not walk through a task
+that is over (15.3 has the list). With that, an agent without a deadline cancels nothing
+on completion, and both scenarios are tests. The person's `cancel --tree` is unchanged: a
+person who names a tree means all of it.
+
+*"Nothing was written since the claim"* compares the child's `updated_at` with the
+parent's `started_at`, strictly: a retry at the very instant of the claim is spared. It is
+the reason for the gap described under M1.
+
+*What it costs.* The narrow walk leaves more in the queue than the broad one. That is the
+point: each thing it leaves is something a person put there or a founder decision says to
+leave. Decision 21 still recommends cancelling below a task that *failed*, and that is
+still not done.
+
+**The smaller ones.**
+
+- **L1.** After a reservation refused a delegated run for an agent's budget, the worker
+  read the ledger again to guess whose budget it was. Between the refusal and that look
+  another run can settle, and then the guess names the wrong agent. The refusal now says
+  it: `AgentBudgetExceeded.agent_id`, set by the check that refuses, carried on the
+  execution and the outcome to the worker. `_own_budget_is_out` is gone.
+- **L2.** Migration 12's partial index on the second agent was never used. SQLite uses a
+  partial index only if the statement proves the index's condition, and
+  `agent_id = ? OR also_agent_id = ?` proves nothing about a parameter. The statement is
+  now two halves joined by `UNION ALL`, and the second half says `also_agent_id != ''` in
+  words. A test asks SQLite for its plan and finds the index in it. The alternative was to
+  drop the index: the read is one agent's rows of one month, and without the index it
+  scans the workspace's month.
+- **L3.** 15.4 said the second name is written "even when the specialist has no budget".
+  It is written whenever a ledger is open, and there is none when neither prices nor a
+  budget are configured. The sentence now says so.
+- **L4.** The source-reading tests were tightened. Who binds a ledger to a second agent
+  is read from the syntax tree (the keyword, `**`, `*`, or a second positional argument),
+  not from a regular expression. "Nothing changes a delegation's row" now also covers
+  `INSERT OR REPLACE`, `REPLACE INTO` and `ON CONFLICT ... DO UPDATE`, and a test shows
+  the check on each of them. The check on the cancel walk reads calls and their keywords,
+  not the layout of the source.
+- **L5.** Tests that were missing: `recover_expired` of a child under a completed parent,
+  a reservation refused for the payer's budget while the specialist has room, the ledger
+  row of a run two levels down (`lead` pays, `math` ran it), and the tree view's `waiting`
+  flag after a deadline has passed.
+- **L6.** `test_delegated_work_does_not_run_when_it_could_be_held_to_no_budget` asserted
+  the opposite of its name since slice 2 rewrote it. It is now
+  `test_delegated_work_waits_for_a_payer_that_is_off_and_counts_against_both_budgets`.
 
 ## Alternatives considered
 
@@ -1210,17 +1398,22 @@ did (19, 23, 24), and say how to turn it back.
     --delegate-to` a default of a day. Not a constant for everyone: the right time depends
     on the specialist.
 21. **What happens below a task that ends** (decision 12, which stays open). Built: a task
-    that *completes* without waiting any longer takes its still queued children with it,
-    in the same write (new: it could not complete with open children before). A task that
-    *fails* leaves its children, as decision 12 says. **Recommendation:** now cancel the
+    that *completes* past a deadline cancels the queued tasks it stopped waiting for, in
+    the same write: only the ones it delegated itself, only past their stored deadline,
+    never one a person put back since the run was claimed, and never through a task that
+    is over (15.3, and section 16, M3: the first version walked through failed tasks and
+    took a person's retry with it, also for agents without a deadline, which changed
+    slice 1 without saying so). A task that *fails* leaves its children, as decision 12
+    says. **Recommendation:** now cancel the
     queued children of a task that failed for good as well, as decision 12 already
     recommended. The walk exists and is tested, and the change is one condition in
     `finish`. I did not make it because the decision is yours and it changes what slice 1
     does. Tell me and it is a small commit.
 22. **`agents cancel` cancels a tree only when asked** (`--tree`). Built: without the flag
     the command does what it did and says what it left. With it, every queued task below
-    is cancelled in one write, a running task is not stopped, and nothing below a running
-    task is touched. **Recommendation:** keep the flag. A command that already exists
+    is cancelled in one write. A running task is not stopped: it is marked, and is
+    cancelled instead of queued again when its run does not finish it, with what is queued
+    below it (section 16, M1). **Recommendation:** keep the flag. A command that already exists
     should not start doing more by itself.
 23. **A delegated run is counted against two budgets, and a specialist with its own budget
     can be delegated to** (changes slice 1: decision 3 recommended it for this slice).
@@ -1247,6 +1440,22 @@ did (19, 23, 24), and say how to turn it back.
     what it does when it is shown a child with `answer: none`. **Recommendation:** one
     afternoon with the Anthropic provider and two agents, before verification is built on
     top of both.
+27. **Past a deadline, a queued child that can be started goes before its parent** (review
+    of slice 2, M2). Built: the look hands out the child first, and the parent when
+    nothing below it is left to start. This makes `--wait-at-most` mean "do not wait for
+    work that is stuck or still running", not "answer after this long whatever happened".
+    With one worker and a long queue of children, a parent can therefore answer later than
+    its deadline. **Recommendation:** keep it. The other reading cancels work that was
+    never tried, to save a wait the person did not ask to save. If you want a hard limit
+    on a parent's wall-clock time as well, that is a second, separate number.
+28. **A task under a parent that completed past the deadline gets one run per ask**
+    (review of slice 2, M1). Built: such a task is never queued again by the harness. If a
+    person retries it, it gets that one run, and if the run does not finish it (it fails
+    with attempts left, or delegates) it is cancelled with a record that says why. For an
+    agent without `--wait-at-most` nothing changed: a retried task under a completed
+    parent is queued again as in slice 1. **Recommendation:** keep it. Nobody reads the
+    answer, so a retry there is a person looking at what the task does, and one run shows
+    that.
 
 ## Consequences
 

@@ -70,8 +70,10 @@ message. Don't open a public issue. Include reproduction steps and the affected 
   Delegating to an agent also sets off that agent's triggers when the task ends (counted in
   the same chain, so it ends). A waiting task has no deadline unless you store one for its
   agent (`--wait-at-most`), and a deadline stops the waiting, not the child: one that is
-  running then ends under its own limits, with an answer nobody reads. A failed parent does
-  not cancel its children (`agents cancel TASK --tree` does). Work an agent does for others
+  running then ends its run under its own limits, with an answer nobody reads, and is
+  cancelled instead of queued again if that run does not finish it. A failed parent does
+  not cancel its children (`agents cancel TASK --tree` does, and it can only mark a task
+  that is running: that one ends its run first). Work an agent does for others
   counts against its own budget too, so another agent's runs can use it up. A start of the
   worker exits 0 while a delegated task waits for an agent you disabled: it is listed
   under `held`. **None of this has been tried with a real model.**

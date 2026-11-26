@@ -90,6 +90,15 @@ RUNNING = "running"
 ABANDONED = "abandoned"
 COMPLETED = "completed"
 LEASE_EXPIRED = "lease_expired"
+# Why a delegated task was cancelled without a person naming it (ADR-0021,
+# section 15 and "Review fixes (slice 2)"): the task that delegated it
+# completed without waiting for it any longer, or a person cancelled its
+# tree. The ``because`` of its ``task.cancelled`` record, and its
+# ``error_code`` when it was cancelled at the end of a run instead of being
+# queued again.
+PARENT_COMPLETED = "parent_completed"
+TREE_CANCELLED = "tree_cancelled"
+ORPHAN_REASONS = (PARENT_COMPLETED, TREE_CANCELLED)
 
 MAX_OBJECTIVE_CHARS = 20_000
 MAX_RESULT_CHARS = 100_000
@@ -391,6 +400,10 @@ class TaskOutcome(_Frozen):
     currency: str = Field(default="", pattern=r"^([A-Z]{3})?$")
     # None when the run's cost can't be computed.
     cost: Amount | None = None
+    # For ``error_code`` ``agent_budget``: the agent whose budget refused
+    # the run, as the reservation named it (a delegated run is counted
+    # against two). Told to the worker, and not stored with the task.
+    refused_agent: str = Field(default="", max_length=64)
 
 
 class DedupeKeyPruned(StorageError):
@@ -473,6 +486,14 @@ class Finished(_Frozen):
     # because it completed without waiting for them any longer (ADR-0021,
     # section 15): nobody would read what they answer.
     abandoned: tuple[str, ...] = ()
+    # Tasks below it that were running then. They can't be stopped from the
+    # store: they are marked, and are cancelled instead of queued again if
+    # their run does not end them.
+    left_running: tuple[str, ...] = ()
+    # Not empty: the task itself would have gone back to the queue, and was
+    # cancelled instead because nobody waits for it any more. The reason,
+    # one of ORPHAN_REASONS.
+    orphaned: str = ""
     # What the task's ending set off, in the same write: the tasks triggers
     # queued, and the triggers that were due and queued nothing.
     fired: tuple[Fired, ...] = ()
@@ -487,7 +508,9 @@ class TreeCancelled(_Frozen):
     # if it was one of them.
     cancelled: tuple[str, ...] = ()
     # Tasks below that are running: they were not stopped, and nothing
-    # below them was touched (their run may still be about to use it).
+    # below them was touched (their run may still be about to use it). Each
+    # is marked: when its run ends it is not queued again, and what is
+    # queued below it is cancelled then.
     running: tuple[str, ...] = ()
 
 
@@ -529,8 +552,14 @@ class Recovered(_Frozen):
 
     task: TaskRecord
     worker: str
-    # True: back in the queue, it has attempts left. False: failed.
+    # True: back in the queue, it has attempts left. False: failed, or
+    # cancelled (``orphaned`` says why).
     requeued: bool
+    # As in :class:`Finished`: why it was cancelled instead of queued again,
+    # and what went with it.
+    orphaned: str = ""
+    abandoned: tuple[str, ...] = ()
+    left_running: tuple[str, ...] = ()
     # A task that failed here has ended, and its ending sets off triggers
     # like any other: see :class:`Finished`.
     fired: tuple[Fired, ...] = ()

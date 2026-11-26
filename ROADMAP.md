@@ -197,9 +197,10 @@ templates later, what a prune does to a delegation's row, **a delegated task set
 agent's triggers**, a waiting parent having no deadline, a failed parent not cancelling its
 children, a refusal being an audit record, how verification should be built, `vanthor run`
 not being able to delegate, and **trying slice 1 with a real model before slice 2**.
-From slice 2 (decisions 19 to 26): 3 children per run, **the wait deadline being opt-in per
-agent**, **whether a parent that failed should cancel its queued children too** (built only
-for one that completed without waiting), `agents cancel` cascading only with `--tree`, **a
+From slice 2 (decisions 19 to 28, the last two from its review): 3 children per run, **the
+wait deadline being opt-in per agent**, **whether a parent that failed should cancel its
+queued children too** (built only for one that completed past a deadline, and only for what
+it stopped waiting for), `agents cancel` cascading only with `--tree`, **a
 delegated run counted against two budgets** (this lifts slice 1's refusal of a specialist
 with a budget), **exit 0 for a task that waits for a disabled agent** (was 1), a cost limit
 per tree instead of budget shares, and **a real model before slice 3**.

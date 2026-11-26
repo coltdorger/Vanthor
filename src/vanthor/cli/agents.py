@@ -212,8 +212,9 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
         "--tree",
         action="store_true",
         help="also cancel every queued task below it in its delegation tree, in one write. "
-        "TASK_ID may be over already. A task below that is running is not stopped, and "
-        "nothing below a running task is touched",
+        "TASK_ID may be over already. A task below that is running is not stopped: it is "
+        "marked, and is cancelled instead of queued again if its run does not finish it, "
+        "with what is queued below it",
     )
     retry = actions.add_parser(
         "retry",
@@ -301,8 +302,12 @@ def _add_config_options(parser: argparse.ArgumentParser) -> None:
         metavar="TIME",
         help="how long a task of this agent waits for a task it delegated, counted from the "
         "moment it was delegated: 30m, 2h or 1d (1 minute to 7 days). After that the task "
-        "is run again and is shown that task as not finished. Without it, a task waits "
-        "until everything it delegated is over",
+        "is run again and is shown that task as not finished, unless that task is still "
+        "queued and could be started: then it is started first (a deadline is for work "
+        "that is stuck or still running, not for work that only stands behind its parent "
+        "in the queue). A task that completes past the deadline cancels the queued tasks "
+        "it stopped waiting for. Without it, a task waits until everything it delegated "
+        "is over",
     )
     parser.add_argument("--max-iterations", type=int, help="model calls per run")
     parser.add_argument("--max-tool-calls", type=int, help="tool calls per run")
@@ -1228,9 +1233,11 @@ def _cancel_or_retry(args: argparse.Namespace, settings: Settings, out: TextIO) 
         if done.running:
             print(
                 terminal_safe(
-                    f"  still running, not stopped, and nothing below them was touched: "
-                    f"{', '.join(done.running)}. `vanthor stop` ends every run before its "
-                    "next step."
+                    f"  still running and not stopped: {', '.join(done.running)}. A running "
+                    "task can't be cancelled, so each is marked: when its run ends without "
+                    "finishing it, it is cancelled instead of queued again, and what is "
+                    "queued below it is cancelled then. Until then nothing below it was "
+                    "touched. `vanthor stop` ends every run before its next step."
                 ),
                 file=out,
             )

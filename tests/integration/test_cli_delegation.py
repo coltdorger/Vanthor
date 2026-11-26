@@ -394,7 +394,9 @@ def test_delegated_work_is_counted_against_the_delegating_agents_budget(db, tmp_
     assert [run["agent"] for run in shown("agents", "task", child["task"])["runs"]] == ["math"]
 
 
-def test_delegated_work_does_not_run_when_it_could_be_held_to_no_budget(db, tmp_path, monkeypatch):
+def test_delegated_work_waits_for_a_payer_that_is_off_and_counts_against_both_budgets(
+    db, tmp_path, monkeypatch
+):
     """Rewritten for slice 2 (ADR-0021, sections 15.4 and 15.5). A specialist
     with a budget of its own is no longer refused: its delegated run is
     counted against both budgets. And a payer that is switched off makes

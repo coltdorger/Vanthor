@@ -166,8 +166,10 @@ change to one is an ADR (ADR-0021). A delegation's row is written once: nothing 
 deletes one, so nothing can move a wait deadline (`wait_until`) or reset a count
 (`tests/security/test_parallel_gate.py`). How long a task waits is the agent's stored
 configuration (`--wait-at-most`), never a tool argument. Only `cli/agents.py` cancels a tree
-(`cancel_tree`), and the queue cancels below a task by itself only in the write that
-completes it: what is below a task that failed is left (ADR-0021, decision 12). Only
+(`cancel_tree`), and the queue cancels by itself only in a write that ends a run
+(`_end_below`): what a task that completed past a deadline stopped waiting for, and a task
+that would otherwise be queued again for nobody. What is below a task that failed is left
+(ADR-0021, decision 12, and section 16). Only
 `cli/worker.py` binds a ledger to a second agent (`for_agent(payer, also=runner)`): a
 delegated run is counted against the agent that pays and the agent that runs it, and a
 second agent can only narrow what a run may spend. A database at schema version 11 is read

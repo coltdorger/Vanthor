@@ -68,8 +68,11 @@ from vanthor.memory.agents import (
     MAX_TREND_PERIODS,
     MAX_TRIGGERS_PER_SOURCE,
     MIN_LEASE_SECONDS,
+    ORPHAN_REASONS,
+    PARENT_COMPLETED,
     RUNNING,
     TASK_STATUSES,
+    TREE_CANCELLED,
     AgentConfig,
     AgentMetrics,
     AgentRecord,
@@ -278,12 +281,46 @@ _SQL_OPEN_CHILD = (
 # The tasks one task delegated, in the order they were delegated, and what
 # cancelling down a tree needs of each (no row: the task is gone).
 _SQL_CHILD_IDS = (
-    "SELECT task_id FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
+    "SELECT task_id, wait_until FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
     "AND parent_task_id = ? ORDER BY rowid LIMIT ?"
 )
 _SQL_TASK_STATUS = (
-    "SELECT status, agent_id FROM agent_tasks WHERE user_id = ? AND workspace_id = ? AND id = ?"
+    "SELECT status, agent_id, updated_at FROM agent_tasks "
+    "WHERE user_id = ? AND workspace_id = ? AND id = ?"
 )
+# Who delegated a task, and until when it is waited for (no row: nobody did).
+_SQL_DELEGATED_FROM = (
+    "SELECT parent_task_id, wait_until FROM agent_delegations "
+    "WHERE user_id = ? AND workspace_id = ? AND task_id = ?"
+)
+# The tasks one task delegated that are still queued, in queue order: what a
+# look asks before it lets a task past its deadline go ahead of them.
+_SQL_QUEUED_CHILDREN = (
+    "SELECT id, agent_id, available_at FROM agent_tasks "
+    "WHERE user_id = ? AND workspace_id = ? AND status = 'queued' AND id IN ("
+    "SELECT task_id FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
+    "AND parent_task_id = ?) ORDER BY queue_seq LIMIT ?"
+)
+# A running task can't be stopped from the store. What can be written is
+# that it is not to be queued again: the word is kept in ``error_code``
+# while the task runs (the write that ends the claim always replaces it,
+# and a new claim clears it), and is read by ``finish`` and
+# ``recover_expired`` under the write lock (ADR-0021, "Review fixes
+# (slice 2)").
+_SQL_MARK_RUNNING = (
+    "UPDATE agent_tasks SET error_code = ?, updated_at = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND id = ? AND status = 'running'"
+)
+_ORPHAN_MESSAGES = {
+    PARENT_COMPLETED: (
+        "the task was not queued again: the task that delegated it completed without "
+        "waiting for it any longer, and nobody would read what it answers"
+    ),
+    TREE_CANCELLED: (
+        "the task was not queued again: its tree was cancelled while it was running "
+        "(`vanthor agents cancel --tree`)"
+    ),
+}
 # More rows than any tree can hold are not followed (the tree's bound is in
 # memory/delegation.py, which this module does not import: 64 is well past
 # it, and only bounds a walk over rows somebody edited).
@@ -332,7 +369,12 @@ _SQL_AGENT_IS_RUNNING = (
 _SQL_CLAIM_TASK = (
     "UPDATE agent_tasks SET status = 'running', attempts = attempts + 1, runs = runs + 1, "
     "lease_token = ?, lease_owner = ?, lease_expires_at = ?, lease_deadline = ?, "
-    "started_at = ?, finished_at = NULL, updated_at = ? "
+    "started_at = ?, finished_at = NULL, updated_at = ?, "
+    # A new run: the word that kept an earlier one from being queued again
+    # (``_SQL_MARK_RUNNING``) is not about this one. A person put the task
+    # back, and it gets its run.
+    "error_code = CASE WHEN error_code IN ('parent_completed', 'tree_cancelled') "
+    "THEN '' ELSE error_code END "
     "WHERE user_id = ? AND workspace_id = ? AND id = ? AND status = 'queued'"
 )
 _SQL_EXTEND_LEASE = (
@@ -755,15 +797,35 @@ class SQLiteAgentStore:
                     _SQL_NEXT_DUE,
                     (*key, moment, agent_id, agent_id, *key, *key, moment, *key),
                 )
-            found = next(
-                (
-                    str(row[0])
-                    for row in cursor
-                    if row[1] not in skip_agents and row[1] not in held and row[0] not in skip_tasks
-                ),
-                None,
-            )
+
+            def startable(task: object, agent: object) -> bool:
+                return agent not in skip_agents and agent not in held and task not in skip_tasks
+
+            found: str | None = None
+            behind: str | None = None
+            for row in cursor:
+                if not startable(row[0], row[1]):
+                    continue
+                if version >= WAIT_VERSION and _queued_work_below(
+                    connection, scope, str(row[0]), moment, agent_id, startable
+                ):
+                    # Its deadline has passed (it would not be here
+                    # otherwise) and a task it delegated is queued and could
+                    # be started by this very look. That one goes first: a
+                    # deadline is for a child that is stuck, not for one
+                    # that only stands behind its parent in the queue
+                    # (ADR-0021, 15.2). The task is returned again by the
+                    # look that finds nothing queued below it to start.
+                    behind = behind or str(row[0])
+                    continue
+                found = str(row[0])
+                break
             cursor.close()
+            if found is None:
+                # Only with rows that point at each other, which no
+                # delegation writes: the order is a courtesy, and never the
+                # reason a queue stands still.
+                found = behind
             if found is None:
                 return None
             return read_task(self._database, connection, scope, found)
@@ -903,6 +965,10 @@ class SQLiteAgentStore:
             hand_backs = task.hand_backs + (1 if handed_back else 0)
             error_code, error_message = outcome.error_code, outcome.error_message
             delay = retry_delay_seconds
+            version = readable_version(self._database, connection)
+            # Written on the row while it ran: a walk down its tree found it
+            # running and could not stop it.
+            mark = task.error_code if task.error_code in ORPHAN_REASONS else ""
             status: TaskStatus
             # A run that delegated (ADR-0021) and completed has not answered
             # its task: it asked someone else. The runtime can't suspend a
@@ -917,7 +983,7 @@ class SQLiteAgentStore:
                         _SQL_DELEGATED_BY_RUN, (*key, task_id, task.runs)
                     ).fetchone()[0]
                 )
-                if completed and readable_version(self._database, connection) >= DELEGATION_VERSION
+                if completed and version >= DELEGATION_VERSION
                 else 0
             )
             if delegated:
@@ -946,6 +1012,18 @@ class SQLiteAgentStore:
                 delay = backoff_seconds(delay, hand_backs if handed_back else attempts)
             else:
                 status = "failed"
+            # A delegated task that would go back to the queue for nobody is
+            # cancelled instead, in this write (ADR-0021, "Review fixes
+            # (slice 2)"): another run of it would be work, and perhaps more
+            # delegations, that no task will ever read.
+            orphaned = (
+                (mark or _nobody_waits(connection, scope, task_id, now))
+                if status == "queued" and version >= WAIT_VERSION
+                else ""
+            )
+            if orphaned:
+                status = "cancelled"
+                error_code, error_message = orphaned, _ORPHAN_MESSAGES[orphaned]
             available = now + timedelta(seconds=delay) if status == "queued" else task.available_at
             connection.execute(
                 _SQL_END_CLAIM,
@@ -1001,30 +1079,14 @@ class SQLiteAgentStore:
                         "counted": counted,
                         "status": status,
                         **({"delegated": delegated} if delegated else {}),
+                        **({"because": orphaned} if orphaned else {}),
                     },
                 ),
                 now,
             )
-            # A task that completed while a task it delegated was still
-            # queued has stopped waiting for it (a deadline passed: section
-            # 15 of ADR-0021). Nobody will read what that task answers, so
-            # it is taken out of the queue in the write that ends its
-            # parent, with its own record. Only for a task that completed:
-            # what happens below one that *failed* is decision 12, and is
-            # as it was.
-            abandoned: tuple[str, ...] = ()
-            if (
-                status == "completed"
-                and readable_version(self._database, connection) >= DELEGATION_VERSION
-            ):
-                abandoned, _running = cancel_queued_below(
-                    connection,
-                    scope,
-                    task_id,
-                    now=now,
-                    actor=WORKER_ACTOR,
-                    because="parent_completed",
-                )
+            abandoned, left_running = _end_below(
+                connection, scope, task, status, mark, orphaned, now, version
+            )
             ended = _get_task(connection, scope, task_id)
             # A task that failed because it was handed back too often never
             # ran: every start ended before a first model call (the stop
@@ -1048,6 +1110,8 @@ class SQLiteAgentStore:
                 handed_back=handed_back,
                 delegated=delegated,
                 abandoned=abandoned,
+                left_running=left_running,
+                orphaned=orphaned,
                 fired=fired,
                 trigger_notices=notices,
             )
@@ -1064,6 +1128,16 @@ class SQLiteAgentStore:
                     continue
                 requeue = task.attempts < task.max_attempts
                 status: TaskStatus = "queued" if requeue else "failed"
+                mark = task.error_code if task.error_code in ORPHAN_REASONS else ""
+                # As in ``finish``: not back to the queue for nobody.
+                version = readable_version(self._database, connection)
+                orphaned = (
+                    (mark or _nobody_waits(connection, scope, task.id, now))
+                    if requeue and version >= WAIT_VERSION
+                    else ""
+                )
+                if orphaned:
+                    requeue, status = False, "cancelled"
                 connection.execute(
                     _SQL_END_CLAIM,
                     (
@@ -1075,9 +1149,10 @@ class SQLiteAgentStore:
                         None if requeue else _stamp(now),
                         "",
                         None,
-                        LEASE_EXPIRED,
+                        orphaned or LEASE_EXPIRED,
                         "the worker that held this task stopped reporting before the run "
-                        "ended. What the run did before that is not known",
+                        "ended. What the run did before that is not known"
+                        + (f". And {_ORPHAN_MESSAGES[orphaned]}" if orphaned else ""),
                         _stamp(now),
                         *key,
                         task.id,
@@ -1115,9 +1190,13 @@ class SQLiteAgentStore:
                             "run": task.runs,
                             "worker": task.lease_owner,
                             "status": status,
+                            **({"because": orphaned} if orphaned else {}),
                         },
                     ),
                     now,
+                )
+                abandoned, left_running = _end_below(
+                    connection, scope, task, status, mark, orphaned, now, version
                 )
                 after = _get_task(connection, scope, task.id)
                 if after is not None:
@@ -1128,6 +1207,9 @@ class SQLiteAgentStore:
                             task=after,
                             worker=task.lease_owner,
                             requeued=requeue,
+                            orphaned=orphaned,
+                            abandoned=abandoned,
+                            left_running=left_running,
                             fired=fired,
                             trigger_notices=notices,
                         )
@@ -1186,7 +1268,7 @@ class SQLiteAgentStore:
                 )
                 cancelled.append(task_id)
             below, running = cancel_queued_below(
-                connection, scope, task_id, now=now, actor=actor, because="tree_cancelled"
+                connection, scope, task_id, now=now, actor=actor, because=TREE_CANCELLED
             )
             return TreeCancelled(
                 task=_existing(connection, scope, task_id),
@@ -1379,16 +1461,33 @@ def cancel_queued_below(
     now: datetime,
     actor: str,
     because: str,
+    through_finished: bool = True,
+    past_deadline_only: bool = False,
+    untouched_since: datetime | None = None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Cancel every queued task below ``task_id`` in its delegation tree,
+    """Cancel the queued tasks below ``task_id`` in its delegation tree,
     each with its audit record, in the caller's write transaction. Returns
     the tasks cancelled and the tasks found running, as IDs.
 
     A queued task is cancelled, and the walk goes on below it. A task that
-    is over is walked through: what it delegated and left queued has nobody
-    to answer to. A task that is **running** is left alone, and so is
-    everything below it: its run can't be stopped from here, and the tasks
-    below it are what that run, or its next one, is about to read.
+    is **running** can't be stopped from here. It is marked instead
+    (``_SQL_MARK_RUNNING``): when its run ends it is not queued again, and
+    what is queued below it is cancelled then, in that write. Until then
+    nothing below it is touched: its run may be about to read it.
+
+    Three switches make the walk as narrow as who asked for it:
+
+    * ``through_finished``: whether to go on below a task that is over
+      (completed, failed, cancelled). A person who cancels a tree means all
+      of it. A task that completes means only what *it* stopped waiting
+      for: what is queued below a child that failed is decision 12's, and
+      is left as it was.
+    * ``past_deadline_only``: directly below ``task_id``, only the tasks
+      whose stored deadline (``wait_until``) has passed. A task that was
+      delegated without one is never abandoned by this walk.
+    * ``untouched_since``: only queued tasks nobody wrote to since that
+      moment. A task a person put back in the queue after that is the
+      person's, and is left alone with everything below it.
 
     A cancelled task sets off no trigger, as one a person cancels sets off
     none: a trigger is about work that ended, and this work was not done.
@@ -1401,21 +1500,31 @@ def cancel_queued_below(
     running: list[str] = []
     seen = {task_id}
     pending = [task_id]
+    moment = _stamp(now)
     while pending and len(seen) <= _MAX_TREE_WALK:
         parent = pending.pop(0)
         rows = connection.execute(_SQL_CHILD_IDS, (*key, parent, _MAX_TREE_WALK)).fetchall()
-        for (found,) in rows:
+        for found, wait_until in rows:
             child = str(found)
             if child in seen:
                 continue
             seen.add(child)
+            if (
+                past_deadline_only
+                and parent == task_id
+                and (wait_until is None or str(wait_until) > moment)
+            ):
+                continue
             facts = connection.execute(_SQL_TASK_STATUS, (*key, child)).fetchone()
             state = None if facts is None else facts[0]
             if state == "running":
+                connection.execute(_SQL_MARK_RUNNING, (because, moment, *key, child))
                 running.append(child)
                 continue
             if facts is not None and state == "queued":
-                connection.execute(_SQL_CANCEL_TASK, (_stamp(now), _stamp(now), *key, child))
+                if untouched_since is not None and str(facts[2]) >= _stamp(untouched_since):
+                    continue
+                connection.execute(_SQL_CANCEL_TASK, (moment, moment, *key, child))
                 append_record(
                     connection,
                     scope,
@@ -1432,8 +1541,136 @@ def cancel_queued_below(
                     now,
                 )
                 cancelled.append(child)
+            elif not through_finished:
+                continue
             pending.append(child)
     return tuple(cancelled), tuple(running)
+
+
+def _nobody_waits(connection: Connection, scope: Scope, task_id: str, now: datetime) -> str:
+    """Why a delegated task that would go back to the queue has nobody to
+    answer to, or ``""``: the task that delegated it has completed, and the
+    deadline it was delegated with has passed. Without a deadline nothing is
+    decided here: a task delegated by an agent that waits without limit is
+    queued again as it always was.
+    """
+    key = (scope.user_id, scope.workspace_id)
+    row = connection.execute(_SQL_DELEGATED_FROM, (*key, task_id)).fetchone()
+    if row is None or row[1] is None or str(row[1]) > _stamp(now):
+        return ""
+    parent = connection.execute(_SQL_TASK_STATUS, (*key, str(row[0]))).fetchone()
+    return PARENT_COMPLETED if parent is not None and parent[0] == "completed" else ""
+
+
+def _end_below(
+    connection: Connection,
+    scope: Scope,
+    task: TaskRecord,
+    status: str,
+    mark: str,
+    orphaned: str,
+    now: datetime,
+    version: int,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """What the end of ``task``'s run cancels below it, in the same write:
+    the tasks cancelled and the tasks found running (and marked).
+
+    * The task was cancelled instead of queued again (``orphaned``): it gets
+      its own ``task.cancelled`` record, which says why, and what it
+      delegated goes with it.
+    * A person cancelled its tree while it ran (``mark``) and it ended some
+      other way: what is queued below it is cancelled now, as it would have
+      been then.
+    * It completed: the tasks it stopped waiting for, and only those. See
+      :func:`cancel_queued_below` for how narrow that is.
+    """
+    if version < DELEGATION_VERSION:
+        return (), ()
+    key = (scope.user_id, scope.workspace_id)
+    if orphaned:
+        above = connection.execute(_SQL_DELEGATED_FROM, (*key, task.id)).fetchone()
+        append_record(
+            connection,
+            scope,
+            AuditEntry(
+                type=TASK_CANCELLED,
+                actor=WORKER_ACTOR,
+                data={
+                    "task": task.id,
+                    "agent": task.agent_id,
+                    "because": orphaned,
+                    **({} if above is None else {"above": str(above[0])}),
+                    "run": task.runs,
+                },
+            ),
+            now,
+        )
+    reason = orphaned or (mark if mark == TREE_CANCELLED else "")
+    if reason:
+        return cancel_queued_below(
+            connection,
+            scope,
+            task.id,
+            now=now,
+            actor=WORKER_ACTOR,
+            because=reason,
+            through_finished=reason == TREE_CANCELLED,
+        )
+    if status == "completed" and version >= WAIT_VERSION:
+        return cancel_queued_below(
+            connection,
+            scope,
+            task.id,
+            now=now,
+            actor=WORKER_ACTOR,
+            because=PARENT_COMPLETED,
+            through_finished=False,
+            past_deadline_only=True,
+            untouched_since=task.started_at or now,
+        )
+    return (), ()
+
+
+def _queued_work_below(
+    connection: Connection,
+    scope: Scope,
+    task_id: str,
+    moment: str,
+    agent_id: str | None,
+    startable: Callable[[object, object], bool],
+) -> bool:
+    """Whether a queued task below ``task_id`` could be started by the look
+    that asks: it is due, its agent is enabled and is one the look serves,
+    and it does not wait for a task of its own. A queued task that can't be
+    started is looked below (it may wait for one that can). A running or
+    finished one is not: what is below it is its own business.
+    """
+    key = (scope.user_id, scope.workspace_id)
+    seen = {task_id}
+    pending = [task_id]
+    while pending and len(seen) <= _MAX_TREE_WALK:
+        parent = pending.pop(0)
+        rows = connection.execute(
+            _SQL_QUEUED_CHILDREN, (*key, *key, parent, _MAX_TREE_WALK)
+        ).fetchall()
+        for found, agent, available_at in rows:
+            child = str(found)
+            if child in seen:
+                continue
+            seen.add(child)
+            pending.append(child)
+            if (
+                str(available_at) > moment
+                or (agent_id is not None and agent != agent_id)
+                or not startable(child, agent)
+            ):
+                continue
+            record = _get_agent(connection, scope, str(agent))
+            if record is None or record.status != "enabled":
+                continue
+            if connection.execute(_SQL_OPEN_CHILD, (*key, child, moment, *key)).fetchone() is None:
+                return True
+    return False
 
 
 def backoff_seconds(base: float, times: int) -> float:
