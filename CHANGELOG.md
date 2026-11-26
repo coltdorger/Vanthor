@@ -6,6 +6,36 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Review fixes for v0.4 slice 2 (ADR-0018, section 11):
+  - Secrets are removed from a tool's whole result before it is cut to 16,000 characters. A
+    secret across the cut used to keep its first half, and one with a quote, a backslash or a
+    non-ASCII letter survived the second JSON encoding. Redaction also knows doubly
+    JSON-escaped, percent-encoded and `repr()`-escaped copies.
+  - A budget (or a run limit under a budget) of 0 refuses a run before its first model call
+    unless every model that may answer is priced at 0. Concurrent paid runs could each make one
+    call against a budget of 0.
+  - A stop file or a cancel between two provider retries ends the run before the next attempt,
+    with a router before the fallback route.
+  - A model call that was interrupted or lost is charged its worst case (request size and
+    output limit at the model's price) when that is less than the reservation, so one Ctrl-C no
+    longer counts the whole remaining budget. Without a price or a bound, the whole reservation
+    is still charged.
+  - `budget set` and `budget clear` write only if the budget is still the one they read, in the
+    same transaction. `reserve()` validates its values before writing. A period with spending
+    in another currency than its budget admits nothing instead of adding the amounts.
+  - `SecretValue.__getstate__()` and `__reduce_ex__()` raise. A secret shorter than 8 characters
+    is not handed out (`secrets list` shows "too short"). `ANTHROPIC_*`, `OPENAI_*` and
+    `OLLAMA_*` variables can't be mapped to a plugin.
+
+### Changed
+
+- `BudgetStore.set_budget()` and `clear_budget()` need `expected=`, `SpendingLedger.reserve()`
+  takes `spends_nothing=`, `RunUsage` has `cost_ceiling`, `ExecutionOutcome` has `complete`,
+  the `secrets.provided` event has `too_short`, and `budget show --json` lists
+  `other_currencies` per budget.
+
 ### Added
 
 - ADR-0011: what every provider adapter must do (message mapping, retryable versus non-retryable

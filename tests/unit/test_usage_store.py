@@ -58,8 +58,20 @@ def entry(type_: str = BUDGET_CHANGED) -> AuditEntry:
     return AuditEntry(type=type_, actor="os:test", data={"period": "day"})
 
 
+def current(store: SQLiteUsageStore, period: str, scope: Scope = SCOPE):
+    """The stored budget for ``period``: what a change says it expects to replace."""
+    return {budget.period: budget for budget in store.budgets(scope)}.get(period)
+
+
 def set_budget(store: SQLiteUsageStore, period: str, amount: str, scope: Scope = SCOPE) -> None:
-    store.set_budget(scope, period, D(amount), "USD", audit=entry())  # type: ignore[arg-type]
+    store.set_budget(
+        scope,
+        period,  # type: ignore[arg-type]
+        D(amount),
+        "USD",
+        expected=current(store, period, scope),
+        audit=entry(),
+    )
 
 
 def reserve(store: SQLiteUsageStore, run: str, max_cost: str | None = None, **kw):
@@ -69,6 +81,7 @@ def reserve(store: SQLiteUsageStore, run: str, max_cost: str | None = None, **kw
         currency=kw.pop("currency", "USD"),
         max_cost=None if max_cost is None else D(max_cost),
         timeout_seconds=kw.pop("timeout_seconds", 60.0),
+        **kw,
     )
 
 
@@ -185,13 +198,39 @@ def test_two_runs_at_once_cannot_reserve_more_than_the_budget_together(db):
 
 def test_a_budget_of_zero_admits_runs_that_may_spend_nothing(store):
     set_budget(store, "day", "0")
-    assert reserve(store, "exe_1").cap == D(0)
+    # A run that might spend is not admitted at all. Admitting it with a cap
+    # of 0 would let it make one paid call first: the cap is checked after.
+    for number, max_cost in enumerate((None, "5", "0")):
+        with pytest.raises(BudgetExceeded, match="priced at 0") as refused:
+            reserve(store, f"paid_{number}", max_cost)
+        assert "the day budget" in refused.value.message
+    # Nothing was written for them: no row, no reservation, nothing to settle.
+    assert store.status(SCOPE).open_runs == ()
+    assert store.report(SCOPE, by="day", since_day="2000-01-01") == ()
+    with pytest.raises(StorageError, match="no reservation"):
+        store.settle(SCOPE, "paid_0", used("0.01"))
+    # Only a literal True says "this run spends nothing".
+    with pytest.raises(BudgetExceeded):
+        reserve(store, "truthy", spends_nothing="yes")
+
+    assert reserve(store, "exe_1", spends_nothing=True).cap == D(0)
     store.settle(SCOPE, "exe_1", used("0"))
-    assert reserve(store, "exe_2", "5").cap == D(0)
-    # Once something was spent after all, it is closed.
+    assert reserve(store, "exe_2", "5", spends_nothing=True).cap == D(0)
+    # Once something was spent after all, it is closed, to free runs too.
     store.settle(SCOPE, "exe_2", used("0.01"))
     with pytest.raises(BudgetExceeded):
-        reserve(store, "exe_3")
+        reserve(store, "exe_3", spends_nothing=True)
+
+
+def test_a_run_limit_of_zero_under_a_budget_admits_only_runs_that_spend_nothing(store):
+    set_budget(store, "day", "1.00")
+    with pytest.raises(BudgetExceeded, match="the run's own cost limit"):
+        reserve(store, "exe_1", "0")
+    assert reserve(store, "exe_2", "0", spends_nothing=True).cap == D(0)
+    set_budget(store, "run", "0")
+    with pytest.raises(BudgetExceeded, match="the run budget"):
+        reserve(store, "exe_3", "0.50")
+    assert periods(store)["day"] == (D(0), D(0), D("1.00"))
 
 
 def test_an_overspent_budget_admits_nothing(store):
@@ -328,10 +367,11 @@ def test_budgets_are_set_changed_and_cleared_with_an_audit_record_each(store, db
         ("day", D("2.50"), "USD"),
         ("month", D("10"), "USD"),
     ]
-    store.clear_budget(SCOPE, "day", audit=entry())
+    day = current(store, "day")
+    store.clear_budget(SCOPE, "day", expected=day, audit=entry())
     assert [b.period for b in store.budgets(SCOPE)] == ["month"]
     with pytest.raises(StorageError, match="no day budget"):
-        store.clear_budget(SCOPE, "day", audit=entry())
+        store.clear_budget(SCOPE, "day", expected=day, audit=entry())
     log = SQLiteSecurityStore(db)
     assert [r.type for r in log.list_records(SCOPE)] == [BUDGET_CHANGED] * 4
     assert log.verify(SCOPE).ok
@@ -340,11 +380,11 @@ def test_budgets_are_set_changed_and_cleared_with_an_audit_record_each(store, db
 def test_a_budget_must_be_a_real_amount(store):
     for bad in (D("-1"), D("NaN"), D("Infinity")):
         with pytest.raises(StorageError):
-            store.set_budget(SCOPE, "day", bad, "USD", audit=entry())
+            store.set_budget(SCOPE, "day", bad, "USD", expected=None, audit=entry())
     with pytest.raises(StorageError):
-        store.set_budget(SCOPE, "day", D(1), "dollars", audit=entry())
+        store.set_budget(SCOPE, "day", D(1), "dollars", expected=None, audit=entry())
     with pytest.raises(StorageError):
-        store.set_budget(SCOPE, "week", D(1), "USD", audit=entry())  # type: ignore[arg-type]
+        store.set_budget(SCOPE, "week", D(1), "USD", expected=None, audit=entry())  # type: ignore[arg-type]
     assert store.budgets(SCOPE) == ()
 
 

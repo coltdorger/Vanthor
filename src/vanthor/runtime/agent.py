@@ -109,6 +109,7 @@ from vanthor.core.errors import (
 from vanthor.core.messages import Message, ToolCall, ToolResult, Usage
 from vanthor.gateway.accounting import CostReport, ModelUsage, PriceTable, format_money
 from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse, StopReason
+from vanthor.gateway.routing import candidate_models
 from vanthor.gateway.streaming import StreamAccumulator, StreamingModelProvider, TextDelta
 from vanthor.memory.audit import (
     APPROVAL_DECLINED,
@@ -143,7 +144,7 @@ from vanthor.security.policy import (
     PolicyDecision,
     PolicyRequest,
 )
-from vanthor.security.secrets import SecretBroker, redact
+from vanthor.security.secrets import MIN_SECRET_CHARS, SecretBroker, redact
 from vanthor.tools.base import NO_SECRETS, TOOL_NAME_PATTERN, SecretValue, Tool, ToolContext
 from vanthor.tools.registry import ToolRegistry
 
@@ -164,6 +165,10 @@ UNRECORDABLE_PREFIX = "unrecognized:sha256:"
 # The error code of a run that a stop check ended (a stop file, for the CLI).
 STOPPED = "stopped"
 STOP_SOURCE = "stop_file"
+# Added to the size of a request in bytes to bound the input tokens of a
+# model call nobody saw the usage of: room for what a provider adds around
+# the request (a chat template, its own instructions for tool use).
+LOST_CALL_TOKEN_ALLOWANCE = 2048
 # What a stop check is: asked before every model call and every tool call,
 # it returns why everything must stop, or None. It is the harness's own
 # question to its operator. Nothing a model produces is passed to it.
@@ -276,6 +281,11 @@ class AgentRuntime:
         # it can be removed from that run's tool results. Kept here and not
         # on the execution record, which callers print and serialize.
         self._handed: dict[str, set[str]] = {}
+        # For every model call of a run whose usage is not known, the most
+        # it can have cost, or None when that can't be said (ADR-0018,
+        # section 11). What the run reports to the spending ledger when its
+        # cost is unknown is built from these.
+        self._worst_cases: dict[str, list[Decimal | None]] = {}
 
     # ================================================================ public API
     async def run(
@@ -372,6 +382,7 @@ class AgentRuntime:
             finally:
                 self._sequence.pop(execution.id, None)
                 self._handed.pop(execution.id, None)
+                self._worst_cases.pop(execution.id, None)
         return execution
 
     async def _after_run(self, execution: Execution, token: CancellationToken) -> None:
@@ -461,6 +472,10 @@ class AgentRuntime:
             return
         ledger, scope = self._spending, self._session_scope(execution)
         currency, limits = self._prices.currency, execution.limits
+        # A limit of 0 is only ever checked after a call, when the call is
+        # paid for. So the ledger is told whether this run can spend at all,
+        # and refuses one that can when 0 is all there is.
+        free = self._spends_nothing(execution)
 
         def reserve() -> Reservation:
             return ledger.reserve(
@@ -469,6 +484,7 @@ class AgentRuntime:
                 currency=currency,
                 max_cost=limits.max_cost,
                 timeout_seconds=limits.timeout_seconds,
+                spends_nothing=free,
             )
 
         write = asyncio.ensure_future(asyncio.to_thread(reserve))
@@ -499,6 +515,87 @@ class AgentRuntime:
             currency=reservation.currency,
         )
 
+    def _spends_nothing(self, execution: Execution) -> bool:
+        """Whether every model that may answer this run is priced at 0.
+
+        A model with no price is not free: unknown is never zero.
+        """
+        try:
+            candidates = candidate_models(self._provider, execution.model)
+            prices = [self._prices.price_for(provider, model) for provider, model in candidates]
+        except Exception:
+            return False
+        return bool(prices) and all(price is not None and price.is_free for price in prices)
+
+    def _worst_case(
+        self, execution: Execution, request: ModelRequest | None, provider: str, model: str
+    ) -> Decimal | None:
+        """The most one model call can have cost, or None if that can't be said.
+
+        The output is bounded by the request's ``max_output_tokens``, which
+        every adapter sends as the provider's own limit. The input is bounded
+        by the size of the request: a token is at least one byte of it, and
+        the serialized request is longer than what is sent. Both at the
+        highest price among the models that may have answered, and the model
+        the call was attributed to. With a router an interrupted call is
+        attributed to no route at all, and a name is not proof of a price.
+        One model without a price, and nothing is claimed.
+        """
+        if request is None:
+            return None
+        try:
+            prices = [
+                self._prices.price_for(*pair)
+                for pair in candidate_models(self._provider, execution.model)
+            ]
+            attributed = self._prices.price_for(provider, model)
+            if attributed is not None:
+                prices.append(attributed)
+            size = len(request.model_dump_json().encode("utf-8", "surrogatepass"))
+            lost = ModelUsage(
+                provider=provider,
+                model=model,
+                input_tokens=size + LOST_CALL_TOKEN_ALLOWANCE,
+                output_tokens=request.max_output_tokens,
+            )
+            if not prices or any(known is None for known in prices):
+                return None
+            return max(known.cost(lost) for known in prices if known is not None)
+        except Exception:
+            return None
+
+    def _cost_ceiling(self, execution: Execution) -> Decimal | None:
+        """The most this run can have cost, when its cost is unknown and that
+        can still be said. None otherwise, and the ledger then charges the
+        whole reservation.
+
+        It can be said when every call with unknown usage has a worst case
+        (:meth:`_worst_case`) and everything else has a price. Tokens that
+        were reported are counted at their price as well, so a call that
+        reported part of its usage is counted twice rather than too little.
+        """
+        if execution.cost.total is not None:
+            return None
+        try:
+            entries = execution.ledger.by_model()
+            bounds = self._worst_cases.get(execution.id, [])
+            if len(bounds) != sum(entry.unmetered_calls for entry in entries):
+                return None  # a call went unrecorded somewhere: no claim is made
+            ceiling = Decimal(0)
+            for bound in bounds:
+                if bound is None:
+                    return None
+                ceiling += bound
+            for entry in entries:
+                price = self._prices.price_for(entry.provider, entry.model)
+                if price is not None:
+                    ceiling += price.cost(entry)
+                elif entry.calls or entry.input_tokens or entry.output_tokens:
+                    return None  # something answered that has no price
+            return ceiling
+        except Exception:
+            return None
+
     async def _settle_spending(self, execution: Execution) -> None:
         """Report what this run used to the ledger that admitted it.
 
@@ -516,6 +613,7 @@ class AgentRuntime:
                 currency=execution.cost.currency,
                 cost=execution.cost.total,
                 known_cost=execution.cost.known_subtotal,
+                cost_ceiling=self._cost_ceiling(execution),
                 lines=tuple(
                     UsageLine(
                         provider=entry.provider,
@@ -727,6 +825,11 @@ class AgentRuntime:
         provider = self._provider
         streaming = self._stream and isinstance(provider, StreamingModelProvider)
         for attempt in range(1, attempts + 1):
+            if attempt > 1:
+                # A retry starts a new model call (with a router, to another
+                # model), so it is asked about like the first one, which the
+                # loop checked just before it got here.
+                self._check_cancel(execution, cancel, stop=True)
             self._emit(
                 execution,
                 EventType.MODEL_INVOKED,
@@ -752,7 +855,7 @@ class AgentRuntime:
                 except BaseException as exc:
                     # Whatever happens to this attempt next (retry, failure,
                     # cancellation), what it may have cost is settled first.
-                    self._record_lost_call(execution, exc, accumulator)
+                    self._record_lost_call(execution, exc, accumulator, attempt_request)
                     raise
             except _Terminate:
                 raise  # cancelled between two stream events
@@ -782,6 +885,7 @@ class AgentRuntime:
                     model=execution.model,
                     usage=Usage(),
                     complete=False,
+                    request=attempt_request,
                 )
                 raise _Terminate(
                     _S.FAILED, InvalidModelResponse.code, "provider returned a non-ModelResponse"
@@ -793,6 +897,7 @@ class AgentRuntime:
                 provider=response.provider or self._provider.name,
                 model=response.model,
                 usage=response.usage,
+                request=attempt_request,
             )
             self._emit(
                 execution,
@@ -880,17 +985,26 @@ class AgentRuntime:
         model: str,
         usage: Usage,
         complete: bool = True,
+        request: ModelRequest | None = None,
     ) -> ModelUsage:
         """Record one call in the ledger and re-price the execution.
 
         The only place the runtime does accounting. If it fails, the run ends
         as ``FAILED`` with the code ``accounting_error``: carrying on would
         mean budgets and a cost report built on numbers known to be wrong.
+
+        ``request`` is what the call was asked with. When the call's usage
+        turns out to be unknown, its worst case is worked out from it.
         """
         try:
+            unmetered = sum(entry.unmetered_calls for entry in execution.ledger.by_model())
             entry = execution.ledger.record(
                 provider=provider, model=model, usage=usage, complete=complete
             )
+            if sum(each.unmetered_calls for each in execution.ledger.by_model()) > unmetered:
+                self._worst_cases.setdefault(execution.id, []).append(
+                    self._worst_case(execution, request, entry.provider, entry.model)
+                )
             execution.cost = self._prices.cost_of(execution.ledger.by_model())
         except Exception as exc:
             # Whatever the last good report said, it no longer covers the run.
@@ -905,7 +1019,11 @@ class AgentRuntime:
         return entry
 
     def _record_lost_call(
-        self, execution: Execution, error: BaseException, accumulator: StreamAccumulator | None
+        self,
+        execution: Execution,
+        error: BaseException,
+        accumulator: StreamAccumulator | None,
+        request: ModelRequest | None = None,
     ) -> None:
         """Account for a model call that ended in ``error`` instead of a response.
 
@@ -931,7 +1049,14 @@ class AgentRuntime:
                 return
             name, model = error.provider or name, error.model or model
         try:
-            self._account(execution, provider=name, model=model, usage=usage, complete=False)
+            self._account(
+                execution,
+                provider=name,
+                model=model,
+                usage=usage,
+                complete=False,
+                request=request,
+            )
         except _Terminate:
             if isinstance(error, Exception):
                 raise
@@ -1117,8 +1242,11 @@ class AgentRuntime:
             ),
         )
         # Before the result goes anywhere at all: no secret this run handed
-        # to a tool leaves in a tool's result.
-        content = redact(outcome.content, self._handed.get(execution.id, ()))
+        # to a tool leaves in a tool's result. The whole result is searched,
+        # and only then cut to size: a result that was cut first could end
+        # in the first half of a secret, which nothing would recognise.
+        whole = outcome.content if outcome.complete is None else outcome.complete
+        content = self._registry.bound(redact(whole, self._handed.get(execution.id, ())))
         if outcome.ok:
             self._emit(
                 execution,
@@ -1182,17 +1310,34 @@ class AgentRuntime:
             )
             # Only what the record of this decision named.
             handed = {name: value for name, value in handed.items() if name in names}
-            values = {value.reveal() for value in handed.values()}
+            values = {name: value.reveal() for name, value in handed.items()}
+            # A value too short to be removed from a result without shredding
+            # it is not handed out, whatever the broker did. The broker says
+            # which names it held back for the same reason.
+            short = {name for name, value in values.items() if len(value) < MIN_SECRET_CHARS}
+            handed = {name: value for name, value in handed.items() if name not in short}
+            short |= set(names) & set(
+                self._secrets.too_short(
+                    tool,
+                    capabilities=decision.capabilities,
+                    user_id=execution.user_id,
+                    workspace_id=execution.workspace_id,
+                )
+            )
         except Exception:
-            handed, values = {}, set()
-        self._handed.setdefault(execution.id, set()).update(values)
+            handed, values, short = {}, {}, set()
+        short -= set(handed)
+        self._handed.setdefault(execution.id, set()).update(
+            value for name, value in values.items() if name in handed
+        )
         self._emit(
             execution,
             EventType.SECRETS_PROVIDED,
             tool_call_id=call.id,
             tool=tool.name,
             names=sorted(handed),
-            missing=sorted(set(names) - set(handed)),
+            missing=sorted(set(names) - set(handed) - short),
+            too_short=sorted(short),
         )
         return MappingProxyType(dict(handed)) if handed else NO_SECRETS
 

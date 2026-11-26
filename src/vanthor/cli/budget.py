@@ -91,7 +91,11 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
         help="day and month: all runs of that UTC day or month together. "
         "run: the most any single run may reserve",
     )
-    setting.add_argument("amount", help="a decimal number, for example 2.50 (0: free models only)")
+    setting.add_argument(
+        "amount",
+        help="a decimal number, for example 2.50 (0: only runs whose every model is priced "
+        "at 0 are started)",
+    )
 
     clear = actions.add_parser("clear", help="remove a budget (asks first)")
     clear.add_argument("period", choices=(*PERIODS, "all"))
@@ -231,6 +235,7 @@ def _period_json(period: PeriodStatus, now: datetime) -> dict[str, object]:
         "spent": format_money(period.spent),
         "reserved": format_money(period.reserved),
         "available": _signed(period.available),
+        "other_currencies": list(period.other_currencies),
         "resets_at": None if resets is None else resets.isoformat(),
     }
 
@@ -257,11 +262,18 @@ def _warnings(settings: Settings, status: BudgetStatus) -> list[str]:
                 f"the {period.period} budget is in {period.currency} and the price table is in "
                 f"{prices.currency}: no run will be admitted until one of them changes"
             )
+        if period.other_currencies:
+            warnings.append(
+                f"runs of {period.key} were counted in {', '.join(period.other_currencies)} "
+                f"and the {period.period} budget is in {period.currency}: they are in neither "
+                f"sum, and no run will be admitted until that {period.period} is over"
+            )
     if settings.max_cost is None and not any(p.period == "run" for p in status.periods):
         warnings.append(
             "there is no per-run limit (VANTHOR_MAX_COST or `vanthor budget set run`): each run "
             "reserves everything the budget has left, so a second run can't start while one is "
-            "running, and a run whose cost is unknown is charged all of it"
+            "running, and a run whose cost can't be bounded (it was killed, or its model has "
+            "no price) is charged all of it"
         )
     return warnings
 
@@ -312,7 +324,7 @@ def _show(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
             line = f"  {run.execution_id}  {held} {run.currency} reserved  ({state})"
             print(terminal_safe(line), file=out)
     if status.estimates:
-        print("Runs this month whose cost is unknown, counted by what they reserved:", file=out)
+        print("Runs this month whose cost is unknown, counted by an estimate:", file=out)
         for run in status.estimates:
             line = (
                 f"  {run.execution_id}  {format_money(run.charged)} {run.currency} counted, "
@@ -401,11 +413,15 @@ def _set(
         if confirmed is None:
             return EXIT_FAILED
         method = confirmed
+    # The store writes only if the budget is still the one that was read
+    # above: the question that was confirmed, the decision that a lowering
+    # needs no question, and the "from" below were all about that budget.
     record = open_store(path).set_budget(
         scope,
         period,
         amount,
         currency,
+        expected=current,
         audit=AuditEntry(
             type=BUDGET_CHANGED,
             actor=security.actor(),
@@ -458,6 +474,7 @@ def _clear(
         record = store.clear_budget(
             scope,
             period,
+            expected=budget,
             audit=AuditEntry(
                 type=BUDGET_CHANGED,
                 actor=security.actor(),

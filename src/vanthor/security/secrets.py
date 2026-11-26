@@ -28,10 +28,18 @@ by the harness, except in the per-run redaction list described below.
 by mistake (an error message from a server that echoes the request). The
 runtime remembers every value it handed out during a run and replaces it in
 every tool result of that run before the result is put in an event, in the
-conversation or anywhere else (:func:`redact`). This catches the value as it
-is, and as JSON would escape it. It does not catch a value the plugin
-transformed (encoded, split, reversed), and it does nothing about a plugin
-that sends the value somewhere itself: an enabled plugin is trusted code.
+conversation or anywhere else (:func:`redact`). The whole result is searched
+*before* it is cut to size, so a secret can't survive as the half that fell
+before the cut. A value is caught as it is, as JSON escapes it (once, and
+twice: a cut result is JSON inside JSON), as a URL percent-encodes it and as
+``repr()`` writes it. It is not caught when the plugin transformed it some
+other way (base64, split, reversed), and nothing is done about a plugin that
+sends the value somewhere itself: an enabled plugin is trusted code.
+
+**A value shorter than** :data:`MIN_SECRET_CHARS` **is not handed out.**
+Removing every copy of ``abc`` from a result would shred it and say little,
+and leaving it in would be a leak, so such a value is refused instead: the
+tool does not get it, and the run and ``vanthor secrets list`` say why.
 
 Like the permission policy, a broker belongs to one user and workspace and
 hands nothing to a call that names another.
@@ -44,6 +52,7 @@ import re
 from collections.abc import Iterable, Mapping
 from types import MappingProxyType
 from typing import Protocol, runtime_checkable
+from urllib.parse import quote, quote_plus
 
 from vanthor.security.workspace import WorkspacePolicy
 from vanthor.tools.base import NO_SECRETS, SecretValue, Tool
@@ -51,16 +60,44 @@ from vanthor.tools.base import NO_SECRETS, SecretValue, Tool
 SECRETS_CAPABILITY = "secrets"
 REDACTED = "[secret removed]"
 # A variable the harness itself is configured through is never handed to a
-# plugin as a secret: not the provider's API key, and nothing named VANTHOR_*.
+# plugin as a secret. That is everything named VANTHOR_*, and everything in a
+# model provider's own namespace: the key the harness calls the provider with
+# (ANTHROPIC_API_KEY), and what a provider's SDK would also pick up by itself
+# (ANTHROPIC_AUTH_TOKEN, ANTHROPIC_BASE_URL, OPENAI_ORG_ID, ...). A whole
+# prefix and not a list of names, because the list is the provider's to grow.
+# A test holds this against the settings and the gateway adapters: a variable
+# one of them names must be reserved here.
 RESERVED_VARIABLE_PREFIX = "VANTHOR_"
-RESERVED_VARIABLES = frozenset({"ANTHROPIC_API_KEY", "OPENAI_API_KEY"})
+PROVIDER_VARIABLE_PREFIXES = ("ANTHROPIC_", "OPENAI_", "OLLAMA_")
+RESERVED_VARIABLES = frozenset(
+    {
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "OLLAMA_API_KEY",
+        # Credentials for the same models through another door.
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "AZURE_OPENAI_API_KEY",
+    }
+)
 MAX_SECRET_CHARS = 16_384
+# Shorter than this and a value is refused: see the module docstring.
+MIN_SECRET_CHARS = 8
 
 
 def reserved_variable(name: str) -> bool:
     """Whether ``name`` is one of the harness's own variables."""
     upper = name.upper()
-    return upper in RESERVED_VARIABLES or upper.startswith(RESERVED_VARIABLE_PREFIX)
+    return (
+        upper in RESERVED_VARIABLES
+        or upper.startswith(RESERVED_VARIABLE_PREFIX)
+        or upper.startswith(PROVIDER_VARIABLE_PREFIXES)
+    )
+
+
+def too_short(value: str) -> bool:
+    """Whether ``value`` is set and too short to be handed out as a secret."""
+    return 0 < len(value) < MIN_SECRET_CHARS
 
 
 @runtime_checkable
@@ -79,6 +116,13 @@ class SecretBroker(Protocol):
     ) -> Mapping[str, SecretValue]:
         """The secrets for one call of ``tool``. Never raises: a secret that
         can't be handed over is left out."""
+        ...
+
+    def too_short(
+        self, tool: Tool, *, capabilities: frozenset[str], user_id: str, workspace_id: str
+    ) -> tuple[str, ...]:
+        """The names this call is not handed because their values are shorter
+        than :data:`MIN_SECRET_CHARS`. Says nothing else about a value."""
         ...
 
 
@@ -137,26 +181,79 @@ class EnvironmentSecretBroker:
         found: dict[str, SecretValue] = {}
         for name, variable in self._mapping(tool, capabilities, user_id, workspace_id).items():
             value = self._environ.get(variable)
-            if value and len(value) <= MAX_SECRET_CHARS:
+            if value and MIN_SECRET_CHARS <= len(value) <= MAX_SECRET_CHARS:
                 found[name] = SecretValue(value)
         return MappingProxyType(found) if found else NO_SECRETS
+
+    def too_short(
+        self, tool: Tool, *, capabilities: frozenset[str], user_id: str, workspace_id: str
+    ) -> tuple[str, ...]:
+        return tuple(
+            name
+            for name, variable in self._mapping(tool, capabilities, user_id, workspace_id).items()
+            if too_short(self._environ.get(variable) or "")
+        )
+
+
+_PERCENT_ESCAPE = re.compile(r"%[0-9A-F]{2}")
+
+
+def _inside_json(text: str) -> set[str]:
+    """``text`` as JSON writes it inside a string, with and without non-ASCII
+    characters kept."""
+    return {json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1]}
+
+
+def _percent_encoded(value: str) -> tuple[str, ...]:
+    try:
+        # surrogateescape: an environment value that is not valid UTF-8 is
+        # encoded as the bytes it was read from.
+        return (
+            quote(value, safe="", errors="surrogateescape"),
+            quote(value, errors="surrogateescape"),
+            quote_plus(value, errors="surrogateescape"),
+        )
+    except UnicodeError:
+        return ()
+
+
+def secret_forms(value: str) -> set[str]:
+    """The ways ``value`` is looked for in a tool's result.
+
+    * as it is;
+    * as JSON escapes it, because a result is JSON text;
+    * as JSON escapes *that*, because a result that was cut to size is JSON
+      inside JSON, and a tool may return a JSON document as a string;
+    * percent-encoded, as it appears in a URL a server echoes back;
+    * as ``repr()`` and ``ascii()`` write it, as in an exception's message.
+    """
+    written = {value, repr(value)[1:-1], ascii(value)[1:-1]}
+    written.add(value.encode("unicode_escape").decode("ascii"))
+    for encoded in _percent_encoded(value):
+        written.add(encoded)
+        written.add(_PERCENT_ESCAPE.sub(lambda match: match.group(0).lower(), encoded))
+    # Each of those, as it is and inside one and two layers of JSON: an
+    # exception's message that quotes a ``repr()`` ends up in a JSON result.
+    forms = set(written)
+    for form in written:
+        once = _inside_json(form)
+        forms |= once
+        for inner in once:
+            forms |= _inside_json(inner)
+    forms.discard("")
+    return forms
 
 
 def redact(text: str, values: Iterable[str]) -> str:
     """``text`` with every one of ``values`` replaced by :data:`REDACTED`.
 
     Longest first, so that a secret that contains another is removed whole.
-    Each value is looked for as it is and in the two ways JSON writes it
-    (escaped, with and without non-ASCII characters kept), because a tool's
-    result is JSON text by the time it gets here.
+    Each value is looked for in every form :func:`secret_forms` knows.
     """
     forms: set[str] = set()
     for value in values:
-        if not value:
-            continue
-        forms.add(value)
-        forms.add(json.dumps(value)[1:-1])
-        forms.add(json.dumps(value, ensure_ascii=False)[1:-1])
+        if value:
+            forms |= secret_forms(value)
     if not forms:
         return text
     # One pass over the text, so that a short secret can't be "found" inside

@@ -28,6 +28,8 @@ the audit log.
 
 from __future__ import annotations
 
+import math
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -44,6 +46,7 @@ from vanthor.memory.sqlite_security import append_record
 from vanthor.memory.store import Scope
 from vanthor.memory.usage import (
     BUDGET_PERIODS,
+    CURRENCY_PATTERN,
     RESERVATION_GRACE_SECONDS,
     Budget,
     BudgetPeriod,
@@ -180,14 +183,22 @@ class SQLiteUsageStore:
         currency: str,
         max_cost: Decimal | None,
         timeout_seconds: float,
+        spends_nothing: bool = False,
     ) -> Reservation:
+        # Before anything is read or written: a row made from a bad value
+        # could not be read back, and one unreadable row stops every run.
+        _check_reservation(execution_id, currency, max_cost, timeout_seconds)
         key = (scope.user_id, scope.workspace_id)
         with self._database.transaction(write=True) as connection:
             now = self._clock()
             if connection.execute(_SQL_GET_RUN, (*key, execution_id)).fetchone() is not None:
                 raise StorageError(f"execution {execution_id} is already in the usage ledger")
             budgets = _budgets(connection, scope)
-            cap = _admit(connection, scope, budgets, currency, max_cost, now) if budgets else None
+            cap = (
+                _admit(connection, scope, budgets, currency, max_cost, now, spends_nothing)
+                if budgets
+                else None
+            )
             expires = now + timedelta(seconds=timeout_seconds + RESERVATION_GRACE_SECONDS)
             connection.execute(
                 _SQL_INSERT_RUN,
@@ -214,12 +225,20 @@ class SQLiteUsageStore:
                 raise StorageError(f"execution {execution_id} was already settled")
             if usage.cost is not None:
                 charged = usage.cost
+            elif run.reserved is None:
+                # No budget, so no reservation: only the known part can be
+                # written down.
+                charged = usage.known_cost
             else:
                 # Unknown is never zero: the run is charged the most it was
-                # allowed to spend, or the known part if that is more. With
-                # no budget there was no reservation, and only the known
-                # part can be written down.
-                charged = max(usage.known_cost, run.reserved or _ZERO)
+                # allowed to spend, or the known part if that is more. A run
+                # that can bound what it does not know (a lost model call
+                # has a worst case) is charged that bound instead, when it
+                # is the smaller of the two.
+                most = run.reserved
+                if usage.cost_ceiling is not None:
+                    most = min(most, usage.cost_ceiling)
+                charged = max(usage.known_cost, most)
             connection.execute(
                 _SQL_SETTLE_RUN,
                 (
@@ -294,6 +313,7 @@ class SQLiteUsageStore:
         amount: Decimal,
         currency: str,
         *,
+        expected: Budget | None,
         audit: AuditEntry,
     ) -> AuditRecord:
         try:
@@ -304,6 +324,7 @@ class SQLiteUsageStore:
             ) from exc
         with self._database.transaction(write=True) as connection:
             now = self._clock()
+            _unchanged(connection, scope, budget.period, expected)
             connection.execute(
                 _SQL_UPSERT_BUDGET,
                 (
@@ -317,10 +338,13 @@ class SQLiteUsageStore:
             )
             return append_record(connection, scope, audit, now)
 
-    def clear_budget(self, scope: Scope, period: BudgetPeriod, *, audit: AuditEntry) -> AuditRecord:
+    def clear_budget(
+        self, scope: Scope, period: BudgetPeriod, *, expected: Budget, audit: AuditEntry
+    ) -> AuditRecord:
         with self._database.transaction(write=True) as connection:
             if not any(budget.period == period for budget in _budgets(connection, scope)):
                 raise StorageError(f"there is no {period} budget for {scope}")
+            _unchanged(connection, scope, period, expected)
             connection.execute(_SQL_DELETE_BUDGET, (scope.user_id, scope.workspace_id, period))
             return append_record(connection, scope, audit, self._clock())
 
@@ -380,6 +404,46 @@ def read_budgets(path: Path, scope: Scope) -> tuple[Budget, ...]:
 
 
 # ---------------------------------------------------------------- admission
+def _check_reservation(
+    execution_id: object, currency: object, max_cost: object, timeout_seconds: object
+) -> None:
+    """Refuse a reservation whose values could not be stored and read back."""
+    if not isinstance(execution_id, str) or not execution_id:
+        raise StorageError("a reservation needs the ID of its execution")
+    if not isinstance(currency, str) or re.fullmatch(CURRENCY_PATTERN, currency) is None:
+        raise StorageError("a reservation needs a currency of three capital letters")
+    if max_cost is not None and (
+        not isinstance(max_cost, Decimal) or not max_cost.is_finite() or max_cost < 0
+    ):
+        # Not a float either: an amount is exact or it is not an amount.
+        raise StorageError("a run's cost limit must be a finite, non-negative Decimal")
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, int | float)
+        or not math.isfinite(timeout_seconds)
+        or timeout_seconds < 0
+    ):
+        raise StorageError("a reservation needs its run's time limit in seconds")
+
+
+def _unchanged(
+    connection: Connection, scope: Scope, period: BudgetPeriod, expected: Budget | None
+) -> None:
+    """Raise unless the stored ``period`` budget is the one the caller saw.
+
+    Called with the write lock held, so the budget can't change between this
+    comparison and the write that follows it.
+    """
+    stored = {budget.period: budget for budget in _budgets(connection, scope)}.get(period)
+    seen = None if expected is None else (expected.amount, expected.currency)
+    now = None if stored is None else (stored.amount, stored.currency)
+    if seen != now:
+        raise StorageError(
+            f"the {period} budget for {scope} was changed by another command in the "
+            "meantime: nothing was written, run the command again"
+        )
+
+
 def _admit(
     connection: Connection,
     scope: Scope,
@@ -387,6 +451,7 @@ def _admit(
     currency: str,
     max_cost: Decimal | None,
     now: datetime,
+    spends_nothing: bool,
 ) -> Decimal:
     """The most a run that starts ``now`` may spend, or :class:`BudgetExceeded`.
 
@@ -411,6 +476,15 @@ def _admit(
             caps.append(budget.amount)
             continue
         status = _period_status(budget, month, now)
+        if status.other_currencies:
+            # Not added, not converted, and not ignored: what was spent in
+            # another currency is spending this budget can't measure.
+            raise BudgetExceeded(
+                f"the {budget.period} budget for {scope} is in {budget.currency}, and runs "
+                f"of {status.key} (UTC) were counted in {', '.join(status.other_currencies)}: "
+                "amounts in two currencies can't be added, so nothing is admitted until "
+                f"that {budget.period} is over (or the budget is cleared)"
+            )
         available = status.available
         # A budget of exactly 0 admits runs with a cap of 0: free models
         # only, as with max_cost=0 (ADR-0012). Any other budget with nothing
@@ -428,7 +502,20 @@ def _admit(
                 f"{_text(status.spent)} spent{held}"
             )
         caps.append(available)
-    return min(caps)
+    cap = min(caps)
+    if cap == 0 and spends_nothing is not True:
+        # A cap of 0 is only checked after a model call, and by then the
+        # call is paid for: N runs at once would make N paid calls against
+        # a budget of nothing. So a run that might spend is not started.
+        zero = [f"the {b.period} budget" for b in budgets if b.amount == 0]
+        if max_cost == 0:
+            zero.append("the run's own cost limit")
+        raise BudgetExceeded(
+            f"{' and '.join(zero)} for {scope} is 0 {currency}, which admits only a run "
+            "whose every model is priced at 0, and a model that may answer this run has a "
+            "price above 0 or no price"
+        )
+    return cap
 
 
 def _period_status(
@@ -439,13 +526,20 @@ def _period_status(
     today = day_key(now)
     key = today if budget.period == "day" else month_key(now)
     spent = reserved = _ZERO
+    others: set[str] = set()
     for run, day in month:
         if budget.period == "day" and day != today:
             continue
-        if run.status == "open":
-            reserved += run.counted()
+        counted = run.counted()
+        if run.currency != budget.currency:
+            # Never added to an amount in the budget's currency. A run that
+            # counts for nothing says nothing in any currency.
+            if counted:
+                others.add(run.currency)
+        elif run.status == "open":
+            reserved += counted
         else:
-            spent += run.counted()
+            spent += counted
     return PeriodStatus(
         period=budget.period,
         key=key,
@@ -453,6 +547,7 @@ def _period_status(
         currency=budget.currency,
         spent=spent,
         reserved=reserved,
+        other_currencies=tuple(sorted(others)),
     )
 
 

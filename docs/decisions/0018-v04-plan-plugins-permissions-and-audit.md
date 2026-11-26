@@ -493,8 +493,8 @@ caps any single run. Budgets and a usage ledger are three tables in the same dat
   living run's reservation can't be taken from under it).
 - **A budget is in the price table's currency** and is refused without one. A budget in another
   currency than the current price table admits nothing, rather than comparing dollars to euros.
-- **A budget of exactly 0 means "free models only"**: it admits a run with a cap of 0, which a
-  model priced at 0 never crosses.
+- **A budget of exactly 0 means "free models only"**: it admits only a run whose every
+  candidate model is priced at 0, and refuses any other before its first call (section 11, M2).
 - **A day is a UTC day, a month a UTC month.** Local time was the alternative, and it is what a
   person means by "today". But the ledger is shared by every process that opens the database,
   and "local" is per process: two shells with different `TZ`, or a laptop that travels, would
@@ -572,6 +572,91 @@ variable too and leaves no record. Now:
   (section 1). The broker makes the right way the easy one and records it, and the example
   plugin test forbids `environ` there. Redaction removes exact copies: a tool that transforms a
   secret (base64, reversed, split in two) defeats it. And the backend is the environment only.
+
+### 11. Review fixes (slice 2) (2026-11-26)
+
+An independent review of slice 2 found no critical or high finding, four medium and six low
+ones that were fixed here. Each fix has a regression test that fails on the code before it
+(`tests/security/test_slice2_review_security.py`, `tests/integration/test_slice2_review_fixes.py`).
+
+- **M1. Redact, then cut.** A tool result over 16,000 characters was cut to a preview and
+  wrapped in JSON *before* the run's secrets were removed from it. A secret lying across the cut
+  kept its first half (a prefix is not the secret, so nothing matched), and a secret with a
+  quote, a backslash or a non-ASCII letter was written a second way by the wrapping and was
+  missed whole. Now the registry reports the complete text next to the bounded one
+  (`ExecutionOutcome.complete`), and the runtime removes secrets from the complete text and
+  only then bounds it. *Why this shape and not a `scrub=` argument to `execute()`:* the order
+  "redact, then bound" then lives in one place, the runtime, for every way a tool can run, and
+  `content` stays bounded for any caller that passes it on unread. As a second line, `redact`
+  also knows a value inside two layers of JSON, which is also what a tool produces when it
+  returns `json.dumps(...)` as text.
+- **M2. A limit of 0 is checked before the call, not after.** A cap of 0 was enforced like any
+  cap: after a model response. So each of N runs made one paid call against a budget of
+  nothing. The ledger's `reserve()` now takes `spends_nothing`, which the runtime sets only when
+  every model that may answer (every route of a router) has a price of exactly 0, and it
+  refuses a run whose cap would be 0 otherwise. No price is not a price of 0. This is in the
+  ledger, under the same write lock as admission, so it holds for every caller and not only
+  for the CLI's own check. It also applies to `max_cost = 0` in a workspace with a budget.
+- **M3. A retry is a new model call**, and is asked about like one: cancellation and the stop
+  check are looked at before every attempt after the first (the loop has just asked before the
+  first). A stop between two retries used to be followed by every remaining retry, with a
+  router by a call to the next route, and the run could still end as completed.
+- **M4. One lost call no longer costs the whole remaining budget.** A run with no per-run
+  limit reserves everything that is left, and a run whose cost is unknown was charged its
+  reservation: one Ctrl-C during a model call locked a day's budget. The two options were a
+  default per-run reservation, or a bound on what was lost. **Chosen: the bound.**
+  A model call nobody saw the usage of has a worst case: its output is limited by the
+  `max_output_tokens` the adapter sent, and its input by the size of the request (a token is
+  at least one byte, and the serialized request is longer than what is sent, plus an allowance
+  of 2,048 tokens for what a provider adds). The runtime works that out per lost call, at the
+  highest price among the models that may have answered, and reports the sum with the tokens
+  that *were* reported as `RunUsage.cost_ceiling`. The ledger charges
+  `max(known, min(reservation, ceiling))`.
+  *Fail closed stays:* the cost is still reported as unknown, the run is still stopped
+  (`cost_unknown`), the charge is still shown as an estimate that `budget release` can replace,
+  and with any model that has no price, or any unmetered call without a bound, there is no
+  ceiling and the whole reservation is charged as before. The ceiling is a careful estimate
+  and not a proof: a provider that bills more input tokens than the request has bytes would
+  pass it. That is the same trust the price table already gets.
+  *Why not a default reservation:* the harness ships no prices, so it has no number to default
+  to, and a fraction of what is left would silently become the run's `max_cost` and stop a
+  legitimate long run early. The knob that does this on purpose already exists
+  (`vanthor budget set run`, `VANTHOR_MAX_COST`) and `budget set` still recommends it.
+  *A crashed run's reservation is not released sooner.* A process that was killed settles
+  nothing, so nothing is known about its calls and there is nothing to bound. Telling "dead"
+  from "still running" before the run's time limit has passed would need a liveness signal
+  that every process sharing the file agrees on, and a PID is not one (another machine, another
+  container, a reused number). Releasing early could hand a living run's reservation to a
+  second run, which is the overspend the reservation exists to prevent. So it stays: counted in
+  full, releasable by a person after the time limit plus a minute. A per-run limit keeps it small.
+- **L1. A budget change is compared and written in one transaction.** `set_budget` and
+  `clear_budget` take the budget the command read (`expected`) and refuse if the stored one
+  differs, under `BEGIN IMMEDIATE`, like `put_policy`'s revision. Before, "50 is lower than
+  100, no question needed" could be decided against a budget that another command had already
+  lowered to 10, and the raise was written unconfirmed with a wrong `from` in its audit record.
+- **L2. `reserve()` validates before it touches the database**: a finite, non-negative
+  `Decimal` limit, a three-letter currency, a real time limit. A negative limit used to be
+  stored as the reservation, and one unreadable row stops every later run of the workspace.
+- **L3. One currency per sum.** A period's runs in another currency than its budget are no
+  longer added to it. They are listed (`PeriodStatus.other_currencies`, `budget show`), and
+  while a period holds any, it admits nothing. Excluding them with a warning was the
+  alternative, and that would be "unknown is zero".
+- **L4. `SecretValue.__getstate__` and `__reduce_ex__` raise.** The default `__getstate__` of a
+  class with slots returns the slots.
+- **L5. Redaction knows more forms, and short secrets are refused.** Besides plain and JSON:
+  percent-encoded (upper and lower case hex) and as `repr()`/`ascii()` write a string, each
+  also inside JSON. A value under 8 characters is not handed out: removing every `abc` from a
+  result shreds it, and not removing it leaks. The tool does not get it, the run says so
+  (`secrets.provided` has `too_short`), and `secrets list` shows "too short".
+- **L6. Provider namespaces are reserved, not two names.** `ANTHROPIC_*`, `OPENAI_*` and
+  `OLLAMA_*` can't be mapped to a plugin, next to `VANTHOR_*` and a few named credentials. A
+  test reads the gateway adapters and the settings and fails when one names a variable that is
+  not reserved.
+
+Not fixed here and filed as issues: a reservation that can leak when a run is cancelled a
+second time while it settles, a cancel during the session write, the signal handler staying
+installed when the CLI is embedded, the stop check's `lstat` on the event loop, and no
+real-signal test on Windows.
 
 ## Alternatives considered
 

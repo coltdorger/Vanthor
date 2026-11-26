@@ -248,10 +248,10 @@ def test_the_environment_is_read_at_the_call_not_when_the_broker_is_built():
     environ: dict[str, str] = {}
     b = broker(environ=environ)
     assert resolve(b) == {}
-    environ["WEATHER_TOKEN"] = "first"
-    assert resolve(b) == {"api_token": "first"}
-    environ["WEATHER_TOKEN"] = "rotated"
-    assert resolve(b) == {"api_token": "rotated"}
+    environ["WEATHER_TOKEN"] = "first-value"
+    assert resolve(b) == {"api_token": "first-value"}
+    environ["WEATHER_TOKEN"] = "rotated-value"
+    assert resolve(b) == {"api_token": "rotated-value"}
 
 
 def test_the_harness_own_variables_are_never_handed_out():

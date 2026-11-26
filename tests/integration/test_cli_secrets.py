@@ -84,8 +84,14 @@ def test_nothing_is_listed_or_created_before_a_plugin_asks(db):
 def test_list_shows_names_and_whether_set_and_never_a_value(db, monkeypatch):
     enable()
     assert listed() == [
-        {"plugin": EXAMPLE_PLUGIN, "name": SECRET_NAME, "variable": None, "set": False},
-        {"plugin": EXAMPLE_PLUGIN, "name": "signing_key", "variable": None, "set": False},
+        {
+            "plugin": EXAMPLE_PLUGIN,
+            "name": name,
+            "variable": None,
+            "set": False,
+            "too_short": False,
+        }
+        for name in (SECRET_NAME, "signing_key")
     ]
     assert cli("secrets", "map", EXAMPLE_PLUGIN, SECRET_NAME, VARIABLE, "--yes")[0] == EXIT_OK
     assert listed()[0] == {
@@ -93,6 +99,7 @@ def test_list_shows_names_and_whether_set_and_never_a_value(db, monkeypatch):
         "name": SECRET_NAME,
         "variable": VARIABLE,
         "set": True,
+        "too_short": False,
     }
     code, out, err = cli("secrets", "list")
     assert code == EXIT_OK
@@ -105,6 +112,12 @@ def test_list_shows_names_and_whether_set_and_never_a_value(db, monkeypatch):
     # Set, but to nothing: that is not a secret either.
     monkeypatch.setenv(VARIABLE, "")
     assert listed()[0]["set"] is False
+    # Set, and too short to be handed out: said, without saying how short.
+    monkeypatch.setenv(VARIABLE, "hunter2")
+    assert (listed()[0]["set"], listed()[0]["too_short"]) == (True, True)
+    code, out, err = cli("secrets", "list")
+    assert f"from {VARIABLE}: too short (under 8 characters)" in out
+    assert "hunter2" not in out + err + cli("secrets", "list", "--json")[1]
 
 
 def test_mapping_needs_a_person_and_is_audited_without_any_value(db):

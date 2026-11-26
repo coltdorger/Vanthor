@@ -39,8 +39,15 @@ class ValidationOutcome:
 @dataclass(frozen=True, slots=True)
 class ExecutionOutcome:
     ok: bool
+    # The result as bounded JSON text: what a caller may pass on as it is.
     content: str
     error_code: str | None = None
+    # The whole result text, when ``content`` is a cut preview of it. It is
+    # here for the one caller that must look at all of it before it is cut:
+    # the runtime removes the secrets a run handed out from the complete
+    # text and only then bounds it (:func:`bound_output`). Cutting first can
+    # leave half a secret at the cut, where nothing recognises it any more.
+    complete: str | None = None
 
 
 class ToolRegistry:
@@ -115,9 +122,9 @@ class ToolRegistry:
         )
         try:
             output = await asyncio.wait_for(self._invoke(tool, arguments, context), limit)
-            # Normalizing is inside the try: an unserializable return value is
+            # Serializing is inside the try: an unserializable return value is
             # a tool bug and must not escape into the runtime.
-            content = normalize_output(output)
+            whole = serialize_output(output)
         except TimeoutError:
             return ExecutionOutcome(
                 ok=False,
@@ -134,7 +141,15 @@ class ToolRegistry:
                 content=_error_json("tool_crashed", "the tool failed unexpectedly"),
                 error_code="tool_crashed",
             )
-        return ExecutionOutcome(ok=True, content=content)
+        content = bound_output(whole)
+        return ExecutionOutcome(
+            ok=True, content=content, complete=None if content is whole else whole
+        )
+
+    @staticmethod
+    def bound(text: str) -> str:
+        """A result text cut to the size a result may have (:func:`bound_output`)."""
+        return bound_output(text)
 
     @staticmethod
     async def _invoke(tool: Tool, arguments: BaseModel, context: ToolContext) -> ToolOutput:
@@ -150,16 +165,26 @@ class ToolRegistry:
 
 def normalize_output(output: ToolOutput) -> str:
     """Turn any supported handler return value into a bounded JSON string."""
+    return bound_output(serialize_output(output))
+
+
+def serialize_output(output: ToolOutput) -> str:
+    """Any supported handler return value as JSON text, however long."""
     if isinstance(output, BaseModel):
-        text = output.model_dump_json()
-    elif isinstance(output, str):
-        text = json.dumps({"result": output})
-    elif isinstance(output, dict):
-        text = json.dumps(output, default=str, sort_keys=True)
-    else:
-        text = json.dumps({"result": output})
+        return output.model_dump_json()
+    if isinstance(output, dict):
+        return json.dumps(output, default=str, sort_keys=True)
+    return json.dumps({"result": output})
+
+
+def bound_output(text: str) -> str:
+    """``text`` itself if it is short enough, otherwise a cut preview of it.
+
+    Anything that must be removed from a result is removed before this is
+    called, not after: see :class:`ExecutionOutcome`.
+    """
     if len(text) > MAX_RESULT_CHARS:
-        text = json.dumps({"truncated": True, "preview": text[: MAX_RESULT_CHARS - 100]})
+        return json.dumps({"truncated": True, "preview": text[: MAX_RESULT_CHARS - 100]})
     return text
 
 

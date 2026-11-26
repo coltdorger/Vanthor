@@ -288,13 +288,15 @@ def test_a_budget_of_zero_admits_only_free_models(db, monkeypatch, tmp_path):
     code, result = summary()
     assert code == EXIT_OK and result["cost"]["total"] == "0"
 
-    # A priced model is stopped by the first call that costs anything. That
-    # call was made (a cost is only known afterwards) and it is counted.
+    # A priced model is not started: a cost is only known after a call, so
+    # the one call that would show it costs something is not made.
     monkeypatch.setenv("VANTHOR_PRICE_TABLE", paid)
     code, result = summary()
     assert code == EXIT_EXECUTION_FAILED
-    assert (result["state"], result["model_calls"]) == ("budget_exhausted", 1)
-    assert float(shown()["budgets"][0]["available"]) < 0
+    assert (result["state"], result["model_calls"]) == ("budget_exhausted", 0)
+    assert result["error_code"] == "workspace_budget"
+    assert "priced at 0" in result["error_message"]
+    assert shown()["budgets"][0]["available"] == "0"
 
 
 def test_show_warns_when_no_run_limit_is_set(db, monkeypatch):

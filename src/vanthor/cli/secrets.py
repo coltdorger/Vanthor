@@ -39,7 +39,13 @@ from vanthor.config.settings import Settings
 from vanthor.core.errors import PluginError, StorageError
 from vanthor.memory.audit import SECRET_MAPPED, SECRET_UNMAPPED
 from vanthor.observability.events import terminal_safe
-from vanthor.security.secrets import SECRETS_CAPABILITY, EnvironmentSecretBroker, reserved_variable
+from vanthor.security.secrets import (
+    MIN_SECRET_CHARS,
+    SECRETS_CAPABILITY,
+    EnvironmentSecretBroker,
+    reserved_variable,
+    too_short,
+)
 from vanthor.security.workspace import ENV_NAME_PATTERN, WorkspacePolicy
 from vanthor.tools.base import PLUGIN_NAME_PATTERN, SECRET_NAME_PATTERN
 
@@ -119,12 +125,16 @@ def rows(document: WorkspacePolicy, environ: Mapping[str, str]) -> list[dict[str
         mapped = document.secrets.get(plugin, {})
         for name in sorted(grant.secrets):
             variable = mapped.get(name)
+            value = environ.get(variable or "") or ""
             listed.append(
                 {
                     "plugin": plugin,
                     "name": name,
                     "variable": variable,
-                    "set": bool(variable) and bool(environ.get(variable or "")),
+                    "set": bool(variable) and bool(value),
+                    # Set, and not handed out all the same. A length class
+                    # and never a length.
+                    "too_short": bool(variable) and too_short(value),
                 }
             )
     return listed
@@ -145,6 +155,11 @@ def _list(
     for row in listed:
         if row["variable"] is None:
             state = "not mapped (vanthor secrets map ...)"
+        elif row["too_short"]:
+            state = (
+                f"from {row['variable']}: too short (under {MIN_SECRET_CHARS} characters), "
+                "so it is not handed out"
+            )
         else:
             state = f"from {row['variable']}: {'set' if row['set'] else 'NOT SET in this shell'}"
         print(terminal_safe(f"{row['plugin']!s:<24} {row['name']!s:<24} {state}"), file=out)

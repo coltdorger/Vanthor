@@ -272,7 +272,11 @@ def _render(event: Event) -> str | None:
                 "this run may spend no more"
             )
         case EventType.BUDGET_SETTLED:
-            note = "" if d["cost_known"] else " (its cost is unknown, so its reservation counts)"
+            note = (
+                ""
+                if d["cost_known"]
+                else " (its cost is unknown, so the most it can have cost counts)"
+            )
             return f"[BUDGET] Recorded: {d['charged']} {d['currency']} counted{note}"
         case EventType.BUDGET_FAILED:
             return (
@@ -281,8 +285,14 @@ def _render(event: Event) -> str | None:
             )
         case EventType.SECRETS_PROVIDED:
             missing = f", not available: {', '.join(d['missing'])}" if d["missing"] else ""
+            short = d.get("too_short") or []
+            refused = (
+                f", refused (a secret must have at least 8 characters): {', '.join(short)}"
+                if short
+                else ""
+            )
             handed = ", ".join(d["names"]) or "none"
-            return f"[SECRETS] {d['tool']} was handed: {handed}{missing}"
+            return f"[SECRETS] {d['tool']} was handed: {handed}{missing}{refused}"
         case EventType.EXECUTION_COMPLETED:
             return f"[CORE] Execution completed in {d['iterations']} iteration(s)"
         case EventType.EXECUTION_FAILED:

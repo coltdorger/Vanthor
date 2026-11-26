@@ -157,7 +157,8 @@ def test_release_gate_a_secret_reaches_its_tool_and_nothing_else(leaky, db, tmp_
     assert_no_canary(events_file.read_bytes(), "the JSONL event file")
     assert_no_canary(database_bytes(db), "the database (sessions, audit log, policy)")
     listing = cli("audit", "list", "--json", "--limit", "100")[1]
-    assert_no_canary(listing, "the audit log") and "secret.mapped" in listing
+    assert_no_canary(listing, "the audit log")
+    assert "secret.mapped" in listing
     sessions = json.loads(cli("sessions", "list", "--json")[1])["sessions"]
     shown = cli("sessions", "show", sessions[0]["id"], "--json")[1]
     assert "[secret removed]" in shown
@@ -196,7 +197,9 @@ def test_the_secret_is_never_in_what_the_model_is_sent_or_the_run_keeps(leaky, d
     # The event that says a secret was handed over names it and nothing more.
     provided = [e for e in h.sink.events if e.type.value == "secrets.provided"]
     assert [e.data["names"] for e in provided] == [[SECRET_NAME]] * 3
-    assert all(set(e.data) == {"tool_call_id", "tool", "names", "missing"} for e in provided)
+    assert all(
+        set(e.data) == {"tool_call_id", "tool", "names", "missing", "too_short"} for e in provided
+    )
     # A crash's own message never leaves at all, redacted or not.
     crashed = execution.messages[6].tool_results[0].content
     assert json.loads(crashed)["error"] == {
@@ -629,21 +632,67 @@ def test_the_runtime_knows_the_ledger_only_as_something_to_reserve_and_settle():
         assert word not in agent, word
 
 
+_ENVIRONMENT_NAMES = {"environ", "getenv", "environb", "getenvb", "putenv", "unsetenv"}
+
+
+def _reads_environment(source: str) -> bool:
+    """Whether ``source`` names the process environment, however it imports it:
+    ``os.environ``, ``import os as o; o.getenv``, ``from os import environ``,
+    ``from os import getenv as g``, ``from os import *``."""
+    tree = ast.parse(source)
+    modules = {"os"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules |= {alias.asname or alias.name for alias in node.names if alias.name == "os"}
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.module == "os"
+            and node.level == 0
+            and any(alias.name in _ENVIRONMENT_NAMES | {"*"} for alias in node.names)
+        ):
+            return True
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr in _ENVIRONMENT_NAMES
+            and isinstance(node.value, ast.Name)
+            and node.value.id in modules
+        ):
+            return True
+    return False
+
+
+def test_the_environment_detector_sees_every_way_of_importing_it():
+    for source in (
+        "import os\nx = os.environ['A']",
+        "import os\nx = os.getenv('A')",
+        "import os as system\nx = system.environ.get('A')",
+        "from os import environ\nx = environ['A']",
+        "from os import getenv as lookup\nx = lookup('A')",
+        "from os import environ as e, path",
+        "from os import *",
+        "def f():\n    from os import environb\n    return environb",
+        "import os\nos.putenv('A', 'b')",
+    ):
+        assert _reads_environment(source), source
+    for source in (
+        "import os\nx = os.path.join('a', 'b')",
+        "from os import path, sep",
+        "environ = {}\nx = environ.get('A')",
+        "class Settings:\n    environ = None\ns = Settings()\nx = s.environ",
+    ):
+        assert not _reads_environment(source), source
+
+
 def test_the_environment_is_read_for_secrets_in_exactly_one_place():
     """``os.environ`` is named by configuration and by the CLI, which hands it
-    to the broker. Nothing else in the harness reads it, and neither tools/
-    nor plugins/ nor the example plugin does at all."""
-    readers = set()
-    for path in sorted(SRC.rglob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            named = (
-                isinstance(node, ast.Attribute)
-                and isinstance(node.value, ast.Name)
-                and node.value.id == "os"
-                and node.attr in {"environ", "getenv", "environb", "putenv"}
-            )
-            if named:
-                readers.add(path.relative_to(SRC).as_posix())
+    to the broker. Nothing else in the harness reads it, however it is
+    imported, and neither tools/ nor plugins/ nor the example plugin does at all."""
+    readers = {
+        path.relative_to(SRC).as_posix()
+        for path in sorted(SRC.rglob("*.py"))
+        if _reads_environment(path.read_text(encoding="utf-8"))
+    }
     assert readers == {"config/paths.py", "config/settings.py", "cli/main.py", "cli/secrets.py"}
     example = Path(__file__).resolve().parents[2] / "examples" / "plugins"
     for path in example.rglob("*.py"):

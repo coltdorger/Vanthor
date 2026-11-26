@@ -95,6 +95,13 @@ class SecretValue:
     def __reduce__(self) -> NoReturn:
         raise TypeError("a SecretValue can't be pickled or copied")
 
+    def __reduce_ex__(self, protocol: object) -> NoReturn:
+        raise TypeError("a SecretValue can't be pickled or copied")
+
+    def __getstate__(self) -> NoReturn:
+        # The default for a class with slots returns the slots, value included.
+        raise TypeError("a SecretValue can't be pickled or copied")
+
     def __copy__(self) -> NoReturn:
         raise TypeError("a SecretValue can't be pickled or copied")
 

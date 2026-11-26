@@ -28,10 +28,18 @@ that crosses the line, because a call's cost is known only when it is over.
 **Unknown is never zero** (ADR-0012), here too:
 
 * A run whose cost can't be computed is charged what it reserved, the most
-  it was allowed to spend, not the part that happens to be known.
+  it was allowed to spend, not the part that happens to be known. The one
+  exception is a run that can say what it cost *at most*
+  (``RunUsage.cost_ceiling``): a model call that was lost has a worst case,
+  and that is charged instead when it is less than the reservation.
 * A reservation that was never settled (the process was killed) keeps
   counting in full.
-* A budget in another currency than the run's price table admits nothing.
+* A budget in another currency than the run's price table admits nothing,
+  and neither does a period that already holds spending in another currency
+  than its budget: amounts in two currencies are never added.
+* A limit of exactly 0 admits only a run that says it can spend nothing
+  (every model that may answer it is priced at 0). "The cost is checked
+  after the call" would let each of N runs make one paid call first.
 
 Both of the first two are estimates in the cautious direction, and a person
 can replace one by the known amount (:meth:`SpendingLedger.release`).
@@ -121,6 +129,9 @@ class RunUsage(_Frozen):
     cost: Amount | None
     # The part that is known: a lower bound.
     known_cost: Amount
+    # When ``cost`` is None: the most the run can have cost, if the run can
+    # say. None means "no idea", and the whole reservation is charged.
+    cost_ceiling: Amount | None = None
     lines: tuple[UsageLine, ...] = ()
 
 
@@ -184,6 +195,10 @@ class PeriodStatus(_Frozen):
     spent: Amount = Decimal(0)
     # Reservations of runs that have not settled.
     reserved: Amount = Decimal(0)
+    # Currencies other than the budget's that runs of this period were
+    # counted in. Their amounts are in neither sum, and while there are any
+    # the period admits nothing.
+    other_currencies: tuple[str, ...] = ()
 
     @property
     def available(self) -> Decimal:
@@ -236,11 +251,17 @@ class SpendingLedger(Protocol):
         currency: str,
         max_cost: Decimal | None,
         timeout_seconds: float,
+        spends_nothing: bool = False,
     ) -> Reservation:
         """Admit a run and reserve what it may spend, in one transaction.
 
+        ``spends_nothing`` is the caller's statement that every model that
+        may answer this run is priced at 0. Only such a run is admitted when
+        what it may spend is exactly 0.
+
         Raises :class:`~vanthor.core.errors.BudgetExceeded` when a budget has
-        nothing left, or is in another currency than ``currency``.
+        nothing left, is in another currency than ``currency``, or allows 0
+        and the run might spend something.
         """
         ...
 
@@ -265,11 +286,24 @@ class BudgetStore(Protocol):
         amount: Decimal,
         currency: str,
         *,
+        expected: Budget | None,
         audit: AuditEntry,
-    ) -> AuditRecord: ...
+    ) -> AuditRecord:
+        """Set one budget, if it is still what the caller saw.
 
-    def clear_budget(self, scope: Scope, period: BudgetPeriod, *, audit: AuditEntry) -> AuditRecord:
-        """Remove one budget. Raises ``StorageError`` if there is none."""
+        ``expected`` is the budget the caller read before deciding (None:
+        there was none). It is compared with what is stored inside the
+        transaction that writes. If they differ nothing is written and a
+        ``StorageError`` says so: the question a person answered, and the
+        ``from`` in the audit record, were about a budget that is gone.
+        """
+        ...
+
+    def clear_budget(
+        self, scope: Scope, period: BudgetPeriod, *, expected: Budget, audit: AuditEntry
+    ) -> AuditRecord:
+        """Remove one budget, if it is still ``expected``. Raises
+        ``StorageError`` if there is none or it has changed."""
         ...
 
     def release(self, scope: Scope, execution_id: str, *, audit: AuditEntry) -> RunRecord:

@@ -28,7 +28,7 @@ message. Don't open a public issue. Include reproduction steps and the affected 
 | **Observability** | Every step (validated, allowed, denied, approval) is also a structured event, and can be written to JSONL. That stream is for watching a run. The audit log above is the durable record |
 | **Stored conversations** | Saved only when asked. Every record is keyed by user and workspace and no query crosses them. Stored rows are validated on load, system messages are never stored or replayed, and only conversation content is written (ADR-0016) |
 | **Stored knowledge** | Only `vanthor knowledge add` stores documents, from files a person names: text and Markdown, UTF-8, size-capped, no symbolic links followed (inside a directory never, a named link only with `--follow-symlinks`), stored NFKC-normalized without invisible characters. Each user and workspace has its own full-text index, so search scores say nothing about anyone else's documents. Keyed by user and workspace like sessions. Retrieved chunks reach the model as a delimited, attributed reference message, never the system prompt, and nothing else reads them: tools, policy and limits are fixed before retrieval. Events carry document IDs and scores, not text. Embeddings are float arrays, never pickle (ADR-0017) |
-| **Secrets** | Only from environment variables. `.env` is git-ignored, and `.env.example` holds placeholders only. A plugin is handed a secret by name: its manifest declares the name (and the `secrets` capability), a person maps the name to an environment variable for one workspace (`vanthor secrets map`, confirmed and audited), and the harness passes the value to that plugin's tools at call time as a `SecretValue` that masks itself when printed. Values are not stored and are not written to events, the audit log, sessions or the model's context. Values a run handed out are removed from its tool results. `VANTHOR_*` and provider API keys can't be mapped |
+| **Secrets** | Only from environment variables. `.env` is git-ignored, and `.env.example` holds placeholders only. A plugin is handed a secret by name: its manifest declares the name (and the `secrets` capability), a person maps the name to an environment variable for one workspace (`vanthor secrets map`, confirmed and audited), and the harness passes the value to that plugin's tools at call time as a `SecretValue` that masks itself when printed. Values are not stored and are not written to events, the audit log, sessions or the model's context. Values a run handed out are removed from its tool results. `VANTHOR_*` and a model provider's variables (`ANTHROPIC_*`, `OPENAI_*`, `OLLAMA_*`) can't be mapped |
 
 ## Hard rules for contributors and agents
 
@@ -89,9 +89,11 @@ message. Don't open a public issue. Include reproduction steps and the affected 
   for secrets: use `vanthor secrets map`.
 - **The secrets broker does not confine a plugin.** In-process code can read the whole
   environment itself. The broker is the supported way to get a secret, and it leaves a record.
-  Redaction removes exact copies (plain or JSON-escaped) of values a run handed out from tool
-  results. It does not catch a transformed value (encoded, split, reversed), a value a tool
-  sends over the network itself, or a secret the harness never handed out. A tool that calls
+  Redaction removes copies of values a run handed out from tool results: plain, JSON-escaped
+  (once or twice), percent-encoded and `repr()`-escaped, searched in the whole result before
+  it is cut to size. It does not catch a value transformed another way (base64, split,
+  reversed), a value a tool sends over the network itself, or a secret the harness never
+  handed out. A value shorter than 8 characters is not handed out at all. A tool that calls
   `reveal()` holds the string.
 - **Secrets come from the environment only.** They are visible to the process, its children
   and, on most systems, the same user's other processes. There is no keyring or encrypted store
@@ -102,8 +104,13 @@ message. Don't open a public issue. Include reproduction steps and the affected 
   cost is known only afterwards. Budgets follow the price table you supply: a wrong price is a
   wrong budget.
 - **A run with no per-run limit reserves the whole remaining budget**, so other runs in that
-  workspace wait, and if its cost becomes unknown (Ctrl-C during a model call, a crash) all of
-  it stays counted until `vanthor budget release`. Set `vanthor budget set run`.
+  workspace wait. A model call that was interrupted (Ctrl-C, a timeout, a lost answer) is
+  counted by its worst case: the request's size and output limit at the model's price. That is
+  a careful estimate, not a measurement. A run that was killed, or whose model has no price,
+  has no such bound, and everything it reserved stays counted until
+  `vanthor budget release`. Set `vanthor budget set run`.
+- **A budget of 0 starts only runs whose every model is priced at 0.** A period that holds
+  spending in another currency than its budget admits nothing until it is over.
 - **Days and months are UTC**, so a budget does not reset at your local midnight.
 - **Ctrl-C can't kill a running tool.** A synchronous tool runs in a thread. The run ends and
   its result is discarded, but the tool's code runs on to its end (and the process waits for it

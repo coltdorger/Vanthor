@@ -51,6 +51,7 @@ def budget(ledger: SQLiteUsageStore, period: str, amount: str, currency: str = "
         period,  # type: ignore[arg-type]
         D(amount),
         currency,
+        expected={b.period: b for b in ledger.budgets(SCOPE)}.get(period),  # type: ignore[call-overload]
         audit=AuditEntry(type=BUDGET_CHANGED, actor="os:test"),
     )
 
