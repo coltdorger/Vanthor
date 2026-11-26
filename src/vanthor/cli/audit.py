@@ -164,7 +164,11 @@ def _value(value: object) -> str:
 def _summary(record: AuditRecord) -> str:
     data = record.data
     parts = []
-    for key in ("plugin", "tool", "from", "to", "version", "method", "confirmation", "code"):
+    keys = (
+        *("plugin", "tool", "period", "secret", "variable", "run", "source"),
+        *("from", "to", "version", "method", "confirmation", "code"),
+    )
+    for key in keys:
         value = data.get(key)
         if value is not None and not (key == "plugin" and "tool" in data):
             parts.append(f"{key}={_value(value)}")

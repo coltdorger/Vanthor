@@ -169,6 +169,13 @@ def _describe(candidate: PluginCandidate) -> list[str]:
         lines += [f"    {name}: {CAPABILITIES[name]}" for name in manifest.capabilities]
     else:
         lines.append("  declares no capabilities (no network, no files, no secrets)")
+    if manifest.secrets:
+        lines.append(
+            "  asks to be handed these secrets (each only after you map it with "
+            "`vanthor secrets map`):"
+        )
+        for secret in manifest.secrets:
+            lines.append(f"    {secret.name}  {secret.description}".rstrip())
     if manifest.config:
         lines.append("  configuration:")
         for key, field in sorted(manifest.config.items()):
@@ -261,6 +268,7 @@ def _enable(
         tools=tuple(tool.name for tool in manifest.tools),
         capabilities=tuple(sorted(manifest.capabilities)),
         config=config,
+        secrets=manifest.secret_names(),
     )
     approved, method = confirm(
         f"Enable {manifest.name} {manifest.version} for {scope}?",
@@ -310,6 +318,9 @@ def _enable(
             "manifest_digest": grant.manifest_digest,
             "code_digest": grant.code_digest,
             "capabilities": list(grant.capabilities),
+            # Names the plugin may be handed. Which variable each comes
+            # from is a separate, separately recorded decision.
+            "secrets": list(grant.secrets),
             "tools": rules,
             # Keys only. A configuration value could be something personal.
             "config_keys": sorted(config),

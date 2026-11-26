@@ -20,19 +20,25 @@ message. Don't open a public issue. Include reproduction steps and the affected 
 | **Audit log** | Policy decisions, approvals, plugin changes and policy changes are appended to a per-workspace, hash-chained log in the database (`vanthor audit list`, `vanthor audit verify`). It holds tool names and a keyed digest (HMAC-SHA256) of the arguments, never arguments or results, and no free text the model chose: a tool name or call ID that doesn't look like one is stored as its hash. `audit verify` also checks that the stored policy is the one the log last recorded. With a log configured, a tool call whose decision can't be recorded is not run |
 | **No self-escalation** | Policies, limits and exposed tools are fixed when the execution starts. Nothing the model or a tool emits can change them |
 | **Untrusted content** | Model output is validated, and tool arguments are schema-checked. Tool results are returned as data, and the system prompt says so |
+| **Spending limits** | A workspace can have a budget per run, per UTC day and per UTC month (`vanthor budget`). A run reserves its share before it calls a model, under the database's write lock, and is held to it, so runs at the same time can't spend the same remainder. A model without a price is not started under a budget, and an unknown cost counts as the whole reservation: unknown is never zero. Setting, raising or clearing a budget is confirmed by a person and audited |
+| **Stopping** | Ctrl-C ends a run as `cancelled` with its events, usage and an audit record, and no half-saved session. A second Ctrl-C ends the process. While a file named `STOP` is in the data directory (`vanthor stop`), no run starts and running ones end before their next model or tool call. A stop check that can't be made counts as a stop |
 | **Bounded execution** | Iteration, tool-call, token and wall-clock limits, per-tool timeouts and bounded retries |
 | **No dangerous primitives** | No `eval`/`exec`/`subprocess`/`pickle` in `src/` (enforced by `tests/security/`). No shell or filesystem tools exist: the model can't read a file, only be shown chunks a person stored |
 | **Contained failures** | Tool crashes return a generic error to the model, so internal details aren't leaked |
 | **Observability** | Every step (validated, allowed, denied, approval) is also a structured event, and can be written to JSONL. That stream is for watching a run. The audit log above is the durable record |
 | **Stored conversations** | Saved only when asked. Every record is keyed by user and workspace and no query crosses them. Stored rows are validated on load, system messages are never stored or replayed, and only conversation content is written (ADR-0016) |
 | **Stored knowledge** | Only `vanthor knowledge add` stores documents, from files a person names: text and Markdown, UTF-8, size-capped, no symbolic links followed (inside a directory never, a named link only with `--follow-symlinks`), stored NFKC-normalized without invisible characters. Each user and workspace has its own full-text index, so search scores say nothing about anyone else's documents. Keyed by user and workspace like sessions. Retrieved chunks reach the model as a delimited, attributed reference message, never the system prompt, and nothing else reads them: tools, policy and limits are fixed before retrieval. Events carry document IDs and scores, not text. Embeddings are float arrays, never pickle (ADR-0017) |
-| **Secrets** | Only from environment variables. `.env` is git-ignored, and `.env.example` holds placeholders only |
+| **Secrets** | Only from environment variables. `.env` is git-ignored, and `.env.example` holds placeholders only. A plugin is handed a secret by name: its manifest declares the name (and the `secrets` capability), a person maps the name to an environment variable for one workspace (`vanthor secrets map`, confirmed and audited), and the harness passes the value to that plugin's tools at call time as a `SecretValue` that masks itself when printed. Values are not stored and are not written to events, the audit log, sessions or the model's context. Values a run handed out are removed from its tool results. `VANTHOR_*` and a model provider's variables (`ANTHROPIC_*`, `OPENAI_*`, `OLLAMA_*`) can't be mapped |
 
 ## Hard rules for contributors and agents
 
 - Never commit secrets, tokens, personal data or employer data. If one is committed, rotate it
   immediately. Removing it from history is not enough.
 - Agents must not grant themselves permissions, modify security policies, or bypass approvals.
+- Budgets, secret mappings and the stop file are changed by a person at the command line and by
+  nothing else: no tool exists for any of them, and the runtime can only reserve and settle
+  spending, ask whether to stop, and ask the broker for a call's secrets.
+  `tests/security/test_limits_secrets_security.py` holds this.
 - Policy is changed by a person at the command line and by nothing else. Don't add a tool, an
   event handler or a code path in `runtime/`, `tools/`, `context/` or `gateway/` that stores a
   policy, enables a plugin or writes to the audit log other than by appending a decision.
@@ -80,7 +86,38 @@ message. Don't open a public issue. Include reproduction steps and the affected 
 - **The run's timeout counts the time a person takes to answer.** A run that times out while
   waiting ends as `timed_out` and the tool is not run.
 - Plugin configuration (`plugins enable --set`) is stored as text in the database. It is not
-  for secrets. Secret handling for plugins is planned (ADR-0018, slice 2).
+  for secrets: use `vanthor secrets map`.
+- **The secrets broker does not confine a plugin.** In-process code can read the whole
+  environment itself. The broker is the supported way to get a secret, and it leaves a record.
+  Redaction removes copies of values a run handed out from tool results: plain, JSON-escaped
+  (once or twice), percent-encoded and `repr()`-escaped, searched in the whole result before
+  it is cut to size. It does not catch a value transformed another way (base64, split,
+  reversed), a value a tool sends over the network itself, or a secret the harness never
+  handed out. A value shorter than 8 characters is not handed out at all. A tool that calls
+  `reveal()` holds the string.
+- **Secrets come from the environment only.** They are visible to the process, its children
+  and, on most systems, the same user's other processes. There is no keyring or encrypted store
+  yet (a founder decision in ADR-0018).
+- **A budget is enforced by the `vanthor run` that reads it.** The ledger is a file the OS user
+  can edit and it limits honest use: a looping model, a script that runs too often, a mistake.
+  It can be passed by one model call per run that is running at the time, because a call's
+  cost is known only afterwards. Budgets follow the price table you supply: a wrong price is a
+  wrong budget.
+- **A run with no per-run limit reserves the whole remaining budget**, so other runs in that
+  workspace wait. A model call that was interrupted (Ctrl-C, a timeout, a lost answer) is
+  counted by its worst case: the request's size and output limit at the model's price. That is
+  a careful estimate, not a measurement. A run that was killed, or whose model has no price,
+  has no such bound, and everything it reserved stays counted until
+  `vanthor budget release`. Set `vanthor budget set run`.
+- **A budget of 0 starts only runs whose every model is priced at 0.** A period that holds
+  spending in another currency than its budget admits nothing until it is over.
+- **Days and months are UTC**, so a budget does not reset at your local midnight.
+- **Ctrl-C can't kill a running tool.** A synchronous tool runs in a thread. The run ends and
+  its result is discarded, but the tool's code runs on to its end (and the process waits for it
+  at exit, unless you press Ctrl-C again).
+- **The stop file is only a file.** Anything that can write the data directory can create or
+  remove it, creating and clearing it is not audited, and it is checked between steps: a model
+  call already sent is finished or timed out first.
 - The session database is not encrypted. It is protected by the OS account that owns it, and
   anything typed into a saved conversation, including a secret, is stored as text. The same file
   holds the text of every document added with `vanthor knowledge add`, twice (table and index).

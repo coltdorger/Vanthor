@@ -63,6 +63,12 @@ TOOL_REJECTED = "tool.rejected"
 PLUGIN_ENABLED = "plugin.enabled"
 PLUGIN_DISABLED = "plugin.disabled"
 PLUGIN_REFUSED = "plugin.refused"
+# Slice 2: spending budgets, secret mappings, and runs that were stopped.
+BUDGET_CHANGED = "budget.changed"
+BUDGET_RELEASED = "budget.released"
+SECRET_MAPPED = "secret.mapped"  # noqa: S105 - an event type
+SECRET_UNMAPPED = "secret.unmapped"  # noqa: S105 - an event type
+RUN_CANCELLED = "run.cancelled"
 
 
 class _Frozen(BaseModel):

@@ -17,6 +17,9 @@ Rules of the design:
   module has no function that takes text and returns a policy, other than
   :meth:`WorkspacePolicy.from_json`, which the CLI calls on what the policy
   store returned.
+* **Secrets are named here, never held here.** A workspace maps a secret a
+  plugin declares to the *name* of an environment variable. The document
+  holds that name. No value is ever stored (ADR-0018, slice 2).
 * **The document is only ever replaced, never edited in place.** The
   ``with_*`` methods return a new one, and storing it is the CLI's job,
   together with an audit record.
@@ -24,17 +27,27 @@ Rules of the design:
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from enum import StrEnum
 from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    ValidationError,
+    model_serializer,
+)
 
 from vanthor.security.policy import Decision, PolicyDecision, PolicyRequest
-from vanthor.tools.base import PLUGIN_NAME_PATTERN, TOOL_NAME_PATTERN, Tool
+from vanthor.tools.base import PLUGIN_NAME_PATTERN, SECRET_NAME_PATTERN, TOOL_NAME_PATTERN, Tool
 
 DIGEST_PATTERN = r"^[0-9a-f]{64}$"
 ConfigValue = str | int | float | bool
+# The name of an environment variable a secret may be read from.
+ENV_NAME_PATTERN = r"^[A-Za-z_][A-Za-z0-9_]{0,127}$"
 
 
 class ToolRule(StrEnum):
@@ -49,7 +62,23 @@ class _Frozen(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 
-class PluginGrant(_Frozen):
+class _WithOptionalSecrets(_Frozen):
+    """Writes its ``secrets`` field only when there is something in it.
+
+    The field arrived in slice 2. A document without secrets is then written
+    exactly as slice 1 wrote it: the same text, the same policy hash in the
+    audit log, readable by the version that stored it.
+    """
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_secrets(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        data: dict[str, object] = handler(self)
+        if not data.get("secrets"):
+            data.pop("secrets", None)
+        return data
+
+
+class PluginGrant(_WithOptionalSecrets):
     """What a person approved when they enabled a plugin in a workspace.
 
     The two digests pin the approval to what was on disk at that moment. A
@@ -67,14 +96,20 @@ class PluginGrant(_Frozen):
     tools: tuple[str, ...] = ()
     capabilities: tuple[str, ...] = ()
     config: dict[str, ConfigValue] = Field(default_factory=dict)
+    # The secrets the approved manifest names. The plugin can be handed
+    # these and no others, and each only once a person has mapped it.
+    secrets: tuple[str, ...] = ()
 
 
-class WorkspacePolicy(_Frozen):
+class WorkspacePolicy(_WithOptionalSecrets):
     """One workspace's policy document."""
 
     version: Literal[1] = 1
     tools: dict[str, ToolRule] = Field(default_factory=dict)
     plugins: dict[str, PluginGrant] = Field(default_factory=dict)
+    # plugin -> secret name -> the environment variable it is read from.
+    # Names of variables only: a value is never part of a policy.
+    secrets: dict[str, dict[str, str]] = Field(default_factory=dict)
 
     @classmethod
     def default(cls, allowed_tools: Iterable[str]) -> WorkspacePolicy:
@@ -97,6 +132,14 @@ class WorkspacePolicy(_Frozen):
         for name in policy.plugins:
             if not PLUGIN_NAME_PATTERN.fullmatch(name):
                 raise ValueError("a workspace policy names an invalid plugin")
+        for plugin, mapping in policy.secrets.items():
+            if not PLUGIN_NAME_PATTERN.fullmatch(plugin):
+                raise ValueError("a workspace policy maps secrets for an invalid plugin")
+            for secret, variable in mapping.items():
+                if not SECRET_NAME_PATTERN.fullmatch(secret):
+                    raise ValueError("a workspace policy maps an invalid secret name")
+                if re.fullmatch(ENV_NAME_PATTERN, variable) is None:
+                    raise ValueError("a workspace policy maps a secret to an invalid variable")
         return policy
 
     def to_json(self) -> str:
@@ -118,7 +161,46 @@ class WorkspacePolicy(_Frozen):
         plugins = {key: value for key, value in self.plugins.items() if key != name}
         if grant is not None:
             plugins[name] = grant
-        return self.model_copy(update={"plugins": dict(sorted(plugins.items()))})
+        # A mapping lives exactly as long as the approval it was made under
+        # covers it: gone when the plugin is disabled, and gone for a secret
+        # the newly approved manifest no longer names. A plugin enabled
+        # later under the same name never inherits one.
+        kept = set(grant.secrets) if grant is not None else set()
+        secrets = {key: value for key, value in self.secrets.items() if key != name}
+        mapping = {k: v for k, v in self.secrets.get(name, {}).items() if k in kept}
+        if mapping:
+            secrets[name] = mapping
+        return self.model_copy(
+            update={
+                "plugins": dict(sorted(plugins.items())),
+                "secrets": dict(sorted(secrets.items())),
+            }
+        )
+
+    def with_secret(self, plugin: str, secret: str, variable: str | None) -> Self:
+        """A copy in which ``plugin``'s ``secret`` is read from the environment
+        variable ``variable``, or is no longer mapped.
+
+        Only a secret that the plugin's grant names can be mapped: a mapping
+        for anything else would be a promise nobody approved.
+        """
+        grant = self.plugins.get(plugin)
+        if variable is not None:
+            if grant is None:
+                raise ValueError(f"plugin {plugin!r} is not enabled in this workspace")
+            if "secrets" not in grant.capabilities or secret not in grant.secrets:
+                raise ValueError(
+                    f"plugin {plugin!r} was not approved to be handed a secret named {secret!r}"
+                )
+            if re.fullmatch(ENV_NAME_PATTERN, variable) is None:
+                raise ValueError(f"{variable!r} is not the name of an environment variable")
+        mapping = {k: v for k, v in self.secrets.get(plugin, {}).items() if k != secret}
+        if variable is not None:
+            mapping[secret] = variable
+        secrets = {key: value for key, value in self.secrets.items() if key != plugin}
+        if mapping:
+            secrets[plugin] = dict(sorted(mapping.items()))
+        return self.model_copy(update={"secrets": dict(sorted(secrets.items()))})
 
 
 class WorkspacePermissionPolicy:

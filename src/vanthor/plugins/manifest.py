@@ -35,11 +35,17 @@ from pydantic import (
 )
 
 from vanthor.core.errors import PluginError
-from vanthor.tools.base import PLUGIN_NAME_PATTERN, TOOL_NAME_PATTERN, RiskLevel
+from vanthor.tools.base import (
+    PLUGIN_NAME_PATTERN,
+    SECRET_NAME_PATTERN,
+    TOOL_NAME_PATTERN,
+    RiskLevel,
+)
 
 MANIFEST_FILE_NAME = "vanthor-plugin.json"
 MAX_MANIFEST_BYTES = 64 * 1024
 MAX_TOOLS = 32
+MAX_SECRETS = 16
 CONFIG_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 MAX_CONFIG_STRING_CHARS = 1000
 
@@ -50,7 +56,7 @@ CAPABILITIES: Mapping[str, str] = MappingProxyType(
         "network": "talks to other systems over the network",
         "filesystem.read": "reads files on this computer",
         "filesystem.write": "creates or changes files on this computer",
-        "secrets": "asks the harness for stored secrets (reserved: nothing hands them out yet)",
+        "secrets": "is handed the secrets it names below, once you map them for this workspace",
     }
 )
 
@@ -68,6 +74,17 @@ class ManifestTool(_Frozen):
     name: str = Field(max_length=64)
     risk: RiskLevel = RiskLevel.READ_ONLY
     requires_approval: bool = False
+    description: str = Field(default="", max_length=300)
+
+
+class ManifestSecret(_Frozen):
+    """One secret a plugin asks to be handed (ADR-0018, slice 2).
+
+    A name and a sentence, nothing else: which value it gets is decided by a
+    person, per workspace, with ``vanthor secrets map``.
+    """
+
+    name: str = Field(max_length=40)
     description: str = Field(default="", max_length=300)
 
 
@@ -95,6 +112,10 @@ class PluginManifest(_Frozen):
     description: str = Field(default="", max_length=500)
     tools: tuple[ManifestTool, ...] = Field(min_length=1, max_length=MAX_TOOLS)
     capabilities: tuple[str, ...] = ()
+    # The secrets the plugin wants to be handed, by name. Only a plugin that
+    # declares the ``secrets`` capability may name any, and one that declares
+    # it must say which.
+    secrets: tuple[ManifestSecret, ...] = Field(default=(), max_length=MAX_SECRETS)
     config: dict[str, ConfigField] = Field(default_factory=dict)
 
     @field_validator("manifest_version", mode="before")
@@ -140,6 +161,21 @@ class PluginManifest(_Frozen):
         for key in self.config:
             if not CONFIG_KEY_PATTERN.fullmatch(key):
                 raise ValueError(f"invalid configuration key {key!r}")
+        secret_names = [secret.name for secret in self.secrets]
+        if len(set(secret_names)) != len(secret_names):
+            raise ValueError("a secret is declared twice")
+        for secret_name in secret_names:
+            if not SECRET_NAME_PATTERN.fullmatch(secret_name):
+                raise ValueError(f"invalid secret name {secret_name!r}")
+        if secret_names and "secrets" not in self.capabilities:
+            raise ValueError(
+                "the plugin names secrets but does not declare the 'secrets' capability"
+            )
+        if "secrets" in self.capabilities and not secret_names:
+            raise ValueError(
+                "the plugin declares the 'secrets' capability but names no secret: a person "
+                "can't be asked to grant secrets nobody can list"
+            )
         return self
 
     def digest(self) -> str:
@@ -148,13 +184,20 @@ class PluginManifest(_Frozen):
         Reformatting the file or reordering its keys doesn't change it.
         Changing anything a person was shown does.
         """
-        canonical = json.dumps(
-            self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"), ensure_ascii=True
-        )
+        data = self.model_dump(mode="json")
+        if not self.secrets:
+            # The field arrived after plugins had been approved. A manifest
+            # without secrets keeps the digest it had, so those approvals
+            # stay valid.
+            del data["secrets"]
+        canonical = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         return hashlib.sha256(canonical.encode("ascii")).hexdigest()
 
     def tool_names(self) -> frozenset[str]:
         return frozenset(tool.name for tool in self.tools)
+
+    def secret_names(self) -> tuple[str, ...]:
+        return tuple(sorted(secret.name for secret in self.secrets))
 
     # ---------------------------------------------------------------- config
     def parse_config(self, raw: Mapping[str, str]) -> dict[str, ConfigValue]:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -37,15 +38,54 @@ class ExecutionLimits(BaseModel):
 
 
 class CancellationToken:
-    """Cooperative cancellation. The runtime checks it between steps."""
+    """How a run is told to stop from outside.
+
+    Two strengths, for two situations:
+
+    * :meth:`cancel` is cooperative. The runtime looks at the token between
+      steps (before each model call, between stream events, before each tool
+      call) and ends the run as ``cancelled`` at the next one. Whatever is in
+      flight is allowed to finish.
+    * :meth:`interrupt` also wakes the run up: the model call or tool it is
+      waiting for is abandoned. It is what Ctrl-C does. It may be called from
+      another thread or from a signal handler.
+
+    The first call wins: a token that is cancelled keeps its reason. ``source``
+    is a short word for records (``caller``, ``interrupt``, ``stop_file``),
+    chosen by the harness, never free text.
+    """
 
     def __init__(self) -> None:
         self._cancelled = False
         self.reason: str | None = None
+        self.source: str | None = None
+        self._listeners: list[Callable[[], None]] = []
 
-    def cancel(self, reason: str = "cancelled by caller") -> None:
+    def cancel(self, reason: str = "cancelled by caller", *, source: str = "caller") -> None:
+        if self._cancelled:
+            return
         self._cancelled = True
         self.reason = reason
+        self.source = source
+
+    def interrupt(
+        self, reason: str = "interrupted by caller", *, source: str = "interrupt"
+    ) -> None:
+        self.cancel(reason, source=source)
+        for listener in list(self._listeners):
+            listener()
+
+    def subscribe(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Call ``listener`` on every :meth:`interrupt`. Returns the function
+        that removes it again. A listener must be safe to call from any
+        thread and must not raise."""
+        self._listeners.append(listener)
+
+        def unsubscribe() -> None:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+        return unsubscribe
 
     @property
     def cancelled(self) -> bool:
@@ -90,6 +130,15 @@ class Execution:
     ledger: UsageLedger = field(default_factory=UsageLedger)
     cost: CostReport = field(default_factory=lambda: PriceTable().cost_of(()))
     seen_tool_call_ids: set[str] = field(default_factory=set)
+    # True once this run has a row in the spending ledger, which it must
+    # settle when it ends (ADR-0018, slice 2).
+    spending_reserved: bool = False
+    # What the workspace's budget let this run reserve. When set, it is also
+    # the run's ``limits.max_cost``. None: no ledger, or no budget.
+    budget_cap: Decimal | None = None
+    # Why the run was cancelled, as a short word: ``caller``, ``interrupt``
+    # (Ctrl-C), ``stop_file``, ``task``. None for a run that was not.
+    cancel_source: str | None = None
     result: str | None = None
     error_code: str | None = None
     error_message: str | None = None

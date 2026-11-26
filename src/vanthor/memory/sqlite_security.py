@@ -123,33 +123,7 @@ class SQLiteSecurityStore:
             return self._append(connection, scope, entry)
 
     def _append(self, connection: Connection, scope: Scope, entry: AuditEntry) -> AuditRecord:
-        key = (scope.user_id, scope.workspace_id)
-        head = connection.execute(_SQL_AUDIT_HEAD, key).fetchone()
-        sequence, previous = (1, GENESIS_HASH) if head is None else (int(head[0]) + 1, str(head[1]))
-        timestamp = self._clock().isoformat()
-        data_json = canonical_json(entry.data)
-        digest = record_hash(
-            scope,
-            sequence=sequence,
-            timestamp=timestamp,
-            type_=entry.type,
-            actor=entry.actor,
-            execution_id=entry.execution_id,
-            data_json=data_json,
-            previous_hash=previous,
-        )
-        row = (
-            sequence,
-            timestamp,
-            entry.type,
-            entry.actor,
-            entry.execution_id,
-            data_json,
-            previous,
-            digest,
-        )
-        connection.execute(_SQL_AUDIT_INSERT, (*key, *row))
-        return _audit_record(scope, row)
+        return append_record(connection, scope, entry, self._clock())
 
     def list_records(
         self, scope: Scope, *, limit: int = 50, type_prefix: str | None = None
@@ -234,6 +208,43 @@ class SQLiteSecurityStore:
         if stored is None:  # pragma: no cover - it was written in this transaction
             raise StorageError(f"the policy for {scope} disappeared while it was being stored")
         return stored, record
+
+
+def append_record(
+    connection: Connection, scope: Scope, entry: AuditEntry, now: datetime
+) -> AuditRecord:
+    """Extend ``scope``'s chain by ``entry``, inside the caller's write transaction.
+
+    The one place a record is added. The usage store calls it too, so that a
+    budget change and its record are one write, like a policy change.
+    """
+    key = (scope.user_id, scope.workspace_id)
+    head = connection.execute(_SQL_AUDIT_HEAD, key).fetchone()
+    sequence, previous = (1, GENESIS_HASH) if head is None else (int(head[0]) + 1, str(head[1]))
+    timestamp = now.isoformat()
+    data_json = canonical_json(entry.data)
+    digest = record_hash(
+        scope,
+        sequence=sequence,
+        timestamp=timestamp,
+        type_=entry.type,
+        actor=entry.actor,
+        execution_id=entry.execution_id,
+        data_json=data_json,
+        previous_hash=previous,
+    )
+    row = (
+        sequence,
+        timestamp,
+        entry.type,
+        entry.actor,
+        entry.execution_id,
+        data_json,
+        previous,
+        digest,
+    )
+    connection.execute(_SQL_AUDIT_INSERT, (*key, *row))
+    return _audit_record(scope, row)
 
 
 def read_stored_policy(path: Path, scope: Scope) -> StoredPolicy | None:

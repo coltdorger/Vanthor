@@ -108,6 +108,30 @@ def _plugin_demo() -> ScriptedMockProvider:
     )
 
 
+SLOW_STEP_SECONDS = 3.0
+
+
+def _slow() -> ScriptedMockProvider:
+    """A run that takes a while, so that stopping it can be watched: Ctrl-C,
+    a second Ctrl-C, ``vanthor stop`` from another terminal (ADR-0018)."""
+    return ScriptedMockProvider(
+        [
+            *(
+                tool_use(
+                    ToolCall(
+                        id=f"slow_{i}",
+                        name="calculator",
+                        arguments={"operation": "add", "a": i, "b": 1},
+                    )
+                )
+                for i in range(5)
+            ),
+            final("That took a while, and nobody stopped me."),
+        ],
+        delay_seconds=SLOW_STEP_SECONDS,
+    )
+
+
 SCENARIOS: dict[str, Callable[[], ScriptedMockProvider]] = {
     "unknown-tool": _unknown_tool,
     "invalid-args": _invalid_args,
@@ -116,6 +140,7 @@ SCENARIOS: dict[str, Callable[[], ScriptedMockProvider]] = {
     "flaky-provider": _flaky_provider,
     "stream-cut": _stream_cut,
     "plugin-demo": _plugin_demo,
+    "slow": _slow,
 }
 
 

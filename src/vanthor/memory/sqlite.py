@@ -233,6 +233,73 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 5",
         ),
     ),
+    Migration(
+        # Spending budgets and the usage ledger (ADR-0018, slice 2). Amounts
+        # are TEXT: they are decimals, and SQLite's numbers are floats. The
+        # ledger is ordinary data, not a log: a run's row is written when it
+        # reserves and rewritten when it settles.
+        version=6,
+        name="workspace budgets and the usage ledger",
+        statements=(
+            """
+            CREATE TABLE workspace_budgets (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                period       TEXT NOT NULL CHECK (period IN ('run', 'day', 'month')),
+                amount       TEXT NOT NULL,
+                currency     TEXT NOT NULL,
+                updated_at   TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, period)
+            )
+            """,
+            """
+            CREATE TABLE usage_runs (
+                user_id       TEXT    NOT NULL,
+                workspace_id  TEXT    NOT NULL,
+                execution_id  TEXT    NOT NULL,
+                started_at    TEXT    NOT NULL,
+                day           TEXT    NOT NULL,
+                month         TEXT    NOT NULL,
+                expires_at    TEXT    NOT NULL,
+                status        TEXT    NOT NULL CHECK (status IN ('open', 'settled', 'released')),
+                state         TEXT    NOT NULL,
+                currency      TEXT    NOT NULL,
+                reserved      TEXT,
+                cost          TEXT,
+                known_cost    TEXT    NOT NULL,
+                charged       TEXT    NOT NULL,
+                model_calls   INTEGER NOT NULL CHECK (model_calls >= 0),
+                input_tokens  INTEGER NOT NULL CHECK (input_tokens >= 0),
+                output_tokens INTEGER NOT NULL CHECK (output_tokens >= 0),
+                finished_at   TEXT,
+                PRIMARY KEY (user_id, workspace_id, execution_id)
+            )
+            """,
+            """
+            CREATE INDEX usage_runs_by_period
+                ON usage_runs (user_id, workspace_id, month, day)
+            """,
+            """
+            CREATE TABLE usage_models (
+                user_id         TEXT    NOT NULL,
+                workspace_id    TEXT    NOT NULL,
+                execution_id    TEXT    NOT NULL,
+                provider        TEXT    NOT NULL,
+                model           TEXT    NOT NULL,
+                calls           INTEGER NOT NULL CHECK (calls >= 0),
+                input_tokens    INTEGER NOT NULL CHECK (input_tokens >= 0),
+                output_tokens   INTEGER NOT NULL CHECK (output_tokens >= 0),
+                unmetered_calls INTEGER NOT NULL CHECK (unmetered_calls >= 0),
+                cost            TEXT,
+                PRIMARY KEY (user_id, workspace_id, execution_id, provider, model),
+                FOREIGN KEY (user_id, workspace_id, execution_id)
+                    REFERENCES usage_runs (user_id, workspace_id, execution_id)
+                    ON DELETE CASCADE
+            )
+            """,
+            "PRAGMA user_version = 6",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

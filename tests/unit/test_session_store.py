@@ -445,7 +445,8 @@ def test_a_new_database_is_at_the_latest_version(store, db):
     assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)]
     tables = {name for (name,) in raw(db, "SELECT name FROM sqlite_master WHERE type = 'table'")}
     # Sessions (migration 1), project knowledge (migration 2, ADR-0017), and
-    # workspace policies with the audit log (migration 4, ADR-0018).
+    # workspace policies with the audit log (migration 4, ADR-0018), budgets and
+    # the usage ledger (migration 6, ADR-0018 slice 2).
     assert tables == {
         "sessions",
         "messages",
@@ -454,6 +455,9 @@ def test_a_new_database_is_at_the_latest_version(store, db):
         "chunk_vectors",
         "workspace_policies",
         "audit_log",
+        "workspace_budgets",
+        "usage_runs",
+        "usage_models",
     }
 
 

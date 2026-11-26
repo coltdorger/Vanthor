@@ -57,6 +57,9 @@ demonstrated too:
 | `vanthor knowledge add notes.md` then `vanthor run "a question about the notes"` | A later, separate process is shown the relevant part of a stored document, as untrusted reference data (see below) |
 | `vanthor tools` | The tools of this workspace, their risk level and what its policy says about them |
 | `vanthor plugins enable example-notes` then `vanthor run x --scenario plugin-demo` | A plugin's tool runs only in the workspace where a person enabled it, and a tool that needs approval waits for one (see below) |
+| `vanthor budget set day 2.00` then `vanthor budget show` and `vanthor usage` | A spending limit for all runs of a workspace per UTC day, what is spent and reserved, and usage by day or model (see below) |
+| `vanthor run x --scenario slow`, then Ctrl-C | The run ends as `cancelled`, cleanly, with exit code 130. `vanthor stop` from another terminal does the same for every run |
+| `vanthor secrets map PLUGIN NAME VARIABLE` and `vanthor secrets list` | A plugin is handed one named secret from an environment variable. Values are never shown or stored |
 | `vanthor audit list` and `vanthor audit verify` | Every policy decision, approval and policy change of this workspace, in a hash-chained log |
 
 ## Quick start
@@ -271,8 +274,41 @@ uv run vanthor audit verify                             # recompute the hash cha
   the newest records being cut off unless you kept the head hash it prints
   (`audit verify --expect-head HASH`).
 
-The plan for the rest of v0.4 (secrets, spending limits across runs, process isolation) and the
-reasoning are in [ADR-0018](docs/decisions/0018-v04-plan-plugins-permissions-and-audit.md).
+### Spending limits, stopping a run, and secrets
+
+```bash
+export VANTHOR_PRICE_TABLE=prices.json     # a budget is in the price table's currency
+vanthor budget set run 0.25                # the most any single run may spend
+vanthor budget set day 2.00                # all runs of this workspace, per UTC day
+vanthor budget set month 20
+vanthor budget show                        # spent, reserved, left, and when it resets
+vanthor usage --by model --days 7
+
+vanthor stop                               # no run starts, running ones end at their next step
+vanthor stop --clear
+
+vanthor secrets map weather api_token WEATHER_TOKEN   # the NAME of a variable, never a value
+vanthor secrets list                                  # names, and whether each is set
+```
+
+- **A budget is shared by every run of a workspace, and two runs can't spend the same money.**
+  Each run reserves its share before it calls a model and reports what it cost when it ends.
+  Without a `run` budget (or `VANTHOR_MAX_COST`) a run reserves everything that is left, so set
+  one. A model with no price is not started under a budget, and a cost that can't be computed
+  counts as the whole reservation until you run `vanthor budget release RUN_ID`.
+- **Setting, raising or clearing a budget asks first** (or takes `--yes`) and is written to the
+  audit log. Lowering one is not asked about.
+- **Ctrl-C ends the run as `cancelled`**: events, usage and an audit record are written, no
+  session is half-saved, exit code 130. A second Ctrl-C exits at once. A file named `STOP` in
+  the data directory (`vanthor stop`, or `touch`) stops every run that shares it.
+- **A plugin gets a secret by name.** Its manifest declares the name, you map it to an
+  environment variable for one workspace, and the plugin's tools receive the value at call time
+  wrapped so that printing it shows `**********`. The value is not stored, logged, sent to the
+  model or kept in a session. This does not sandbox a plugin: its code could still read the
+  environment itself (see [SECURITY.md](SECURITY.md)).
+
+The reasoning, and the plan for the rest of v0.4 (process isolation, a secret store), are in
+[ADR-0018](docs/decisions/0018-v04-plan-plugins-permissions-and-audit.md).
 
 ### Quality checks (the same ones CI runs)
 
