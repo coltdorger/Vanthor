@@ -13,7 +13,7 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 | v0.4 | Extensibility & security | Feb 2027 | Controlled plugins, enforceable permissions across isolated workspaces | 🟡 |
 | v0.5 | Persistent agents | Mar 2027 | A background agent completes bounded tasks without an interactive session | 🟡 |
 | v0.6 | Multi-agent orchestration | Apr 2027 | Specialized agents collaborate with observable histories | 🟡 |
-| v0.7 | Forge | May 2027 | Approved engineering assignment, from requirements to tested PR | ⬜ |
+| v0.7 | Forge | May 2027 | Approved engineering assignment, from requirements to tested PR | ⬜ planned ([ADR-0022](docs/decisions/0022-v07-plan-forge.md)) |
 | v0.8 | Enterprise & Mission Control | Jun – Jul 2027 | Simulated end-to-end enterprise workflow | ⬜ |
 | v0.9 | Ambient intelligence | Aug – Sep 2027 | Personalized voice interaction and authorized device automation | ⬜ |
 | v1.0 | Operational platform | Oct – Nov 2027 | Stable, documented, independently evaluated platform | ⬜ |
@@ -237,3 +237,36 @@ delegation row, and two flaky tests). Two more decisions for the founder came ou
 review fixes (section 16). Slice 3 is on `feat/v06-verify`, merged with its review fixes
 (section 17.11). Slice 4 is on `feat/v06-context`, with the fixes of its review (section
 18.10).
+
+## v0.7 Forge: plan
+
+Planned in [ADR-0022](docs/decisions/0022-v07-plan-forge.md). **Nothing is built.** A person
+approves a requirement, VANTHOR agents plan, write code and have it reviewed, a person
+pushes it as a draft pull request, CI tests it, and a person reviews and merges. Agents
+never merge: VANTHOR has no code that can.
+
+| Slice | Contents | Status |
+|---|---|---|
+| 1. Assignments and the requirement gate | Registered repositories, assignments, their states, `vanthor forge repo` and `forge assign`, audit records. Migration 15 | ⬜ can be built now |
+| 2. The change set and the file tools | Path confinement, three read tools and one write tool limited to an approved checkout and to paths a person listed, a change set with hashes, a diff, a patch file | ⬜ can be built now, switched on for nobody. Changes one sentence of AGENTS.md §5 (decision 7) |
+| 3. The dry run | Planner, coder and the plan gate through the worker, with the mock provider, on a fixture repository | ⬜ can be built now |
+| 4. Review as verification | The reviewer is a v0.6 verifier that is shown the diff, built by the harness | ⬜ can be built now |
+| 5. Branch and draft pull request | A commit on `vanthor/<assignment>` and a draft pull request through GitHub's API, with a pinned list of calls and no merge | ⛔ blocked: decisions 2, 3 and 4 |
+| 6. Tested: CI results and fix rounds | Reads the checks of the pushed commit, at most 3 fix rounds | ⛔ blocked: decision 1, and slice 5 |
+| 7. The real-model trial | The open v0.6 questions and one real assignment | ⛔ blocked: decisions 5 and 6 |
+
+**Waiting on the founder** (ADR-0022, "Decisions for the founder"). Blocking, each marked
+"FOUNDER DECISION REQUIRED BEFORE BUILDING": **1. how tests are run** (recommended: no
+local execution, CI runs them, so the no-subprocess rule gets no second exception),
+**2. GitHub as an external system with a token** (fine-grained, one repository, no merge
+in VANTHOR's code), **3. which repository first** (a throwaway private one), **4. whose
+identity, and a rule on `main`**, before Forge points at this repository, **5. source code
+sent to a model provider**, and **6. the real-model trial** (ADR-0021, decisions 16, 26,
+42 and 58, still open: Forge can't be shown with the mock provider). Not blocking (7 to
+22): a model getting file tools at all, every push typed by a person, the plan gate, the
+protected paths, the bounds, a reviewer without tools, a `rejected` verdict blocking
+nothing, no delete tool, the CI log shown to the coder, a dedicated checkout, the `forge/`
+package, the harness writing the pull request's text, the pull request staying a draft,
+one assignment per checkout, Actions minutes, and cleaning up branches.
+
+**Agent:** Claude Code. The plan is on `feat/v07-plan`.

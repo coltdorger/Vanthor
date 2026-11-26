@@ -59,7 +59,7 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 
 *(planned)* `events/` bus and
 `scheduler/` packages (v0.5: the first agent code lives in `memory/` and `cli/`, see section
-10 and ADR-0020 for why. `agents/` exists since v0.6 and holds only the delegation tool), `forge/` (v0.7), `api/` (v0.2). These get created when their first real
+10 and ADR-0020 for why. `agents/` exists since v0.6 and holds only the delegation tool), `forge/` (v0.7, planned in ADR-0022), `api/` (v0.2). These get created when their first real
 code lands, not before.
 
 ## 3. One execution, step by step
