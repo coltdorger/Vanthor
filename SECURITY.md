@@ -23,6 +23,7 @@ message. Don't open a public issue. Include reproduction steps and the affected 
 | **Untrusted content** | Model output is validated, and tool arguments are schema-checked. Tool results are returned as data, and the system prompt says so |
 | **Spending limits** | A workspace can have a budget per run, per UTC day and per UTC month (`vanthor budget`). A run reserves its share before it calls a model, under the database's write lock, and is held to it, so runs at the same time can't spend the same remainder. A model without a price is not started under a budget, and an unknown cost counts as the whole reservation: unknown is never zero. Setting, raising or clearing a budget is confirmed by a person and audited |
 | **Stopping** | Ctrl-C ends a run as `cancelled` with its events, usage and an audit record, and no half-saved session. A second Ctrl-C ends the process. While a file named `STOP` is in the data directory (`vanthor stop`), no run starts and running ones end before their next model or tool call, and a tool that is running is cancelled within a moment. A plugin's tool is then really ended: its process is killed. A stop check that can't be made counts as a stop |
+| **Background agents** | An agent exists only after a person confirmed it (`vanthor agents create`, audited with its tools and the hash of its configuration), gets only the tools it was given, and runs under limits stored with it. `vanthor agents run-due` builds each run with the same code as `vanthor run`, so the workspace policy, the budget and the stop file apply unchanged. Two things differ, both towards caution: **nobody is ever asked** (a tool that needs approval runs only if it was approved for that agent beforehand, and is declined otherwise, also on a terminal), and **the audit log is always on**. A task is claimed under the database's write lock with a lease and a random token that every later write must name, so two workers can't hold one task and a worker that lost its claim can't overwrite what happened since. Claims, ends and recoveries are audit records written in the same transaction. Only the commands a person types can create an agent, queue a task or approve a tool: nothing below the CLI can reach the registry or the queue (ADR-0020) |
 | **Bounded execution** | Iteration, tool-call, token and wall-clock limits, per-tool timeouts and bounded retries |
 | **No dangerous primitives** | No `eval`/`exec`/`pickle` in `src/`, and no `subprocess` except in the one file that starts a plugin's host process (ADR-0019): one call, no shell, a fixed command. `tests/security/` enforces both, and pins the exception so that it can't grow unnoticed. No shell or filesystem tools exist: the model can't read a file, only be shown chunks a person stored |
 | **Contained failures** | Tool crashes return a generic error to the model, so internal details aren't leaked |
@@ -56,6 +57,18 @@ message. Don't open a public issue. Include reproduction steps and the affected 
   until a separate authorization and security review.
 
 ## Known limitations
+
+- **A pre-approval for a background agent is standing authority** (ADR-0020). It approves every
+  call of that tool by that agent, with whatever arguments a model writes, with nobody watching.
+  Give it only to tools whose worst call you accept.
+- **A task can still run twice if you allow more than one attempt.** With `--max-attempts`
+  above 1, a worker that stalled past its lease (the laptop slept) can still be inside a tool
+  call for up to one heartbeat (40 seconds by default) after another worker took the task over.
+  The stored record stays correct, but a tool's side effect is outside the database. With the
+  default of one attempt the task is not given to anyone else.
+- **The queue is rows in a file you can write.** Anyone who can edit the database can insert an
+  agent or a task without an audit record. `audit verify` does not yet compare stored agents
+  with the log.
 
 - **An enabled plugin runs in its own process, which is not a sandbox** (ADR-0019). The process
   boundary keeps a plugin out of VANTHOR's memory (it can't patch the policy or the registry)

@@ -300,6 +300,97 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 6",
         ),
     ),
+    Migration(
+        # Agents, their task queue and their run history (ADR-0020). An agent
+        # row is never deleted: its ID is its identity, and every task and
+        # run names it. ``lease_token`` is what makes a claim exclusive: it
+        # is written with the claim and named by every later write.
+        version=7,
+        name="agents, the task queue and run history",
+        statements=(
+            """
+            CREATE TABLE agents (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                id           TEXT NOT NULL,
+                status       TEXT NOT NULL CHECK (status IN ('enabled', 'disabled')),
+                config       TEXT NOT NULL,
+                revision     TEXT NOT NULL,
+                created_at   TEXT NOT NULL,
+                updated_at   TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE TABLE agent_tasks (
+                user_id          TEXT    NOT NULL,
+                workspace_id     TEXT    NOT NULL,
+                id               TEXT    NOT NULL,
+                agent_id         TEXT    NOT NULL,
+                objective        TEXT    NOT NULL,
+                status           TEXT    NOT NULL CHECK (
+                    status IN ('queued', 'running', 'completed', 'failed', 'cancelled')
+                ),
+                queue_seq        INTEGER NOT NULL,
+                attempts         INTEGER NOT NULL CHECK (attempts >= 0),
+                max_attempts     INTEGER NOT NULL CHECK (max_attempts >= 1),
+                runs             INTEGER NOT NULL CHECK (runs >= 0),
+                hand_backs       INTEGER NOT NULL DEFAULT 0 CHECK (hand_backs >= 0),
+                available_at     TEXT    NOT NULL,
+                created_at       TEXT    NOT NULL,
+                updated_at       TEXT    NOT NULL,
+                started_at       TEXT,
+                finished_at      TEXT,
+                lease_token      TEXT    NOT NULL DEFAULT '',
+                lease_owner      TEXT    NOT NULL DEFAULT '',
+                lease_expires_at TEXT,
+                lease_deadline   TEXT,
+                execution_id     TEXT    NOT NULL DEFAULT '',
+                result           TEXT,
+                error_code       TEXT    NOT NULL DEFAULT '',
+                error_message    TEXT    NOT NULL DEFAULT '',
+                PRIMARY KEY (user_id, workspace_id, id),
+                FOREIGN KEY (user_id, workspace_id, agent_id)
+                    REFERENCES agents (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE INDEX agent_tasks_by_status
+                ON agent_tasks (user_id, workspace_id, status, queue_seq)
+            """,
+            """
+            CREATE TABLE agent_runs (
+                user_id       TEXT    NOT NULL,
+                workspace_id  TEXT    NOT NULL,
+                task_id       TEXT    NOT NULL,
+                run           INTEGER NOT NULL CHECK (run >= 1),
+                agent_id      TEXT    NOT NULL,
+                worker        TEXT    NOT NULL,
+                started_at    TEXT    NOT NULL,
+                finished_at   TEXT,
+                outcome       TEXT    NOT NULL,
+                counted       INTEGER NOT NULL CHECK (counted IN (0, 1)),
+                execution_id  TEXT    NOT NULL DEFAULT '',
+                error_code    TEXT    NOT NULL DEFAULT '',
+                iterations    INTEGER NOT NULL DEFAULT 0 CHECK (iterations >= 0),
+                tool_calls    INTEGER NOT NULL DEFAULT 0 CHECK (tool_calls >= 0),
+                model_calls   INTEGER NOT NULL DEFAULT 0 CHECK (model_calls >= 0),
+                input_tokens  INTEGER NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+                output_tokens INTEGER NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+                currency      TEXT    NOT NULL DEFAULT '',
+                cost          TEXT,
+                PRIMARY KEY (user_id, workspace_id, task_id, run),
+                FOREIGN KEY (user_id, workspace_id, task_id)
+                    REFERENCES agent_tasks (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE INDEX agent_runs_by_agent
+                ON agent_runs (user_id, workspace_id, agent_id, started_at)
+            """,
+            "PRAGMA user_version = 7",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

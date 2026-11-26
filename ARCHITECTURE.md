@@ -50,14 +50,15 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 | `security/` | Sentinel (initial) | Permission policy (default deny), the per-workspace policy document and its evaluator, and human approval. Pure decisions, no I/O | `PermissionPolicy`, `AllowlistPolicy`, `WorkspacePolicy`, `WorkspacePermissionPolicy`, `PluginGrant`, `ToolRule`, `Approver`, `ApprovalResponse`, `DenyingApprover` |
 | `plugins/` | Nexus | The plugin manifest, discovery of available plugins, loading the ones a workspace enabled, and the host process their code runs in (section 9) | `PluginManifest`, `PluginCandidate`, `PluginSetup`, `discover`, `load`, `code_digest`, `host_process.load_hosted` |
 | `context/` | Memory (initial) | Assembles each model request: system prompt, history, tools, and retrieved knowledge as untrusted reference data. Keeps all of it within a budget | `ContextBuilder`, `ContextBudget`, `fit_to_budget`, `render_reference` |
-| `memory/` | Memory (initial) | Durable conversations and project knowledge, isolated by user and workspace: the storage protocols, their SQLite adapters with schema migrations, deterministic chunking, and retrieval (sections 7 and 8). Also workspace policies and the audit log (section 9) | `AuditLog`, `AuditEntry`, `AuditRecord`, `PolicyStore`, `SQLiteSecurityStore`, `SessionStore`, `Scope`, `SessionRecord`, `StoredMessage`, `SQLiteSessionStore`, `KnowledgeStore`, `DocumentRecord`, `SQLiteKnowledgeStore`, `chunk_text`, `KnowledgeRetriever`, `RetrievedChunk`, `Embedder` |
+| `memory/` | Memory (initial) | Durable conversations and project knowledge, isolated by user and workspace: the storage protocols, their SQLite adapters with schema migrations, deterministic chunking, and retrieval (sections 7 and 8). Also workspace policies and the audit log (section 9), and registered agents with their task queue and run history (section 10) | `AgentRegistry`, `TaskQueue`, `AgentConfig`, `TaskRecord`, `Claim`, `RunRecord`, `SQLiteAgentStore`, `AuditLog`, `AuditEntry`, `AuditRecord`, `PolicyStore`, `SQLiteSecurityStore`, `SessionStore`, `Scope`, `SessionRecord`, `StoredMessage`, `SQLiteSessionStore`, `KnowledgeStore`, `DocumentRecord`, `SQLiteKnowledgeStore`, `chunk_text`, `KnowledgeRetriever`, `RetrievedChunk`, `Embedder` |
 | `runtime/` | Core | Execution lifecycle, explicit state machine, bounded loop, limits, cancellation | `AgentRuntime`, `Execution`, `ExecutionState`, `ExecutionLimits`, `CancellationToken` |
 | `observability/` | Sentinel / Command | Structured events and pluggable sinks | `Event`, `EventType`, `EventBus`, `ConsoleSink`, `JsonlSink`, `MemorySink` |
 | `config/` | — | Validated settings from `VANTHOR_*` environment variables | `Settings` |
-| `cli/` | Terminal (initial) | The `vanthor` command and demo scenarios. The only place that reads user files (`knowledge add`), loads plugins, stores a policy and asks a person (`ConsoleApprover`) | `main()` |
+| `cli/` | Terminal (initial) | The `vanthor` command and demo scenarios. The only place that reads user files (`knowledge add`), loads plugins, stores a policy and asks a person (`ConsoleApprover`). Also the worker that runs queued tasks (`agents run-due`, section 10) | `main()`, `run_due`, `LeaseKeeper`, `BackgroundApprover` |
 
 *(planned)* `agents/`, `events/` bus and
-`scheduler/` (v0.5), `forge/` (v0.7), `api/` (v0.2). These get created when their first real
+`scheduler/` packages (v0.5: the first agent code lives in `memory/` and `cli/`, see section
+10 and ADR-0020 for why), `forge/` (v0.7), `api/` (v0.2). These get created when their first real
 code lands, not before.
 
 ## 3. One execution, step by step
@@ -547,14 +548,74 @@ vanthor run
 - **A plain run still writes nothing.** The ledger is opened only when the workspace has a
   budget or `VANTHOR_RECORD_USAGE=true`.
 
-## 10. Deliberately not built yet
+## 10. Agents, the task queue and background runs (ADR-0020)
+
+```text
+a person, at the CLI                                  stored, per (user, workspace)
+  vanthor agents create reporter --tool ... ─► asks ─► agents       + audit record   one transaction
+  vanthor agents enqueue reporter "..."             ─► agent_tasks  + audit record   one transaction
+
+vanthor agents run-due         (cli/worker.py: started by cron, Task Scheduler or a person. Exits)
+  stop file there?                    ─► claim nothing, exit 1
+  recover_expired                     ─► tasks whose lease ran out: run = abandoned,
+                                         task = queued (attempts left) or failed      + audit record
+  next_due                            ─► the oldest due task of an enabled agent, nothing changed
+  build the run as `vanthor run` does ─► provider, policy, plugins, budget, audit (always on)
+                                         can't be built ─► nothing claimed, exit 1
+  claim (BEGIN IMMEDIATE)             ─► running, lease end, lease token, agent_runs row + audit record
+  LeaseKeeper (a thread): heartbeat every third of the lease, naming the token
+        refused ─► the claim is lost ─► interrupt the run
+  AgentRuntime.run(objective, agent_id, tools = the agent's, limits = the agent's,
+                   approver = BackgroundApprover(the agent's pre-approved tools))
+  finish, naming the token            ─► completed | queued again | failed, the answer,
+                                         the run's usage                              + audit record
+        token no longer the task's ─► nothing is written
+```
+
+- **An agent is a row, not a process.** `agents` holds a status and one JSON document
+  (`AgentConfig`): the tools a run is shown (none unless named), the tools approved beforehand,
+  provider and model, instructions appended after the harness's system prompt, the limits of
+  each run, and how many attempts a task gets. It is validated when read, changed only by
+  `cli/agents.py` after a person confirmed, and every change is audited with the SHA-256 of the
+  document. An ID is never reused and there is no delete.
+- **Background means a later process.** Nothing stays up. `run-due` runs the due tasks one
+  after the other and exits, and the operating system's scheduler is what starts it. It opens
+  no listener and starts no process (plugin hosts aside, as in every run).
+- **A claim, a lease and a token.** A task is claimed in one write transaction, so two workers
+  can't both get it. The claim has an end time that a living worker keeps moving and a random
+  token that every later write names. A worker that died stops moving it, and the next start
+  takes the task back. A worker that was only slow holds a stale token, so its heartbeat is
+  refused (which ends its run) and so is its report. A claim can't be extended past the agent's
+  time limit plus a minute, so a hung worker loses the task too.
+- **One attempt unless a person said more.** Nobody knows how far a dead run got, so a task
+  whose attempts are used up is `failed`, visibly, until `agents retry`. A run that ended
+  before its first model call because of the budget, the stop file or a cancellation did
+  nothing and is handed back without using an attempt, at most 8 times, waiting twice as long
+  each time. Any other early end is a counted attempt.
+- **The runtime is unchanged.** It already took `agent_id`, `tools`, `limits` and an approver.
+  A background run is built by `cli/main.py` from the functions `vanthor run` uses, so there is
+  one wiring of policy, plugins, budget and stop check, not two.
+- **Nobody is asked.** `BackgroundApprover` approves a tool in the agent's pre-approved list
+  and declines everything else, on a terminal or not. `run-due` has no flag that approves.
+- **History.** `agent_runs` has one row per claim (worker, outcome, whether it counted,
+  iterations, tool calls, model calls, tokens, cost). `agents metrics` adds them up per agent
+  in Python: costs are decimals, per currency, and an unknown cost is counted as unknown.
+- **Why the code is in `memory/` and `cli/`.** Storage must be where SQL is allowed, and the
+  worker needs the policy, the plugin loader, the budget and the stop file, which are wired in
+  `cli/` and nowhere else. Nothing below `cli/` imports the registry or the queue
+  (`tests/security/test_agent_security.py`).
+
+## 11. Deliberately not built yet
 
 More hosted providers (OpenAI), extended thinking, prompt caching and image input for the Anthropic
 adapter (ADR-0014 section 7), retry backoff, an async HTTP client for Ollama streaming, a PostgreSQL store for sessions and knowledge, a vector index (retrieval scans every stored vector), ingestion of PDF, HTML or code, retrieval that uses the conversation as well as the objective, a knowledge tool the model can call, summarizing or
-compacting old history, session and knowledge retention and encryption at rest, agents,
-an HTTP API, a scheduler, multi-agent orchestration, sandboxed code execution, spending limits
+compacting old history, session and knowledge retention and encryption at rest,
+an HTTP API, multi-agent orchestration, sandboxed code execution, spending limits
 per user across workspaces, routing with health memory. From the v0.4 plan
 (ADR-0018, ADR-0019): a file and network sandbox for the plugin host, resource limits for it, ending a plugin's process tree on Windows, a secret store other than environment variables
 (keyring), authentication, killing a built-in tool that is running, plugin event handlers and integrations, policy rules per agent or
-per argument, and audit export and anchoring. Each has a home in the
+per argument, and audit export and anchoring. From the v0.5 plan (ADR-0020): recurring
+schedules and a polling worker loop, stored events and triggers, per-agent budgets and policy
+rules, an agent's own memory across tasks, an approval inbox for calls that need a person,
+task retention, and a check of stored agents against the audit log. Each has a home in the
 roadmap, and none of them requires changing the loop's contract.

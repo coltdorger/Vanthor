@@ -6,8 +6,83 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **v0.5 slice 1: persistent agents and background tasks** (ADR-0020, which has the plan for
+  the milestone, the tradeoffs, and fourteen decisions for the founder).
+  - **An agent registry.** `vanthor agents create | list | show | update | enable | disable`.
+    An agent is a stored identity for one user and workspace: the tools its runs are shown
+    (none unless named with `--tool`), the tools approved beforehand (`--approve`), a provider
+    and model, standing instructions, the limits of each run and how many attempts a task gets.
+    Creating, changing and enabling one is confirmed by a person (typed, or `--yes`) and
+    written to the audit log with the hash of its configuration. An ID is never reused and
+    there is no delete.
+  - **A durable task queue.** `vanthor agents enqueue | tasks | task | cancel | retry`. A task
+    is an objective addressed to an agent, optionally `--not-before` a moment. Its answer is
+    stored with it.
+  - **Background execution without a daemon.** `vanthor agents run-due` takes back the tasks of
+    workers that died, runs the tasks that are due one after the other, and exits. It is made
+    to be started by cron or Task Scheduler, asks nothing, opens no listener and starts no
+    process. Exit code 1 when a task it ran did not complete, it could not start one, or a
+    task it took back has no attempts left.
+  - **Leases and recovery.** A worker claims a task under the database's write lock, with a
+    lease it keeps extending and a random token every later write names. A dead worker's task
+    is taken back by the next start. A worker that was only slow can't overwrite what happened
+    since. By default a task has one attempt: after a crash it is `failed (lease_expired)`
+    until `vanthor agents retry`, because nobody knows how far the run got. `--max-attempts`
+    opts in to running it again. A run that ended before its first model call because of the
+    budget, the stop file or a cancellation is handed back without using an attempt.
+  - **The v0.4 controls apply to background runs.** They are built by the same code as
+    `vanthor run`: workspace policy, plugins, budgets, stop file. Nobody is ever asked: a tool
+    that needs approval runs only if it was approved for that agent beforehand, on a terminal
+    or not. The audit log is always on, and every claim, end and recovery of a task is a
+    record in the same transaction as the change.
+  - **Run history and metrics.** `vanthor agents history` and `vanthor agents metrics`: every
+    attempt, and per agent the runs, completed, abandoned, durations, tokens and known cost.
+  - Migration 7 (`agents`, `agent_tasks`, `agent_runs`). Eight audit event types (`agent.*`,
+    `task.*`), shown by `vanthor audit list` with the agent, task and worker.
+  - Tests: the release gate through the real CLI in separate processes with no terminal, and a
+    real worker process that dies in the middle of a task (`tests/security/test_agent_security.py`).
+
 ### Fixed
 
+- Review fixes for v0.5 slice 1, persistent agents (ADR-0020, section 9, which explains each
+  tradeoff):
+  - A completed run is no longer lost when the database is busy at the moment its outcome is
+    written. The worker used to stop at the first "database is locked", and the task was later
+    taken back as `lease_expired`, and run again if it had attempts left. The write is now
+    tried again for about 45 seconds while the lease is kept alive, and a Ctrl-C between the
+    end of a run and that write waits for it. A task whose outcome could not be written at all
+    is reported as `unreported`, and the worker stops with exit code 1.
+  - Handing a task back is bounded. Only a run that made no model call *because of* the
+    workspace budget, the stop file or a cancellation is handed back. Any other early failure
+    is a counted attempt, where it used to be handed back forever. A task is handed back at
+    most 8 times, waiting twice as long each time, and is then `failed`
+    (`handed_back_too_often`) until `vanthor agents retry`. The worker stops after a hand-back
+    for the budget or the stop file instead of claiming every other task only to hand it back.
+    `agents task` shows the count. Migration 7 gained the column `hand_backs` (the migration
+    is not released: a database created by an earlier commit of this branch must be recreated).
+  - One agent whose run can't be set up no longer holds up the workspace's queue. The worker
+    passes that agent over for the rest of the start, runs the other agents' tasks, and still
+    exits 1.
+  - A start that takes back a dead worker's task and finds it has no attempts left exits 1,
+    where it exited 0 and printed "Nothing is due". Recovered tasks are lines of the summary,
+    also under `--quiet`.
+  - An approval given beforehand is stored with the tool's origin (a plugin, or the built-in
+    tools) and is declined in a background run when the tool of that name now comes from
+    somewhere else. `agents show` prints the origin.
+  - Three heartbeats in a row that fail with a storage error count as a lost lease and end the
+    run, where they were retried without end.
+  - `agents task` indents the further lines of an objective and an answer, so stored text
+    can't draw a line that looks like one of the command's own.
+  - `agents enqueue --not-before 9999-12-31T23:59:59-12:00` is a usage error (exit 2) instead
+    of a traceback.
+  - `agents run-due` exits 1 when the stop file is present even if there is no database yet,
+    and `--agent` with a name that is not an agent is a usage error (exit 2) instead of
+    "Nothing is due".
+  - The test that checks that no objective and no answer reaches the audit log searched for
+    "425", which random hex contains now and then. It searches for sentinels that can't occur
+    by chance.
 - Review fixes for v0.4 slice 3, the plugin host (ADR-0019, section 9, which explains each
   tradeoff):
   - Secrets are removed from the whole message of a failed plugin call before it is cut. The

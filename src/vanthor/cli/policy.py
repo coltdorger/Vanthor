@@ -21,6 +21,7 @@ from vanthor.cli import security
 from vanthor.cli.approval import confirm
 from vanthor.config.settings import Settings
 from vanthor.core.errors import PluginError, StorageError
+from vanthor.memory.agents import BUILTIN_ORIGIN
 from vanthor.memory.audit import POLICY_CHANGED
 from vanthor.observability.events import terminal_safe
 from vanthor.plugins import discover
@@ -114,7 +115,7 @@ def _show(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
     return EXIT_OK
 
 
-def _known_tools(settings: Settings, document: WorkspacePolicy) -> dict[str, bool]:
+def known_tools(settings: Settings, document: WorkspacePolicy) -> dict[str, bool]:
     """Every tool a rule may name here, and whether it asks for approval itself.
 
     Built-in tools, and the tools the workspace's enabled plugins were
@@ -141,6 +142,16 @@ def _known_tools(settings: Settings, document: WorkspacePolicy) -> dict[str, boo
     return known
 
 
+def tool_origins(document: WorkspacePolicy) -> dict[str, str]:
+    """Where each tool of the workspace comes from: the name of the plugin
+    it was enabled with, or ``BUILTIN_ORIGIN``. From the policy alone, like
+    :func:`known_tools`, and in the same order of precedence."""
+    origins = dict.fromkeys(builtin_registry().names(), BUILTIN_ORIGIN)
+    for name, grant in document.plugins.items():
+        origins.update(dict.fromkeys(grant.tools, name))
+    return origins
+
+
 def _change(
     args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
 ) -> int:
@@ -153,7 +164,7 @@ def _change(
     document = security.load_policy(settings).document
     current = document.tools.get(tool)
     if target is not None:
-        known = _known_tools(settings, document)
+        known = known_tools(settings, document)
         if tool not in known:
             # A rule for a tool that doesn't exist here is a typo today and
             # a surprise on the day a plugin registers that name.

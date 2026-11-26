@@ -69,6 +69,18 @@ BUDGET_RELEASED = "budget.released"
 SECRET_MAPPED = "secret.mapped"  # noqa: S105 - an event type
 SECRET_UNMAPPED = "secret.unmapped"  # noqa: S105 - an event type
 RUN_CANCELLED = "run.cancelled"
+# v0.5: agents and their task queue (ADR-0020). An agent being registered or
+# changed is a person's decision. The ``task.`` records are the trail of
+# background work: who put a task in the queue, which worker took it, how
+# its run ended, and what happened to it when a worker died.
+AGENT_CREATED = "agent.created"
+AGENT_CHANGED = "agent.changed"
+TASK_ENQUEUED = "task.enqueued"
+TASK_CLAIMED = "task.claimed"
+TASK_FINISHED = "task.finished"
+TASK_LEASE_EXPIRED = "task.lease_expired"
+TASK_CANCELLED = "task.cancelled"
+TASK_REQUEUED = "task.requeued"
 
 
 class _Frozen(BaseModel):
