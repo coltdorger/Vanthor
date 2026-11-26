@@ -1,0 +1,538 @@
+# ADR-0018: v0.4 plan: plugins, permissions and audit
+
+- **Date:** 2026-11-25
+- **Status:** Proposed. Slice 1 is implemented on `feat/v04-plugins-permissions`, with the
+  fixes from its independent review (section 9). Merging that
+  branch is the founder's confirmation of slice 1. The later slices and the items under
+  "Decisions for the founder" are not decided.
+- **Deciders:** claude (plan and slice 1), founder (everything under "Decisions for the founder")
+
+## Context
+
+v0.4 is "Extensibility and security". FOUNDATION.md lists eleven objectives: plugin framework,
+tool permission policies, authentication, authorization, human approval checkpoints, execution
+isolation, secure secret management, audit logs, spending limits, cancellation and a security
+evaluation. The release gate is one sentence: "Demonstrate controlled plugin execution and
+enforceable permissions across isolated workspaces."
+
+What exists already (v0.1 to v0.3):
+
+- A default-deny `PermissionPolicy`, an `Approver` protocol and a runtime that calls
+  validate → policy → approval → execute for every tool call (ADR-0005, ADR-0008).
+- `user_id` and `workspace_id` on every execution and in every storage key (ADR-0016, ADR-0017).
+- Per-run limits: iterations, tool calls, tokens, wall-clock time, cost (ADR-0012), and a
+  cooperative `CancellationToken`.
+- One SQLite file with a migration runner. `memory/sqlite.py` is the only module that imports
+  `sqlite3`, and `memory/` imports nothing but `core/`.
+
+What does not exist: any way to add a tool without editing VANTHOR, any policy that differs
+between workspaces (the CLI builds one allowlist from an environment variable), a human who can
+actually be asked (the only approver declines everything), and a record of security decisions
+that outlives the process.
+
+Constraints that shape every choice below:
+
+- **No new runtime dependency without the founder** (AGENTS.md §2). Pydantic stays the only one.
+- **No `eval`, `exec`, `subprocess`, `pickle` or `os.system` in `src/`.** `tests/security/`
+  enforces it. This rules out every form of out-of-process isolation today: a sandboxed child
+  process and a container both start with a subprocess call.
+- **Default deny, and no self-escalation.** A model, a tool result or a retrieved document must
+  never be able to change policy, limits or the exposed tools.
+- **FOUNDATION §15:** "installing untrusted plugins" and "granting additional permissions" need
+  explicit human approval.
+- **v0.3's promise:** a plain `vanthor run` stores nothing and creates no file. Three tests hold
+  it.
+- There is no server. FastAPI is deferred and needs a dependency approval. VANTHOR today is a
+  command a person runs under their own OS account.
+
+## Decision
+
+### 1. The honest starting point: what an in-process plugin is
+
+A plugin is Python code that runs inside the VANTHOR process. Python has no way to confine code
+it has imported: the plugin can open files and sockets, read environment variables (including
+`ANTHROPIC_API_KEY`), and import and patch VANTHOR's own modules. No manifest and no capability
+list changes that.
+
+So v0.4 slice 1 does not claim to sandbox plugins. It makes two different promises and keeps
+them apart:
+
+| Promise | About | Holds against |
+|---|---|---|
+| **Enabling a plugin means trusting its code.** | The plugin's author | Nothing. It is consent, recorded |
+| **The runtime's guarantees hold for plugin tools.** | The model, and everything the model reads | A model, a prompt injection, a confused agent, a second workspace |
+
+The second promise is the release gate, and it is the one that matters day to day. The realistic
+threat to a personal harness is not that the user installs malware on purpose. It is that a model
+talked into something by a web page reaches a tool it should not have. Against that, the plugin
+framework gives the same guarantees as built-in tools: the tool runs only through the registry
+and the policy, only in a workspace where a person enabled it, with a human asked where the
+policy says so, and with a record.
+
+What would make the first promise stronger is execution isolation. It needs a process boundary,
+and that is a founder decision (decision 1 below).
+
+### 2. The slices
+
+| Slice | Contents | Status |
+|---|---|---|
+| **1. Release-gate core** | Plugin manifest and loading, per-workspace policy, the CLI approver, the audit log, the gate test | Implemented with this ADR |
+| **2. Limits and secrets** | Spending limits across runs (per workspace and per day, from a stored usage ledger). Ctrl-C and a stop file wired to the `CancellationToken`. Secret references and a broker, so a plugin tool is handed one named secret instead of reading the environment | Planned. The secret *store* needs decision 2 |
+| **3. Isolation and evaluation** | A plugin host process if the founder approves it. The security evaluation suite: an injection corpus, a hostile-plugin corpus, policy fuzzing, run in CI | Planned. Needs decision 1 |
+| **4. Authentication** | Real authentication and authorization, when there is something to authenticate to | Belongs with the HTTP API. Decision 3 |
+
+The eleven objectives, mapped:
+
+| Objective | Where |
+|---|---|
+| Plugin framework | Slice 1 |
+| Tool permission policies | Slice 1 |
+| Authorization | Slice 1: the workspace policy is the authorization. Roles arrive with slice 4 |
+| Human approval checkpoints | Slice 1 |
+| Audit logs | Slice 1 |
+| Authentication | Slice 1 records who the OS says is acting and claims nothing more. Slice 4 |
+| Spending limits | Per run: exists (`max_cost`, ADR-0012). Across runs: slice 2 |
+| Cancellation | Cooperative token and timeouts: exist. Ctrl-C and a stop file: slice 2 |
+| Secure secret management | Slice 2 |
+| Execution isolation | Workspace isolation of policy, plugins and audit: slice 1. Process isolation: slice 3 |
+| Security evaluation | Slice 1 adds invariants to `tests/security/`. The evaluation suite: slice 3 |
+
+### 3. Where the code lives
+
+```text
+src/vanthor/
+  plugins/            NEW   manifest.py (the declarative manifest, digests)
+                            loader.py   (discovery, import, verification)
+  security/workspace.py     WorkspacePolicy (the document), WorkspacePermissionPolicy (the evaluator)
+  security/policy.py        + PolicyDecision.capabilities, ApprovalResponse
+  tools/base.py             + Tool.plugin, ToolContext.capabilities
+  memory/audit.py           AuditEntry, AuditRecord, the AuditLog protocol, the hash chain (no SQL)
+  memory/policies.py        StoredPolicy, the PolicyStore protocol                         (no SQL)
+  memory/sqlite_security.py SQLiteSecurityStore: both protocols, one transaction for both
+  memory/sqlite.py          + migration 4
+  runtime/agent.py          + audit= : every decision recorded, and a call that can't be isn't run
+  cli/security.py           wiring: the registry, policy, approver and audit log of one workspace
+  cli/plugins.py, policy.py, audit.py, approval.py
+examples/plugins/vanthor_example_notes/   the example plugin
+```
+
+The dependency direction becomes
+`cli → {runtime, plugins} → {context, gateway, tools, security, observability, memory} → core`.
+
+- **`plugins/` imports only `tools/` and `core/`, and only `cli/` imports `plugins/`.** The
+  runtime never loads code. It is handed a registry, as before. That keeps "which code is in
+  this process" a decision made once, by the CLI, before the model is called.
+- **The audit log and the policy store are storage, so their protocols and the SQLite adapter
+  are in `memory/`**, next to the session and knowledge stores. `security/` cannot hold them:
+  the adapter needs `sqlite3`, which only `memory/` may import, and `memory/` may import only
+  `core/`. `security/` stays what it was, pure decisions with no I/O.
+- **`memory/` stores the policy as an opaque JSON document.** It does not know what a tool rule
+  is. `security/workspace.py` owns the meaning, and `cli/` carries the document between them.
+  This is the same shape as the embedder in ADR-0017: the two packages never import each other.
+
+### 4. Plugins
+
+**The manifest is data, read before any plugin code runs.** A plugin is a top-level Python
+package with a `vanthor-plugin.json` next to its `__init__.py`:
+
+```json
+{
+  "manifest_version": 1,
+  "name": "example-notes",
+  "version": "0.1.0",
+  "description": "Counts words. A harmless example.",
+  "tools": [
+    {"name": "example_notes_word_count", "risk": "read_only", "requires_approval": false},
+    {"name": "example_notes_remember", "risk": "local_write", "requires_approval": true}
+  ],
+  "capabilities": [],
+  "config": {"max_chars": {"type": "integer", "default": 2000, "description": "..."}}
+}
+```
+
+`vanthor plugins show` and the approval question at `plugins enable` are built from this file.
+Reading it uses `importlib.util.find_spec` on a top-level name, which locates a package without
+executing it. If the manifest lived in Python, VANTHOR would have to run the plugin to find out
+what it wants to be allowed to do.
+
+**Discovery is by name, from two operator-controlled places.**
+
+1. `VANTHOR_PLUGIN_MODULES`: a comma-separated list of importable top-level package names.
+2. Entry points in the group `vanthor.plugins` (`importlib.metadata`, standard library), whose
+   value is a top-level package name. This is what an installed plugin distribution uses.
+
+VANTHOR never adds to `sys.path` and never loads a file by path. A plugin has to be importable
+already, which means the operator installed it or put it on `PYTHONPATH`. Discovery only makes a
+plugin *available*. It imports nothing.
+
+| Alternative | Why not |
+|---|---|
+| A plugins directory scanned and loaded by file path | Loading code from a path is `exec` with extra steps, and a writable directory becomes a way to add code to the process |
+| Manifest as a Python object in the module | Has to import the code to read what it asks for |
+| Decorators that register on import | ADR-0005 already rejected import side effects: nobody can say which tools exist |
+| Entry points only | The in-repo example and a plugin under development would need a build and an install to be tried |
+
+**Enabling is per workspace, by a person, with the manifest in front of them.**
+`vanthor plugins enable NAME` prints the manifest (tools, their risk, capabilities, the package
+and where it is on disk) and asks. On a terminal the answer is typed. Without a terminal the
+command refuses unless `--yes` is given. The answer is stored as a *grant* in that workspace's
+policy: the version, the tools, the capabilities, the configuration, and two SHA-256 digests,
+one of the manifest and one of every file in the plugin's package. Each tool gets a starting
+rule: `allow` for a read-only tool that does not ask for approval itself, `approval` for
+everything else.
+
+**Loading verifies the grant before importing.** At `vanthor run`, for each plugin the
+workspace's policy has enabled:
+
+1. The manifest is read again and both digests are recomputed. If either differs from the
+   grant, the plugin is not imported and the run does not start. The plugin that was approved is
+   not the plugin on disk. An upgrade that adds a tool or a capability therefore cannot take
+   effect silently: it needs `plugins enable` again.
+2. The package is imported and its `register(setup)` is called. It returns `Tool` objects.
+   It is never given the registry, the policy or the runtime.
+3. What it returned is checked against the manifest: exactly the declared tool names, each with
+   the declared risk and approval flag, each name starting with the plugin's own prefix
+   (`example-notes` owns `example_notes_*`), and an `external` tool only with the `network`
+   capability declared. Any mismatch rejects the whole plugin. Nothing is half-registered.
+4. The loader stamps each tool with the plugin's name (`Tool.plugin`) and registers it. A name
+   that collides with a built-in or another plugin's tool is refused by the registry.
+
+A plugin enabled only in workspace A is not imported in workspace B. Its tool is not in B's
+registry, so to a model running in B it is an unknown tool.
+
+**Capabilities are a closed vocabulary, and slice 1 is honest about what they do.** The names
+are `network`, `filesystem.read`, `filesystem.write` and `secrets`. In slice 1 a capability is:
+
+- shown to the person at enable time, and stored in the grant;
+- checked for drift at every load (a manifest that asks for more is a different manifest);
+- required for consistency (an `external` tool without `network` is rejected);
+- handed to the tool on each call, in `ToolContext.capabilities`, from the policy decision.
+
+It is **not** a sandbox. A plugin that declares nothing and opens a socket anyway is not
+stopped. The last bullet is what makes the vocabulary worth having now: in slice 2 the secrets
+broker is a host service that checks `ToolContext.capabilities`, so a tool gets a secret only if
+the workspace granted its plugin `secrets`. Capabilities constrain what the *host gives* a
+plugin. Constraining what a plugin *takes* needs decision 1.
+
+**Configuration** is a small declared schema (string, integer, number, boolean, with defaults),
+set with `plugins enable --set key=value`, validated, stored in the grant and passed to
+`register`. It is stored as text in the database, so it is not for secrets.
+
+### 5. Per-workspace policy
+
+Each `(user, workspace)` has at most one policy document, stored in the SQLite file:
+
+```json
+{"version": 1,
+ "tools": {"calculator": "allow", "example_notes_word_count": "allow",
+           "example_notes_remember": "approval"},
+ "plugins": {"example-notes": {"module": "vanthor_example_notes", "version": "0.1.0",
+             "manifest_digest": "…", "code_digest": "…",
+             "tools": ["example_notes_word_count", "example_notes_remember"],
+             "capabilities": [], "config": {}}}}
+```
+
+`WorkspacePermissionPolicy` evaluates a call in this order, and every step can only deny:
+
+1. The request's user and workspace must be the ones the policy was loaded for. A policy object
+   that ends up in a run for another workspace denies everything. This is the line that makes
+   "workspace A's grants don't apply in workspace B" a property of the evaluator and not only of
+   the wiring.
+2. `--deny-tool` for this run.
+3. A built-in tool must be in `VANTHOR_ALLOWED_TOOLS`, as before. A plugin tool's plugin must be
+   enabled in the document, and the tool must be one of those the grant lists.
+4. The tool needs a rule. No rule is a denial.
+5. `approval`, or a tool that declares `requires_approval`, goes to the human. `allow` runs.
+
+A workspace with no stored document gets the default: the tools in `VANTHOR_ALLOWED_TOOLS` are
+allowed and no plugin is enabled. That is exactly v0.3's behavior, and it needs no database.
+The first change (`plugins enable`, `policy allow`) stores a document that starts from that
+default. `VANTHOR_ALLOWED_TOOLS` keeps meaning what it meant, a process-wide ceiling for
+built-in tools, so narrowing it is never ignored because a document exists.
+
+The policy is changed only by `vanthor policy allow | require-approval | deny | show` and
+`vanthor plugins enable | disable`. Nothing in `runtime/`, `tools/`, `context/` or `gateway/`
+imports the policy store, and a test asserts it. There is no tool that edits policy, and none
+may be added (AGENTS.md §2).
+
+"Who" in this slice is the scope: a policy belongs to one user in one workspace. Rules per agent
+come with agents (v0.5) through `PolicyRequest.agent_id`, which already exists.
+
+### 6. Human approval
+
+`cli/approval.py` adds `ConsoleApprover`:
+
+- **On a terminal** it shows the tool, its plugin, its risk and its arguments, and reads an
+  answer. Only `y` or `yes` approves. Everything it prints goes through `terminal_safe`, because
+  the arguments were chosen by the model and an escape sequence in them could redraw the
+  question.
+- **Without a terminal** it declines, unless the operator named the tool with
+  `vanthor run --approve TOOL`. That flag is the pre-approval: it covers one tool for one run
+  and is typed by a person or written into a script by one.
+- The question is read on a daemon thread. A run that times out while waiting ends as
+  `timed_out` and the process exits, instead of hanging on a prompt nobody is reading. The
+  wall-clock limit keeps running during the wait, so interactive runs want a larger `--timeout`.
+
+An approver now returns `ApprovalResponse(approved, method)` (a plain `bool` still works). The
+method (`interactive`, `preapproved`, `non_interactive`) goes into the audit record, so "who
+said yes, and how" has an answer. A run that times out while it waits records nothing for that
+call, because the call never got an answer: the run's `timed_out` state is the record.
+
+### 7. The audit log
+
+Security-relevant events are appended to an `audit_log` table in the same database, keyed by
+user and workspace: policy decisions, approvals, unknown-tool attempts, plugin enable, disable
+and refusal, and every policy change. A policy change and its audit record are written in one
+transaction, so there is no stored policy without the record of who made it so.
+
+Each record carries the sequence number in its scope, a UTC timestamp, the event type, the
+actor, the execution ID and a small JSON payload. The payload has tool names, decisions, reasons
+and digests. It never has tool arguments or results, only the SHA-256 of the arguments: the log
+cannot be deleted from, so it must not collect conversation content.
+
+**Append-only, in two ways.** The store has no update or delete method, and the table has
+triggers that abort `UPDATE` and `DELETE`.
+
+**Tamper-evident, with a hash chain.** Every record stores the hash of the previous record of
+its scope and its own hash, SHA-256 over all its fields. `vanthor audit verify` recomputes the
+chain and reports the first record that does not fit, and prints the head hash.
+
+What the chain does and does not do:
+
+| It detects | It does not detect |
+|---|---|
+| A record edited in place (with any SQLite tool) | Someone who edits a record and recomputes every hash after it. There is no secret in the chain, so anyone who can write the file can do that |
+| A record deleted from the middle, or reordered | The newest records being cut off, unless the head hash was noted somewhere else |
+| Records copied in from another workspace | The whole database being replaced by an older copy |
+| Corruption | Anything a process running as the same OS user chooses to do, including an enabled plugin |
+
+It is evidence against accidents, casual edits and bugs. It is not evidence against an attacker
+who owns the account. Making it that needs a key the attacker cannot read or a copy somewhere
+they cannot write, and neither exists on one machine under one account (decision 5).
+
+**The runtime fails closed.** With an audit log configured, a tool call whose decision cannot be
+recorded is not run: the model gets an `audit_unavailable` error result.
+
+**When it records.** v0.3 promised that a plain run writes nothing. The audit log keeps that
+promise: `vanthor run` records when the workspace has a stored policy, which means from the
+first `plugins enable` or `policy` change, or always when `VANTHOR_AUDIT=true`. The management
+commands always record. There is no setting that turns the log off for a workspace that has a
+stored policy (decision 4).
+
+### 8. Authentication and authorization, for a local command
+
+There is nothing to authenticate *to*. The person at the terminal already holds the OS account,
+the database file and the API key. A login prompt in front of a file the same user can open with
+`sqlite3` would be theatre, and so would "signed approvals" whose signing key sits in the same
+home directory as everything else.
+
+So slice 1 does this and says so:
+
+- The **OS account** is the authentication. Whoever can run `vanthor` as this user is this user.
+- `VANTHOR_USER_ID` and `VANTHOR_WORKSPACE_ID` are **claims**, as in v0.3. They partition data.
+  They are not checked against anything.
+- The audit log records an **actor**: `os:<account name>` for a person at the CLI and
+  `runtime` for decisions the policy made. The account name comes from the environment and is
+  recorded, not verified.
+- **Authorization** is the workspace policy of section 5.
+
+Real authentication arrives with the first interface that is reached over a network (slice 4).
+
+### 9. Review fixes (2026-11-26)
+
+An independent review of slice 1 found no critical issue and a list of smaller ones. The fixes
+change a few statements made above, so they are recorded here instead of being edited in
+silently. Where a section above says something different, this section is the current truth.
+
+**What is hashed is what runs (changes section 4, "Loading verifies the grant").** The code
+digest left out `__pycache__`, on the reasoning that Python rewrites caches by itself. That
+reasoning forgot the other direction: Python also *reads* them. The importer runs a cached
+`.pyc` whose header matches the source's size and modification time, so someone who could write
+into a plugin's directory could plant bytecode that ran with the approved digest unchanged. The
+same gap let a sourceless `extra.pyc` be imported as a submodule, and a symlinked subdirectory
+be imported without ever being hashed (the walk did not follow links, the importer does).
+
+The fix is not to hash the cache. A cache that must match the source is a second copy of the
+truth, and the importer would still be reading the disk after the check. Instead an approved
+plugin is no longer imported by Python's file finder at all:
+
+1. `load()` reads the package once: every file's hash, and the bytes of every `.py` file.
+2. If that snapshot's digest is not the approved one, nothing is imported.
+3. A finder is put first on `sys.meta_path` that answers for the plugin's package and all its
+   submodules, from the snapshot only. Its loader overrides `get_code` to call
+   `source_to_code` on the snapshot's bytes. No bytecode is read or written.
+4. A name under the package that is not a `.py` file in the snapshot is not importable. That
+   covers sourceless `.pyc` files and compiled extensions inside the package.
+
+This also closes the gap between hashing and importing (the old check compared directories
+*after* `import_module` had already run the code): the import never returns to the disk.
+Compiling goes through `importlib`'s own `source_to_code`, so `src/` still contains no call to
+`compile`, `exec` or `eval`, and the invariant test is unchanged.
+
+| Considered | Why not |
+|---|---|
+| Hash `__pycache__` too | Python rewrites it, so every run would look like a change. And the import would still read the disk after the check |
+| `sys.dont_write_bytecode` plus deleting caches | Process-wide, racy, and writes into a directory VANTHOR does not own |
+| Refuse any package that has a `__pycache__` | Every package that was ever imported normally has one |
+
+Costs: an approved plugin's source stays in memory for the life of the process (the package is
+capped at 64 MB), a plugin package must be pure Python (it may still *depend* on compiled
+packages installed elsewhere), and a package that something else already imported is refused
+rather than trusted. A plugin's data files are still read from disk when the plugin opens them.
+
+**Looking before reading.** The digest opened and read every directory entry before checking
+anything about it, so `plugins show` on an untrusted package could hang on a named pipe or read
+a link to `/dev/zero`. Entries are now examined with `lstat` first. A link, a junction or
+anything that is not a regular file or directory refuses the package. A regular file is counted
+against the budget by its reported size before it is opened, opened without following links
+and without blocking, and hashed in chunks.
+
+**Tool names belong to one plugin (changes decision 7).** `notes` owns `notes_*` and
+`notes-extra` owns `notes_extra_*`, so `notes` could declare `notes_extra_delete`. A plugin now
+may not declare a tool under the prefix of another available or enabled plugin whose prefix
+extends its own. It is checked at `plugins enable` and again at load. The longer prefix wins
+because it is the more specific claim, and because the other direction is unavoidable: every
+tool of `notes-extra` starts with `notes_`.
+
+**The loader checks the object, not its constructor.** Only `Tool` itself is accepted (a
+subclass could answer differently each time a field is read). A frozen dataclass does not stop
+`object.__setattr__`, so name, timeout (at most 300 seconds), description and schema size,
+handler and tags are checked on what is there. The manifest does not declare a timeout or a
+schema, so these are limits, not comparisons. Every failure is a `PluginError`.
+
+**Strict manifests.** Booleans must be JSON booleans (`"requires_approval": "no"` used to parse
+as false), a key may appear once per object (a parser keeps the last one, a reader sees the
+first), and `NaN` and `Infinity` are refused.
+
+**The approval question (changes section 6).** The arguments were printed as one JSON string cut
+at 2000 characters, so a long early argument could push `path` out of view. Each argument is now
+listed by name and cut separately with a visible marker. If anything was cut, the first question
+does not accept a yes: the arguments are printed in full, and then the person is asked. Input
+typed before a question appeared is discarded when the input is a terminal. `--approve NAME`
+must name a tool of the workspace.
+
+**What the audit log holds (changes section 7).**
+
+- *No free text from the model.* A tool name that is not shaped like a tool name, and a call
+  ID that is not shaped like an ID, are stored as `unrecognized:sha256:<hash>`. A plugin
+  refusal records the type of the plugin's exception and not its message. The message goes to
+  the person at the terminal (`PluginError.detail`) and is stored nowhere. `audit list` quotes
+  any value that is not a plain token, so stored text can't add a field to a line.
+- *Argument digests are keyed.* The record held the SHA-256 of the arguments, described as
+  "enough to confirm, not to read". For small arguments that was wrong: a boolean or a short
+  number can be found by hashing every candidate. The digest is now HMAC-SHA256
+  (`arguments_hmac_sha256`) under a random 32-byte key.
+
+  *Where the key lives.* In a file beside the database, `<database>.audit-key`, mode 0600,
+  created the first time a run is audited. The alternative was a table in the database. A key
+  in the same file travels with every copy of the log and protects nothing, and it could never
+  be removed without touching a database whose point is that it is not edited. A separate file
+  can be withheld from a copy, and deleted. **Deleting it makes every earlier digest unlinkable
+  to any arguments, permanently, without changing a record or the chain.** That is the log's
+  only way to forget, and it is intended. The next audited run creates a new key.
+
+  This is not the HMAC that "Alternatives considered" rejects. That one was for the *chain*,
+  against an attacker who owns the account, and a key they can read gives nothing there. This
+  one is for *confidentiality* against someone who has the log and not the key file. The
+  account's owner and an enabled plugin can read the key, and SECURITY.md says so.
+- *NaN has no digest.* Canonical JSON now refuses NaN and the infinities instead of writing
+  the non-JSON text `NaN`. A call whose arguments contain one can't be given a digest, so with
+  an audit log it is not run (`audit_unavailable`), like any call that can't be recorded.
+- *Three triggers.* `INSERT OR REPLACE` removes the old row without running a `DELETE`
+  trigger, so a record could be replaced by an insert. Migration 5 adds a `BEFORE INSERT`
+  trigger that aborts when the key exists.
+- *The policy is tied to the log.* Every policy-changing record carries the SHA-256 of the
+  policy document it produced. `audit verify` compares the newest one with the stored policy
+  and reports a mismatch: the policy table has no triggers, and an edit there used to be
+  invisible. Like the chain, this is evidence against edits that did not also rewrite the log.
+
+**Not fixed here, to be filed as issues:** manifest text or streamed model text that imitates
+one of the harness's own lines (`[APPROVAL] ...`), and a run cancelled between the audit record
+and the tool call leaving an "allowed" record for a call that did not happen.
+
+## Alternatives considered
+
+| Option | Why not |
+|---|---|
+| Build the subprocess plugin host now | Forbidden by AGENTS.md §2 today. It is the recommended next step, as a recorded exception (decision 1) |
+| Policy in a JSON file per workspace | A file edit leaves no record and cannot be atomic with the audit entry. The database already has scope keys, transactions and a migration runner |
+| Audit as a JSONL file (the existing `JsonlSink`) | No scope isolation, no transaction with the policy change, and the event stream carries arguments and results |
+| An HMAC key for the audit chain | The key would be a file the same user can read. It would look stronger and be the same |
+| Always-on audit for every run | Breaks "a plain run creates no file". Left to the founder (decision 4) |
+| Free-form capability strings | A typo becomes a capability nobody enforces. A closed list can be refused when unknown |
+| Putting the audit types in `security/` | The SQLite adapter must be in `memory/`, and `memory/` cannot import `security/` |
+
+## Decisions for the founder
+
+Each has a recommendation. None is built.
+
+1. **Real execution isolation for plugins.** Options: (a) stay in-process and trust on enable,
+   which is slice 1; (b) a plugin host: one child process per plugin, started by one module with
+   a fixed argument list and no shell, speaking JSON over stdin and stdout, with a scrubbed
+   environment; (c) containers; (d) a WebAssembly runtime.
+   **Recommendation: (b) in slice 3**, as a written exception to the no-subprocess rule for one
+   file, like the experimental bridge's exception in ADR-0015. It gives three things nothing
+   in-process can: the plugin cannot touch the harness's memory or policy, it does not inherit
+   the API key, and a timed-out tool can be killed. It is a process boundary and not yet a
+   sandbox: confining files and network needs OS features that differ per platform (Landlock and
+   seccomp, `sandbox-exec`, AppContainer), which would be a further step. (c) needs Docker,
+   which is not installed and is heavy for a laptop. (d) is the strongest and needs a new
+   runtime dependency and plugins compiled to WebAssembly.
+2. **Where secrets live.** Options: environment variables only (today); the OS keyring through
+   the `keyring` package (a new dependency); a passphrase-encrypted file (needs `cryptography`:
+   the standard library has no authenticated encryption).
+   **Recommendation:** slice 2 builds secret *references* and the broker on environment
+   variables, with no new dependency. `keyring` as an optional extra afterwards, like the
+   `anthropic` extra.
+3. **Authentication.** **Recommendation:** nothing beyond the OS account until the HTTP API
+   exists, then token authentication designed with it. No signed approvals before that.
+4. **Should every run be audited?** Today a run is audited once its workspace has a stored
+   policy. Always-on would create the database on the first tool call of any run and end v0.3's
+   "a plain run writes nothing". **Recommendation:** keep the current rule until v0.4 ships,
+   then make the audit always-on and move the "nothing is written" promise to conversation
+   content only.
+5. **Anchoring the audit log.** **Recommendation:** nothing more for a single-user machine.
+   `audit verify` prints the head hash, and `--expect-head` checks one noted elsewhere. An
+   external anchor belongs with the server.
+6. **Where plugins may come from.** **Recommendation:** local packages only, enabled by digest.
+   No registry, no download command, no signature scheme until there is a second author.
+7. **Two rules in this slice worth a deliberate yes:** plugin tool names must carry the plugin's
+   prefix, and `VANTHOR_ALLOWED_TOOLS` stays a ceiling for built-in tools when a stored policy
+   exists.
+8. **Audit retention.** The log is append-only and has no delete. It stores digests, not
+   content, so that this is tolerable. A retention or export command, if wanted, is a new
+   decision because it is a way to remove evidence.
+
+## Consequences
+
+- A tool can be added without editing VANTHOR, and it is subject to everything a built-in is.
+- Two workspaces in one database can have different tools, different grants and separate logs.
+- The CLI can ask a person, so `requires_approval` tools are usable for the first time.
+- Enabling a plugin is friction on purpose: a changed file means enabling again. Plugin authors
+  will feel this while developing.
+- The database gains two tables (migration 4). A v0.3 database is upgraded in place the first
+  time a management command or an audited run opens it.
+- A run in a workspace with an enabled plugin that has changed or gone missing does not start.
+  The message names the command that fixes it.
+- `Tool`, `ToolContext` and `PolicyDecision` each gain one field with a default. Existing tools
+  and policies are unaffected.
+
+## Security implications
+
+This ADR is mostly security, so only the residual risks are listed here.
+
+- **An enabled plugin is fully trusted code.** It can read the API key from the environment,
+  the database, and anything the OS user can. The enable question says this in plain words.
+- **Importing a plugin runs its top-level code** before `register` is called and before its
+  tools are checked. The digest check is what stands between "approved" and "run", and the
+  import is served from the bytes that were checked (section 9). It covers the plugin's own
+  package directory, not what that package imports.
+- **Discovery trusts the Python environment.** Anything that can install a package or set
+  `PYTHONPATH` could already run code in this process. VANTHOR adds no new way in: a discovered
+  plugin still does nothing until a person enables it in a workspace.
+- **The audit log does not survive its owner** (section 7's table).
+- **Approval fatigue.** A person asked forty times says yes forty times. The policy has `allow`
+  for tools that do not need a human, so that `approval` can stay rare.
+- **The prompt shows what the model chose to put in the arguments.** It is sanitized for the
+  terminal. It can still be misleading text, and the tool name and plugin shown above it are the
+  harness's own.

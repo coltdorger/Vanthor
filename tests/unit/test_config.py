@@ -179,3 +179,18 @@ def test_the_routes_file_is_ignored_unless_the_router_is_selected(tmp_path):
     # Leaving VANTHOR_ROUTES_FILE set while switching back to one provider is fine.
     settings = Settings.from_env({"VANTHOR_ROUTES_FILE": str(tmp_path / "absent.json")})
     assert settings.provider_config().routes == ()
+
+
+def test_plugin_modules_and_audit_come_from_the_environment():
+    settings = Settings.from_env({})
+    assert settings.plugin_modules == () and settings.audit is False
+    settings = Settings.from_env(
+        {"VANTHOR_PLUGIN_MODULES": "one_plugin, another_plugin ,", "VANTHOR_AUDIT": "true"}
+    )
+    assert settings.plugin_modules == ("one_plugin", "another_plugin") and settings.audit is True
+
+
+def test_a_plugin_module_must_be_a_top_level_package_name():
+    for bad in ("os.path", "../evil", "a b", "9lives", "x" * 65):
+        with pytest.raises(ConfigurationError, match="VANTHOR_PLUGIN_MODULES"):
+            Settings.from_env({"VANTHOR_PLUGIN_MODULES": bad})

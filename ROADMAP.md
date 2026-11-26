@@ -10,7 +10,7 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 | v0.1 | **Genesis** | Nov 24 – Dec 6, 2026 | Complete model → tool → model cycle on our own harness | 🟡 |
 | v0.2 | Intelligence gateway | Dec 2026 | Same workflows across multiple providers with no core changes | 🟡 |
 | v0.3 | Persistent memory | Jan 2027 | Resume conversations and retrieve project knowledge across sessions | 🟡 |
-| v0.4 | Extensibility & security | Feb 2027 | Controlled plugins, enforceable permissions across isolated workspaces | ⬜ |
+| v0.4 | Extensibility & security | Feb 2027 | Controlled plugins, enforceable permissions across isolated workspaces | 🟡 |
 | v0.5 | Persistent agents | Mar 2027 | A background agent completes bounded tasks without an interactive session | ⬜ |
 | v0.6 | Multi-agent orchestration | Apr 2027 | Specialized agents collaborate with observable histories | ⬜ |
 | v0.7 | Forge | May 2027 | Approved engineering assignment, from requirements to tested PR | ⬜ |
@@ -71,3 +71,31 @@ mock provider. Nothing has been verified yet with a real model or a real embeddi
 | Semantic retrieval (FTS5/BM25, plus optional Ollama embeddings) | ✅ ADR-0017. Needs a real-model smoke test and floor tuning |
 | PostgreSQL integration | ⬜ deferred: SQLite first (founder's choice, 2026-11-25), Postgres needs a dependency approval |
 | User profiles | ⬜ only a `VANTHOR_USER_ID` scope so far |
+
+## v0.4 Extensibility and security: progress
+
+The plan is [ADR-0018](docs/decisions/0018-v04-plan-plugins-permissions-and-audit.md), in four
+slices. Slice 1 is the release-gate core and is implemented. The release gate has an end-to-end
+test that runs the real CLI in separate processes for two workspaces
+(`tests/security/test_plugin_security.py`), with the mock provider and the in-repo example
+plugin. Nothing has been tried yet with a real model or a third-party plugin.
+
+| Objective | Status |
+|---|---|
+| Plugin framework (manifest, discovery, per-workspace enable, loader checks, example plugin) | ✅ slice 1. Tools only: event handlers and integrations are not built |
+| Tool permission policies (per-workspace document, `vanthor policy`) | ✅ slice 1 |
+| Authorization | 🟡 slice 1: the workspace policy. Roles and per-agent rules wait for agents and the API |
+| Human approval checkpoints (terminal prompt, `--approve`, every decision recorded) | ✅ slice 1 |
+| Audit logs (per-workspace, append-only, hash-chained, `vanthor audit`) | ✅ slice 1. Tamper-evident, not tamper-proof |
+| Authentication | 🟡 slice 1 records the OS account and claims nothing more. Real authentication needs a founder decision and the API |
+| Spending limits | 🟡 per run exists (`max_cost`). Per workspace and per day: slice 2 |
+| Cancellation | 🟡 cooperative token and timeouts exist. Ctrl-C and a stop file: slice 2 |
+| Secure secret management | ⬜ slice 2. Where secrets are stored needs a founder decision |
+| Execution isolation | 🟡 workspaces are isolated (policy, plugins, audit). Plugins run in-process and are trusted code. A plugin host process needs a founder decision (it needs `subprocess`) |
+| Security evaluation | 🟡 invariants in `tests/security/`. The evaluation suite: slice 3 |
+
+**Waiting on the founder** (ADR-0018, "Decisions for the founder"): process isolation for
+plugins, where secrets live, authentication before the API, whether every run is audited,
+anchoring the audit log, where plugins may come from, audit retention.
+
+**Agent:** Claude Code. On `feat/v04-plugins-permissions`. Pushed, no pull request opened or merged.

@@ -34,6 +34,10 @@ class Decision(StrEnum):
 class PolicyDecision:
     decision: Decision
     reason: str
+    # What the tool is handed for this call, in ``ToolContext.capabilities``
+    # (ADR-0018). Only a policy can put something here, so a capability
+    # reaches a tool by the same road as its permission to run at all.
+    capabilities: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,13 +100,32 @@ class ApprovalRequest:
     tool_name: str
     arguments: dict[str, object]
     reason: str
+    # For the person being asked: where the tool came from and how risky it
+    # declares itself to be. Both are the harness's own facts about the tool,
+    # unlike the arguments, which the model chose.
+    plugin: str | None = None
+    risk: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalResponse:
+    """An approver's answer, with how it was reached (ADR-0018).
+
+    ``method`` is a short word for the audit log: ``interactive`` (a person
+    typed it), ``preapproved`` (the operator named the tool before the run),
+    ``non_interactive`` (nobody could be asked), ``timeout``.
+    """
+
+    approved: bool
+    method: str = "unspecified"
 
 
 @runtime_checkable
 class Approver(Protocol):
-    """Asks a human. Returns True only on an explicit approval."""
+    """Asks a human. Approves only with an explicit ``True``, or with an
+    :class:`ApprovalResponse` whose ``approved`` is ``True``."""
 
-    async def request(self, request: ApprovalRequest) -> bool: ...
+    async def request(self, request: ApprovalRequest) -> bool | ApprovalResponse: ...
 
 
 class DenyingApprover:

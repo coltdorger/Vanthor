@@ -35,6 +35,7 @@ class EventType(StrEnum):
     POLICY_DENIED = "policy.denied"
     APPROVAL_REQUESTED = "approval.requested"
     APPROVAL_RESOLVED = "approval.resolved"
+    AUDIT_FAILED = "audit.failed"
     TOOL_COMPLETED = "tool.completed"
     TOOL_FAILED = "tool.failed"
     CONTEXT_APPENDED = "context.appended"
@@ -217,6 +218,8 @@ def _render(event: Event) -> str | None:
             return f"[POLICY] Approval requested for {d['tool']}"
         case EventType.APPROVAL_RESOLVED:
             return f"[POLICY] Approval {'granted' if d['approved'] else 'declined'}"
+        case EventType.AUDIT_FAILED:
+            return f"[AUDIT] Could not record {d['record']}: {d['error']}"
         case EventType.TOOL_COMPLETED:
             return f"[TOOL] Execution completed. Result: {d['content']}"
         case EventType.TOOL_FAILED:

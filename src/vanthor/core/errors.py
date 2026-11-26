@@ -99,6 +99,30 @@ class SessionConflict(StorageError):
     code = "session_conflict"
 
 
+class PolicyConflict(StorageError):
+    """A workspace policy changed between the moment a command read it and the
+    moment the command tried to store its change (ADR-0018)."""
+
+    code = "policy_conflict"
+
+
+class PluginError(VanthorError):
+    """A plugin can't be used: its manifest is invalid, it is not the plugin
+    that was approved, or what it registered is not what it declared
+    (ADR-0018).
+
+    ``message`` is the harness's own sentence and is safe to record. Text
+    that came from the plugin (the message of an exception it raised) goes in
+    ``detail``: a person at the terminal is shown it, and nothing stores it.
+    """
+
+    code = "plugin_error"
+
+    def __init__(self, message: str, *, detail: str = "") -> None:
+        super().__init__(message)
+        self.detail = detail
+
+
 class EmbeddingError(VanthorError):
     """An embedding could not be computed (ADR-0017).
 

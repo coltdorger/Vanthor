@@ -59,13 +59,22 @@ Design notes:
   and retrieval each run in a worker thread. A save that has started can't
   be recalled, so the run waits for its outcome even when it is being
   cancelled, and the record says truthfully whether the turn was stored.
+* **A decision that can't be recorded isn't acted on.** With ``audit=`` set,
+  every policy decision and every approval is appended to the audit log
+  before the tool runs. If the record can't be written, the call gets an
+  ``audit_unavailable`` error result instead of running. The record holds the
+  tool's name and a keyed digest of its arguments, never the arguments, and
+  no free text the model chose (ADR-0018).
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
+import re
+import secrets
 from datetime import UTC, datetime
 from decimal import Decimal
 from re import fullmatch
@@ -81,6 +90,17 @@ from vanthor.core.messages import Message, ToolCall, ToolResult, Usage
 from vanthor.gateway.accounting import CostReport, ModelUsage, PriceTable, format_money
 from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse, StopReason
 from vanthor.gateway.streaming import StreamAccumulator, StreamingModelProvider, TextDelta
+from vanthor.memory.audit import (
+    APPROVAL_DECLINED,
+    APPROVAL_GRANTED,
+    ARGUMENT_KEY_BYTES,
+    POLICY_ALLOWED,
+    POLICY_DENIED,
+    TOOL_REJECTED,
+    AuditEntry,
+    AuditLog,
+    arguments_digest,
+)
 from vanthor.memory.retrieval import Retriever
 from vanthor.memory.store import IDENTIFIER_PATTERN, Scope, SessionRecord, SessionStore
 from vanthor.observability.events import Event, EventBus, EventType
@@ -93,6 +113,7 @@ from vanthor.runtime.execution import (
 from vanthor.runtime.state import ExecutionState
 from vanthor.security.policy import (
     ApprovalRequest,
+    ApprovalResponse,
     Approver,
     Decision,
     DenyingApprover,
@@ -100,13 +121,23 @@ from vanthor.security.policy import (
     PolicyDecision,
     PolicyRequest,
 )
-from vanthor.tools.base import ToolContext
+from vanthor.tools.base import TOOL_NAME_PATTERN, Tool, ToolContext
 from vanthor.tools.registry import ToolRegistry
 
 _S = ExecutionState
 
 # The code of an execution that ended because the harness itself failed.
 INTERNAL_ERROR = "internal_error"
+# The error result of a tool call whose decision could not be written to the
+# audit log, and so was not carried out.
+AUDIT_UNAVAILABLE = "audit_unavailable"
+# Who the audit log names for a decision the policy made during a run.
+RUNTIME_ACTOR = "runtime"
+# A tool call ID a provider would plausibly mint. An ID is the model's (or
+# the provider's) text. The audit log stores it only if it looks like this,
+# and a marker and a hash of it otherwise.
+_RECORDABLE_CALL_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+UNRECORDABLE_PREFIX = "unrecognized:sha256:"
 
 
 class _Terminate(Exception):
@@ -133,6 +164,8 @@ class AgentRuntime:
         stream: bool = False,
         sessions: SessionStore | None = None,
         knowledge: Retriever | None = None,
+        audit: AuditLog | None = None,
+        audit_key: bytes | None = None,
     ) -> None:
         self._provider = provider
         self._registry = registry
@@ -153,6 +186,19 @@ class AgentRuntime:
         # With a retriever, every run looks up stored project knowledge for
         # its objective and shows the model what it finds, as reference data.
         self._knowledge = knowledge
+        # With an audit log, every policy decision and approval is recorded
+        # before it takes effect, and a tool call that can't be recorded is
+        # not run.
+        self._audit = audit
+        # The key for the digest of a call's arguments in an audit record
+        # (vanthor.memory.audit.arguments_digest). Without one, a key that exists only in
+        # this object is used: the digests are then unlinkable to anything
+        # once the process ends, which is the safe direction to fail in.
+        if audit_key is not None and len(audit_key) < ARGUMENT_KEY_BYTES:
+            raise ValueError(f"audit_key must be at least {ARGUMENT_KEY_BYTES} bytes")
+        self._audit_key = (
+            audit_key if audit_key is not None else secrets.token_bytes(ARGUMENT_KEY_BYTES)
+        )
         self._sequence: dict[str, int] = {}
 
     # ================================================================ public API
@@ -697,6 +743,19 @@ class AgentRuntime:
         validation = self._registry.validate(call.name, call.arguments, execution.available_tools)
         tool, arguments = validation.tool, validation.arguments
         if not validation.ok or tool is None or arguments is None:
+            if validation.error_code == "unknown_tool":
+                # A model reaching for a tool it was never shown is worth a
+                # record: it is what an injected instruction looks like, and
+                # what a plugin's tool looks like from another workspace.
+                # The name is the model's text and the log is forever, so
+                # it is stored only if it has the shape of a tool name.
+                await self._record(
+                    execution,
+                    TOOL_REJECTED,
+                    code="unknown_tool",
+                    tool=_recordable(call.name, TOOL_NAME_PATTERN),
+                    tool_call_id=_recordable(call.id, _RECORDABLE_CALL_ID),
+                )
             return self._reject(
                 execution,
                 call,
@@ -723,8 +782,13 @@ class AgentRuntime:
         # forget it.
         if decision.decision is Decision.ALLOW and tool.requires_approval:
             decision = PolicyDecision(
-                Decision.REQUIRE_APPROVAL, f"tool {tool.name!r} requires approval"
+                Decision.REQUIRE_APPROVAL,
+                f"tool {tool.name!r} requires approval",
+                decision.capabilities,
             )
+        subject, described = _audit_subject(
+            self._audit_key, call, tool, arguments.model_dump(mode="json")
+        )
         if decision.decision is Decision.DENY:
             self._emit(
                 execution,
@@ -733,7 +797,20 @@ class AgentRuntime:
                 tool=tool.name,
                 reason=decision.reason,
             )
+            # Denied whether or not the record could be written.
+            await self._record(execution, POLICY_DENIED, reason=decision.reason, **subject)
             return _error_result(call, "permission_denied", decision.reason)
+        if not described and self._audit is not None:
+            # The arguments have no digest (a NaN has no canonical JSON), so
+            # the record a person would later check against would be missing
+            # its subject. Not recorded in full means not run.
+            self._emit(
+                execution,
+                EventType.AUDIT_FAILED,
+                record=POLICY_ALLOWED,
+                error="the arguments can't be given a digest",
+            )
+            return self._unrecorded(execution, call)
 
         # 3. Human approval, when required.
         if decision.decision is Decision.REQUIRE_APPROVAL:
@@ -753,18 +830,43 @@ class AgentRuntime:
                         tool_name=tool.name,
                         arguments=arguments.model_dump(mode="json"),
                         reason=decision.reason,
+                        plugin=tool.plugin,
+                        risk=tool.risk.value,
                     )
                 )
             except Exception:
                 answer = False  # a broken approval channel declines
-            approved = answer is True  # only an explicit True approves
+            # Only an explicit True approves, bare or inside a response.
+            if isinstance(answer, ApprovalResponse):
+                approved, method = answer.approved is True, str(answer.method)[:40]
+            else:
+                approved, method = answer is True, "unspecified"
             self._emit(
-                execution, EventType.APPROVAL_RESOLVED, tool_call_id=call.id, approved=approved
+                execution,
+                EventType.APPROVAL_RESOLVED,
+                tool_call_id=call.id,
+                approved=approved,
+                method=method,
             )
             self._transition(execution, _S.AWAITING_TOOL)
+            recorded = await self._record(
+                execution,
+                APPROVAL_GRANTED if approved else APPROVAL_DECLINED,
+                method=method,
+                **subject,
+            )
             if not approved:
                 return _error_result(call, "approval_declined", "a human declined this tool call")
+            if not recorded:
+                return self._unrecorded(execution, call)
         else:
+            if not await self._record(
+                execution,
+                POLICY_ALLOWED,
+                capabilities=sorted(decision.capabilities),
+                **subject,
+            ):
+                return self._unrecorded(execution, call)
             self._emit(execution, EventType.POLICY_ALLOWED, tool_call_id=call.id, tool=tool.name)
 
         # 4. Execute.
@@ -776,6 +878,7 @@ class AgentRuntime:
                 tool_call_id=call.id,
                 user_id=execution.user_id,
                 workspace_id=execution.workspace_id,
+                capabilities=decision.capabilities,
             ),
         )
         if outcome.ok:
@@ -929,10 +1032,81 @@ class AgentRuntime:
                     **counters,
                 )
 
+    # ================================================================ audit
+    async def _record(self, execution: Execution, type_: str, **data: object) -> bool:
+        """Append one record to the audit log. False if it could not be written.
+
+        True without a log: there is nothing to fail. The write runs in a
+        worker thread, like every other storage call. Any failure, including
+        a scope the store refuses, is "not recorded": the caller decides what
+        that means, and for a call that was about to run it means it doesn't.
+        """
+        if self._audit is None:
+            return True
+        audit = self._audit
+        try:
+            scope = Scope(user_id=execution.user_id, workspace_id=execution.workspace_id)
+            entry = AuditEntry(
+                type=type_, actor=RUNTIME_ACTOR, execution_id=execution.id, data=dict(data)
+            )
+            await asyncio.to_thread(audit.append, scope, entry)
+        except Exception as exc:
+            message = exc.message if isinstance(exc, StorageError) else type(exc).__name__
+            self._emit(execution, EventType.AUDIT_FAILED, record=type_, error=message)
+            return False
+        return True
+
+    def _unrecorded(self, execution: Execution, call: ToolCall) -> ToolResult:
+        return self._reject(
+            execution,
+            call,
+            AUDIT_UNAVAILABLE,
+            "the decision could not be written to the audit log, so the tool was not run",
+        )
+
     def _emit(self, execution: Execution, type_: EventType, **data: object) -> None:
         seq = self._sequence.get(execution.id, 0)
         self._sequence[execution.id] = seq + 1
         self.events.publish(Event(type=type_, execution_id=execution.id, sequence=seq, data=data))
+
+
+def _recordable(text: str, pattern: re.Pattern[str]) -> str:
+    """``text`` if it has the expected shape, otherwise a marker and its SHA-256.
+
+    For text the model chose that would otherwise go into the audit log as it
+    is. A record can't be deleted, so free text does not go in: a name that
+    is not a name is stored as its hash, which can still confirm a guess
+    ("did it ask for ``shell``?") and can't carry a message.
+    """
+    if pattern.fullmatch(text):
+        return text
+    return UNRECORDABLE_PREFIX + hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _audit_subject(
+    key: bytes, call: ToolCall, tool: Tool, arguments: dict[str, object]
+) -> tuple[dict[str, object], bool]:
+    """What an audit record says about a tool call: which, and a digest of with what.
+
+    The arguments are validated data by now, and still not written down: the
+    log can't be deleted from. It gets an HMAC-SHA256 of them under ``key``.
+    With the key, "were these the arguments?" can be answered. Without it the
+    digest reveals nothing, which a plain hash would not manage for small
+    arguments: there are few enough of those to try them all.
+
+    The second value is False when the arguments have no digest.
+    """
+    subject: dict[str, object] = {
+        "tool": tool.name,
+        "plugin": tool.plugin,
+        "risk": tool.risk.value,
+        "tool_call_id": _recordable(call.id, _RECORDABLE_CALL_ID),
+    }
+    try:
+        subject["arguments_hmac_sha256"] = arguments_digest(key, arguments)
+    except (TypeError, ValueError):
+        return subject, False
+    return subject, True
 
 
 def _error_result(call: ToolCall, code: str, message: str) -> ToolResult:

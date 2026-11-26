@@ -14,6 +14,10 @@ Examples::
     vanthor knowledge add notes/deploy.md
     vanthor run "Which port does the staging server use?"
     vanthor tools
+    vanthor plugins list
+    vanthor plugins enable example-notes
+    vanthor policy show
+    vanthor audit list
 
 Progress lines go to stderr and the final answer goes to stdout, so
 ``vanthor run ... > answer.txt`` captures only the answer. The exit code is 0
@@ -32,6 +36,14 @@ Project knowledge is stored only by ``vanthor knowledge add``. Once something
 is stored, ``run`` looks up the chunks relevant to its objective and shows
 them to the model as untrusted reference data. ``--no-knowledge`` (or
 ``VANTHOR_KNOWLEDGE=false``) turns the lookup off (ADR-0017).
+
+Which tools exist and what the model may do with them is the workspace's
+policy (``VANTHOR_USER_ID`` and ``VANTHOR_WORKSPACE_ID``). Until a person
+changes it, it is the built-in tools named in ``VANTHOR_ALLOWED_TOOLS`` and no
+plugin. ``vanthor plugins enable`` and ``vanthor policy`` change it, and from
+then on every policy decision of a run in that workspace is written to the
+audit log. A tool that needs approval asks on the terminal. Without one it is
+declined, unless ``--approve TOOL`` named it for this run (ADR-0018).
 """
 
 from __future__ import annotations
@@ -45,21 +57,26 @@ from pathlib import Path
 from typing import TextIO
 
 from vanthor import __version__
+from vanthor.cli import audit as audit_cli
 from vanthor.cli import knowledge as knowledge_cli
+from vanthor.cli import plugins as plugins_cli
+from vanthor.cli import policy as policy_cli
+from vanthor.cli import security
 from vanthor.cli import sessions as sessions_cli
+from vanthor.cli.approval import ConsoleApprover
 from vanthor.cli.scenarios import SCENARIOS, build_scenario
 from vanthor.config.settings import Settings
 from vanthor.context.builder import ContextBuilder
-from vanthor.core.errors import ConfigurationError, StorageError
+from vanthor.core.errors import ConfigurationError, PluginError, StorageError
 from vanthor.gateway.factory import DEFAULT_MOCK_MODEL, PROVIDER_NAMES, build_provider
 from vanthor.gateway.provider import ModelProvider
 from vanthor.gateway.streaming import StreamingModelProvider
-from vanthor.memory import Retriever, SessionStore, count_stored_documents
+from vanthor.memory import AuditLog, Retriever, SessionStore, count_stored_documents
 from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink, terminal_safe
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import Execution
-from vanthor.security.policy import AllowlistPolicy
-from vanthor.tools.builtin import builtin_registry
+from vanthor.security.workspace import WorkspacePermissionPolicy
+from vanthor.tools.registry import ToolRegistry
 
 EXIT_OK, EXIT_EXECUTION_FAILED, EXIT_USAGE = 0, 1, 2
 
@@ -84,6 +101,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="NAME",
         help="remove a tool's grant from the permission policy (repeatable)",
+    )
+    run.add_argument(
+        "--approve",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="pre-approve EVERY call of this tool in this run, whatever its arguments, "
+        "without a question (repeatable). The name must be a tool of this workspace. "
+        "Without it a tool that needs approval asks on the terminal, and is declined "
+        "when there is none",
     )
     run.add_argument("--max-iterations", type=int, help="override VANTHOR_MAX_ITERATIONS")
     run.add_argument("--timeout", type=float, help="override VANTHOR_TIMEOUT_SECONDS")
@@ -123,9 +150,14 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--quiet", action="store_true", help="print only the final answer")
     run.add_argument("--json", action="store_true", help="print a JSON execution summary")
 
-    sub.add_parser("tools", help="list registered tools and whether policy grants them")
+    sub.add_parser(
+        "tools", help="list the tools of this workspace and what its policy says about them"
+    )
     sessions_cli.add_parser(sub)
     knowledge_cli.add_parser(sub)
+    plugins_cli.add_parser(sub)
+    policy_cli.add_parser(sub)
+    audit_cli.add_parser(sub)
     return parser
 
 
@@ -134,11 +166,15 @@ def main(
     *,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
+    stdin: TextIO | None = None,
 ) -> int:
     _make_streams_safe(
         *(real for given, real in ((stdout, sys.stdout), (stderr, sys.stderr)) if given is None)
     )
     out, err = stdout or sys.stdout, stderr or sys.stderr
+    # Where a person answers an approval question. Only asked when it and
+    # ``err`` are both terminals (cli/approval.py).
+    answers = stdin or sys.stdin
     args = build_parser().parse_args(argv)
     try:
         settings = Settings.from_env()
@@ -147,12 +183,18 @@ def main(
         return EXIT_USAGE
 
     if args.command == "tools":
-        return _cmd_tools(settings, out)
+        return _cmd_tools(settings, out, err)
+    if args.command == "plugins":
+        return plugins_cli.run(args, settings, out, err, answers)
+    if args.command == "policy":
+        return policy_cli.run(args, settings, out, err, answers)
+    if args.command == "audit":
+        return audit_cli.run(args, settings, out, err)
     if args.command == "sessions":
         return sessions_cli.run(args, settings, out, err)
     if args.command == "knowledge":
         return knowledge_cli.run(args, settings, out, err)
-    return _cmd_run(args, settings, out, err)
+    return _cmd_run(args, settings, out, err, answers)
 
 
 def _make_streams_safe(*streams: object) -> None:
@@ -178,18 +220,33 @@ def _make_streams_safe(*streams: object) -> None:
             stream.reconfigure(errors="backslashreplace")
 
 
-def _cmd_tools(settings: Settings, out: TextIO) -> int:
-    registry = builtin_registry()
+def _cmd_tools(settings: Settings, out: TextIO, err: TextIO) -> int:
+    """The tools of this workspace: built-ins and its enabled plugins' tools.
+
+    This loads the enabled plugins, like a run does, because a plugin's tool
+    descriptions come from its code.
+    """
+    try:
+        document = security.load_policy(settings).document
+        registry, _plugins = security.build_registry(settings, document)
+    except (StorageError, PluginError) as exc:
+        print(terminal_safe(f"error: {security.error_text(exc)}", keep="\n"), file=err)
+        return EXIT_EXECUTION_FAILED
+    policy = security.workspace_policy(settings, document)
     for name in registry.names():
         tool = registry.get(name)
         if tool is None:  # pragma: no cover - names() and get() share one dict
             continue
-        granted = "granted" if name in settings.allowed_tools else "denied"
-        print(f"{name:<16} {tool.risk.value:<12} {granted:<8} {tool.description}", file=out)
+        status = security.tool_status(policy, tool)
+        origin = tool.plugin or "built-in"
+        line = f"{name:<32} {tool.risk.value:<12} {status:<8} {origin:<16} {tool.description}"
+        print(terminal_safe(line), file=out)
     return EXIT_OK
 
 
-def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
+def _cmd_run(
+    args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
+) -> int:
     overrides: dict[str, object] = {}
     if args.provider is not None:
         overrides["provider"] = args.provider
@@ -224,8 +281,9 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
     try:
         store, session_id = _open_session(args, settings, err, announce=verbose)
         retriever = _open_knowledge(args, settings, err, announce=verbose)
+        registry, policy, audit, audit_key = _open_security(args, settings, err, announce=verbose)
     except _SessionUnavailable as exc:
-        print(terminal_safe(f"error: {exc}"), file=err)
+        print(terminal_safe(f"error: {exc}", keep="\n"), file=err)
         return EXIT_USAGE
 
     events = EventBus()
@@ -234,11 +292,19 @@ def _cmd_run(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
     if args.events_file:
         events.add(JsonlSink(args.events_file))
 
-    granted = [t for t in settings.allowed_tools if t not in set(args.deny_tool)]
+    granted = [
+        name
+        for name in registry.names()
+        if (tool := registry.get(name)) is not None
+        and security.tool_status(policy, tool) != "denied"
+    ]
     runtime = AgentRuntime(
         provider=provider,
-        registry=builtin_registry(),
-        policy=AllowlistPolicy(granted),
+        registry=registry,
+        policy=policy,
+        approver=ConsoleApprover(stdin=stdin, err=err, preapproved=args.approve),
+        audit=audit,
+        audit_key=audit_key,
         model=model,
         limits=settings.limits(),
         events=events,
@@ -340,6 +406,56 @@ def _open_session(
         # prompt was written to disk.
         print(terminal_safe(f"[SESSION] Saving this conversation to {path} ({scope})"), file=err)
     return store, session_id
+
+
+def _open_security(
+    args: argparse.Namespace, settings: Settings, err: TextIO, *, announce: bool
+) -> tuple[ToolRegistry, WorkspacePermissionPolicy, AuditLog | None, bytes | None]:
+    """The tools, the policy and the audit log of this run's workspace (ADR-0018).
+
+    All three are decided here, before the model is called, from what a
+    person configured. With no stored policy and no plugin this is the
+    built-in registry and an allowlist, as before, and no database is opened.
+
+    The audit log is used when the workspace has a stored policy, or when
+    ``VANTHOR_AUDIT`` asks for it everywhere. It is opened here so that a log
+    that can't be opened stops the run before it starts, instead of failing
+    every tool call one by one.
+    """
+    path, scope = settings.database_path(), settings.scope()
+    try:
+        loaded = security.load_policy(settings)
+        registry, plugins = security.build_registry(settings, loaded.document)
+        audited = loaded.stored is not None or settings.audit
+        audit = security.open_store(path) if audited else None
+        audit_key = security.open_argument_key(path) if audited else None
+    except (StorageError, PluginError) as exc:
+        raise _SessionUnavailable(security.error_text(exc)) from exc
+    unknown = sorted(set(args.approve) - set(registry.names()))
+    if unknown:
+        # A pre-approval for a tool that doesn't exist here is a typo, or a
+        # script written for another workspace. Saying nothing would leave
+        # the person believing something was approved.
+        raise _SessionUnavailable(
+            f"--approve names {', '.join(unknown)}, which is not a tool in {scope} "
+            "(see `vanthor tools`)"
+        )
+    if announce:
+        for plugin in plugins:
+            print(
+                terminal_safe(
+                    f"[PLUGIN] Loaded {plugin.name} {plugin.version} "
+                    f"({len(plugin.tools)} tool(s)) for {scope}"
+                ),
+                file=err,
+            )
+        if audit is not None:
+            print(
+                terminal_safe(f"[AUDIT] Recording security decisions in {path} ({scope})"),
+                file=err,
+            )
+    policy = security.workspace_policy(settings, loaded.document, denied=args.deny_tool)
+    return registry, policy, audit, audit_key
 
 
 def _open_knowledge(

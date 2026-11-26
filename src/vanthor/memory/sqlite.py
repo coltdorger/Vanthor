@@ -167,6 +167,72 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 3",
         ),
     ),
+    Migration(
+        # Workspace policies and the audit log (ADR-0018). The triggers make
+        # the log append-only for anything that goes through SQL without
+        # first dropping them: an UPDATE or DELETE on it is an error.
+        version=4,
+        name="workspace policies and the audit log",
+        statements=(
+            """
+            CREATE TABLE workspace_policies (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                document     TEXT NOT NULL,
+                revision     TEXT NOT NULL,
+                updated_at   TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id)
+            )
+            """,
+            """
+            CREATE TABLE audit_log (
+                user_id       TEXT    NOT NULL,
+                workspace_id  TEXT    NOT NULL,
+                sequence      INTEGER NOT NULL CHECK (sequence >= 1),
+                created_at    TEXT    NOT NULL,
+                type          TEXT    NOT NULL,
+                actor         TEXT    NOT NULL,
+                execution_id  TEXT    NOT NULL,
+                data          TEXT    NOT NULL,
+                previous_hash TEXT    NOT NULL,
+                hash          TEXT    NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, sequence)
+            )
+            """,
+            """
+            CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log
+            BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END
+            """,
+            """
+            CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
+            BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END
+            """,
+            "PRAGMA user_version = 4",
+        ),
+    ),
+    Migration(
+        # Append-only, third trigger (ADR-0018, review fixes). ``INSERT OR
+        # REPLACE`` resolves a primary-key conflict by removing the old row,
+        # and SQLite does not run DELETE triggers for that removal (unless
+        # recursive triggers are on). So a record could be replaced in place
+        # by an insert. A BEFORE INSERT trigger runs before the conflict is
+        # resolved and sees the row that is about to be replaced.
+        version=5,
+        name="the audit log refuses an insert over an existing record",
+        statements=(
+            """
+            CREATE TRIGGER audit_log_no_replace BEFORE INSERT ON audit_log
+            WHEN EXISTS (
+                SELECT 1 FROM audit_log
+                WHERE user_id = NEW.user_id
+                  AND workspace_id = NEW.workspace_id
+                  AND sequence = NEW.sequence
+            )
+            BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END
+            """,
+            "PRAGMA user_version = 5",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 
