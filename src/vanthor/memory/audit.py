@@ -119,6 +119,18 @@ DELEGATION_REFUSED = "delegation.refused"
 # be read, and the tasks it is about. Never the checker's reason.
 VERIFICATION_SKIPPED = "verification.skipped"
 VERIFICATION_VERDICT = "verification.verdict"
+# v0.6 slice 4: shared context (ADR-0021, section 18). A delegated answer
+# that the harness put before a person as possible project knowledge is a
+# ``knowledge.proposed`` record: the proposal, the task and agent that
+# answered, the task and agent that asked, the tree, and a keyed digest of
+# the text. One that was due and was not stored says so, with the reason.
+# A person's decision about a proposal is a record of its own, in the write
+# that makes it: accepting is the only way a model's text becomes knowledge.
+# Never the text.
+KNOWLEDGE_PROPOSED = "knowledge.proposed"
+KNOWLEDGE_PROPOSAL_SKIPPED = "knowledge.proposal_skipped"
+KNOWLEDGE_PROPOSAL_ACCEPTED = "knowledge.proposal_accepted"
+KNOWLEDGE_PROPOSAL_REJECTED = "knowledge.proposal_rejected"
 
 
 class _Frozen(BaseModel):

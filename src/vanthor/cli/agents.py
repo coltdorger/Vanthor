@@ -71,6 +71,7 @@ from vanthor.memory.agents import (
     TaskRecord,
     TaskStatus,
 )
+from vanthor.memory.conflicts import CONFLICT_WORDS
 from vanthor.memory.delegated import Verification
 from vanthor.memory.delegation import (
     DELEGATE_TOOL,
@@ -82,6 +83,7 @@ from vanthor.memory.delegation import (
     authority_of,
     narrowed,
 )
+from vanthor.memory.proposals import MAX_PENDING_PROPOSALS, MAX_PROPOSAL_CHARS
 from vanthor.memory.runlog import InvalidEvent, StoredEvent
 from vanthor.memory.sqlite_agents import SQLiteAgentStore, has_agent_tables
 from vanthor.memory.sqlite_runlog import has_run_log_table
@@ -139,6 +141,12 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
         help="have nothing check what the agent's tasks delegate any more. A check that is "
         "already queued is cancelled in the same write, and the task that waits for it goes "
         "on with the answer shown as not checked",
+    )
+    update.add_argument(
+        "--no-propose-knowledge",
+        action="store_true",
+        help="no longer store what the agent's tasks delegate as proposals for project "
+        "knowledge. Proposals that already wait for a person stay until they are decided",
     )
     update.add_argument(
         "--no-approve", action="store_true", help="withdraw every approval given beforehand"
@@ -328,6 +336,17 @@ def _add_config_options(parser: argparse.ArgumentParser) -> None:
         "next run is shown the verdict beside the answer. A verdict changes nothing by "
         "itself. AGENT must be another agent than this one and than the one that did the "
         "work. The check is counted against this agent's budget and the tree's bounds",
+    )
+    parser.add_argument(
+        "--propose-knowledge",
+        action="store_true",
+        default=None,
+        help="when a task this agent delegated completes, the harness (no model) stores its "
+        "answer as a PROPOSAL for this workspace's project knowledge. A proposal is "
+        "retrieved by nobody: a person reads each one and accepts or rejects it "
+        "(`vanthor knowledge proposals`). Only an accepted one is stored as knowledge, and "
+        f"every later run of every agent here may then be shown it. At most "
+        f"{MAX_PENDING_PROPOSALS} proposals wait at a time",
     )
     parser.add_argument("--max-iterations", type=int, help="model calls per run")
     parser.add_argument("--max-tool-calls", type=int, help="tool calls per run")
@@ -532,6 +551,18 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
                             if child.verification is None
                             else {"verification": _verification_json(child.verification)}
                         ),
+                        # Only for answers that were given to the same
+                        # request and do not agree (section 18).
+                        **(
+                            {
+                                "conflict": {
+                                    "group": child.conflict,
+                                    "kind": child.conflict_kind,
+                                }
+                            }
+                            if child.conflict
+                            else {}
+                        ),
                     }
                     for child in children
                 ],
@@ -584,9 +615,12 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
                         else f". Checked by agent {child.verification.agent_id} (task "
                         f"{child.verification.task_id}): {_verdict_text(child.verification)}"
                     )
+                    + _conflict_text(child.conflict, child.conflict_kind)
                 ),
                 file=out,
             )
+        if any(child.conflict for child in children):
+            print(f"  {CONFLICT_LEGEND}", file=out)
         if checked is not None:
             print(
                 terminal_safe(
@@ -705,6 +739,9 @@ def _tree(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
                 "per_task": MAX_DELEGATIONS_PER_TASK,
                 "tasks": MAX_TREE_TASKS,
             },
+            # How many groups of answers do not agree. The harness marks
+            # them and resolves none.
+            "conflicts": len({node.conflict for node in nodes if node.conflict}),
             "tasks": [
                 {
                     "task": node.task_id,
@@ -723,6 +760,14 @@ def _tree(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
                     "verifies": node.verifies or None,
                     "verdict": node.verdict or None,
                     "verdict_parsed": node.verdict_parsed if node.verdict else None,
+                    # For answers of one task's children that were given to
+                    # the same request and do not agree (section 18): the
+                    # number those tasks share, and how they differ.
+                    "conflict": (
+                        {"group": node.conflict, "kind": node.conflict_kind}
+                        if node.conflict
+                        else None
+                    ),
                     "created_at": _iso(node.created_at),
                     "finished_at": _iso(node.finished_at),
                 }
@@ -764,6 +809,7 @@ def _tree(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
             by += "  (its stored delegation can't be read: where it hangs is a guess)"
         if node.wait_until is not None and node.status in {"queued", "running"}:
             by += f"  (waited for until {_stamp(node.wait_until)} UTC)"
+        by += _conflict_text(node.conflict, node.conflict_kind, lead="  ! ")
         marker = "*" if node.task_id == args.task else " "
         return (
             f"{marker} {'  ' * node.depth}{node.task_id}  {node.agent_id or '?'}  {state}  "
@@ -785,6 +831,8 @@ def _tree(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
         if node.task_id not in shown_ids:
             # Its parent is not among this tree's rows. Shown all the same.
             print(terminal_safe(line(node)), file=out)
+    if any(node.conflict for node in nodes):
+        print(f"  ! {CONFLICT_LEGEND}", file=out)
     print(
         "  `vanthor agents task ID` shows one task with its answer, `vanthor agents log ID` "
         "what happened in its runs.",
@@ -919,6 +967,12 @@ def _config(args: argparse.Namespace, base: AgentConfig) -> AgentConfig:
         changes["verify_with"] = None
     elif args.verify_with is not None:
         changes["verify_with"] = args.verify_with
+    if getattr(args, "no_propose_knowledge", False):
+        if args.propose_knowledge:
+            raise _UsageError("--no-propose-knowledge and --propose-knowledge can't both be given")
+        changes["propose_knowledge"] = False
+    elif args.propose_knowledge:
+        changes["propose_knowledge"] = True
     if getattr(args, "no_tools", False):
         changes["tools"] = ()
     elif args.tool:
@@ -1005,6 +1059,7 @@ def _create_or_update(
     delegation_lines = [
         *_delegation_lines(settings, args.agent, config),
         *_verification_lines(settings, args.agent, config),
+        *_proposal_lines(config),
     ]
     for line in _agent_lines(args.agent, config):
         print(terminal_safe(line), file=err)
@@ -1446,8 +1501,35 @@ def _agent_lines(agent_id: str, config: AgentConfig, status: str = "") -> list[s
         )
     if config.verify_with is not None:
         lines.append(f"  checked by:    {config.verify_with} (what its tasks delegate)")
+    if config.propose_knowledge:
+        lines.append(
+            "  proposes:      what its tasks delegate, as project knowledge for a person to decide"
+        )
     if config.instructions:
         lines.append(f"  instructions:  {config.instructions}")
+    return lines
+
+
+def _proposal_lines(config: AgentConfig) -> list[str]:
+    """What a person is shown, before the question, about answers being
+    proposed as project knowledge (ADR-0021, section 18): who proposes,
+    what a proposal is and is not, and what accepting one means."""
+    if not config.propose_knowledge:
+        return []
+    lines = [
+        "  proposed knowledge: when a task this agent delegated completes, the harness "
+        "stores its answer as a proposal. No model asks for it, and no model chooses the "
+        "text: it is the answer, whole.",
+        "    a proposal is not knowledge: no run is shown it. `vanthor knowledge proposals "
+        "list | show | accept | reject` is where a person decides each one.",
+        "    an accepted answer is stored as project knowledge, and every later run of "
+        "every agent of this workspace may be shown it, as untrusted reference data. It is "
+        "a model's text: read it before you accept it.",
+        f"    at most {MAX_PENDING_PROPOSALS} proposals wait at a time, each at most "
+        f"{MAX_PROPOSAL_CHARS} characters, and a text is proposed once.",
+    ]
+    if not config.delegates:
+        lines.append("    note: this agent delegates to nobody, so there is nothing to propose.")
     return lines
 
 
@@ -1664,6 +1746,22 @@ def _approved(tool: str, config: AgentConfig) -> str:
     if origin is None:
         return f"{tool} (origin not stored: declined until it is approved again)"
     return f"{tool} (built-in)" if origin == BUILTIN_ORIGIN else f"{tool} (plugin {origin})"
+
+
+# Said once under a view that shows a conflict: what the mark means, and
+# what it does not.
+CONFLICT_LEGEND = (
+    "conflict N: these tasks were asked the same thing by the same task and their answers "
+    "(or the verdicts on one answer) are not the same. Found by comparing texts. The "
+    "harness chose none of them: the task that asked is shown all, marked."
+)
+
+
+def _conflict_text(group: int, kind: str, *, lead: str = ". ") -> str:
+    """How a view says that a task's answer and a sibling's do not agree."""
+    if not group:
+        return ""
+    return f"{lead}conflict {group} ({CONFLICT_WORDS.get(kind, 'differ')})"
 
 
 def _verdict_text(check: Verification | None) -> str:

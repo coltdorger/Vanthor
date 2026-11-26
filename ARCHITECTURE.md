@@ -50,7 +50,7 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 | `security/` | Sentinel (initial) | Permission policy (default deny), the per-workspace policy document and its evaluator, and human approval. Pure decisions, no I/O | `PermissionPolicy`, `AllowlistPolicy`, `WorkspacePolicy`, `WorkspacePermissionPolicy`, `PluginGrant`, `ToolRule`, `Approver`, `ApprovalResponse`, `DenyingApprover` |
 | `plugins/` | Nexus | The plugin manifest, discovery of available plugins, loading the ones a workspace enabled, and the host process their code runs in (section 9) | `PluginManifest`, `PluginCandidate`, `PluginSetup`, `discover`, `load`, `code_digest`, `host_process.load_hosted` |
 | `context/` | Memory (initial) | Assembles each model request: system prompt, history, tools, and retrieved knowledge as untrusted reference data. Keeps all of it within a budget | `ContextBuilder`, `ContextBudget`, `fit_to_budget`, `render_reference` |
-| `memory/` | Memory (initial) | Durable conversations and project knowledge, isolated by user and workspace: the storage protocols, their SQLite adapters with schema migrations, deterministic chunking, and retrieval (sections 7 and 8). Also workspace policies and the audit log (section 9), and registered agents with their task queue, run history, schedules, triggers and the stored event log of their runs (section 10), and delegations between agents (section 11) | `Delegations`, `DelegationRecord`, `Authority`, `DelegatedResult`, `SQLiteDelegationStore`, `AgentRegistry`, `TaskQueue`, `AgentConfig`, `TaskRecord`, `Claim`, `RunRecord`, `SQLiteAgentStore`, `ScheduleStore`, `ScheduleSpec`, `ScheduleRecord`, `SQLiteScheduleStore`, `TriggerStore`, `TriggerRecord`, `SQLiteTriggerStore`, `RunLog`, `EventRow`, `StoredEvent`, `stored_data`, `SQLiteRunLog`, `AuditLog`, `AuditEntry`, `AuditRecord`, `PolicyStore`, `SQLiteSecurityStore`, `SessionStore`, `Scope`, `SessionRecord`, `StoredMessage`, `SQLiteSessionStore`, `KnowledgeStore`, `DocumentRecord`, `SQLiteKnowledgeStore`, `chunk_text`, `KnowledgeRetriever`, `RetrievedChunk`, `Embedder` |
+| `memory/` | Memory (initial) | Durable conversations and project knowledge, isolated by user and workspace: the storage protocols, their SQLite adapters with schema migrations, deterministic chunking, and retrieval (sections 7 and 8). Also workspace policies and the audit log (section 9), and registered agents with their task queue, run history, schedules, triggers and the stored event log of their runs (section 10), and delegations between agents with proposed knowledge and conflicts (section 11) | `Proposal`, `SQLiteProposalStore`, `find_conflicts`, `Delegations`, `DelegationRecord`, `Authority`, `DelegatedResult`, `SQLiteDelegationStore`, `AgentRegistry`, `TaskQueue`, `AgentConfig`, `TaskRecord`, `Claim`, `RunRecord`, `SQLiteAgentStore`, `ScheduleStore`, `ScheduleSpec`, `ScheduleRecord`, `SQLiteScheduleStore`, `TriggerStore`, `TriggerRecord`, `SQLiteTriggerStore`, `RunLog`, `EventRow`, `StoredEvent`, `stored_data`, `SQLiteRunLog`, `AuditLog`, `AuditEntry`, `AuditRecord`, `PolicyStore`, `SQLiteSecurityStore`, `SessionStore`, `Scope`, `SessionRecord`, `StoredMessage`, `SQLiteSessionStore`, `KnowledgeStore`, `DocumentRecord`, `SQLiteKnowledgeStore`, `chunk_text`, `KnowledgeRetriever`, `RetrievedChunk`, `Embedder` |
 | `agents/` | Agents (initial) | What one agent can do with another: the `delegate` tool, built for one claimed task (section 11). Imports `memory`, `tools` and `core`, and only `cli` imports it | `delegate_tool`, `DelegateArguments`, `DelegationRefused` |
 | `runtime/` | Core | Execution lifecycle, explicit state machine, bounded loop, limits, cancellation | `AgentRuntime`, `Execution`, `ExecutionState`, `ExecutionLimits`, `CancellationToken` |
 | `observability/` | Sentinel / Command | Structured events and pluggable sinks | `Event`, `EventType`, `EventBus`, `ConsoleSink`, `JsonlSink`, `MemorySink` |
@@ -811,6 +811,31 @@ vanthor agents run-due                                  (cli/worker.py)
   lines, the checker's reason. The runtime did not change beyond two keys of an event.
 - **Schema, a third time.** Migration 13 adds the column and the table. A read-only store
   reads a version 12 database as it is (`'' AS verifies`, no verdicts).
+- **Proposed knowledge (slice 4, ADR-0021 section 18).** `AgentConfig.propose_knowledge`
+  says that what an agent delegates is proposed. In `finish`, after the verification step,
+  the write that completes delegated work calls `propose_answer`: a savepoint that inserts
+  one row into `knowledge_proposals` (migration 14) with a `knowledge.proposed` record, or
+  leaves a `knowledge.proposal_skipped` record with a reason (`empty`, `too_long`,
+  `not_text`, `not_canonical`, `duplicate`, `queue_full`, `nobody_waits`, `asker_disabled`,
+  `invalid`, `failed`). `memory/proposals.py` has the
+  rules without SQL (the text's form, the bounds, the title, `shown_as_stored`). The text
+  is prepared by the worker (`TaskOutcome.proposable`: a document's form first, secrets
+  removed after that, section 18.10) and the store changes no character of it. The row is not a task: no
+  statement of the queue names the table and no retrieval reads it.
+  `memory/sqlite_proposals.py` has the reads and the two decisions. `accept` is one
+  transaction: re-read under the lock, compare hashes, `store_document` (the one function
+  that writes a document's rows, shared with `knowledge add`), mark the row decided and
+  empty its text, append the record. Only `cli/proposals.py` calls it.
+- **Conflicts (slice 4).** `memory/conflicts.py` is a pure function over the results a
+  parent is shown: completed work children with the same request in canonical form (lenient)
+  whose answers differ (`answers`, compared strictly: line endings and trailing white space
+  aside), or whose equal answers were accepted and rejected
+  (`verdicts`). `results_for` passes its results through `marked`, which puts the members
+  of a group next to each other and numbers the group, and `tree` numbers groups across
+  the tree. The context builder writes the mark on the result's first delimiter line.
+  Nothing is stored, so nothing was migrated for it, and nothing that decides reads it.
+- **Schema, a fourth time.** Migration 14 adds the one table. A read-only store reads a
+  version 13 database as it is, and finds no proposals.
 - **Why a package.** The tool needs `tools` (to be a tool) and `memory` (to reach the
   queue). `memory` may not import `tools`, and `cli` is wiring. `agents/` sits beside
   `runtime` and `plugins`, imports neither, and only `cli` imports it
@@ -834,6 +859,8 @@ task retention, and a check of stored agents against the audit log. From the v0.
 (ADR-0021): a share of the budget per child or a cost limit per tree, cancelling the
 children of a parent that failed, stopping a child that is running when its parent stops
 waiting, checking the final answer of the task a person queued, a verifier with tools, a
-rule that a task does not go on without a verdict, an agent writing to project knowledge, conflict
-resolution, agent templates, agent-to-agent messages, and delegation from `vanthor run`. Each has a home in the
+rule that a task does not go on without a verdict, an agent's own tool for proposing
+knowledge, proposing the answer of the task a person queued, retention of decided
+proposals, a comparison of answers by meaning, the harness or a model resolving a conflict,
+agent templates, agent-to-agent messages, and delegation from `vanthor run`. Each has a home in the
 roadmap, and none of them requires changing the loop's contract.

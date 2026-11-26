@@ -682,6 +682,61 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 13",
         ),
     ),
+    Migration(
+        # Shared context (ADR-0021, slice 4, section 18). A delegated answer
+        # that may become project knowledge is first a *proposal*: a row
+        # here, which no retrieval reads. A person accepts or rejects each
+        # one, and accepting is the write that stores the document.
+        # * text: the answer as a document would hold it, cleaned of secrets
+        #   when the answer was stored. Kept only while the proposal is
+        #   pending: the write that decides it empties the column (an
+        #   accepted text is in ``documents``, a rejected one is nowhere).
+        # * content_hash: SHA-256 of that text. It stays, so that the same
+        #   text is not put before a person twice.
+        # * the task and agent that answered, the task and agent that
+        #   asked, and the tree's first task: where the text came from.
+        # No foreign key to a task: a prune removes tasks and must not fail
+        # on, or cascade into, this table (as for agent_delegations).
+        # Nothing existing changes. A store that only looks reads a version
+        # 13 database with the statements of before and finds no proposal
+        # (sqlite_agents.READABLE_VERSIONS).
+        version=14,
+        name="delegated answers proposed as project knowledge",
+        statements=(
+            """
+            CREATE TABLE knowledge_proposals (
+                user_id         TEXT    NOT NULL,
+                workspace_id    TEXT    NOT NULL,
+                id              TEXT    NOT NULL,
+                task_id         TEXT    NOT NULL,
+                agent_id        TEXT    NOT NULL,
+                parent_task_id  TEXT    NOT NULL,
+                parent_agent_id TEXT    NOT NULL,
+                root_task_id    TEXT    NOT NULL,
+                text            TEXT    NOT NULL,
+                content_hash    TEXT    NOT NULL,
+                char_count      INTEGER NOT NULL CHECK (char_count >= 0),
+                status          TEXT    NOT NULL
+                                CHECK (status IN ('pending', 'accepted', 'rejected')),
+                created_at      TEXT    NOT NULL,
+                decided_at      TEXT,
+                decided_by      TEXT    NOT NULL DEFAULT '',
+                document_id     TEXT    NOT NULL DEFAULT '',
+                seq             INTEGER NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE INDEX knowledge_proposals_by_status
+                ON knowledge_proposals (user_id, workspace_id, status, seq)
+            """,
+            """
+            CREATE INDEX knowledge_proposals_by_hash
+                ON knowledge_proposals (user_id, workspace_id, content_hash)
+            """,
+            "PRAGMA user_version = 14",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

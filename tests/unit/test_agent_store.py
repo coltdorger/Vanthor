@@ -986,6 +986,8 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
         "agent_delegations",
         # And migration 13 (ADR-0021, section 17): the verdicts of checks.
         "agent_verdicts",
+        # And migration 14 (ADR-0021, section 18): the proposals of knowledge.
+        "knowledge_proposals",
     ):
         connection.execute(f"DROP TABLE {table}")
     # And migration 10's column on the ledger, so that this is a version 6

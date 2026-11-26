@@ -41,6 +41,7 @@ from vanthor.memory.agents import (
     TaskRecord,
 )
 from vanthor.memory.audit import DELEGATION_REFUSED, AuditEntry
+from vanthor.memory.conflicts import Compared, find_conflicts, marked
 from vanthor.memory.delegated import DelegatedResult, Verification
 from vanthor.memory.delegation import (
     DELEGATE_TOOL,
@@ -168,7 +169,7 @@ _SQL_VERDICT_MARK = (
     "WHERE user_id = ? AND workspace_id = ? AND task_id = ? AND verifies != ''"
 )
 # What the store that writes reads its own rows at.
-LATEST = VERIFY_VERSION
+LATEST = VERIFY_VERSION  # no later migration changed a delegation's row
 
 
 def authority_hash(document: str) -> str:
@@ -370,6 +371,11 @@ class SQLiteDelegationStore:
         a child of its own: it is on the child it checks, as that child's
         ``verification``, with the verdict the harness read.
 
+        Children whose answers were given to the same request and do not
+        agree carry a ``conflict`` number and stand next to each other,
+        where the first of them was delegated
+        (:mod:`vanthor.memory.conflicts`). Nothing is left out for it.
+
         A child whose delegation row can't be read is in it as
         ``unreadable``, with nothing of its task: one bad row must not keep
         its parent from running, and must not be passed on as if it were
@@ -415,11 +421,17 @@ class SQLiteDelegationStore:
                     checks.setdefault(child.verifies, _verification(connection, scope, child))
                     continue
                 results.append(_result(connection, scope, child))
-            return tuple(
-                result.model_copy(update={"verification": checks[result.task_id]})
-                if result.task_id in checks and result.status != "unreadable"
-                else result
-                for result in results
+            # Answers of this task's children that were given to the same
+            # request and do not agree are marked as that, and stand next
+            # to each other (section 18). Worked out here, from the texts
+            # as stored, before anything is cut for showing.
+            return marked(
+                tuple(
+                    result.model_copy(update={"verification": checks[result.task_id]})
+                    if result.task_id in checks and result.status != "unreadable"
+                    else result
+                    for result in results
+                )
             )
 
     def subject_of(self, scope: Scope, task_id: str) -> DelegatedResult | None:
@@ -509,6 +521,7 @@ class SQLiteDelegationStore:
                             update={"verdict": str(verdict[0]), "verdict_parsed": bool(verdict[1])}
                         )
                 nodes.append(node if readable else node.model_copy(update={"unreadable": True}))
+            conflicts = _tree_conflicts(connection, scope, rows, nodes)
             now = self._clock()
         # A task waits while a child of it is not over and is still waited
         # for: the same question the queue asks (``_SQL_NEXT_DUE``).
@@ -519,11 +532,59 @@ class SQLiteDelegationStore:
             and (node.wait_until is None or node.wait_until > now)
         }
         return tuple(
-            node.model_copy(update={"waiting": True})
-            if node.status == "queued" and node.task_id in open_parents
-            else node
+            node.model_copy(
+                update={
+                    "waiting": node.status == "queued" and node.task_id in open_parents,
+                    "conflict": conflicts.get(node.task_id, (0, ""))[0],
+                    "conflict_kind": conflicts.get(node.task_id, (0, ""))[1],
+                }
+            )
             for node in nodes
         )
+
+
+def _tree_conflicts(
+    connection: Connection,
+    scope: Scope,
+    rows: list[tuple[DelegationRecord, bool]],
+    nodes: list[TreeNode],
+) -> dict[str, tuple[int, str]]:
+    """Which tasks of a tree are in conflict with a sibling: the same
+    question as :func:`~vanthor.memory.conflicts.marked` asks for one
+    task's children, asked for each task of the tree that delegated, with
+    the groups numbered through the tree. Only the comparison leaves here:
+    no objective and no answer goes into a tree's view."""
+    verdicts: dict[str, str] = {}
+    for node in nodes:
+        if node.verifies and node.verdict and node.verdict_parsed:
+            # The first check of a task is the one that counts, as in
+            # ``results_for``.
+            verdicts.setdefault(node.verifies, node.verdict)
+    by_parent: dict[str, list[Compared]] = {}
+    for row, readable in rows:
+        if not readable or row.verifies:
+            continue
+        facts = connection.execute(
+            _SQL_TASK_FACTS, (scope.user_id, scope.workspace_id, row.task_id)
+        ).fetchone()
+        if facts is None or str(facts[1]) != "completed" or facts[4] is None:
+            continue
+        by_parent.setdefault(row.parent_task_id, []).append(
+            Compared(
+                key=row.task_id,
+                request=str(facts[3]),
+                answer=str(facts[4]),
+                verdict=verdicts.get(row.task_id, ""),
+            )
+        )
+    found: dict[str, tuple[int, str]] = {}
+    offset = 0
+    for compared in by_parent.values():
+        groups = find_conflicts(compared)
+        for key, (number, kind) in groups.items():
+            found[key] = (offset + number, kind)
+        offset += len({number for number, _kind in groups.values()})
+    return found
 
 
 # ---------------------------------------------------------------- the rules

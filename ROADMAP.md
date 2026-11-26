@@ -169,7 +169,9 @@ slices. Slice 1 (the release-gate core: delegation) is implemented on `feat/v06-
 its own test through the real CLI in separate processes
 (`tests/security/test_delegation_gate.py`), with the mock provider. Slice 2 (parallel
 children and waiting, ADR-0021 section 15) is implemented on `feat/v06-parallel`. Slice 3
-(independent verification, ADR-0021 section 17) is implemented on `feat/v06-verify`. **Nothing has been tried
+(independent verification, ADR-0021 section 17) is implemented on `feat/v06-verify`. Slice 4
+(shared context and conflicts, ADR-0021 section 18) is implemented on `feat/v06-context`:
+all four slices are built. **Nothing has been tried
 with a real model**, and that matters more here than in any earlier milestone: whether a
 model ends its run after delegating, and what it does with another agent's answer, is
 behaviour the mock provider can't show (ADR-0021, section 13 and decision 16).
@@ -184,8 +186,8 @@ behaviour the mock provider can't show (ADR-0021, section 13 and decision 16).
 | Observable histories (the release gate) | 🟡 slice 1. `vanthor agents tree TASK`, `agents task` (who delegated it, what it delegated), the stored log of every run (`agents log`, with a `delegation.results` event for what a run was shown), and audit records (`task.enqueued` by `delegation`, `delegation.refused`) |
 | Parallel independent work | 🟡 slice 2. One run can hand work to up to 3 agents, each with a call of its own. Its task waits for all of them (or for the stored deadline) and its next run is shown every child, in the order they were asked. How many run at the same moment is the number of workers, as for any tasks (v0.5) |
 | Independent verification | 🟡 slice 3. A person names a verifier per delegating agent (`agents create \| update --verify-with`, confirmed and audited). When a delegated task completes, the harness (no model) queues a task for the verifier in the same write. It is shown the request and the answer as marked data, runs with no tools, and must end with a `VERDICT` line that carries a random token chosen for that check, and `accepted`, `rejected` or `unsure`: anything else, also a verdict line the work wrote, is recorded as `unsure`, never as accepted. Never the agent that did the work, the agent that asked, one above, or one whose own work is below. The delegating task waits for the check as for the work (same deadline) and is shown the verdict beside the answer. A verdict causes nothing: no retry, no trigger. A check counts in the tree and the chain and is paid for by the agent the tree began with. Not checked: the final answer of the task a person queued. A verdict is a second model's opinion, not proof |
-| Shared project context | ⬜ slice 4. Agents of a workspace already read the same project knowledge (v0.3). Writing to it is not built |
-| Conflict resolution | ⬜ slice 4 |
+| Shared project context | 🟡 slice 4. Agents of a workspace already read the same project knowledge (v0.3). New: a delegated answer can be *proposed* as knowledge. The harness (no model, no tool) proposes the whole answer when the agent that asked is stored with `agents create \| update --propose-knowledge` (confirmed and audited). A proposal is a row no run is shown. A person decides each with `vanthor knowledge proposals list \| show \| accept \| reject`: one per command, never automatic, `--yes` only with the text's `--sha256`, document and decision and audit record in one transaction. At most 16,000 characters, 50 waiting, once per text. Where it came from (task, agent, asking task and agent, tree, hash) stays with it. A person's approval is a check, not a proof |
+| Conflict resolution | 🟡 slice 4. Answers of one task's children to the same request text that are not the same text (or the same answer accepted by one check and rejected by another) are shown to the task next to each other and marked, and in `agents tree` and its JSON. **The harness resolves nothing**: it does not choose, hold back or store anything. A comparison of characters, with known misses (differently worded requests) and over-marking (reworded answers) |
 
 **Waiting on the founder** (ADR-0021, "Decisions for the founder", 1 to 18. 17 and 18 are
 from the review: a withdrawn delegation failing the work still queued for it, and one count
@@ -214,10 +216,24 @@ a withdrawn verifier failing queued checks, **checking the first task's own answ
 the checker's reason being shown to the parent, a different model being a note, and **a
 real model before slice 4** (decisions 16 and 26 are still open, and this slice depends on
 the answer more than any other).
+From slice 4 (decisions 44 to 58): **who proposes knowledge (the harness, from a stored
+flag: no tool and no model)**, a proposal being a row and never a task, the whole answer or
+nothing up to 16,000 characters, 50 waiting, **a text being proposed once whatever was
+decided**, a decision emptying the stored text, **one accept per command and `--yes` only
+with `--sha256`**, the title never being the model's, a keyed digest in the audit log, a
+verdict holding no proposal back, **what "disagree" means (the same request text, different
+answer text)**, a conflict being a view with nothing stored, conflicting answers shown next
+to each other, a version 13 database read as it is, and **a real model before v0.6 is
+called done** (16, 26 and 42 are still open). From its review (decisions 59 to 63, and 50
+and 54 amended): **a proposal holding only what a terminal draws**, the store changing no
+character of a proposed text, an answer nobody waits for not being proposed, the gutter, and
+an accepted proposal whose document was removed.
 
 **Agent:** Claude Code. The plan and slice 1 are on `feat/v06-plan` (PR #70), with the fixes
 of its review (ADR-0021, section 14: an unbounded loop of a trigger and a delegation list,
 a held task holding its agent's queue, authority revoked after a delegation, an unreadable
 delegation row, and two flaky tests). Two more decisions for the founder came out of it
 (17 and 18). Slice 2 is on `feat/v06-parallel` and merged into `milestone/v0.6` with its
-review fixes (section 16). Slice 3 is on `feat/v06-verify`, not yet reviewed.
+review fixes (section 16). Slice 3 is on `feat/v06-verify`, merged with its review fixes
+(section 17.11). Slice 4 is on `feat/v06-context`, with the fixes of its review (section
+18.10).

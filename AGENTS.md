@@ -95,7 +95,8 @@ src/vanthor/
   memory/         durable sessions, project knowledge, workspace policies, the audit log,
                   budgets and the usage ledger, registered agents, their task queue,
                   their schedules and triggers, the stored event log of their runs,
-                  retention (what a prune removes), and delegations between agents:
+                  retention (what a prune removes), delegations between agents, and
+                  proposals of knowledge with the conflicts between answers:
                   the storage protocols, their SQLite adapters (sqlite.py is the only module
                   that may import sqlite3), chunking and retrieval
   agents/         what one agent can do with another: the `delegate` tool, built for one
@@ -172,8 +173,8 @@ that would otherwise be queued again for nobody. What is below a task that faile
 (ADR-0021, decision 12, and section 16). Only
 `cli/worker.py` binds a ledger to a second agent (`for_agent(payer, also=runner)`): a
 delegated run is counted against the agent that pays and the agent that runs it, and a
-second agent can only narrow what a run may spend. A database at schema version 12 is read
-as it is by a store that only looks (`READABLE_VERSIONS`): whoever adds migration 14
+second agent can only narrow what a run may spend. A database at schema version 13 is read
+as it is by a store that only looks (`READABLE_VERSIONS`): whoever adds migration 15
 decides again.
 
 Verification (ADR-0021, section 17): only `cli/agents.py` names an agent's verifier
@@ -190,6 +191,30 @@ exact line, and anything else is `unsure`, never `accepted`: do not loosen
 and no update, nothing that decides (which task is due, a claim, a cancel, a trigger)
 reads it, and a checking task fires no trigger
 (`tests/security/test_verification_gate.py`).
+
+Shared context (ADR-0021, section 18): a model's text reaches project knowledge only as a
+proposal that a person accepts. Only `finish` in `memory/sqlite_agents.py` stores a proposal
+(`propose_answer`), from the flag a person stored on the agent that asked
+(`--propose-knowledge`, only `cli/agents.py`), and the proposal is the whole answer or
+nothing. No tool and no model can propose, name, title or word one: never add a tool or an
+argument for it. The worker prepares the text (`TaskOutcome.proposable`): in a document's
+form first, cleaned of secrets after that. Never transform a text after it was cleaned of
+secrets: `propose_answer` changes no character and skips what a document's form would still
+change. A proposal holds only what a terminal draws (`shown_as_stored`): refuse, don't strip. Only `cli/proposals.py` calls `accept` and `reject`
+(`memory/sqlite_proposals.py`), one proposal per command, and `--yes` needs the text's
+whole `--sha256`, which only `show` prints, computed from the text it prints: never add a
+way to accept several, or automatically, and never print the hash without the text. `knowledge_proposals` is
+read by no retrieval and by nothing that decides about the queue, a proposal holds no task,
+and a failure to propose never fails the task that answered. A document's rows are written by
+one function (`store_document` in `memory/sqlite_knowledge.py`). Proposed text is model
+output: print it through `terminal_safe` between delimiter lines with a fresh token, each
+line behind the gutter, and
+keep it out of audit records (a keyed digest only). A conflict
+(`memory/conflicts.py`) is worked out on every read from the stored rows and stored
+nowhere: it marks answers (requests compared leniently, answers strictly: calling two
+answers the same hides a mark), and nothing that decides (due, claim, cancel, trigger, check,
+proposal) may read it. The harness never picks between answers
+(`tests/security/test_context_gate.py`).
 
 Don't create empty packages for future subsystems (scheduler, …). Create them when
 the first real code for them lands.

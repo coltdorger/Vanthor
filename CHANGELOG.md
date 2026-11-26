@@ -8,6 +8,31 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Fixed
 
+- **Review fixes for v0.6 slice 4** (ADR-0021, section 18.10). None of this was released.
+  - **A proposal could spell a redacted secret plainly.** Secrets were removed from the raw
+    answer, and the proposal was then put in a document's form, which folds fullwidth
+    letters and removes zero-width characters and soft hyphens: a secret written with one
+    of those was reassembled, stored, shown, and after an accept retrievable. The worker
+    now cleans the text after it is in that form, and the store changes no character of
+    it (a text that form would still change is skipped as `not_canonical`).
+  - A proposal holds only characters a terminal draws. An answer with variation selectors
+    (which can hide bytes), unassigned or private-use characters, unusual spaces or a form
+    feed is not proposed (`not_text`), and `accept` refuses such a stored text.
+  - `knowledge proposals list` prints no hash, in text or JSON, and `accept --yes` needs all
+    64 characters of `--sha256` (was: 12 or more, which `list` printed).
+  - `show` and `accept` compute the hash of the text they print and refuse a row whose text
+    and hash do not belong together (`text_matches_sha256` in `show --json`).
+  - An answer is not proposed after its tree was cancelled, when the task that asked is over
+    or went on without it (`nobody_waits`), or when the asking agent is switched off
+    (`asker_disabled`).
+  - Conflicts: answers are compared strictly (only line endings and trailing white space are
+    passed over). `10⁵` and `105`, `True` and `true`, or code that differs in indentation
+    are now marked. Requests are still compared ignoring case and spacing.
+  - Proposed text is printed behind a gutter (`  | `), so no line of it can pass for a line
+    of the command.
+  - `show` says when the document of an accepted proposal was removed since
+    (`document_stored` in JSON).
+
 - **Review fixes for v0.6 slice 2** (ADR-0021, section 16). None of this was released.
   - **A delegated task that was running when nobody waited for it any more could be
     queued and run again, for nobody**: after its parent completed past the deadline, or
@@ -75,6 +100,45 @@ All notable changes to VANTHOR are documented here. The format follows
   turn, and quotes every delegated answer it is shown (it quoted the first).
 
 ### Added
+
+- **v0.6 slice 4: shared context and conflicts** (ADR-0021, section 18, with fifteen more
+  decisions for the founder, 44 to 58). The last slice of v0.6. Tried with the mock provider
+  only.
+  - `vanthor agents create | update --propose-knowledge` has the answers an agent's tasks
+    get back stored as *proposals* of project knowledge, and `agents update
+    --no-propose-knowledge` switches it off. Confirmed and audited like every change to an
+    agent. An agent without the option is stored exactly as before.
+  - **The harness proposes, never a model.** In the write that completes a delegated task.
+    There is no tool and no argument for it. The proposal is the whole answer or nothing: at
+    most 16,000 characters, plain text, at most 50 waiting per workspace, and a text is
+    proposed once whatever was decided. Each answer that was due and not proposed leaves a
+    `knowledge.proposal_skipped` record with the reason.
+  - `vanthor knowledge proposals list | show | accept | reject`. A proposal is shown to no
+    run. `accept` shows the text (marked as written by a model, between delimiter lines
+    with a random token), asks, and stores the document, the decision and the audit record
+    in one transaction, after comparing the text's SHA-256 with what was shown. One
+    proposal per command. Without a terminal, `--yes` needs `--sha256` (all 64 characters,
+    which only `show` prints). The document's
+    source is `proposal:<id>` and its title is the harness's or `--title`. A decision
+    empties the proposal's stored text.
+  - **Conflicts.** Children of one task that were given the same request (the same text,
+    ignoring case and spacing) and whose answers are not the same text (compared strictly:
+    see the review fixes above) are shown to the task
+    next to each other, marked `conflict: N (answers differ)` on a delimiter line. The same
+    answer accepted by one check and rejected by another is marked `verdicts differ`. The
+    harness chooses nothing and stores nothing about it. `agents tree` and `agents task`
+    show the mark, and `agents tree --json` gains `conflicts` and a per-task `conflict`.
+  - New audit record types `knowledge.proposed`, `knowledge.proposal_skipped`,
+    `knowledge.proposal_accepted`, `knowledge.proposal_rejected`. They hold a keyed digest
+    of the text, never the text.
+  - Migration 14 (one table, `knowledge_proposals`). Read-only commands read a version 13
+    database as it is.
+  - Changed for existing setups: conflicting answers are placed next to each other in the
+    message a task is shown, so their order can differ from slice 3. `run-due --json` gains
+    `proposal` and `proposal_skipped` on a task's entry.
+  - Limits, as documented: a person's approval is a check and not a proof. The conflict
+    rule compares characters, so it misses differently worded requests and marks reworded
+    answers. Decided proposals are not pruned.
 
 - **v0.6 slice 3: independent verification** (ADR-0021, section 17, with fourteen more
   decisions for the founder, 29 to 43). Tried with the mock provider only.

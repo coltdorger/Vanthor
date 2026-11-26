@@ -90,6 +90,14 @@ class DelegatedResult(BaseModel):
     # verdict line must carry (``memory.verification``). The harness's own,
     # never a text: it is stated in the frame, outside every delimiter.
     verdict_token: str = Field(default="", pattern=r"^([0-9a-f]{16})?$")
+    # Not 0: this answer and the others of the same task that carry this
+    # number were given to the same request and do not agree (slice 4,
+    # section 18 of the ADR, :mod:`vanthor.memory.conflicts`). The harness
+    # found that by comparing texts. It chose none of them.
+    conflict: int = Field(default=0, ge=0)
+    # ``answers``: the answers differ. ``verdicts``: the answers are the
+    # same text, and one was accepted by its check and another rejected.
+    conflict_kind: Literal["", "answers", "verdicts"] = ""
 
 
 def _cut(text: str, limit: int) -> str:
