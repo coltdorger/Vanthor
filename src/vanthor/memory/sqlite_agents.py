@@ -76,6 +76,7 @@ from vanthor.memory.agents import (
     AgentStatus,
     AgentTrend,
     Claim,
+    DedupeKeyPruned,
     Enqueued,
     Finished,
     Fired,
@@ -587,13 +588,17 @@ class SQLiteAgentStore:
                 if pruned is not None:
                     # The task that held the key is gone, and the key is
                     # not free: "one task per key, ever" outlives the task.
-                    # There is no task to hand back, so this is an error
-                    # that says what happened, not a quiet nothing.
-                    raise StorageError(
+                    # There is no task to hand back, so this is its own
+                    # kind of answer, which says what happened.
+                    raise DedupeKeyPruned(
                         f"agent {agent_id} already had a task with the key {dedupe_key} "
                         f"(task {pruned[0]}, removed by `vanthor agents prune` on "
                         f"{str(pruned[1])[:10]}). A key is never free again: nothing was "
-                        "queued. Use another key to queue this as new work"
+                        "queued. Use another key to queue this as new work",
+                        agent_id=agent_id,
+                        dedupe_key=dedupe_key,
+                        task_id=str(pruned[0]),
+                        pruned_at=str(pruned[1]),
                     )
             now = self._clock()
             task_id = insert_task(

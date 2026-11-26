@@ -131,9 +131,11 @@ changes a trigger, and only the queue fires one, in the write that ends a task
 which cleans a text of secrets before it cuts it. `memory` gets the cleaning function handed
 in: it does not import `security`. What a run writes outside the database
 (`--events-file`, a background run's console lines) goes through the same cleaning, in
-`cli/runlog.py`. A command that only looks opens its store with `read_only=True`: such a
+`cli/runlog.py`. An `agents` command that only looks (this includes `agents prune` without `--apply`) opens
+its store with `read_only=True`: such a
 store migrates nothing and can't write, and a command that changes something opens the
-writing store only after its checks and its question. Only `cli/prune.py` prunes, and only
+writing store only after its checks and its question. This is a rule of the `agents`
+commands: `budget show` still migrates the database it reads (issue #66). Only `cli/prune.py` prunes, and only
 `memory/sqlite_retention.py` has a `DELETE` for a task, a run or a stored event: each repeats
 the finished statuses in its own `WHERE`, none names the audit log or the usage ledger, and the
 audit record is appended in the same transaction. The worker never prunes. An agent's budget

@@ -150,12 +150,14 @@ tasks, 4 triggers per agent), a loop of triggers being bounded instead of refuse
 target agent, **what the stored log holds (content, cleaned of known secrets)**, no digest of
 the log in the audit log, the stored answer being cleaned of secrets, retention now being
 urgent, and the worker's exit code when a bound was reached or a log was not stored. From
-slice 4 (decisions 34 to 43): pruning being manual with no default age, pruned runs leaving
+slice 4 (decisions 34 to 44): pruning being manual with no default age, pruned runs leaving
 the metrics, a pruned task's dedupe key staying taken, what a prune keeps back and never
 touches, no `VACUUM`, **an agent over its budget waiting instead of failing**, **agent
 memory (deferred)**, **the approval inbox (deferred to v0.8)**, no policy rules per agent,
-and trends being plain UTC days and weeks with no verdict.
+trends being plain UTC days and weeks with no verdict, and whether every background run is
+written to the usage ledger (44, from the review).
 
 **Agent:** Claude Code. Slice 1 is merged (PR #61). Slice 2 is on `feat/v05-scheduling`,
 waiting for review. Slice 3 (stored events and triggers) is on `feat/v05-events`, waiting
-for review. Slice 4 (operate) is on `feat/v05-operate`, waiting for review.
+for review. Slice 4 (operate) is on `feat/v05-operate` (PR #67), with the fixes of its
+review (ADR-0020, section 12.9).

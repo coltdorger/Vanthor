@@ -135,10 +135,12 @@ def test_old_work_is_pruned_and_an_agent_is_held_to_its_budget_with_nobody_there
     assert pruned[0] == "retention.pruned" and json.loads(pruned[1])["tasks"] == 1
     assert vanthor("audit", "verify").returncode == 0
 
-    # The budget: what the agent spent so far is all it gets today.
-    spent = vanthor.shown("agents", "show", "reporter")["budget"][0]["spent"]
-    assert float(spent) > 0
-    vanthor.ok("agents", "update", "reporter", "--budget-day", spent, "--yes")
+    # The budget. A real process has a real clock, so nothing here may
+    # depend on which UTC day a run was counted for (review L6: "what it
+    # spent today is all it gets today" broke when the test ran across
+    # midnight). A budget of 0 holds on every day: the model has a price.
+    assert vanthor.sql("SELECT agent_id, status FROM usage_runs") == [("reporter", "settled")]
+    vanthor.ok("agents", "update", "reporter", "--budget-day", "0", "--yes")
     free = vanthor.shown("agents", "enqueue", "other", SUM)["id"]
     start = vanthor("agents", "run-due", "--json", "--quiet")
     summary = json.loads(start.stdout)
@@ -240,7 +242,6 @@ def test_a_task_a_run_and_an_event_are_deleted_in_one_module_only():
             assert f"DELETE FROM {table}" not in text, (path, table)  # noqa: S608 - text match, no query
     deleting = {name: sql for name, sql in statements().items() if sql.startswith("DELETE")}
     assert sorted(deleting) == [
-        "_SQL_DELETE_OLD_EVENTS",
         "_SQL_DELETE_TASK",
         "_SQL_DELETE_TASK_EVENTS",
         "_SQL_DELETE_TASK_RUNS",
@@ -390,8 +391,11 @@ def test_slice_4_adds_nothing_that_listens_runs_or_evaluates():
         for forbidden in ("socket", "subprocess", "pickle", "threading", "asyncio", "http"):
             assert not any(n == forbidden or n.startswith(forbidden + ".") for n in names), name
         text = (SRC / name).read_text(encoding="utf-8")
-        for word in ("eval(", "exec(", "os.system", "sleep("):
+        for word in ("eval(", "exec(", "os.system"):
             assert word not in text, (name, word)
+        # Nothing waits, with one exception that is the point of it: the
+        # command lets other writers in between two writes of a large prune.
+        assert text.count("sleep(") == (1 if name == "cli/prune.py" else 0), name
     # memory/ still imports nothing above it for this.
     for name in ("memory/retention.py", "memory/sqlite_retention.py"):
         assert not any(

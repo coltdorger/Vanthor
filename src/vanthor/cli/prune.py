@@ -12,6 +12,16 @@ so it is built to do less than it is asked rather than more:
   one time, and handed to the look and to the removal. What was shown and
   what is removed are chosen by the same moment.
 * **No age is assumed.** There is no right one.
+* **It never removes more than it showed.** What a person confirmed is a
+  number of tasks. The first write checks, under the lock, that no more
+  would go now, and refuses the whole prune otherwise. Every later write
+  is told how many tasks are still covered. A task that became removable
+  in between is left, and the command says to run it again.
+* **It lets the others in.** A large prune is many short writes, and
+  between two of them the command waits a moment with the database
+  closed (:func:`pause`). SQLite does not hand its write lock out in turn:
+  a worker that waits for it tries again every so often, and would find
+  it taken every time if one write followed the other at once.
 
 What may be removed at all is the store's business
 (:mod:`vanthor.memory.sqlite_retention`): only tasks that are over, never
@@ -24,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TextIO
@@ -32,7 +43,12 @@ from vanthor.cli import security
 from vanthor.cli.approval import confirm
 from vanthor.config.settings import Settings
 from vanthor.core.errors import StorageError
-from vanthor.memory.retention import MIN_PRUNE_AGE_SECONDS, PruneRequest, PruneResult
+from vanthor.memory.retention import (
+    DEFAULT_PRUNE_BATCH,
+    MIN_PRUNE_AGE_SECONDS,
+    PruneRequest,
+    PruneResult,
+)
 from vanthor.memory.sqlite_agents import SQLiteAgentStore
 from vanthor.memory.sqlite_retention import SQLiteRetention, has_prunable_tables
 from vanthor.observability.events import terminal_safe
@@ -45,6 +61,15 @@ _SECONDS = {"h": 3600.0, "d": 86400.0}
 # A prune is a loop of short writes. This bounds the loop, far above
 # anything a database here holds.
 _MAX_BATCHES = 100_000
+# How many tasks one write removes. A name of this module so that a test
+# can make a prune of five tasks take three writes.
+BATCH = DEFAULT_PRUNE_BATCH
+# How long the database is left alone between two writes. A writer that
+# waits for SQLite's lock asks again at most every 100 ms (the steps of
+# SQLite's own busy handler), so this gives each of them at least two
+# tries. It is what makes a large prune slower on purpose: 60,000 tasks are
+# 120 writes and half a minute of waiting.
+PAUSE_SECONDS = 0.25
 
 
 class _UsageError(Exception):
@@ -87,6 +112,13 @@ def add_parser(actions: argparse._SubParsersAction[argparse.ArgumentParser]) -> 
 def now() -> datetime:
     """The moment a prune counts back from. Replaced in tests."""
     return datetime.now(UTC)
+
+
+def pause() -> None:
+    """Leave the database to other writers for a moment, between two
+    writes of one prune. Nothing is open while it waits. Replaced in tests,
+    which then are all of the time there is."""
+    time.sleep(PAUSE_SECONDS)
 
 
 def age_seconds(text: str, option: str) -> float:
@@ -159,13 +191,22 @@ def _prune(
         )
         print(f"Nothing was removed ({reason}).", file=err)
         return EXIT_FAILED
-    removed = _remove(path, settings, request, method)
+    removed = _remove(path, settings, request, method, found)
     code = _say(args, out, request, removed, applied=True)
+    if removed.beyond:
+        # Not an error: everything that was shown and confirmed is gone.
+        print(
+            "note: more tasks can be removed now than were shown (a trigger chain ended, or "
+            "a schedule moved on, while this ran). They were left: run the command again to "
+            "see them.",
+            file=err,
+        )
     if removed.skipped:
         print(
             terminal_safe(
-                f"error: {removed.skipped} task(s) could not be removed and are still there. "
-                "Everything else was removed"
+                f"error: {removed.skipped} task(s) could not be removed and are still there, "
+                "whole: the database refused something about each (a row that points at it, "
+                "or an error while it was removed). Everything else was removed"
             ),
             file=err,
         )
@@ -187,17 +228,31 @@ def _request(args: argparse.Namespace, moment: datetime) -> PruneRequest:
         raise _UsageError("--agent must be the ID of an agent") from exc
 
 
-def _remove(path: Path, settings: Settings, request: PruneRequest, method: str) -> PruneResult:
-    """Every batch of one prune, each a write of its own with its record."""
+def _remove(
+    path: Path, settings: Settings, request: PruneRequest, method: str, shown: PruneResult
+) -> PruneResult:
+    """Every batch of one prune, each a write of its own with its record,
+    and a pause between two of them in which nothing is held.
+
+    ``shown`` is what the person confirmed. The first batch refuses the
+    prune if more would go now. Each batch may remove only as many tasks as
+    ``shown`` still covers.
+    """
     store = SQLiteRetention(path)
     total = PruneResult()
-    for _ in range(_MAX_BATCHES):
+    for number in range(_MAX_BATCHES):
+        if number:
+            pause()
         batch = store.prune(
             settings.scope(),
             request,
             actor=security.actor(),
             confirmation=method,
+            limit=BATCH,
             cursor=total.cursor,
+            events_cursor=total.events_cursor,
+            shown=None if number else shown,
+            most_tasks=max(shown.tasks - total.tasks, 0),
         )
         total = total.plus(batch)
         if not batch.more:
@@ -266,6 +321,7 @@ def _say(
             "kept_back": {"chain": result.kept_chain, "newest": result.kept_latest},
             "keys_kept": result.keys,
             "skipped": result.skipped,
+            "more_than_shown": result.beyond,
         }
         print(json.dumps(shown, indent=2), file=out)
         return EXIT_OK

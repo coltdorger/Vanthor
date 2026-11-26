@@ -652,7 +652,11 @@ vanthor agents run-due         (cli/worker.py: started by cron, Task Scheduler o
   repeats `status IN ('completed', 'failed', 'cancelled')` in its own `WHERE`, so a wrong
   list of IDs still can't remove unfinished work. No statement names the audit log or the
   usage ledger. A write removes at most 500 tasks, each in a savepoint, and appends one
-  `retention.pruned` record before it commits. A pruned task's dedupe key moves to
+  `retention.pruned` record before it commits. Between two writes `cli/prune.py` waits with
+  the database closed: SQLite's lock is not handed out in turn, and writes that follow each
+  other at once keep a waiting worker out (ADR-0020, section 12.9). Only the look and the
+  first write count what would go, and the first write refuses a prune that grew since it
+  was shown. A pruned task's dedupe key moves to
   `agent_pruned_keys`, which `enqueue_once` reads: a key is never free again. Only
   `cli/prune.py` opens this store, read-only unless `--apply`, and it computes the cut-off
   moment once for the count and the delete. The worker does not import it.
@@ -667,7 +671,8 @@ vanthor agents run-due         (cli/worker.py: started by cron, Task Scheduler o
   agent's day and month inside the transaction that checks the workspace's budgets. The
   run's cap is the smallest of the three. The runtime is unchanged: it still only calls
   `reserve` and `settle` on the ledger it was handed. The worker looks at the agent's
-  budget *before* a claim and passes over an agent with nothing left, so its tasks wait
+  budget *before* a claim, and before a run is built for it (`_look_at_budget`, then
+  `_for_agent` with the run's own provider), and passes over an agent with nothing left, so its tasks wait
   instead of being handed back until they fail. The look is a courtesy: the reservation,
   under the write lock, is what decides (`AgentBudgetExceeded`, code `agent_budget`).
 - **`agents work` is `run-due` in a loop.** Each look is a whole start, so nothing is cached

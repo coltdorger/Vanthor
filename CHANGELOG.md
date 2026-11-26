@@ -23,7 +23,8 @@ All notable changes to VANTHOR are documented here. The format follows
     It keeps back a task whose trigger chain is still alive and the tasks a schedule or a
     trigger still points at, and counts them. A pruned task's `--dedupe-key` stays taken
     (`agent_pruned_keys`). Each write appends one `retention.pruned` audit record in the
-    same transaction, at most 500 tasks per transaction. The worker never prunes.
+    same transaction, at most 500 tasks per transaction, with a pause between two. The
+    worker never prunes.
   - **Trends.** `vanthor agents metrics --by day | week [--periods N]`: runs, completed
     rate, average duration and cost per UTC day or week (Monday), 7 periods by default, at
     most 90. An empty period is a line. No verdict is printed. `agents metrics` also says
@@ -44,6 +45,32 @@ All notable changes to VANTHOR are documented here. The format follows
   - **Not built, on purpose:** agent memory (deferred, with the form it should take),
     the approval inbox (deferred to v0.8), policy rules per agent (nothing is left to build
     without per-argument rules).
+
+- **Review of v0.5 slice 4** (ADR-0020, section 12.9, which explains each).
+  - **A large prune no longer starves other writers.** Its writes followed each other at
+    once, and SQLite does not hand its lock out in turn, so a worker that waited was
+    refused ("database is locked") while 60,000 tasks were pruned. The command now waits
+    0.25 s between two writes with the database closed, a batch no longer repeats the
+    look's counts, and `--events-older-than` is removed 500 tasks' events at a time instead
+    of in one statement. A large prune is slower on purpose.
+  - **`--budget-day 0` (or `--max-cost 0` beside a budget) with a priced model holds the
+    agent's tasks** instead of handing them back until they failed. The worker's look now
+    has both rules of the reservation, and the line it prints after a refused reservation
+    is the reservation's own.
+  - **`agents prune --apply` never removes more than it showed.** The first write refuses
+    the prune if more would go now, and a task that becomes removable while it runs is left
+    (`more_than_shown` in JSON, and a note).
+  - `agents enqueue --dedupe-key` with the key of a pruned task exits with 0 again and says
+    what happened (JSON: `"status": "pruned"`, `"created": false`). It was an error.
+  - An agent that waits for its budget no longer costs a run setup at every look, and
+    `agents work` says so once, not at every poll. The exit code is unchanged.
+  - A note when an agent gets a budget and has no `--max-cost`: each run then reserves all
+    the budget has left.
+  - `--budget-day`, `--budget-month` and `--max-cost` are at most 10^12, with at most 18
+    decimal places. `1e999999` was accepted and printed as a megabyte of zeros.
+  - Corrected: an agent's budget counts earlier spending only if the usage ledger was
+    already open for its runs (a workspace budget, or `VANTHOR_RECORD_USAGE`).
+  - The budget tests no longer depend on the real UTC day.
 
 - **v0.5 slice 3: events** (ADR-0020, section 11, with the reasoning and ten more decisions
   for the founder).

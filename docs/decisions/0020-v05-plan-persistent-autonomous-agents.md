@@ -106,7 +106,7 @@ session.
 | **1. Release-gate core** | Agent registry and stored configuration, persistent identities, a durable task queue with leases and fencing tokens, `agents run-due`, recovery of expired leases, per-agent run history and metrics, the gate test in separate processes | Implemented with this ADR |
 | **2. Scheduling** | Recurring schedules stored per agent (an interval, a daily time) that `run-due` turns into tasks, once per firing (a uniqueness key, so two workers can't both create it). What a missed firing does. `agents work --poll` as a foreground loop. Backoff between attempts. One running task per agent, if wanted. Task deduplication keys for `enqueue` | Implemented: section 10. Decisions 1, 8, 9 and 15 to 22 |
 | **3. Events** | A durable record of each background run's events (`agents log TASK`), so that what happened can be read without having passed `--events-file`. Operator-defined triggers: "when a task of agent A completes, queue this for agent B", stored and audited like an agent | Implemented: section 11. Decisions 10 and 24 to 33 |
-| **4. Operate** (planned as "per-agent control and memory") | Retention and pruning of tasks, runs and stored events, metrics over time, budgets per agent. Planned and **not built**, each with its reasons: policy rules per agent (nothing is left to build without per-argument rules), an agent's own memory across tasks (deferred, with the form it should take), an approval inbox (deferred to v0.8: it needs a run that can be suspended) | Implemented: section 12. Decisions 3, 5, 6, 11, 31 and 34 to 43 |
+| **4. Operate** (planned as "per-agent control and memory") | Retention and pruning of tasks, runs and stored events, metrics over time, budgets per agent. Planned and **not built**, each with its reasons: policy rules per agent (nothing is left to build without per-argument rules), an agent's own memory across tasks (deferred, with the form it should take), an approval inbox (deferred to v0.8: it needs a run that can be suspended) | Implemented: section 12. Decisions 3, 5, 6, 11, 31 and 34 to 44, and the review fixes in section 12.9 |
 
 Slice 1 was cut to be the smallest thing that passes the gate end to end, and nothing in it has
 to be redone by a later slice. Two things that look optional are in it on purpose: **leases**,
@@ -1361,17 +1361,21 @@ empties, for a case that needs a person's hand.
 ever (section 10.8). If pruning freed the key, a script that runs twice a year apart would
 queue the same work twice, and "never twice by accident" is the promise this whole design
 is built around. So a pruned task's key moves to a small table (`agent_pruned_keys`: the
-agent, the key, the task's ID and when), and an enqueue with that key is refused with a
-message that says the task was pruned. **Tradeoff:** that table is never emptied, and a key
+agent, the key, the task's ID and when), and an enqueue with that key queues nothing and
+says that the task was pruned: the same harmless "already there", with exit code 0, as
+before the prune (section 12.9, L1). **Tradeoff:** that table is never emptied, and a key
 is a label a person chose, so a little of a pruned task remains. Decision 36.
 
 **The audit record is in the same transaction.** Each write of the prune appends one
 `retention.pruned` record before it commits: how many tasks (by status), runs and events
 went, the two cut-off moments, the agent if one was named, how it was confirmed, and who.
 Never an ID's content, an objective or an answer. If the record can't be written, nothing
-is deleted. A large prune is done in several transactions of at most 500 tasks, so that it
-never holds the write lock for long (a worker's heartbeat needs it), and each has its own
-record.
+is deleted. A large prune is done in several transactions of at most 500 tasks (or, for
+events alone, 500 tasks' events), each with its own record, **and the command waits a
+quarter of a second between two of them with the database closed.** Short transactions
+alone do not let another writer in. The first version of this section claimed they did, and
+the review measured that they don't: section 12.9, M1 has what was wrong and why the pause
+is the fix.
 
 **The cut-off is computed once.** The command works out "90 days ago" one time, before it
 counts, and hands that moment to the count and to the delete. What a person confirmed and
@@ -1444,8 +1448,11 @@ call, under the write lock, and settles afterwards. That is what stops two runs 
 together from both spending the same remainder. An agent's budget needs exactly that
 guarantee, so it is the same function, with one more thing to compare against:
 
-1. Every background run's row in the usage ledger now names its agent (migration 10, one
-   column).
+1. A background run's row in the usage ledger names its agent (migration 10, one column).
+   *A row is only written when the ledger is open for that run:* the agent has a budget,
+   the workspace has one, or `VANTHOR_RECORD_USAGE` is set. So a budget set today counts
+   what the agent spent earlier **only if** one of those was true then. Otherwise it counts
+   from now (section 12.9, L3).
 2. `reserve` adds up what *this agent's* runs of the day and the month count for (spent, or
    reserved and not settled yet), in the same transaction as the workspace's own check.
 3. The run's cap is the smallest of: its own `max_cost`, what the workspace's budgets have
@@ -1616,6 +1623,14 @@ below version 10 as "nothing attributed to this agent yet", which is true of it.
 The rule from 11.7 still stands for migration 11: if it changes what a column *means*,
 reading as it is stops being safe.
 
+**Give an agent with a budget a cost limit per run as well.** A run reserves the most it
+may spend. Without `--max-cost` that is everything the agent's budget has left: a second
+run of the agent can't start while the first one runs, and a run that was killed holds the
+whole remainder until its reservation is released (`vanthor budget release`). With
+`--max-cost 0.25` each run holds 0.25. `agents create` and `agents update` print a note
+when a budget has no cost limit beside it, as `budget set` does for the workspace
+(section 12.9, L2). It is a note and not a refusal, because of decision 5.
+
 #### 12.8 What was tested, and what was not
 
 Unit tests with a clock that is handed in (`tests/unit/test_retention.py`,
@@ -1625,10 +1640,116 @@ check through the real CLI in separate processes (`tests/security/test_operate_g
 a prune that leaves the audit chain valid and a queued task alone, and an agent held by its
 own budget while another agent runs.
 
-Not shown: a prune of a database of realistic size (how long 500 tasks with a megabyte of
-events each hold the write lock was not measured), a prune racing a worker in separate
-processes (the unit tests order the two by hand), and anything with a real model or real
-prices.
+Not shown: a prune racing a worker in separate processes (the tests let a second writer in
+by hand, in the prune's own pause), a prune of tasks whose logs are a megabyte each, and
+anything with a real model or real prices.
+
+#### 12.9 Review fixes
+
+An independent review of this slice found no way to remove unfinished work, the audit log
+or the ledger, and no way past a budget. It found two things that behaved worse than this
+section said (M1, M2) and eight smaller ones. Each is below with what was wrong, what
+changed, and the tradeoff, because the reasons are more useful than the diff.
+
+**M1. A large prune starved every other writer.**
+
+- *What was wrong.* Section 12.1 said that transactions of 500 tasks keep a prune from
+  holding the write lock for long. Each transaction was short. But they followed each other
+  with nothing in between, and SQLite does not hand its lock out in turn: a writer that
+  waits does not queue, it *asks again* after a pause that grows to 100 ms. The prune
+  released the lock and took it again within microseconds, so the waiting writer found it
+  taken every time it asked. The review pruned 60,000 tasks in 120 transactions over 34
+  seconds, and a second writer with a 5 second timeout failed with "database is locked" six
+  times. In a worker that is a run that can't reserve, which fails, which uses up the
+  task's one attempt. Two things made it worse: every batch repeated the five counts of the
+  look, which read every old task (most of each batch's time), and `--events-older-than`
+  was one `DELETE` over every old event, under one lock.
+- *What changed.* (1) The counts are made once by the look and once more by the first
+  write. No later batch counts: a batch reads the rows it removes. (2) Events that go for
+  their age alone are removed 500 tasks' worth per transaction, before the tasks. A batch
+  is one kind of work. (3) Between two writes the command waits 0.25 seconds with nothing
+  open (`cli/prune.pause`).
+- *Why a pause, and not "at most N tasks per start, then run it again".* Bounding a start
+  does not fix the starving inside that start: twenty back-to-back writes are still seconds
+  in which nobody else gets in. And it turns one command into a loop a person has to write.
+  The pause attacks the cause. A waiting writer asks at least every 100 ms, so 250 ms gives
+  each at least two tries.
+- *The price.* A large prune is slower on purpose: 120 writes are 30 seconds of waiting.
+  The same 60,000 tasks now take 35 seconds, of which 5 are work (a write is about 40 ms,
+  it was about 280), and a second writer in a loop got the lock 2,800 times, waited at most
+  half a second, and was never refused. **It is still not a guarantee.** Nothing in SQLite
+  promises the waiter the lock. It is made very likely, and it was measured on one machine.
+- *The test* does not measure time. It replaces the pause with a second connection that
+  does not wait at all (`timeout=0`) and takes the write lock, in every pause of a prune of
+  three writes. If the prune held anything between two writes, that would fail at once.
+
+**M2. `--budget-day 0` failed an agent's tasks instead of holding them.**
+
+- *What was wrong.* The reservation has two rules: "nothing is left" and "0 admits only a
+  run whose every model is priced at 0". The worker's look before a claim had only the
+  first. An agent with a budget of 0 and a priced model passed the look, was claimed,
+  refused by the reservation and handed back, and at the eighth start its task was `failed`
+  with `handed_back_too_often`: exactly what the look exists to prevent. The line it printed
+  ("used up by another of its runs") was a guess, and wrong here.
+- *What changed.* One function says why an agent can't run (`_why_over_budget`), with both
+  rules, including a cost limit per run of 0, which the reservation also refuses for the
+  agent's budget. It is asked twice: before a run is built, from the settings, and after,
+  with the provider's own list of the models that may answer, which is how the runtime asks.
+  When the reservation still refuses (two workers), the line is the reservation's own
+  message.
+- *Tradeoff.* The rule now exists in two places, the reservation and the look, and they
+  have to agree. The look is deliberately the weaker one: where it can't tell (no price, a
+  price table that does not load), it says nothing and the reservation decides. A test
+  holds each of the two looks alone against the hand-back counter.
+
+**The smaller ones.**
+
+- **L1. A pruned key turned an enqueue that was harmless into an error.** `enqueue
+  --dedupe-key K` twice was exit 0 and "nothing was queued". After a prune of K's task it
+  was exit 1, so a cron line that had worked for a year failed on the day someone pruned.
+  It is exit 0 again, and says that the task was pruned (in JSON: `"status": "pruned"`,
+  `"created": false`). The store raises its own kind of error (`DedupeKeyPruned`), so a
+  caller that does not know about pruning still queues nothing.
+- **L2. A budget with no cost limit per run** reserves the whole remainder per run. Said
+  where the budget is set, and in section 12.3.
+- **L3. "A budget set later counts what was spent before" was not true.** The ledger is
+  only opened when someone has a budget or usage recording is on. The docstring and section
+  12.3 now say so. The alternative, opening the ledger for every background run, is cheap
+  to write and not a small change: it makes every agent's every run write usage rows in
+  workspaces that never asked for that, and usage recording being off by default was a
+  decision of v0.4. It is one line if the founder wants it. Decision 44.
+- **L4. `--apply` could remove more than it showed.** What was kept back was worked out
+  again by every batch, so a chain that ended while the person read the question released
+  its old tasks into a removal that had been confirmed without them. Now the first write
+  counts once under the lock and refuses the whole prune if more tasks, runs or events
+  would go than were shown, and every later write is told how many tasks are still covered
+  and leaves the rest (`more_than_shown`, and a note to run it again). *What this is not:*
+  a comparison of the tasks themselves. If one task left the set and another entered
+  between the look and the first write, the numbers match and the prune goes on. Holding
+  the exact list would mean carrying up to 60,000 IDs from the look to the write.
+- **L5. An agent that waits for its budget cost a whole run setup at every look**, and a
+  worker that polls printed one error line per poll. The budget is now looked at before
+  anything is built (one read with a connection that can't write). `agents work` says that
+  an agent was passed over once, and again only when what there is to say changes. Its
+  exit code is still 1. `run-due` is one look and says it every time.
+- **L6. The budget tests depended on the real UTC day** and failed across midnight. The
+  ledger, `agents show` and the worker's look now take the moment from one function
+  (`cli/budget.now`), which the tests fix at noon. The test that runs real processes can't
+  be handed a clock, so it uses a budget that holds on every day (0, with a priced model).
+- **L7. An amount had no upper bound.** `--budget-day 1e999999` was accepted and printed as
+  a megabyte of zeros, into the audit record too. An amount an agent is configured with
+  (`--max-cost` as well) is now at most 10^12 with at most 18 decimal places, in the model
+  and in the command. *Tradeoff:* a stored agent with a finer amount than that would no
+  longer be read. Nothing could have written one on purpose. The workspace's own budgets
+  (`budget set`, v0.4) have the same gap and are not changed here.
+- **L8. `budget show` migrates the database**, which the sentence in AGENTS.md about
+  commands that only look denied. That is v0.4's command and is tracked in issue #66. The
+  sentence now names the commands it is true for.
+- **Two notes.** `agents log` for a task with no events says that a prune may have removed
+  them. And a task a prune could not remove is reported as such whatever the reason was:
+  the savepoint that protects the other tasks does not tell a row that is in the way from
+  a disk that failed. The message now says both are possible. Telling them apart needs the
+  one module that may name `sqlite3` to classify errors, for every caller, and is left.
 
 ## Alternatives considered
 
@@ -1869,7 +1990,7 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
     totals per month after the rows are gone. **Recommendation:** not now. Prune events
     early and tasks late, and the numbers stay for as long as the tasks do.
 36. **A pruned task's dedupe key stays taken.** Built: the key moves to `agent_pruned_keys`
-    and an enqueue with it is refused, with a message that names the pruned task. Options:
+    and an enqueue with it queues nothing, exits with 0 and names the pruned task. Options:
     (a) as built; (b) the key is free again, and the preview says how many keys a prune
     frees. **Recommendation:** (a). "Never twice by accident" is the promise, and (b) makes
     a prune the one way to break it. The cost is a table that only grows, by a few dozen
@@ -1921,6 +2042,15 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
     keep it plain. If you want to be told when an agent's rate drops, that is a threshold
     you choose per agent, and it belongs with notifications (v0.8). The time zone follows
     decision 16.
+44. **Should every background run be written to the usage ledger?** (From the review,
+    section 12.9, L3.) Today a run's usage row exists only when the agent or the workspace
+    has a budget, or `VANTHOR_RECORD_USAGE` is set. So an agent's budget, set today, does
+    not know what the agent spent yesterday unless one of those was already true. Options:
+    (a) as built, and documented; (b) always open the ledger for a registered agent's run,
+    so that every agent's spending is on record from its first run. **Recommendation:** (b)
+    once you have decided it, not before. It is the more useful behaviour and one line of
+    code, and it reverses a default of v0.4 (no usage rows unless asked) for everyone who
+    has an agent, which is yours to say.
 
 ## Consequences
 

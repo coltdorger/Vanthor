@@ -95,9 +95,11 @@ class AgentAllowance(_Frozen):
     (ADR-0020, slice 4).
 
     The amounts are in the currency of the run's price table, like a run's
-    ``max_cost``. None means the agent has no budget for that period: its
-    runs are still recorded under its name, so that a budget set later
-    counts what was spent before.
+    ``max_cost``. None means the agent has no budget for that period. Its
+    runs are recorded under its name whenever the ledger is open for them
+    (the workspace has a budget, or usage is recorded), and only then: a
+    budget set later counts what was spent before only if the ledger was
+    open at the time. Otherwise it counts from the first run after it.
     """
 
     agent_id: str = Field(pattern=IDENTIFIER_PATTERN)

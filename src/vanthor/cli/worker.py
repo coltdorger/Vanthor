@@ -59,6 +59,7 @@ from typing import Protocol, TextIO
 
 from pydantic import ValidationError
 
+from vanthor.cli import budget as budget_cli
 from vanthor.cli import runlog, security
 from vanthor.cli.approval import NON_INTERACTIVE, PREAPPROVED
 from vanthor.cli.interrupt import (
@@ -70,9 +71,10 @@ from vanthor.cli.interrupt import (
 )
 from vanthor.config.settings import Settings
 from vanthor.context.builder import DEFAULT_SYSTEM_PROMPT, ContextBuilder
-from vanthor.core.errors import StorageError
+from vanthor.core.errors import ConfigurationError, StorageError
 from vanthor.gateway.accounting import PriceTable, format_money
 from vanthor.gateway.provider import ModelProvider
+from vanthor.gateway.routing import candidate_models
 from vanthor.memory import AuditLog, Retriever
 from vanthor.memory.agents import (
     AGENT_BUDGET_CODE,
@@ -100,8 +102,9 @@ from vanthor.memory.agents import (
 from vanthor.memory.schedules import ScheduleStore
 from vanthor.memory.sqlite_agents import SQLiteAgentStore, has_agent_tables
 from vanthor.memory.sqlite_schedules import SQLiteScheduleStore
+from vanthor.memory.sqlite_usage import read_agent_periods
 from vanthor.memory.store import Scope
-from vanthor.memory.usage import AgentAllowance, AgentSpending, SpendingLedger
+from vanthor.memory.usage import AgentAllowance, AgentSpending, PeriodStatus, SpendingLedger
 from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink, terminal_safe
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import CancellationToken, Execution, ExecutionLimits
@@ -407,6 +410,12 @@ class _Report:
     # The agents that were passed over because their own budget has no room.
     over_budget: list[dict[str, object]] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
+    # What a worker that loops has already said about agents it passed over
+    # for their budget. One set for all its looks: the same sentence is a
+    # problem once, not at every poll.
+    said: set[str] = field(default_factory=set)
+    # The message of the last run's error, for a line that explains it.
+    last_error: str = ""
     interrupted: bool = False
     # True: nothing more is claimed in this start (``problems`` says why).
     halted: bool = False
@@ -531,10 +540,14 @@ def work(
         "Ctrl-C or `vanthor stop` ends it"
     )
     rounds, failed, interrupted, stopped = 0, False, False, None
+    # An agent that is over its budget stays over it for hours. It is said
+    # (and makes the worker's exit code 1) when it is first seen and when
+    # what there is to say changes, not once per look.
+    said: set[str] = set()
     with handling_interrupts(request):
         while True:
             rounds += 1
-            report = _Report(worker=worker)
+            report = _Report(worker=worker, said=said)
             _start(
                 args,
                 settings,
@@ -719,6 +732,10 @@ def _work(
         claim: Claim | None = None
         if agent is not None and agent.status == "enabled":
             try:
+                # First what costs nothing: an agent whose budget has no
+                # room is passed over before a provider is built, a plugin
+                # is started or anything is opened for it.
+                _look_at_budget(settings, scope, agent)
                 parts = _for_agent(
                     open_run(
                         _agent_settings(settings, agent),
@@ -741,10 +758,7 @@ def _work(
                     # Not a fault of the agent: a limit a person set, doing
                     # what it is for. Its tasks wait. Said all the same, and
                     # with exit 1: work that was due did not start.
-                    report.over_budget.append({"agent": agent.id, "message": str(exc)})
-                    report.problems.append(
-                        f"agent {agent.id} was passed over and its tasks stay queued: {exc}"
-                    )
+                    _passed_over(report, agent.id, str(exc))
                 else:
                     report.problems.append(
                         f"task {due.id} of agent {agent.id} was not started and is still "
@@ -784,16 +798,17 @@ def _work(
                     )
                     if report.tasks and report.tasks[-1].get("error_code") == AGENT_BUDGET_CODE:
                         # The look above saw room and the reservation, which
-                        # decides, did not: another run of this agent took
-                        # it in between. The task was handed back. The
+                        # decides, did not. The task was handed back. The
                         # agent's next task would be too, so it is passed
-                        # over, and the other agents go on.
+                        # over, and the other agents go on. Why is what the
+                        # reservation said: this code does not guess.
                         skipped.add(agent.id)
-                        report.over_budget.append(
-                            {
-                                "agent": agent.id,
-                                "message": "its budget was used up by another of its runs",
-                            }
+                        _passed_over(
+                            report,
+                            agent.id,
+                            report.last_error
+                            or "the reservation refused it for the agent's budget",
+                            handed_back=str(report.tasks[-1]["task"]),
                         )
             finally:
                 # A task's plugin host processes end with the task (ADR-0019).
@@ -807,6 +822,25 @@ def _work(
                 return
 
 
+def _passed_over(report: _Report, agent_id: str, why: str, *, handed_back: str = "") -> None:
+    """Record that an agent's tasks wait for its budget.
+
+    Always in ``over_budget``. A problem (a line, and exit 1) only the first
+    time this worker has this to say: a worker that loops meets the same
+    agent at every look.
+    """
+    report.over_budget.append({"agent": agent_id, "message": why})
+    problem = (
+        f"agent {agent_id} was passed over and its tasks stay queued: {why}"
+        if not handed_back
+        else f"agent {agent_id} was passed over after task {handed_back} was handed back, "
+        f"and its tasks stay queued: {why}"
+    )
+    if f"{agent_id}: {why}" not in report.said:
+        report.said.add(f"{agent_id}: {why}")
+        report.problems.append(problem)
+
+
 def _allowance(agent: AgentRecord) -> AgentAllowance:
     """Whose runs these are and what the agent may spend, for the ledger."""
     return AgentAllowance(
@@ -814,16 +848,109 @@ def _allowance(agent: AgentRecord) -> AgentAllowance:
     )
 
 
+def _why_over_budget(
+    agent: AgentRecord, periods: tuple[PeriodStatus, ...], free: bool | None
+) -> str | None:
+    """Why no run of ``agent`` would be admitted now, or None.
+
+    The rule of the reservation (``sqlite_usage._admit_agent``), read
+    without the lock: this is what makes an agent *wait*, and the two must
+    agree, or a task is claimed, refused and handed back until it fails.
+
+    ``free``: whether every model that may answer is priced at 0. None: not
+    known here, and then the rule about a remainder of 0 is left to whoever
+    knows.
+    """
+    nothing_allowed = ""
+    for period in periods:
+        if period.other_currencies:
+            return (
+                f"its {period.period} budget is counted in {period.currency}, and its runs "
+                f"of {period.key} (UTC) were counted in "
+                f"{', '.join(period.other_currencies)}: two currencies can't be added"
+            )
+        if period.available < 0 or (period.available == 0 and period.amount > 0):
+            held = (
+                f", {format_money(period.reserved)} reserved by runs that have not finished"
+                if period.reserved
+                else ""
+            )
+            return (
+                f"its {period.period} budget of {format_money(period.amount)} "
+                f"{period.currency} has nothing left for {period.key} (UTC): "
+                f"{format_money(period.spent)} spent{held}"
+            )
+        if period.available == 0 and not nothing_allowed:
+            nothing_allowed = f"its {period.period} budget is 0 {period.currency}"
+    if not nothing_allowed and agent.config.max_cost == 0:
+        nothing_allowed = "its cost limit per run (--max-cost) is 0"
+    if nothing_allowed and free is False:
+        # A budget of 0 is not "used up": it admits a run that can spend
+        # nothing, and no other.
+        return (
+            f"{nothing_allowed}, which admits only a run whose every model is priced at 0, "
+            "and a model that may answer its runs has a price above 0. Its tasks wait until "
+            "that is changed (`vanthor agents update`)"
+        )
+    return None
+
+
+def _look_at_budget(settings: Settings, scope: Scope, agent: AgentRecord) -> None:
+    """The agent's budget, looked at before anything is built for its run.
+
+    Raises :class:`AgentOverBudget` when it has no room. It reads the
+    ledger with a connection that can't write, and builds no provider and
+    loads no plugin, so an agent that waits for its budget costs a worker
+    that polls one read per look.
+
+    Whatever can't be said from here is not decided here: a price table
+    that does not load, a model without a price, a ledger that can't be
+    read. :func:`_for_agent` looks again with the run's own provider, and
+    the reservation decides.
+    """
+    allowance = _allowance(agent)
+    if not allowance.limited:
+        return
+    try:
+        of_agent = _agent_settings(settings, agent)
+        prices = of_agent.prices()
+        models = budget_cli.priced_models(
+            of_agent,
+            scenario=False,
+            provider_name=of_agent.provider,
+            model=of_agent.provider_config().resolved_model(),
+        )
+        periods = read_agent_periods(
+            settings.database_path(),
+            scope,
+            allowance,
+            currency=prices.currency,
+            now=budget_cli.now(),
+        )
+    except (RunUnavailable, ConfigurationError, StorageError, ValueError):
+        return
+    found = [prices.price_for(provider, model) for provider, model in models]
+    free = (
+        None
+        if not found or any(price is None for price in found)
+        else all(price is not None and price.is_free for price in found)
+    )
+    problem = _why_over_budget(agent, periods, free)
+    if problem is not None:
+        raise AgentOverBudget(problem)
+
+
 def _for_agent(parts: RunParts, scope: Scope, agent: AgentRecord) -> RunParts:
     """``parts`` with a ledger that records the run under the agent's name
     and holds it to the agent's own budget (ADR-0020, slice 4).
 
-    Before anything is claimed, the agent's budget is looked at. With no
-    room, :class:`AgentOverBudget`: the agent is passed over and its tasks
-    wait, instead of each being claimed, refused by the reservation and
-    handed back until it fails. The look decides nothing else. A run that
-    is claimed still reserves under the write lock, and that is what holds
-    two workers that looked at the same moment.
+    Before anything is claimed, the agent's budget is looked at once more,
+    now with the ledger and the provider the run will use. With no room,
+    :class:`AgentOverBudget`: the agent is passed over and its tasks wait,
+    instead of each being claimed, refused by the reservation and handed
+    back until it fails. The look decides nothing else. A run that is
+    claimed still reserves under the write lock, and that is what holds two
+    workers that looked at the same moment.
 
     Fails closed: an agent with a budget and no ledger that can enforce it
     is not run.
@@ -843,25 +970,24 @@ def _for_agent(parts: RunParts, scope: Scope, agent: AgentRecord) -> RunParts:
             raise RunUnavailable(
                 f"the budget of agent {agent.id} can't be read: {exc.message}"
             ) from exc
-        for period in periods:
-            if period.other_currencies:
-                raise AgentOverBudget(
-                    f"its {period.period} budget is counted in {period.currency}, and its runs "
-                    f"of {period.key} (UTC) were counted in "
-                    f"{', '.join(period.other_currencies)}: two currencies can't be added"
-                )
-            if period.available < 0 or (period.available == 0 and period.amount > 0):
-                held = (
-                    f", {format_money(period.reserved)} reserved by runs that have not finished"
-                    if period.reserved
-                    else ""
-                )
-                raise AgentOverBudget(
-                    f"its {period.period} budget of {format_money(period.amount)} "
-                    f"{period.currency} has nothing left for {period.key} (UTC): "
-                    f"{format_money(period.spent)} spent{held}"
-                )
+        problem = _why_over_budget(agent, periods, _spends_nothing(parts))
+        if problem is not None:
+            raise AgentOverBudget(problem)
     return replace(parts, spending=ledger.for_agent(allowance))
+
+
+def _spends_nothing(parts: RunParts) -> bool:
+    """Whether every model that may answer this run is priced at 0: the
+    question the runtime asks before it reserves, asked the same way. A
+    model with no price is not free."""
+    try:
+        found = [
+            parts.prices.price_for(provider, model)
+            for provider, model in candidate_models(parts.provider, parts.model)
+        ]
+    except Exception:
+        return False
+    return bool(found) and all(price is not None and price.is_free for price in found)
 
 
 def _agent_settings(settings: Settings, agent: AgentRecord) -> Settings:
@@ -1015,6 +1141,7 @@ def _run_claim(
         )
         keeper.stop()
     report.interrupted = token.source == "interrupt" or handler.count > 0 or late_interrupt
+    report.last_error = outcome.error_message or ""
     entry: dict[str, object] = {
         "task": task.id,
         "agent": claim.agent.id,

@@ -22,6 +22,12 @@ What is specific to this store:
 * **The audit record is appended before the transaction commits**, by the
   function every other change uses. The audit log and the usage ledger are
   in no statement of this module.
+* **A batch is short, and counts nothing.** The five counts of a look
+  read every old task. They are made by the look, and once more by the
+  first batch under the write lock (to refuse a removal that grew since
+  it was shown). No later batch makes them: a batch reads the rows it
+  removes and no others. Events that go for their age alone are removed a
+  batch of tasks at a time as well, never in one statement.
 * **Nothing is parsed.** A prune reads IDs, statuses and keys, and compares
   ``finished_at`` as the text it is (it is always written in UTC with one
   width). A stored row that would not validate as a task can still be
@@ -37,6 +43,7 @@ from pathlib import Path
 from vanthor.core.errors import StorageError
 from vanthor.memory.audit import RETENTION_PRUNED, AuditEntry
 from vanthor.memory.retention import (
+    CURSOR_END,
     DEFAULT_PRUNE_BATCH,
     MAX_PRUNE_BATCH,
     PruneRequest,
@@ -113,11 +120,15 @@ _SQL_COUNT_EVENTS = (
     f"SELECT t.id FROM agent_tasks AS t WHERE {_GOES}) OR e.task_id IN ("
     f"SELECT t.id FROM agent_tasks AS t WHERE {_OLD}))"
 )
-# Removing, in the order the foreign keys ask for: events, runs, the task.
-_SQL_DELETE_OLD_EVENTS = (
-    "DELETE FROM agent_run_events WHERE user_id = ? AND workspace_id = ? AND task_id IN ("  # noqa: S608 - constants only
-    f"SELECT t.id FROM agent_tasks AS t WHERE {_OLD})"
+# The old tasks that still have stored events, a batch at a time: whose
+# events go for their age alone. Parameters: ``_OLD``, a cursor, a limit.
+_SQL_TASKS_WITH_OLD_EVENTS = (
+    "SELECT t.id, t.queue_seq FROM agent_tasks AS t "  # noqa: S608 - constants only
+    f"WHERE {_OLD} AND t.queue_seq > ? AND EXISTS (SELECT 1 FROM agent_run_events AS e "
+    "WHERE e.user_id = t.user_id AND e.workspace_id = t.workspace_id AND e.task_id = t.id) "
+    "ORDER BY t.queue_seq LIMIT ?"
 )
+# Removing, in the order the foreign keys ask for: events, runs, the task.
 _OWN_TASK_IS_OVER = (
     "task_id IN (SELECT t.id FROM agent_tasks AS t WHERE t.user_id = ? AND t.workspace_id = ? "  # noqa: S608 - constants only
     f"AND t.id = ? AND t.{_OVER})"
@@ -197,62 +208,98 @@ class SQLiteRetention:
         confirmation: str,
         limit: int = DEFAULT_PRUNE_BATCH,
         cursor: int = 0,
+        events_cursor: int = 0,
+        shown: PruneResult | None = None,
+        most_tasks: int | None = None,
     ) -> PruneResult:
         if not 1 <= limit <= MAX_PRUNE_BATCH:
             raise StorageError(f"one write of a prune removes 1 to {MAX_PRUNE_BATCH} tasks")
+        if most_tasks is not None and most_tasks < 0:
+            raise StorageError("a prune can't be allowed fewer than no tasks")
         key = (scope.user_id, scope.workspace_id)
         with self._database.transaction(write=True) as connection:
             now = self._clock()
-            kept = _count(connection, scope, request)
+            kept_chain = kept_latest = 0
+            if shown is not None:
+                # Once, under the lock, for the first batch: is what would
+                # go now still what the person was shown?
+                found = _count(connection, scope, request)
+                _refuse_more_than_shown(found, shown)
+                kept_chain, kept_latest = found.kept_chain, found.kept_latest
             events = runs = keys = skipped = 0
             statuses: dict[str, int] = {}
-            if request.events_before is not None:
-                events += connection.execute(
-                    _SQL_DELETE_OLD_EVENTS,
-                    (*key, *_old(scope, request.events_before, request.agent_id)),
-                ).rowcount
-            rows: list[tuple[object, ...]] = []
-            if request.tasks_before is not None:
+            more = beyond = False
+            old_events: list[tuple[object, ...]] = []
+            if request.events_before is not None and events_cursor < CURSOR_END:
+                old_events = connection.execute(
+                    _SQL_TASKS_WITH_OLD_EVENTS,
+                    (
+                        *_old(scope, request.events_before, request.agent_id),
+                        events_cursor,
+                        limit + 1,
+                    ),
+                ).fetchall()
+                if len(old_events) <= limit:
+                    # Nothing after these: the next batch does not look.
+                    events_cursor = CURSOR_END
+            if old_events:
+                # A batch of events and nothing else. The tasks, if any were
+                # asked for, are the batches after it.
+                for task_id, queue_seq in old_events[:limit]:
+                    one = (*key, task_id)
+                    events += connection.execute(_SQL_DELETE_TASK_EVENTS, (*one, *one)).rowcount
+                    if events_cursor < CURSOR_END:
+                        events_cursor = int(str(queue_seq))
+                more = events_cursor < CURSOR_END or request.tasks_before is not None
+            elif request.tasks_before is not None:
+                allowed = limit if most_tasks is None else min(limit, most_tasks)
                 rows = connection.execute(
                     _SQL_CANDIDATES,
-                    (*_old(scope, request.tasks_before, request.agent_id), cursor, limit + 1),
+                    (*_old(scope, request.tasks_before, request.agent_id), cursor, allowed + 1),
                 ).fetchall()
-            more, rows = len(rows) > limit, rows[:limit]
-            for task_id, agent_id, status, dedupe_key, queue_seq in rows:
-                cursor = int(str(queue_seq))
-                one = (*key, task_id)
-                try:
-                    with self._database.step(connection):
-                        gone_events = connection.execute(
-                            _SQL_DELETE_TASK_EVENTS, (*one, *one)
-                        ).rowcount
-                        gone_runs = connection.execute(_SQL_DELETE_TASK_RUNS, (*one, *one)).rowcount
-                        if dedupe_key:
-                            connection.execute(
-                                _SQL_KEEP_KEY, (*key, agent_id, dedupe_key, task_id, _stamp(now))
-                            )
-                        if connection.execute(_SQL_DELETE_TASK, one).rowcount != 1:
-                            # It was over when it was chosen, under this
-                            # lock. Whatever this is, the task stays whole.
-                            raise StorageError(f"task {task_id} was not removed")
-                except StorageError:
-                    skipped += 1
-                    continue
-                events += gone_events
-                runs += gone_runs
-                keys += 1 if dedupe_key else 0
-                statuses[str(status)] = statuses.get(str(status), 0) + 1
+                more, rows = len(rows) > allowed, rows[:allowed]
+                # More could go, and what was shown is used up: it stays.
+                beyond = more and most_tasks is not None and most_tasks <= limit
+                for task_id, agent_id, status, dedupe_key, queue_seq in rows:
+                    cursor = int(str(queue_seq))
+                    one = (*key, task_id)
+                    try:
+                        with self._database.step(connection):
+                            gone_events = connection.execute(
+                                _SQL_DELETE_TASK_EVENTS, (*one, *one)
+                            ).rowcount
+                            gone_runs = connection.execute(
+                                _SQL_DELETE_TASK_RUNS, (*one, *one)
+                            ).rowcount
+                            if dedupe_key:
+                                connection.execute(
+                                    _SQL_KEEP_KEY,
+                                    (*key, agent_id, dedupe_key, task_id, _stamp(now)),
+                                )
+                            if connection.execute(_SQL_DELETE_TASK, one).rowcount != 1:
+                                # It was over when it was chosen, under this
+                                # lock. Whatever this is, the task stays whole.
+                                raise StorageError(f"task {task_id} was not removed")
+                    except StorageError:
+                        skipped += 1
+                        continue
+                    events += gone_events
+                    runs += gone_runs
+                    keys += 1 if dedupe_key else 0
+                    statuses[str(status)] = statuses.get(str(status), 0) + 1
             result = PruneResult(
                 tasks=sum(statuses.values()),
                 by_status=tuple(sorted(statuses.items())),
                 runs=runs,
                 events=events,
-                kept_chain=kept.kept_chain,
-                kept_latest=kept.kept_latest,
+                kept_chain=kept_chain,
+                kept_latest=kept_latest,
                 keys=keys,
                 skipped=skipped,
-                more=more,
+                more=more and not beyond,
                 cursor=cursor,
+                events_cursor=events_cursor,
+                beyond=beyond,
             )
             if not result.empty:
                 # Counts and moments. Never an ID's text, an objective or an
@@ -264,6 +311,28 @@ class SQLiteRetention:
                     now,
                 )
             return result
+
+
+def _refuse_more_than_shown(found: PruneResult, shown: PruneResult) -> None:
+    """A person confirmed ``shown``. If more would go now, nothing goes.
+
+    Less is fine (a failed task was retried in between): a confirmation of
+    a hundred covers ninety. More is not, whatever the reason: a chain that
+    ended, or a schedule that moved on, released tasks that were kept back
+    when the person looked.
+    """
+    for what, now, then in (
+        ("task(s)", found.tasks, shown.tasks),
+        ("run(s)", found.runs, shown.runs),
+        ("stored event(s)", found.events, shown.events),
+    ):
+        if now > then:
+            raise StorageError(
+                f"{now} {what} would be removed now, and {then} were shown: something "
+                "changed in between (a trigger chain ended, or a schedule moved on to a "
+                "newer task). Nothing was removed. Run the command again to see what "
+                "would go now"
+            )
 
 
 def has_prunable_tables(path: Path) -> bool:

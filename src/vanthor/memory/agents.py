@@ -64,6 +64,7 @@ from typing import Annotated, Literal, Protocol, Self, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from vanthor.core.errors import StorageError
 from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
 
 AgentStatus = Literal["enabled", "disabled"]
@@ -152,7 +153,21 @@ MAX_TRIGGERS_PER_SOURCE = 4
 # The shape of a tool name (``vanthor.tools.base``), written out because
 # memory/ imports nothing but core/.
 TOOL_NAME_PATTERN = r"^[a-z][a-z0-9_]{0,63}$"
-Amount = Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
+# An amount of money an agent is configured with: a cost limit, a budget.
+# Bounded in size and in precision. A Decimal has no bound of its own, and
+# an amount is printed digit by digit: ``1e999999`` is a megabyte of zeros
+# in every line that shows the agent, and in its audit record.
+MAX_AMOUNT = Decimal(10) ** 12
+MAX_AMOUNT_DECIMAL_PLACES = 18
+Amount = Annotated[
+    Decimal,
+    Field(
+        ge=0,
+        le=MAX_AMOUNT,
+        allow_inf_nan=False,
+        decimal_places=MAX_AMOUNT_DECIMAL_PLACES,
+    ),
+]
 ToolName = Annotated[str, Field(pattern=TOOL_NAME_PATTERN)]
 
 
@@ -331,6 +346,27 @@ class TaskOutcome(_Frozen):
     currency: str = Field(default="", pattern=r"^([A-Z]{3})?$")
     # None when the run's cost can't be computed.
     cost: Amount | None = None
+
+
+class DedupeKeyPruned(StorageError):
+    """An enqueue with a key that a pruned task held. Nothing was queued,
+    and nothing should be: the work with this key was done, and the task
+    that did it was removed since (:mod:`vanthor.memory.retention`).
+
+    A :class:`~vanthor.core.errors.StorageError` so that a caller that does
+    not know about pruning still queues nothing. A caller that does catches
+    this first: for a command that is run again and again with one key it
+    is the same harmless "already there" as before the prune.
+    """
+
+    def __init__(
+        self, message: str, *, agent_id: str, dedupe_key: str, task_id: str, pruned_at: str
+    ) -> None:
+        super().__init__(message)
+        self.agent_id = agent_id
+        self.dedupe_key = dedupe_key
+        self.task_id = task_id
+        self.pruned_at = pruned_at
 
 
 class Enqueued(_Frozen):

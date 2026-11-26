@@ -38,6 +38,7 @@ from typing import TextIO
 
 from pydantic import ValidationError
 
+from vanthor.cli import budget as budget_cli
 from vanthor.cli import prune, runlog, schedules, security, triggers, worker
 from vanthor.cli.approval import confirm
 from vanthor.cli.policy import known_tools, tool_origins
@@ -50,6 +51,8 @@ from vanthor.memory.agents import (
     BUILTIN_ORIGIN,
     DEDUPE_KEY_PATTERN,
     DEFAULT_TREND_PERIODS,
+    MAX_AMOUNT,
+    MAX_AMOUNT_DECIMAL_PLACES,
     MAX_ATTEMPTS,
     MAX_CHAIN_DEPTH,
     MAX_HAND_BACKS,
@@ -60,6 +63,7 @@ from vanthor.memory.agents import (
     AgentMetrics,
     AgentRecord,
     AgentTrend,
+    DedupeKeyPruned,
     RunRecord,
     TaskRecord,
     TaskStatus,
@@ -508,7 +512,10 @@ def _log(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
         file=out,
     )
     if not events:
-        print("  (no stored events)", file=out)
+        print(
+            "  (no stored events: none were stored, or `vanthor agents prune` removed them)",
+            file=out,
+        )
     for run in runs:
         print(f"  run {run}:", file=out)
         for event in (event for event in events if event.run == run):
@@ -559,10 +566,7 @@ def _config(args: argparse.Namespace, base: AgentConfig) -> AgentConfig:
     elif args.one_at_a_time:
         changes["one_at_a_time"] = True
     if args.max_cost is not None:
-        try:
-            changes["max_cost"] = Decimal(args.max_cost)
-        except InvalidOperation:
-            raise _UsageError("--max-cost must be a number, for example 0.25") from None
+        changes["max_cost"] = _amount(args.max_cost, "--max-cost", "0.25")
     removing = getattr(args, "no_budget", False)
     if removing:
         changes["budget_day"] = changes["budget_month"] = None
@@ -572,10 +576,7 @@ def _config(args: argparse.Namespace, base: AgentConfig) -> AgentConfig:
             continue
         if removing:
             raise _UsageError(f"--no-budget and {field} can't both be given")
-        try:
-            changes[option] = Decimal(value)
-        except InvalidOperation:
-            raise _UsageError(f"{field} must be a number, for example 0.50") from None
+        changes[option] = _amount(value, field, "0.50")
     if getattr(args, "no_tools", False):
         changes["tools"] = ()
     elif args.tool:
@@ -672,6 +673,16 @@ def _create_or_update(
             "  note: a budget needs prices. Without VANTHOR_PRICE_TABLE where the worker runs, "
             "and a price in it for every model that may answer, no task of this agent is "
             "started.",
+            file=err,
+        )
+    if (config.budget_day, config.budget_month) != (None, None) and config.max_cost is None:
+        # Said where the budget is set, because it is felt later, and the
+        # same thing `budget set` says about a workspace's budget.
+        print(
+            "  note: this agent has no cost limit per run (--max-cost), so each of its runs "
+            "reserves all its budget has left. Its tasks then run one after the other, and a "
+            "run that was killed holds the budget until its reservation is released "
+            "(`vanthor budget show`, `vanthor budget release`).",
             file=err,
         )
     if not creating:
@@ -834,15 +845,42 @@ def _enqueue(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
             available_at=available,
         )
     else:
-        queued = store.enqueue_once(
-            scope,
-            agent.id,
-            args.objective,
-            dedupe_key=args.dedupe_key,
-            actor=security.actor(),
-            max_attempts=args.max_attempts,
-            available_at=available,
-        )
+        try:
+            queued = store.enqueue_once(
+                scope,
+                agent.id,
+                args.objective,
+                dedupe_key=args.dedupe_key,
+                actor=security.actor(),
+                max_attempts=args.max_attempts,
+                available_at=available,
+            )
+        except DedupeKeyPruned as gone:
+            # The same answer as for a key whose task is still there, and
+            # the same exit code: the command was run again, the key is
+            # there so that this is harmless, and a prune in between must
+            # not turn a cron line that worked into one that fails.
+            if args.json:
+                shown = {
+                    "id": gone.task_id,
+                    "agent": agent.id,
+                    "status": "pruned",
+                    "dedupe_key": gone.dedupe_key,
+                    "pruned_at": gone.pruned_at,
+                    "created": False,
+                }
+                print(json.dumps(shown, indent=2), file=out)
+                return EXIT_OK
+            print(
+                terminal_safe(
+                    f"Nothing was queued: agent {agent.id} already had task {gone.task_id} "
+                    f"with the key {gone.dedupe_key}. That task was removed by `vanthor "
+                    f"agents prune` on {gone.pruned_at[:10]}, and a key is never free again. "
+                    "Use another key to queue this as new work."
+                ),
+                file=out,
+            )
+            return EXIT_OK
         task, created = queued.task, queued.created
     if args.json:
         shown = {**_task_json(task, full=True), "created": created}
@@ -951,6 +989,29 @@ def _agent_lines(agent_id: str, config: AgentConfig, status: str = "") -> list[s
     return lines
 
 
+def _amount(text: str, option: str, example: str) -> Decimal:
+    """An amount of money typed on the command line.
+
+    A sign and "not a number" are refused where the configuration is
+    validated, with everything else that can't be a configuration. What is
+    refused here is what would be *printed* before that: a number a person
+    can't have meant, whose digits fill the screen and the audit record.
+    """
+    try:
+        amount = Decimal(text)
+    except InvalidOperation:
+        raise _UsageError(f"{option} must be a number, for example {example}") from None
+    if amount.is_finite():
+        exponent = amount.as_tuple().exponent
+        places = -exponent if isinstance(exponent, int) and exponent < 0 else 0
+        if amount > MAX_AMOUNT or places > MAX_AMOUNT_DECIMAL_PLACES:
+            raise _UsageError(
+                f"{option} must be at most {MAX_AMOUNT:f}, with at most "
+                f"{MAX_AMOUNT_DECIMAL_PLACES} decimal places"
+            )
+    return amount
+
+
 def _budget_state(settings: Settings, agent: AgentRecord) -> tuple[PeriodStatus, ...]:
     """What the agent's own budgets hold now. A look: it creates and migrates
     nothing, and what decides is the reservation a run makes."""
@@ -962,7 +1023,7 @@ def _budget_state(settings: Settings, agent: AgentRecord) -> tuple[PeriodStatus,
         settings.scope(),
         AgentAllowance(agent_id=agent.id, day=config.budget_day, month=config.budget_month),
         currency=settings.prices().currency,
-        now=datetime.now(UTC),
+        now=budget_cli.now(),
     )
 
 

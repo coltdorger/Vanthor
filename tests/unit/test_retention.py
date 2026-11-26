@@ -15,10 +15,16 @@ import pytest
 from pydantic import ValidationError
 
 from vanthor.core.errors import StorageError
-from vanthor.memory import Scope, SQLiteSecurityStore
+from vanthor.memory import Scope, SQLiteSecurityStore, sqlite_retention
 from vanthor.memory.agents import AgentConfig, Claim, TaskOutcome
 from vanthor.memory.audit import RETENTION_PRUNED
-from vanthor.memory.retention import MAX_PRUNE_BATCH, PruneRequest, PruneResult, Retention
+from vanthor.memory.retention import (
+    CURSOR_END,
+    MAX_PRUNE_BATCH,
+    PruneRequest,
+    PruneResult,
+    Retention,
+)
 from vanthor.memory.runlog import EventRow
 from vanthor.memory.schedules import parse_schedule
 from vanthor.memory.sqlite import LATEST_VERSION, MIGRATIONS
@@ -154,9 +160,30 @@ def before(clock: Clock, **age: float) -> datetime:
 
 
 def prune(
-    retention: SQLiteRetention, request: PruneRequest, scope: Scope = SCOPE, **options: int
+    retention: SQLiteRetention, request: PruneRequest, scope: Scope = SCOPE, **options: object
 ) -> PruneResult:
-    return retention.prune(scope, request, actor=ACTOR, confirmation="preapproved", **options)
+    """One batch, when the test says which (``limit``, a cursor). Otherwise
+    a whole prune as the command makes it: what a look showed is handed to
+    the first batch, and each batch goes on where the one before ended."""
+    if options:
+        return retention.prune(scope, request, actor=ACTOR, confirmation="preapproved", **options)
+    shown = retention.preview(scope, request)
+    total = PruneResult()
+    for number in range(50):
+        batch = retention.prune(
+            scope,
+            request,
+            actor=ACTOR,
+            confirmation="preapproved",
+            cursor=total.cursor,
+            events_cursor=total.events_cursor,
+            shown=None if number else shown,
+            most_tasks=max(shown.tasks - total.tasks, 0),
+        )
+        total = total.plus(batch)
+        if not batch.more:
+            return total
+    raise AssertionError("a prune that does not end")
 
 
 def audit(db: Path, scope: Scope = SCOPE):
@@ -521,6 +548,143 @@ def test_a_large_prune_is_several_writes_each_with_its_record(agents, retention,
     for bad in (0, MAX_PRUNE_BATCH + 1):
         with pytest.raises(StorageError, match="1 to 500 tasks"):
             prune(retention, request, limit=bad)
+
+
+def test_events_that_go_for_their_age_alone_go_a_batch_at_a_time(agents, retention, db, clock):
+    """Review M1: this was one DELETE over every old event, under one lock."""
+    tasks = [finished(agents, db, events=2) for _ in range(5)]
+    bare = finished(agents, db, events=0)
+    clock.advance(days=2)
+    request = PruneRequest(events_before=before(clock, days=1))
+    first = prune(retention, request, limit=2)
+    assert (first.events, first.tasks, first.more) == (4, 0, True)
+    second = prune(retention, request, limit=2, events_cursor=first.events_cursor)
+    assert (second.events, second.more) == (4, True)
+    third = prune(retention, request, limit=2, events_cursor=second.events_cursor)
+    # The last batch knows it is the last: the part is over, and a batch
+    # after it would not even look.
+    assert (third.events, third.more, third.events_cursor) == (2, False, CURSOR_END)
+    after = prune(retention, request, limit=2, events_cursor=third.events_cursor)
+    assert after.empty and not after.more
+    assert count(db, "agent_run_events") == 0
+    assert all(agents.get_task(SCOPE, task_id) is not None for task_id in [*tasks, bare])
+    assert [r.type for r in audit(db)].count(RETENTION_PRUNED) == 3
+    assert SQLiteSecurityStore(db).verify(SCOPE).ok
+
+
+def test_events_first_and_then_the_tasks_each_in_batches_of_their_own(agents, retention, db, clock):
+    old = [finished(agents, db, events=1) for _ in range(3)]
+    clock.advance(days=60)
+    recent = [finished(agents, db, events=1) for _ in range(3)]
+    clock.advance(days=40)
+    request = PruneRequest(tasks_before=before(clock, days=90), events_before=before(clock, days=7))
+    seen, cursor, events_cursor = [], 0, 0
+    for _ in range(20):
+        batch = prune(retention, request, limit=2, cursor=cursor, events_cursor=events_cursor)
+        seen.append((batch.tasks, batch.events))
+        cursor, events_cursor = batch.cursor, batch.events_cursor
+        if not batch.more:
+            break
+    # Six tasks' events, two tasks a batch, and no task among them. Then the
+    # three old tasks, whose events are gone by then.
+    assert seen == [(0, 2), (0, 2), (0, 2), (2, 0), (1, 0)]
+    assert all(agents.get_task(SCOPE, task_id) is None for task_id in old)
+    assert all(agents.get_task(SCOPE, task_id) is not None for task_id in recent)
+    assert count(db, "agent_run_events") == 0
+
+
+def test_only_the_first_batch_counts_and_no_other(agents, retention, db, clock, monkeypatch):
+    """Review M1: every batch made the five counts of a look, which read
+    every old task. A batch reads the rows it removes."""
+    for _ in range(5):
+        finished(agents, db, events=1)
+    clock.advance(days=2)
+    request = PruneRequest(tasks_before=before(clock, days=1))
+    shown = retention.preview(SCOPE, request)
+    counted = []
+    count_all = sqlite_retention._count
+
+    def counting(*args: object) -> PruneResult:
+        counted.append(1)
+        return count_all(*args)
+
+    monkeypatch.setattr(sqlite_retention, "_count", counting)
+    first = prune(retention, request, limit=2, shown=shown, most_tasks=5)
+    assert counted == [1]
+    second = prune(retention, request, limit=2, cursor=first.cursor, most_tasks=3)
+    third = prune(retention, request, limit=2, cursor=second.cursor, most_tasks=1)
+    assert counted == [1]
+    assert (first.tasks, second.tasks, third.tasks, third.more) == (2, 2, 1, False)
+
+
+def test_between_two_batches_the_write_lock_is_free(agents, retention, db, clock):
+    """Review M1. Not a matter of timing: after a batch returns, a writer
+    that does not wait at all gets the lock."""
+    for _ in range(4):
+        finished(agents, db, events=1)
+    clock.advance(days=2)
+    request = PruneRequest(tasks_before=before(clock, days=1))
+    first = prune(retention, request, limit=2)
+    assert first.more
+    other = sqlite3.connect(db, timeout=0, isolation_level=None)
+    try:
+        other.execute("BEGIN IMMEDIATE")
+        other.execute("COMMIT")
+    finally:
+        other.close()
+    assert not prune(retention, request, limit=2, cursor=first.cursor).more
+
+
+def test_a_prune_that_grew_since_it_was_shown_removes_nothing(agents, retention, db, clock):
+    """Review L4: a person confirmed a number. If more would go when the
+    write starts, nothing goes."""
+    plain = finished(agents, db, events=1)
+    root, follow_up = triggered_chain(agents, db, clock)
+    clock.advance(days=2)
+    request = PruneRequest(tasks_before=before(clock, days=1))
+    shown = retention.preview(SCOPE, request)
+    assert (shown.tasks, shown.kept_chain) == (1, 1)
+    # The chain ends between the look and the confirmation.
+    held = claim(agents, follow_up)
+    agents.finish(
+        SCOPE,
+        follow_up,
+        held.lease_token,
+        TaskOutcome(state="completed", execution_id="exe_2", result=ANSWER),
+    )
+    records = len(audit(db))
+    with pytest.raises(StorageError, match=r"1 were shown.*Nothing was removed"):
+        prune(retention, request, shown=shown, most_tasks=shown.tasks)
+    assert agents.get_task(SCOPE, plain) is not None and agents.get_task(SCOPE, root) is not None
+    assert len(audit(db)) == records
+    # Fewer is fine: what was confirmed covers it. (Here: twice what a new
+    # look shows.)
+    again = retention.preview(SCOPE, request)
+    assert prune(retention, request, shown=again.plus(again), most_tasks=4).tasks == 2
+
+
+def test_a_batch_never_removes_more_tasks_than_were_shown(agents, retention, db, clock):
+    """Review L4, for what changes while a prune is under way: every batch
+    is told how many tasks are still covered, and leaves the rest."""
+    tasks = [finished(agents, db, events=1) for _ in range(4)]
+    clock.advance(days=2)
+    request = PruneRequest(tasks_before=before(clock, days=1))
+    first = prune(retention, request, limit=2, most_tasks=3)
+    assert (first.tasks, first.more, first.beyond) == (2, True, False)
+    second = prune(retention, request, limit=2, cursor=first.cursor, most_tasks=1)
+    # One more was covered, and one more could go: it stays, and the result
+    # says so instead of asking for another batch.
+    assert (second.tasks, second.more, second.beyond) == (1, False, True)
+    assert [agents.get_task(SCOPE, task_id) is None for task_id in tasks] == [
+        True,
+        True,
+        True,
+        False,
+    ]
+    nothing = prune(retention, request, cursor=second.cursor, most_tasks=0)
+    assert (nothing.tasks, nothing.beyond, nothing.empty) == (0, True, True)
+    with pytest.raises(StorageError, match="fewer than no tasks"):
+        prune(retention, request, most_tasks=-1)
 
 
 def test_one_task_that_cannot_be_removed_does_not_stop_the_others(agents, retention, db, clock):

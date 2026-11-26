@@ -22,6 +22,14 @@ What every adapter must hold to:
   "one task per key, ever" is still true (:meth:`TaskQueue.enqueue_once
   <vanthor.memory.agents.TaskQueue.enqueue_once>` refuses it).
 
+* **A removal is many short writes, and never more than was shown.** One
+  call of :meth:`Retention.prune` is one batch and one transaction. It
+  counts nothing it does not have to: what is kept back is counted once,
+  by the look and by the first batch, not by every batch. The first batch
+  is handed what the person was shown and refuses to start if more would
+  go now. Every batch is told how many tasks are still covered by what was
+  shown, and removes no more than that.
+
 The request carries moments, not ages. Whoever asks works out "ninety days
 ago" once and hands the same moment to the look and to the removal, so what
 a person was shown and what is removed are chosen by one reading of a clock.
@@ -36,10 +44,16 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
 
-# How many tasks one write of a prune removes at most. A prune holds the
-# database's write lock while it works, and a worker's heartbeat needs that
-# lock: a large prune is several short writes, each with its own record.
+# How many tasks one write of a prune removes at most (or, for a prune of
+# events alone, how many tasks' events). A prune holds the database's write
+# lock while it works, and a worker's heartbeat needs that lock: a large
+# prune is several short writes, each with its own record. Whoever calls
+# has to let go of the database between two of them (``cli/prune.py``
+# pauses): SQLite's lock is not handed out in turn, and a writer that waits
+# does not get in between two writes that follow each other at once.
 MAX_PRUNE_BATCH = 500
+# A cursor that is past every task: that part of the prune is over.
+CURSOR_END = 2**62
 DEFAULT_PRUNE_BATCH = MAX_PRUNE_BATCH
 # The youngest thing a prune may be asked to remove. Not a safety rule (the
 # statuses are): it keeps a typo from removing this morning's answers.
@@ -96,6 +110,13 @@ class PruneResult(_Frozen):
     # ``cursor`` is where the next batch goes on.
     more: bool = False
     cursor: int = Field(default=0, ge=0)
+    # The same for the events that go for their age alone, which are
+    # removed first, a batch of tasks' events at a time.
+    events_cursor: int = Field(default=0, ge=0)
+    # True: a task could be removed now that is not covered by what was
+    # shown (a chain ended, or a schedule moved on, since the look). It was
+    # left. Whoever asked has to look again.
+    beyond: bool = False
 
     @property
     def empty(self) -> bool:
@@ -117,6 +138,8 @@ class PruneResult(_Frozen):
             skipped=self.skipped + other.skipped,
             more=other.more,
             cursor=other.cursor,
+            events_cursor=other.events_cursor,
+            beyond=other.beyond,
         )
 
 
@@ -141,12 +164,30 @@ class Retention(Protocol):
         confirmation: str,
         limit: int = DEFAULT_PRUNE_BATCH,
         cursor: int = 0,
+        events_cursor: int = 0,
+        shown: PruneResult | None = None,
+        most_tasks: int | None = None,
     ) -> PruneResult:
         """Remove one batch, and append its audit record in the same write.
 
-        At most ``limit`` tasks, taken in the order they were queued from
-        ``cursor`` on. The caller goes on with ``result.cursor`` while
-        ``result.more``. A task the database refuses to remove is left,
-        counted in ``skipped``, and does not keep the others from going.
+        A batch is one kind of work. While there are events that go for
+        their age alone (``request.events_before``), it removes those of at
+        most ``limit`` tasks, from ``events_cursor`` on. After that, at most
+        ``limit`` tasks, taken in the order they were queued from ``cursor``
+        on. The caller goes on with ``result.cursor`` and
+        ``result.events_cursor`` while ``result.more``, and lets other
+        writers in between two calls. A task the database refuses to remove
+        is left, counted in ``skipped``, and does not keep the others from
+        going.
+
+        ``shown``: what :meth:`preview` said, for the first batch. With it,
+        the batch counts again under the write lock, once, and raises
+        :class:`~vanthor.core.errors.StorageError` without removing anything
+        if more tasks, runs or events would go now than were shown. Its
+        result carries the kept-back counts. Without it nothing is counted.
+
+        ``most_tasks``: how many tasks may still be removed (what was shown,
+        less what earlier batches removed). The batch removes no more. If a
+        task could go beyond that, it stays and ``result.beyond`` is true.
         """
         ...

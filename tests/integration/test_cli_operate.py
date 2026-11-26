@@ -2,7 +2,10 @@
 --by`` and an agent's own budget (ADR-0020, slice 4).
 
 "Old" is decided by the test: the moment a prune counts back from is handed
-in (``prune.now``). Nothing here sleeps, waits or depends on today's date.
+in (``prune.now``). So is the day a budget counts for (``budget.now``, fixed
+at noon: no test can run across a midnight), and the pause between two
+writes of a prune (``prune.pause``). Nothing here sleeps, waits or depends
+on today's date.
 """
 
 from __future__ import annotations
@@ -13,13 +16,17 @@ import os
 import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
 from tests.plugin_helpers import Tty
+from vanthor.cli import budget as budget_cli
+from vanthor.cli import main as main_cli
 from vanthor.cli import prune as prune_cli
 from vanthor.cli import worker
+from vanthor.cli.interrupt import StopRequest
 from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK, EXIT_USAGE, main
 from vanthor.memory import Scope
 from vanthor.memory.sqlite import LATEST_VERSION, MIGRATIONS
@@ -27,6 +34,7 @@ from vanthor.memory.sqlite_agents import SQLiteAgentStore
 from vanthor.security.secrets import RESERVED_VARIABLES
 
 SCOPE = Scope(user_id="local", workspace_id="personal")
+BUDGET_DAY = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
 SUM = "Calculate 25 multiplied by 17"
 ANSWER = "425"
 
@@ -65,6 +73,12 @@ def db(monkeypatch, tmp_path: Path) -> Path:
         monkeypatch.delenv(name, raising=False)
     path = tmp_path / "data" / "vanthor.db"
     monkeypatch.setenv("VANTHOR_DB_PATH", str(path))
+    # The day and the month every budget here counts for. Review L6: with
+    # the real clock, a test that spent before midnight and looked after it
+    # found a budget that was untouched.
+    monkeypatch.setattr(budget_cli, "now", lambda: BUDGET_DAY)
+    # A prune's pause between two writes is not waited out.
+    monkeypatch.setattr(prune_cli, "pause", lambda: None)
     return path
 
 
@@ -130,7 +144,9 @@ def audit() -> list[dict]:
 def raw(db: Path, sql: str, *values: object) -> list[tuple]:
     connection = sqlite3.connect(db)
     try:
-        return connection.execute(sql, values).fetchall()
+        rows = connection.execute(sql, values).fetchall()
+        connection.commit()
+        return rows
     finally:
         connection.close()
 
@@ -281,10 +297,18 @@ def test_a_pruned_key_is_still_taken_and_the_command_says_why(db, later):
     look = ok("agents", "prune", "--older-than", "1d")
     assert "dedupe keys:    1 stay taken" in look
     assert shown("agents", "prune", "--older-than", "1d", "--apply", "--yes")["keys_kept"] == 1
+    # Review L1: the command that ran twice was harmless before the prune
+    # (exit 0, "nothing was queued") and has to stay harmless after it. It
+    # was an error, which turned a cron line that worked into one that
+    # failed on the day someone pruned.
     code, out, err = cli("agents", "enqueue", "reporter", SUM, "--dedupe-key", "report:2026-11-26")
-    assert code == EXIT_EXECUTION_FAILED and out == ""
-    assert task in err and "removed by `vanthor agents prune`" in err
-    assert "A key is never free again" in err
+    assert code == EXIT_OK and err == ""
+    assert "Nothing was queued" in out and task in out
+    assert "removed by `vanthor agents prune`" in out and "a key is never free again" in out
+    assert tasks() == []
+    again = shown("agents", "enqueue", "reporter", SUM, "--dedupe-key", "report:2026-11-26")
+    assert (again["created"], again["id"], again["status"]) == (False, task, "pruned")
+    assert again["dedupe_key"] == "report:2026-11-26" and again["pruned_at"]
     assert tasks() == []
     # Another key queues as it always did.
     assert enqueue("reporter", "--dedupe-key", "report:2026-11-27")
@@ -479,13 +503,18 @@ def test_the_reservation_decides_when_the_look_was_too_early(db, tmp_path, monke
         return replace(parts, spending=parts.spending.for_agent(worker._allowance(agent)))
 
     monkeypatch.setattr(worker, "_for_agent", without_the_look)
+    monkeypatch.setattr(worker, "_look_at_budget", lambda settings, scope, agent: None)
     code, summary, _err = run_due()
     assert code == EXIT_EXECUTION_FAILED
     assert [(e["task"], e["error_code"], e["status"]) for e in summary["tasks"]] == [
         (held, "agent_budget", "queued"),
         (free, None, "completed"),
     ]
-    assert [entry["agent"] for entry in summary["over_budget"]] == ["reporter"]
+    (over,) = summary["over_budget"]
+    # Review M2: why is what the reservation said, not a guess of the
+    # worker's ("used up by another of its runs" was wrong for a budget of 0).
+    assert over["agent"] == "reporter" and "has nothing left for 2026-11-26" in over["message"]
+    assert any(f"after task {held} was handed back" in p for p in summary["problems"])
     # Handed back: no attempt was used, and it did not end the start.
     back = shown("agents", "task", held)
     assert (back["status"], back["attempts"], back["hand_backs"]) == ("queued", 0, 1)
@@ -524,3 +553,270 @@ def test_an_agents_budget_only_narrows_the_workspaces(db, tmp_path, monkeypatch)
     assert [(e["task"], e["error_code"]) for e in summary["tasks"]] == [(held, "workspace_budget")]
     assert summary["over_budget"] == []
     assert any("nothing else was claimed" in problem for problem in summary["problems"])
+
+
+# ================================================================ review fixes (ADR-0020, 12.9)
+def opened_runs(monkeypatch) -> list[str]:
+    """Counts how often the worker builds a run (the provider, the plugins,
+    the policy, the ledger)."""
+    opened: list[str] = []
+    build = main_cli._open_background_run
+
+    def counting(settings, err, **options):
+        opened.append(settings.model or "")
+        return build(settings, err, **options)
+
+    monkeypatch.setattr(main_cli, "_open_background_run", counting)
+    return opened
+
+
+def test_a_budget_of_zero_holds_the_agents_tasks_and_does_not_fail_them(db, tmp_path, monkeypatch):
+    """Review M1 of the budget (M2 in the review): the look only refused a
+    budget that was used up. A budget of 0 with a model that costs
+    something passed the look, was refused by the reservation, handed back,
+    and at the eighth start the task failed as handed_back_too_often."""
+    prices(tmp_path, monkeypatch)
+    create("zero", "--budget-day", "0")
+    create("other")
+    held, free = enqueue("zero"), enqueue("other")
+    opened = opened_runs(monkeypatch)
+    for start in range(10):
+        code, summary, _err = run_due("--retry-delay", "0")
+        assert code == EXIT_EXECUTION_FAILED
+        assert [e["task"] for e in summary["tasks"]] == ([free] if start == 0 else [])
+        (over,) = summary["over_budget"]
+        assert over["agent"] == "zero" and "its day budget is 0 USD" in over["message"]
+        assert "priced at 0" in over["message"]
+    waiting = shown("agents", "task", held)
+    assert (waiting["status"], waiting["attempts"], waiting["hand_backs"]) == ("queued", 0, 0)
+    # Review L5: an agent that waits for its budget costs no run that is
+    # built and thrown away. The one run that was built is the other agent's.
+    assert len(opened) == 1
+    assert raw(db, "SELECT COUNT(*) FROM usage_runs WHERE agent_id = 'zero'") == [(0,)]
+    # A person gives it a budget, and the task runs.
+    ok("agents", "update", "zero", "--budget-day", "100000", "--yes")
+    code, summary, err = run_due()
+    assert code == EXIT_OK, err
+    assert [(e["task"], e["status"]) for e in summary["tasks"]] == [(held, "completed")]
+
+
+def test_a_budget_of_zero_admits_a_run_that_costs_nothing(db, tmp_path, monkeypatch):
+    """The other half of the rule: 0 is not "nothing may run", it is
+    "nothing may be spent"."""
+    path = tmp_path / "prices.json"
+    free = {
+        "provider": "mock",
+        "model": "mock-arithmetic-1",
+        "input_per_million": "0",
+        "output_per_million": "0",
+    }
+    path.write_text(json.dumps({"currency": "USD", "prices": [free]}), encoding="utf-8")
+    monkeypatch.setenv("VANTHOR_PRICE_TABLE", str(path))
+    create("zero", "--budget-day", "0", "--budget-month", "0")
+    task = enqueue("zero")
+    code, summary, err = run_due()
+    assert code == EXIT_OK, err
+    assert [(e["task"], e["status"]) for e in summary["tasks"]] == [(task, "completed")]
+    assert summary["over_budget"] == []
+
+
+def test_the_second_look_holds_what_the_first_could_not_see(db, tmp_path, monkeypatch):
+    """The look before a run is built knows the settings, not the provider.
+    The look after it asks the provider itself which models may answer, as
+    the runtime does. Either alone holds a budget of 0."""
+    prices(tmp_path, monkeypatch)
+    create("zero", "--budget-day", "0")
+    held = enqueue("zero")
+    monkeypatch.setattr(worker, "_look_at_budget", lambda settings, scope, agent: None)
+    for _ in range(9):
+        code, summary, _err = run_due("--retry-delay", "0")
+        assert code == EXIT_EXECUTION_FAILED and summary["tasks"] == []
+        assert "its day budget is 0 USD" in summary["over_budget"][0]["message"]
+    waiting = shown("agents", "task", held)
+    assert (waiting["status"], waiting["attempts"], waiting["hand_backs"]) == ("queued", 0, 0)
+
+
+class NoWaiting(StopRequest):
+    """A worker that loops, without the waiting between its looks."""
+
+    def wait(self, seconds: float) -> bool:
+        return self.requested
+
+
+def test_a_worker_that_loops_says_once_that_an_agent_waits_for_its_budget(
+    db, tmp_path, monkeypatch
+):
+    """Review L5: one error line per poll, for hours, for something that
+    has not changed."""
+    prices(tmp_path, monkeypatch)
+    create("zero", "--budget-day", "0")
+    create("other")
+    enqueue("zero")
+    monkeypatch.setattr(worker, "StopRequest", NoWaiting)
+    opened = opened_runs(monkeypatch)
+    code, out, err = cli("agents", "work", "--poll", "60", "--max-rounds", "6", "--json")
+    # Still exit 1: work that was due did not start.
+    assert code == EXIT_EXECUTION_FAILED
+    assert err.count("agent zero was passed over") == 1
+    lines = [json.loads(line) for line in out.splitlines()]
+    # One line for the look that had something to say, and the last line.
+    assert len(lines) == 2 and lines[0]["over_budget"][0]["agent"] == "zero"
+    assert lines[1]["rounds"] == 6 and lines[1]["failed"] is True
+    assert opened == []
+    # ``run-due`` is one look, and says it every time it is started.
+    for _ in range(2):
+        code, _summary, err = run_due()
+        assert code == EXIT_EXECUTION_FAILED and "agent zero was passed over" in err
+
+
+def test_a_cost_limit_of_zero_holds_an_agent_with_a_budget_the_same_way(db, tmp_path, monkeypatch):
+    """The reservation refuses, for the agent's budget, a run that may
+    spend 0 and could spend something, wherever the 0 comes from. So the
+    look has to see this 0 as well, or the task is handed back until it
+    fails."""
+    prices(tmp_path, monkeypatch)
+    create("capped", "--budget-day", "5", "--max-cost", "0")
+    held = enqueue("capped")
+    for _ in range(9):
+        code, summary, _err = run_due("--retry-delay", "0")
+        assert code == EXIT_EXECUTION_FAILED and summary["tasks"] == []
+        assert "its cost limit per run (--max-cost) is 0" in summary["over_budget"][0]["message"]
+    waiting = shown("agents", "task", held)
+    assert (waiting["status"], waiting["attempts"], waiting["hand_backs"]) == ("queued", 0, 0)
+
+
+def test_a_budget_without_a_cost_limit_per_run_is_pointed_out(db, tmp_path, monkeypatch):
+    """Review L2: each run then reserves all the budget has left."""
+    prices(tmp_path, monkeypatch)
+    code, _out, err = cli("agents", "create", "reporter", "--budget-day", "5", "--yes")
+    assert code == EXIT_OK
+    assert "no cost limit per run (--max-cost)" in err and "reserves all its budget has left" in err
+    code, _out, err = cli("agents", "update", "reporter", "--max-cost", "0.5", "--yes")
+    assert code == EXIT_OK and "no cost limit per run" not in err
+    code, _out, err = cli("agents", "create", "plain", "--yes")
+    assert code == EXIT_OK and "no cost limit per run" not in err
+
+
+@pytest.mark.parametrize("option", ["--budget-day", "--budget-month", "--max-cost"])
+@pytest.mark.parametrize("amount", ["1e999999", "1e13", "1e-19", "0.0000000000000000001"])
+def test_an_amount_has_a_size_a_person_could_mean(db, option, amount):
+    """Review L7: ``1e999999`` was accepted, and printed as a megabyte of
+    zeros in the confirmation and in the audit record."""
+    code, out, err = cli("agents", "create", "big", "--yes", option, amount)
+    assert code == EXIT_USAGE and out == ""
+    assert f"{option} must be at most 1000000000000" in err and len(err) < 400
+    assert not db.exists()
+
+
+def test_the_largest_and_the_finest_amount_are_accepted(db):
+    create("big", "--budget-day", "1000000000000", "--max-cost", "0.000000000000000001")
+    config = shown("agents", "show", "big")["config"]
+    assert Decimal(config["budget_day"]) == Decimal(10) ** 12
+    assert Decimal(config["max_cost"]) == Decimal("0.000000000000000001")
+
+
+def test_a_large_prune_lets_other_writers_in_between_its_writes(db, later, monkeypatch):
+    """Review M1. Not a matter of timing: in every pause of the prune,
+    someone who does not wait at all gets the write lock."""
+    create()
+    for _ in range(5):
+        done()
+    monkeypatch.setattr(prune_cli, "BATCH", 2)
+    let_in: list[int] = []
+
+    def another_writer() -> None:
+        other = sqlite3.connect(db, timeout=0, isolation_level=None)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            let_in.append(other.execute("SELECT COUNT(*) FROM agent_tasks").fetchone()[0])
+            other.execute("COMMIT")
+        finally:
+            other.close()
+
+    monkeypatch.setattr(prune_cli, "pause", another_writer)
+    removed = shown("agents", "prune", "--older-than", "1d", "--apply", "--yes")
+    assert removed["tasks"] == 5 and removed["more_than_shown"] is False
+    # Three writes, a pause between each two, and the tasks going in between.
+    assert let_in == [3, 1]
+    assert [r["type"] for r in audit()].count("retention.pruned") == 3
+    assert ok("audit", "verify")
+
+
+def test_events_alone_are_pruned_in_several_writes_too(db, later, monkeypatch):
+    create()
+    for _ in range(5):
+        done()
+    monkeypatch.setattr(prune_cli, "BATCH", 2)
+    pauses: list[int] = []
+    monkeypatch.setattr(prune_cli, "pause", lambda: pauses.append(1))
+    look = shown("agents", "prune", "--events-older-than", "1d")
+    removed = shown("agents", "prune", "--events-older-than", "1d", "--apply", "--yes")
+    assert removed["events"] == look["events"] > 0 and removed["tasks"] == 0
+    assert len(pauses) == 2 and len(tasks()) == 5
+    assert raw(db, "SELECT COUNT(*) FROM agent_run_events") == [(0,)]
+
+
+def test_a_prune_that_grew_after_it_was_shown_is_refused(db, later, monkeypatch):
+    """Review L4: what is confirmed is what was shown. Here a task becomes
+    removable between the look and the answer."""
+    create()
+    first = done()
+    second = done()
+    raw(db, "UPDATE agent_tasks SET status = 'queued', finished_at = NULL WHERE id = ?", second)
+
+    def answer_late(question, **_options):
+        # While the person reads the question, the second task ends.
+        raw(
+            db,
+            "UPDATE agent_tasks SET status = 'completed', finished_at = "
+            "(SELECT finished_at FROM agent_tasks WHERE id = ?) WHERE id = ?",
+            first,
+            second,
+        )
+        return True, "preapproved"
+
+    asking = prune_cli.confirm
+    monkeypatch.setattr(prune_cli, "confirm", answer_late)
+    records = len(audit())
+    code, out, err = cli("agents", "prune", "--older-than", "1d", "--apply", "--yes")
+    assert (code, out) == (1, ""), (out, err)
+    assert "2 task(s) would be removed now, and 1 were shown" in err
+    assert "Nothing was removed" in err
+    assert len(tasks()) == 2 and len(audit()) == records
+    # Asked again, it shows two and removes two.
+    monkeypatch.setattr(prune_cli, "confirm", asking)
+    assert shown("agents", "prune", "--older-than", "1d", "--apply", "--yes")["tasks"] == 2
+
+
+def test_a_task_that_becomes_removable_during_a_prune_is_left_for_the_next(db, later, monkeypatch):
+    """Review L4, for what changes after the first write: every write is
+    told how many tasks what was shown still covers."""
+    create()
+    for _ in range(4):
+        done()
+    extra = done()
+    raw(db, "UPDATE agent_tasks SET status = 'queued', finished_at = NULL WHERE id = ?", extra)
+    monkeypatch.setattr(prune_cli, "BATCH", 2)
+
+    def it_ends_now() -> None:
+        raw(
+            db,
+            "UPDATE agent_tasks SET status = 'completed', finished_at = "
+            "(SELECT MIN(finished_at) FROM agent_tasks) WHERE id = ?",
+            extra,
+        )
+
+    monkeypatch.setattr(prune_cli, "pause", it_ends_now)
+    code, out, err = cli("agents", "prune", "--older-than", "1d", "--apply", "--yes", "--json")
+    assert code == EXIT_OK
+    removed = json.loads(out)
+    assert (removed["tasks"], removed["more_than_shown"]) == (4, True)
+    assert "more tasks can be removed now than were shown" in err
+    assert [task["id"] for task in tasks()] == [extra]
+
+
+def test_a_log_whose_events_were_pruned_says_that_it_may_have_been(db, later):
+    create()
+    task = done()
+    ok("agents", "prune", "--events-older-than", "1d", "--apply", "--yes")
+    assert "`vanthor agents prune` removed them" in ok("agents", "log", task)
