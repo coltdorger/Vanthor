@@ -7,6 +7,7 @@ import importlib
 import json
 import os
 import py_compile
+import stat
 import sys
 import threading
 
@@ -631,12 +632,16 @@ def test_a_file_that_grows_while_it_is_read_still_meets_the_limit(plugin_factory
 def test_a_file_swapped_for_something_else_after_the_look_is_refused(plugin_factory, monkeypatch):
     module = plugin_factory.make("probe")
     directory = plugin_factory.directory(module)
-    real_open = os.open
+    real_fstat = os.fstat
 
-    def open_the_directory_instead(path, flags, *args):
-        return real_open(os.path.dirname(path), os.O_RDONLY)
+    def looks_like_a_directory_once_open(descriptor):
+        # Simulates the entry being swapped between the look and the open.
+        # (Opening a directory with os.open is not possible on Windows, so the
+        # swap is shown through what fstat reports for the opened descriptor.)
+        found = real_fstat(descriptor)
+        return os.stat_result((stat.S_IFDIR | 0o755, *tuple(found)[1:]))
 
-    monkeypatch.setattr(loader_module.os, "open", open_the_directory_instead)
+    monkeypatch.setattr(loader_module.os, "fstat", looks_like_a_directory_once_open)
     with pytest.raises(PluginError, match="stopped being a regular file"):
         code_digest(directory)
 
