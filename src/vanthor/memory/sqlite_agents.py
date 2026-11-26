@@ -1,7 +1,7 @@
 """The SQLite agent registry and task queue (ADR-0020).
 
 Agents, their tasks and every attempt at one, in the same file as sessions,
-knowledge, policies, the audit log and the usage ledger (migrations 7 to 9
+knowledge, policies, the audit log and the usage ledger (migrations 7 to 10
 in :mod:`vanthor.memory.sqlite`). The connection rules are that module's: one
 connection per operation, explicit transactions, bound parameters only, the
 scope in every key and every statement.
@@ -54,6 +54,7 @@ from vanthor.memory.agents import (
     DEDUPE_KEY_PATTERN,
     DEFAULT_LEASE_SECONDS,
     DEFAULT_RETRY_DELAY_SECONDS,
+    DEFAULT_TREND_PERIODS,
     HAND_BACK_CODES,
     HANDED_BACK_TOO_OFTEN,
     LEASE_EXPIRED,
@@ -64,6 +65,7 @@ from vanthor.memory.agents import (
     MAX_HAND_BACKS,
     MAX_LEASE_SECONDS,
     MAX_OBJECTIVE_CHARS,
+    MAX_TREND_PERIODS,
     MAX_TRIGGERS_PER_SOURCE,
     MIN_LEASE_SECONDS,
     RUNNING,
@@ -72,7 +74,9 @@ from vanthor.memory.agents import (
     AgentMetrics,
     AgentRecord,
     AgentStatus,
+    AgentTrend,
     Claim,
+    DedupeKeyPruned,
     Enqueued,
     Finished,
     Fired,
@@ -81,8 +85,12 @@ from vanthor.memory.agents import (
     TaskOutcome,
     TaskRecord,
     TaskStatus,
+    TrendBy,
+    TrendPeriod,
     TriggerNotice,
     TriggerNoticeKind,
+    bucket_start,
+    period_starts,
 )
 from vanthor.memory.audit import (
     AGENT_CHANGED,
@@ -170,6 +178,12 @@ _SQL_LIST_TASKS = (
 # have made. Version 7 is slice 1 (no key, no schedule), version 8 is
 # slice 2 (no trigger, no chain).
 OLDEST_READABLE_VERSION = 7
+# Every version a look can read, and how. 7 and 8 have statements of their
+# own below. 9 is read with the newest statements: migration 10 added a
+# column to the usage ledger and a table of pruned keys, and no statement a
+# look uses names either (ADR-0020, section 12.7). Whoever adds migration 11
+# decides again, and a test fails until this says how version 10 is read.
+READABLE_VERSIONS: frozenset[int] = frozenset({7, 8, 9, 10})
 _TASK_COLUMNS_BEFORE_8 = (
     "id, agent_id, objective, status, attempts, max_attempts, runs, available_at, created_at, "
     "updated_at, started_at, finished_at, lease_owner, lease_expires_at, execution_id, result, "
@@ -216,6 +230,12 @@ _SQL_INSERT_TASK = (
 )
 _SQL_TASK_BY_KEY = (
     "SELECT id FROM agent_tasks "
+    "WHERE user_id = ? AND workspace_id = ? AND agent_id = ? AND dedupe_key = ?"
+)
+# A key whose task was pruned (slice 4) is still taken: the prune writes it
+# here in the transaction that removes the task.
+_SQL_PRUNED_KEY = (
+    "SELECT task_id, pruned_at FROM agent_pruned_keys "
     "WHERE user_id = ? AND workspace_id = ? AND agent_id = ? AND dedupe_key = ?"
 )
 # The agents that have a task running now. Asked for the agents that run one
@@ -287,6 +307,13 @@ _SQL_ALL_RUNS = (
     f"SELECT {_SQL_RUN_COLUMNS} FROM agent_runs "  # noqa: S608 - constants only
     "WHERE user_id = ? AND workspace_id = ? AND (? IS NULL OR agent_id = ?) "
     "ORDER BY rowid"
+)
+# The runs that started at or after a moment, for a trend. ``started_at`` is
+# written with one width (:func:`_stamp`), so text compares as time does.
+_SQL_RUNS_SINCE = (
+    f"SELECT {_SQL_RUN_COLUMNS} FROM agent_runs "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND (? IS NULL OR agent_id = ?) "
+    "AND started_at >= ? ORDER BY rowid"
 )
 
 # Triggers (slice 3). The columns of a stored trigger, in the order
@@ -555,6 +582,24 @@ class SQLiteAgentStore:
                 ).fetchone()
                 if row is not None:
                     return Enqueued(task=_existing(connection, scope, str(row[0])), created=False)
+                pruned = connection.execute(
+                    _SQL_PRUNED_KEY, (scope.user_id, scope.workspace_id, agent_id, dedupe_key)
+                ).fetchone()
+                if pruned is not None:
+                    # The task that held the key is gone, and the key is
+                    # not free: "one task per key, ever" outlives the task.
+                    # There is no task to hand back, so this is its own
+                    # kind of answer, which says what happened.
+                    raise DedupeKeyPruned(
+                        f"agent {agent_id} already had a task with the key {dedupe_key} "
+                        f"(task {pruned[0]}, removed by `vanthor agents prune` on "
+                        f"{str(pruned[1])[:10]}). A key is never free again: nothing was "
+                        "queued. Use another key to queue this as new work",
+                        agent_id=agent_id,
+                        dedupe_key=dedupe_key,
+                        task_id=str(pruned[0]),
+                        pruned_at=str(pruned[1]),
+                    )
             now = self._clock()
             task_id = insert_task(
                 connection,
@@ -1025,6 +1070,58 @@ class SQLiteAgentStore:
             for name in agents
         )
 
+    def trends(
+        self,
+        scope: Scope,
+        *,
+        by: TrendBy,
+        periods: int = DEFAULT_TREND_PERIODS,
+        agent_id: str | None = None,
+    ) -> tuple[AgentTrend, ...]:
+        if not 1 <= periods <= MAX_TREND_PERIODS:
+            raise StorageError(f"a trend has 1 to {MAX_TREND_PERIODS} periods")
+        key = (scope.user_id, scope.workspace_id)
+        starts = period_starts(self._clock(), by, periods)
+        with self._database.transaction(write=False) as connection:
+            readable_version(self._database, connection)
+            agents = [
+                str(row[0])
+                for row in connection.execute(_SQL_LIST_AGENTS, key).fetchall()
+                if agent_id is None or row[0] == agent_id
+            ]
+            rows = connection.execute(
+                _SQL_RUNS_SINCE, (*key, agent_id, agent_id, _stamp(starts[0]))
+            ).fetchall()
+        runs = [_run_record(row) for row in rows]
+        return tuple(
+            AgentTrend(
+                agent_id=name,
+                by=by,
+                periods=tuple(
+                    TrendPeriod(
+                        key=f"{start:%Y-%m-%d}",
+                        start=start,
+                        # The same arithmetic as the totals, over the runs
+                        # that started in this period. A run that started
+                        # before the period's end and ended after it is in
+                        # the period it started in.
+                        metrics=_metrics(
+                            name,
+                            {},
+                            [
+                                run
+                                for run in runs
+                                if run.agent_id == name
+                                and bucket_start(run.started_at, by) == start
+                            ],
+                        ),
+                    )
+                    for start in starts
+                ),
+            )
+            for name in agents
+        )
+
 
 def has_agent_tables(path: Path) -> bool:
     """Whether the database at ``path`` exists and has the agents' tables.
@@ -1055,7 +1152,7 @@ def readable_version(database: SQLiteDatabase, connection: Connection) -> int:
             f"the agent database at {database.path} has schema version {version}, and this "
             f"VANTHOR only knows versions up to {LATEST_VERSION}: upgrade VANTHOR to use it"
         )
-    if version not in {OLDEST_READABLE_VERSION, 8, LATEST_VERSION}:
+    if version not in READABLE_VERSIONS:
         # No statement here was written for this version. Guessing which
         # columns it has is how a reader shows wrong rows, so it says what
         # brings the file up to date instead.
@@ -1399,6 +1496,12 @@ def _agent_entry(
                 "status": status,
                 "tools": list(config.tools),
                 "preapproved": list(config.preapproved),
+                # Amounts as text, or null: what the agent may spend is a
+                # decision like what it may be shown.
+                "budget_day": None if config.budget_day is None else _money(config.budget_day),
+                "budget_month": (
+                    None if config.budget_month is None else _money(config.budget_month)
+                ),
                 "config_sha256": config_hash(document),
                 "confirmation": confirmation,
             },
@@ -1544,4 +1647,5 @@ def _metrics(agent_id: str, tasks: dict[str, int], runs: list[RunRecord]) -> Age
         costs=tuple(sorted(costs.items())),
         cost_unknown=unknown,
         last_run_at=max((run.started_at for run in runs), default=None),
+        oldest_run_at=min((run.started_at for run in runs), default=None),
     )

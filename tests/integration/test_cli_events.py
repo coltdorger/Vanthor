@@ -575,7 +575,7 @@ def test_the_log_of_a_task_with_several_runs(db, clock):
 def test_the_log_of_a_task_that_has_none(db):
     create("a")
     task_id = enqueue()
-    assert "(no stored events)" in ok("agents", "log", task_id)
+    assert "(no stored events: none were stored, or" in ok("agents", "log", task_id)
     assert shown("agents", "log", task_id)["runs"] == []
     code, _out, err = cli("agents", "log", "tsk_missing")
     assert code == EXIT_EXECUTION_FAILED and "no task tsk_missing" in err

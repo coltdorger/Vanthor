@@ -117,6 +117,19 @@ class BudgetExceeded(VanthorError):
     code = "workspace_budget"
 
 
+class AgentBudgetExceeded(BudgetExceeded):
+    """A run was not admitted because its *agent's* own budget has no room
+    for it, or can't be evaluated for it (ADR-0020, slice 4).
+
+    A kind of :class:`BudgetExceeded`, so whatever refuses to start a run
+    for the one refuses it for the other. Its code is its own because what
+    follows differs: a workspace budget with no room holds every agent, and
+    an agent's holds only that agent.
+    """
+
+    code = "agent_budget"
+
+
 class SecretUnavailable(VanthorError):
     """A secret a tool asked for is not available to it (ADR-0018, slice 2).
 

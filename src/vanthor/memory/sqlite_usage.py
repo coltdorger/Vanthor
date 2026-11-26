@@ -19,6 +19,12 @@ What is specific to this store:
   non-negative decimal is a storage error, never a zero.
 * **A budget change is written with its audit record**, in one transaction,
   by the same function that extends the chain for a policy change.
+* **An agent's budget is checked by the same reservation** (ADR-0020, slice
+  4). A store made with :meth:`SQLiteUsageStore.for_agent` writes the
+  agent's ID into every row it reserves, and admits a run only if the
+  agent's own day and month have room as well, in the transaction that
+  checks the workspace's. There is no second ledger and no second rule for
+  what an unknown cost or a second currency means.
 
 The ledger itself is not a log and is not hash-chained: a run's row is
 written when it reserves and rewritten when it settles. What must leave a
@@ -39,15 +45,22 @@ from typing import Literal
 
 from pydantic import ValidationError
 
-from vanthor.core.errors import BudgetExceeded, StorageError
+from vanthor.core.errors import AgentBudgetExceeded, BudgetExceeded, StorageError
 from vanthor.memory.audit import AuditEntry, AuditRecord
-from vanthor.memory.sqlite import DEFAULT_BUSY_TIMEOUT_SECONDS, Connection, SQLiteDatabase
+from vanthor.memory.sqlite import (
+    DEFAULT_BUSY_TIMEOUT_SECONDS,
+    Connection,
+    SQLiteDatabase,
+    schema_version,
+)
 from vanthor.memory.sqlite_security import append_record
 from vanthor.memory.store import Scope
 from vanthor.memory.usage import (
+    AGENT_PERIODS,
     BUDGET_PERIODS,
     CURRENCY_PATTERN,
     RESERVATION_GRACE_SECONDS,
+    AgentAllowance,
     Budget,
     BudgetPeriod,
     BudgetStatus,
@@ -95,11 +108,18 @@ _SQL_RUNS_SINCE = (
     f"SELECT {_SQL_RUN_COLUMNS} FROM usage_runs "  # noqa: S608 - constants only
     "WHERE user_id = ? AND workspace_id = ? AND day >= ? ORDER BY day, started_at, execution_id"
 )
+# One agent's runs of a month: what its own budgets are compared with. Only
+# a database at the version that has the column is asked (migration 10).
+_SQL_AGENT_RUNS_OF_MONTH = (
+    f"SELECT {_SQL_RUN_COLUMNS} FROM usage_runs "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND agent_id = ? AND month = ? "
+    "ORDER BY started_at, execution_id"
+)
 _SQL_INSERT_RUN = (
     "INSERT INTO usage_runs (user_id, workspace_id, execution_id, started_at, day, month, "
     "expires_at, status, state, currency, reserved, cost, known_cost, charged, model_calls, "
-    "input_tokens, output_tokens, finished_at) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, 'open', '', ?, ?, NULL, '0', '0', 0, 0, 0, NULL)"
+    "input_tokens, output_tokens, finished_at, agent_id) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, 'open', '', ?, ?, NULL, '0', '0', 0, 0, 0, NULL, ?)"
 )
 _SQL_SETTLE_RUN = (
     "UPDATE usage_runs SET status = ?, state = ?, cost = ?, known_cost = ?, charged = ?, "
@@ -124,6 +144,8 @@ _SQL_MODELS_SINCE = (
 )
 
 _ZERO = Decimal(0)
+# The schema version from which a ledger row names its agent.
+_AGENT_COLUMN_VERSION = 10
 
 
 def _now() -> datetime:
@@ -163,16 +185,41 @@ class SQLiteUsageStore:
         *,
         busy_timeout_seconds: float = DEFAULT_BUSY_TIMEOUT_SECONDS,
         clock: Callable[[], datetime] = _now,
+        allowance: AgentAllowance | None = None,
     ) -> None:
         self._database = SQLiteDatabase(
             path, busy_timeout_seconds=busy_timeout_seconds, label="usage database"
         )
+        self._busy_timeout = busy_timeout_seconds
         self._clock = clock
+        # Whose runs this store admits: None for a run at the terminal.
+        self._allowance = allowance
         self._database.prepare()
 
     @property
     def path(self) -> Path:
         return self._database.path
+
+    # ================================================================ agents
+    def for_agent(self, allowance: AgentAllowance) -> SQLiteUsageStore:
+        """This ledger, for the runs of one agent (ADR-0020, slice 4).
+
+        A store of the same kind and not a wrapper around this one: the
+        run it is handed to reserves and settles exactly as it would with
+        any ledger, and nothing stands between the two.
+        """
+        return SQLiteUsageStore(
+            self._database.path,
+            busy_timeout_seconds=self._busy_timeout,
+            clock=self._clock,
+            allowance=allowance,
+        )
+
+    def agent_periods(
+        self, scope: Scope, allowance: AgentAllowance, *, currency: str
+    ) -> tuple[PeriodStatus, ...]:
+        with self._database.transaction(write=False) as connection:
+            return _agent_periods(connection, scope, allowance, currency, self._clock())
 
     # ================================================================ runs
     def reserve(
@@ -199,6 +246,19 @@ class SQLiteUsageStore:
                 if budgets
                 else None
             )
+            allowance = self._allowance
+            if allowance is not None and allowance.limited:
+                # After the workspace's check and under the same lock: the
+                # agent's budget can only lower what the workspace admitted.
+                cap = _admit_agent(
+                    connection,
+                    scope,
+                    allowance,
+                    currency,
+                    max_cost if cap is None else cap,
+                    now,
+                    spends_nothing,
+                )
             expires = now + timedelta(seconds=timeout_seconds + RESERVATION_GRACE_SECONDS)
             connection.execute(
                 _SQL_INSERT_RUN,
@@ -211,6 +271,7 @@ class SQLiteUsageStore:
                     expires.isoformat(),
                     currency,
                     None if cap is None else _text(cap),
+                    "" if allowance is None else allowance.agent_id,
                 ),
             )
         return Reservation(execution_id=execution_id, cap=cap, currency=currency)
@@ -516,6 +577,107 @@ def _admit(
             "price above 0 or no price"
         )
     return cap
+
+
+def read_agent_periods(
+    path: Path, scope: Scope, allowance: AgentAllowance, *, currency: str, now: datetime
+) -> tuple[PeriodStatus, ...]:
+    """What :meth:`SQLiteUsageStore.agent_periods` says, for a command that
+    only looks: it creates no file and runs no migration.
+
+    A database from before a ledger row named its agent has attributed
+    nothing to any agent, so every budget is shown untouched. That is what
+    the reservation will find too: it counts from the first run after the
+    upgrade.
+    """
+    if not path.is_file():
+        return _untouched(allowance, currency, now)
+    database = SQLiteDatabase(path, label="usage database", read_only=True)
+    with database.transaction(write=False) as connection:
+        if (
+            schema_version(connection) < _AGENT_COLUMN_VERSION
+            or connection.execute(_SQL_TABLE_EXISTS, ("usage_runs",)).fetchone() is None
+        ):
+            return _untouched(allowance, currency, now)
+        return _agent_periods(connection, scope, allowance, currency, now)
+
+
+def _agent_budgets(allowance: AgentAllowance, currency: str, now: datetime) -> list[Budget]:
+    """The agent's budgets as the ledger's own kind of budget, in the
+    currency of the run they are asked about."""
+    return [
+        Budget(period=period, amount=amount, currency=currency, updated_at=now)
+        for period in AGENT_PERIODS
+        if (amount := allowance.amount(period)) is not None
+    ]
+
+
+def _untouched(allowance: AgentAllowance, currency: str, now: datetime) -> tuple[PeriodStatus, ...]:
+    return tuple(
+        _period_status(budget, [], now) for budget in _agent_budgets(allowance, currency, now)
+    )
+
+
+def _agent_periods(
+    connection: Connection, scope: Scope, allowance: AgentAllowance, currency: str, now: datetime
+) -> tuple[PeriodStatus, ...]:
+    budgets = _agent_budgets(allowance, currency, now)
+    if not budgets:
+        return ()
+    rows = connection.execute(
+        _SQL_AGENT_RUNS_OF_MONTH,
+        (scope.user_id, scope.workspace_id, allowance.agent_id, month_key(now)),
+    ).fetchall()
+    month = _runs(rows)
+    return tuple(_period_status(budget, month, now) for budget in budgets)
+
+
+def _admit_agent(
+    connection: Connection,
+    scope: Scope,
+    allowance: AgentAllowance,
+    currency: str,
+    cap: Decimal | None,
+    now: datetime,
+    spends_nothing: bool,
+) -> Decimal:
+    """The most a run of this agent that starts ``now`` may spend, or
+    :class:`AgentBudgetExceeded`. ``cap`` is what the run's own limit and
+    the workspace's budgets left it (None: neither says anything).
+
+    The same rules as :func:`_admit`, for the same reasons, over the runs
+    that carry the agent's name. Called with the write lock held.
+    """
+    who = f"agent {allowance.agent_id} of {scope}"
+    caps: list[Decimal] = [] if cap is None else [cap]
+    for status in _agent_periods(connection, scope, allowance, currency, now):
+        if status.other_currencies:
+            raise AgentBudgetExceeded(
+                f"the {status.period} budget of {who} is counted in {currency}, and its runs "
+                f"of {status.key} (UTC) were counted in {', '.join(status.other_currencies)}: "
+                "amounts in two currencies can't be added, so nothing is admitted until "
+                f"that {status.period} is over (or the agent's budget is removed)"
+            )
+        available = status.available
+        if available < 0 or (available == 0 and status.amount > 0):
+            held = (
+                f", {_text(status.reserved)} reserved by runs that have not finished"
+                if status.reserved
+                else ""
+            )
+            raise AgentBudgetExceeded(
+                f"the {status.period} budget of {_text(status.amount)} {currency} of {who} "
+                f"has nothing left for {status.key} (UTC): {_text(status.spent)} spent{held}"
+            )
+        caps.append(available)
+    admitted = min(caps)
+    if admitted == 0 and spends_nothing is not True:
+        raise AgentBudgetExceeded(
+            f"{who} may spend 0 {currency}, which admits only a run whose every model is "
+            "priced at 0, and a model that may answer this run has a price above 0 or no "
+            "price"
+        )
+    return admitted
 
 
 def _period_status(

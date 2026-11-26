@@ -99,6 +99,11 @@ SCHEDULE_REALIGNED = "schedule.realigned"
 TRIGGER_CREATED = "trigger.created"
 TRIGGER_CHANGED = "trigger.changed"
 TRIGGER_SKIPPED = "trigger.skipped"
+# v0.5 slice 4: retention. A prune removes finished tasks, their runs and
+# their stored events, and never a record of this log. What it removed is
+# said here, in the transaction that removes it: counts and the moments it
+# cut at, never an objective or an answer.
+RETENTION_PRUNED = "retention.pruned"
 
 
 class _Frozen(BaseModel):

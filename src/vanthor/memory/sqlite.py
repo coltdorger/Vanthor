@@ -530,6 +530,38 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 9",
         ),
     ),
+    Migration(
+        # Operating agents (ADR-0020, slice 4). Two things. A run's row in the
+        # usage ledger says which agent it was a run of ('' for a run at the
+        # terminal), so that an agent's own budget can be reserved against by
+        # the function that reserves against the workspace's. And a task that
+        # was pruned leaves its dedupe key behind: "one task per key, ever"
+        # must still be true when the task that held the key is gone.
+        # Nothing that existed changes its meaning, and no store that only
+        # looks reads either addition (section 12.7).
+        version=10,
+        name="the agent of a ledger row, and the keys of pruned tasks",
+        statements=(
+            "ALTER TABLE usage_runs ADD COLUMN agent_id TEXT NOT NULL DEFAULT ''",
+            """
+            CREATE INDEX usage_runs_by_agent
+                ON usage_runs (user_id, workspace_id, agent_id, month)
+                WHERE agent_id != ''
+            """,
+            """
+            CREATE TABLE agent_pruned_keys (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                agent_id     TEXT NOT NULL,
+                dedupe_key   TEXT NOT NULL,
+                task_id      TEXT NOT NULL,
+                pruned_at    TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, agent_id, dedupe_key)
+            )
+            """,
+            "PRAGMA user_version = 10",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

@@ -507,7 +507,9 @@ def _open_session(
     return store, session_id
 
 
-def _open_background_run(settings: Settings, err: TextIO, *, announce: bool) -> RunParts:
+def _open_background_run(
+    settings: Settings, err: TextIO, *, announce: bool, agent_budget: bool = False
+) -> RunParts:
     """What one background run is made of: the provider, and the workspace's
     controls, opened the way ``run`` opens them (ADR-0020).
 
@@ -527,7 +529,14 @@ def _open_background_run(settings: Settings, err: TextIO, *, announce: bool) -> 
             nothing, settings, err, announce=announce, always_audit=True
         )
         spending = _open_spending(
-            nothing, settings, prices, provider.name, model, err, announce=announce
+            nothing,
+            settings,
+            prices,
+            provider.name,
+            model,
+            err,
+            announce=announce,
+            agent_budget=agent_budget,
         )
     except ConfigurationError as exc:
         raise RunUnavailable(exc.message) from exc
@@ -642,6 +651,7 @@ def _open_spending(
     err: TextIO,
     *,
     announce: bool,
+    agent_budget: bool = False,
 ) -> SpendingLedger | None:
     """The spending ledger this run is admitted by, or None (ADR-0018, slice 2).
 
@@ -649,27 +659,42 @@ def _open_spending(
     only written with ``VANTHOR_RECORD_USAGE``, so a plain run still creates
     no file. A budget that can't be enforced for this run (no price for the
     model it would use) stops the run here, before it costs anything.
+
+    ``agent_budget``: the run is a registered agent's, and that agent has a
+    budget of its own (ADR-0020, slice 4). It is enforced by the same
+    ledger, so the ledger is opened for it and the same rule about prices
+    holds, whether or not the workspace has a budget.
     """
     path, scope = settings.database_path(), settings.scope()
     try:
         budgets = read_budgets(path, scope)
-        if not budgets and not settings.record_usage:
+        if not budgets and not settings.record_usage and not agent_budget:
             return None
-        problem = budget_cli.budget_problem(
-            budgets,
-            prices,
-            budget_cli.priced_models(
-                settings, scenario=bool(args.scenario), provider_name=provider_name, model=model
-            ),
-            scope,
+        models = budget_cli.priced_models(
+            settings, scenario=bool(args.scenario), provider_name=provider_name, model=model
         )
+        problem = budget_cli.budget_problem(budgets, prices, models, scope)
+        if problem is None and agent_budget:
+            missing = budget_cli.unpriced(prices, models)
+            if missing:
+                problem = (
+                    f"the agent has a spending budget, and there is no price for "
+                    f"{', '.join(missing)} in VANTHOR_PRICE_TABLE: a run whose cost can't be "
+                    "computed is not started. Add a price (0 for a model that costs nothing)"
+                )
         if problem is not None:
             raise _SessionUnavailable(problem)
         ledger = budget_cli.open_store(path)
     except (StorageError, ConfigurationError) as exc:
         raise _SessionUnavailable(exc.message) from exc
     if announce:
-        what = "Enforcing this workspace's budget" if budgets else "Recording usage"
+        what = (
+            "Enforcing this workspace's budget"
+            if budgets
+            else "Enforcing the agent's budget"
+            if agent_budget
+            else "Recording usage"
+        )
         print(terminal_safe(f"[BUDGET] {what} in {path} ({scope})"), file=err)
     return ledger
 

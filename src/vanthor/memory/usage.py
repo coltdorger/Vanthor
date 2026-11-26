@@ -61,7 +61,7 @@ from typing import Annotated, Literal, Protocol, runtime_checkable
 from pydantic import BaseModel, ConfigDict, Field
 
 from vanthor.memory.audit import AuditEntry, AuditRecord
-from vanthor.memory.store import Scope
+from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
 
 # What a budget is for. ``run`` caps every single run of the workspace (and
 # so the size of its reservation), ``day`` and ``month`` cap what all runs
@@ -81,10 +81,37 @@ RESERVATION_GRACE_SECONDS = 60.0
 RunStatus = Literal["open", "settled", "released"]
 
 Amount = Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
+# The periods an agent can have a budget of its own for. Not ``run``: an
+# agent's limit per run is its ``max_cost``.
+AGENT_PERIODS: tuple[BudgetPeriod, ...] = ("day", "month")
 
 
 class _Frozen(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class AgentAllowance(_Frozen):
+    """Which agent a run is a run of, and what that agent may spend
+    (ADR-0020, slice 4).
+
+    The amounts are in the currency of the run's price table, like a run's
+    ``max_cost``. None means the agent has no budget for that period. Its
+    runs are recorded under its name whenever the ledger is open for them
+    (the workspace has a budget, or usage is recorded), and only then: a
+    budget set later counts what was spent before only if the ledger was
+    open at the time. Otherwise it counts from the first run after it.
+    """
+
+    agent_id: str = Field(pattern=IDENTIFIER_PATTERN)
+    day: Amount | None = None
+    month: Amount | None = None
+
+    @property
+    def limited(self) -> bool:
+        return self.day is not None or self.month is not None
+
+    def amount(self, period: BudgetPeriod) -> Decimal | None:
+        return {"day": self.day, "month": self.month}.get(period)
 
 
 def day_key(moment: datetime) -> str:
@@ -267,6 +294,31 @@ class SpendingLedger(Protocol):
 
     def settle(self, scope: Scope, execution_id: str, usage: RunUsage) -> RunRecord:
         """Replace the run's reservation by what it used."""
+        ...
+
+
+@runtime_checkable
+class AgentSpending(Protocol):
+    """What the worker needs from a ledger for a registered agent's runs.
+
+    Neither method changes a budget: an agent's budget is part of the
+    agent, and is changed where an agent is changed.
+    """
+
+    def for_agent(self, allowance: AgentAllowance) -> SpendingLedger:
+        """This ledger, for the runs of one agent: every run it admits is
+        recorded under the agent's name and is admitted only if the agent's
+        own budgets have room too, in the same transaction as the
+        workspace's check. A refusal for the agent's budget is an
+        :class:`~vanthor.core.errors.AgentBudgetExceeded`."""
+        ...
+
+    def agent_periods(
+        self, scope: Scope, allowance: AgentAllowance, *, currency: str
+    ) -> tuple[PeriodStatus, ...]:
+        """The agent's budgets and what its runs have taken out of them so
+        far today and this month (UTC). Changes nothing. A look: what
+        decides is the reservation."""
         ...
 
 
