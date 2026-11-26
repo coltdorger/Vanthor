@@ -52,6 +52,7 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 | `context/` | Memory (initial) | Assembles each model request: system prompt, history, tools, and retrieved knowledge as untrusted reference data. Keeps all of it within a budget | `ContextBuilder`, `ContextBudget`, `fit_to_budget`, `render_reference` |
 | `memory/` | Memory (initial) | Durable conversations and project knowledge, isolated by user and workspace: the storage protocols, their SQLite adapters with schema migrations, deterministic chunking, and retrieval (sections 7 and 8). Also workspace policies and the audit log (section 9), and registered agents with their task queue, run history, schedules, triggers and the stored event log of their runs (section 10), and delegations between agents with proposed knowledge and conflicts (section 11) | `Proposal`, `SQLiteProposalStore`, `find_conflicts`, `Delegations`, `DelegationRecord`, `Authority`, `DelegatedResult`, `SQLiteDelegationStore`, `AgentRegistry`, `TaskQueue`, `AgentConfig`, `TaskRecord`, `Claim`, `RunRecord`, `SQLiteAgentStore`, `ScheduleStore`, `ScheduleSpec`, `ScheduleRecord`, `SQLiteScheduleStore`, `TriggerStore`, `TriggerRecord`, `SQLiteTriggerStore`, `RunLog`, `EventRow`, `StoredEvent`, `stored_data`, `SQLiteRunLog`, `AuditLog`, `AuditEntry`, `AuditRecord`, `PolicyStore`, `SQLiteSecurityStore`, `SessionStore`, `Scope`, `SessionRecord`, `StoredMessage`, `SQLiteSessionStore`, `KnowledgeStore`, `DocumentRecord`, `SQLiteKnowledgeStore`, `chunk_text`, `KnowledgeRetriever`, `RetrievedChunk`, `Embedder` |
 | `agents/` | Agents (initial) | What one agent can do with another: the `delegate` tool, built for one claimed task (section 11). Imports `memory`, `tools` and `core`, and only `cli` imports it | `delegate_tool`, `DelegateArguments`, `DelegationRefused` |
+| `forge/` | Forge (initial) | Engineering assignments (section 12, ADR-0022). So far only the reader of which commit a registered checkout is at, from plain files under `.git`: it opens files for reading, follows no link and never runs git. The types and the store are in `memory/` (`forge.py`, `sqlite_forge.py`), the commands in `cli/forge.py`. Imports `memory` and `core`, and only `cli` imports it | `read_checked_out`, `checkout_root`, `CheckedOut`, `CheckoutError` |
 | `runtime/` | Core | Execution lifecycle, explicit state machine, bounded loop, limits, cancellation | `AgentRuntime`, `Execution`, `ExecutionState`, `ExecutionLimits`, `CancellationToken` |
 | `observability/` | Sentinel / Command | Structured events and pluggable sinks | `Event`, `EventType`, `EventBus`, `ConsoleSink`, `JsonlSink`, `MemorySink` |
 | `config/` | — | Validated settings from `VANTHOR_*` environment variables | `Settings` |
@@ -59,7 +60,7 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 
 *(planned)* `events/` bus and
 `scheduler/` packages (v0.5: the first agent code lives in `memory/` and `cli/`, see section
-10 and ADR-0020 for why. `agents/` exists since v0.6 and holds only the delegation tool), `forge/` (v0.7, planned in ADR-0022), `api/` (v0.2). These get created when their first real
+10 and ADR-0020 for why. `agents/` exists since v0.6 and holds only the delegation tool. `forge/` exists since v0.7 slice 1 and holds only the reader of a checkout's `.git`: ADR-0022, section 15), `api/` (v0.2). These get created when their first real
 code lands, not before.
 
 ## 3. One execution, step by step
@@ -841,7 +842,53 @@ vanthor agents run-due                                  (cli/worker.py)
   `runtime` and `plugins`, imports neither, and only `cli` imports it
   (`tests/security/test_security_invariants.py`, `tests/security/test_delegation_gate.py`).
 
-## 12. Deliberately not built yet
+## 12. Forge: assignments and the requirement gate (ADR-0022, slice 1)
+
+v0.7 "Forge" is about engineering assignments: a person approves a requirement, agents
+write code, a person reviews a pull request. **Slice 1 builds the first gate and nothing
+behind it.** An approval is stored. No task is queued, no agent runs, nothing is written.
+
+```text
+vanthor forge repo add NAME --path DIR --writable 'src/**'     a person, once     GATE 0
+        forge_repos                + forge.repo.registered
+vanthor forge assign create NAME --title ... --requirement-file FILE
+        forge_assignments (draft)  + forge.assignment.created
+vanthor forge assign approve ID                                a person           GATE 1
+        cli/forge.py   reads the rows with a store that can't write
+                       reads the commit from DIR/.git      (forge/checkout.py)
+                       prints the requirement as data, the repository, the commit,
+                       the agents, the bounds. Asks (or --yes with --sha256)
+                       reads the commit again
+        memory/sqlite_forge.py, one write transaction:
+                       compares the text's hash, the registration's revision,
+                       the agents, the checkout's holder
+                       status = approved   + forge.assignment.approved
+                       or: the step is undone + forge.refused (reason)
+```
+
+- **Three packages, one caller.** The types are in `memory/forge.py`, the store in
+  `memory/sqlite_forge.py` (only `memory/sqlite.py` may import `sqlite3`), the `.git`
+  reader in `forge/`. `cli/forge.py` is the only module that imports the store or the
+  `forge` package, and the worker, the runtime and every tool know nothing of either.
+- **States:** `draft → approved`, and any state `→ cancelled`. Every move is a person's
+  command, and each statement names the state it sets and the state it leaves. The later
+  slices add states (`planning`, `working`, ...), which is why the column has no `CHECK`.
+- **A requirement is written once**, held to what a terminal draws, and printed between
+  token-carrying delimiters behind a gutter, in rows the command breaks itself at 72
+  columns. An approval is bound to the SHA-256 of the text that was printed, to the
+  registration's revision and to each agent's revision.
+- **One assignment per checkout**, by the store's check and by a unique index SQLite
+  itself holds, across workspaces. A checkout inside another counts as the same one.
+- **Patterns are matched two ways** (`path_matches` in `memory/forge.py`, called by
+  nothing until slice 2): a writable pattern in exact case, with `*` never matching a
+  hidden name, and a protected or unreadable pattern in any case, hidden names included.
+- **Text is read as bytes.** Every statement of the store selects text columns as
+  `CAST(... AS BLOB)` and decodes row by row, so one cell that is not UTF-8 is one row
+  that is not valid.
+- **No git.** Which commit is checked out is read from `HEAD`, a ref file or `packed-refs`,
+  through plain directories only.
+
+## 13. Deliberately not built yet
 
 More hosted providers (OpenAI), extended thinking, prompt caching and image input for the Anthropic
 adapter (ADR-0014 section 7), retry backoff, an async HTTP client for Ollama streaming, a PostgreSQL store for sessions and knowledge, a vector index (retrieval scans every stored vector), ingestion of PDF, HTML or code, retrieval that uses the conversation as well as the objective, a knowledge tool the model can call, summarizing or
@@ -862,5 +909,8 @@ waiting, checking the final answer of the task a person queued, a verifier with 
 rule that a task does not go on without a verdict, an agent's own tool for proposing
 knowledge, proposing the answer of the task a person queued, retention of decided
 proposals, a comparison of answers by meaning, the harness or a model resolving a conflict,
-agent templates, agent-to-agent messages, and delegation from `vanthor run`. Each has a home in the
+agent templates, agent-to-agent messages, and delegation from `vanthor run`. From the v0.7 plan
+(ADR-0022): everything behind the requirement gate. The file tools and path confinement, the
+change set and its diff, the planner, coder and reviewer runs, the plan gate, the push and the
+draft pull request, reading CI results, and `forge repo update`. Each has a home in the
 roadmap, and none of them requires changing the loop's contract.

@@ -988,6 +988,9 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
         "agent_verdicts",
         # And migration 14 (ADR-0021, section 18): the proposals of knowledge.
         "knowledge_proposals",
+        # And migration 15 (ADR-0022, slice 1): repositories and assignments.
+        "forge_assignments",
+        "forge_repos",
     ):
         connection.execute(f"DROP TABLE {table}")
     # And migration 10's column on the ledger, so that this is a version 6

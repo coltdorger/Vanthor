@@ -168,6 +168,8 @@ def _summary(record: AuditRecord) -> str:
         *("plugin", "tool", "period", "secret", "variable", "agent", "task", "run", "source"),
         *("from", "to", "version", "method", "confirmation", "code", "state", "status"),
         *("worker", "proposal", "document"),
+        # Forge (ADR-0022): the repository, the assignment, the commit, the state it left.
+        *("repo", "assignment", "base_commit", "was"),
     )
     for key in keys:
         value = data.get(key)

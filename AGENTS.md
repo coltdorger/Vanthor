@@ -95,12 +95,16 @@ src/vanthor/
   memory/         durable sessions, project knowledge, workspace policies, the audit log,
                   budgets and the usage ledger, registered agents, their task queue,
                   their schedules and triggers, the stored event log of their runs,
-                  retention (what a prune removes), delegations between agents, and
-                  proposals of knowledge with the conflicts between answers:
+                  retention (what a prune removes), delegations between agents,
+                  proposals of knowledge with the conflicts between answers, and
+                  registered repositories with their assignments (ADR-0022):
                   the storage protocols, their SQLite adapters (sqlite.py is the only module
                   that may import sqlite3), chunking and retrieval
   agents/         what one agent can do with another: the `delegate` tool, built for one
                   claimed task (ADR-0021). The store it calls is in memory/
+  forge/          engineering assignments (ADR-0022). So far one thing: reading which
+                  commit a registered checkout is at, from the plain files under `.git`.
+                  The types and the store are in memory/, the commands in cli/forge.py
   runtime/        execution record, state machine, the agent loop (Core)
   observability/  structured events and sinks
   config/         validated settings from VANTHOR_* env vars
@@ -111,7 +115,7 @@ tests/unit | integration | security | contract (every provider must pass tests/c
 ```
 
 **Dependency direction** (imports flow downward only):
-`cli → {runtime, plugins, agents} → {context, gateway, tools, security, observability, memory} → core`.
+`cli → {runtime, plugins, agents, forge} → {context, gateway, tools, security, observability, memory} → core`.
 `gateway`, `tools`, `security` and `memory` must never import `runtime`.
 `plugins` imports only `tools` and `core`, and only `cli` imports `plugins`: the runtime is
 handed a registry and never loads code. It does not know whether a tool's handler runs in this
@@ -125,6 +129,8 @@ and the plugin host is handed the environment by `cli` and passes on an allowlis
 `memory` imports only `core`, and `gateway` and `memory` never import each other: what one needs
 from the other (an embedder) is a protocol in `memory`, implemented in `gateway`, wired in `cli`.
 Only `cli` reads files a user names. The model gets no file or knowledge tool.
+The one named addition: `forge/checkout.py` reads the few files under a registered
+checkout's `.git` that say which commit it is at, and only `cli/forge.py` calls it.
 Only `cli/agents.py` creates or changes an agent and queues, cancels or retries a task, and only
 `cli/worker.py` claims, extends and finishes one (ADR-0020). Only `cli/schedules.py` creates or
 changes a schedule, and only `cli/worker.py` fires one. Only `cli/triggers.py` creates or
@@ -174,8 +180,8 @@ that would otherwise be queued again for nobody. What is below a task that faile
 `cli/worker.py` binds a ledger to a second agent (`for_agent(payer, also=runner)`): a
 delegated run is counted against the agent that pays and the agent that runs it, and a
 second agent can only narrow what a run may spend. A database at schema version 13 is read
-as it is by a store that only looks (`READABLE_VERSIONS`): whoever adds migration 15
-decides again.
+as it is by a store that only looks (`READABLE_VERSIONS`), and so is one at version 14
+(migration 15 was decided in ADR-0022, section 15.6).
 
 Verification (ADR-0021, section 17): only `cli/agents.py` names an agent's verifier
 (`--verify-with`), and only `finish` in `memory/sqlite_agents.py` queues a check
@@ -215,6 +221,41 @@ nowhere: it marks answers (requests compared leniently, answers strictly: callin
 answers the same hides a mark), and nothing that decides (due, claim, cancel, trigger, check,
 proposal) may read it. The harness never picks between answers
 (`tests/security/test_context_gate.py`).
+
+Forge (ADR-0022, slice 1): only a person approves an assignment, and only
+`cli/forge.py` reaches the store that does (`memory/sqlite_forge.py`): it is the only module
+that imports that store or the `forge` package, and the worker, the runtime, every tool and
+`agents/` name nothing of Forge. No tool and no model can approve, cancel, create or change
+an assignment, name a state, or register a repository: never add a tool or an argument for
+any of them. `forge` imports only `memory` and `core` (and `tools`, from the slice that adds
+file tools), and only `cli` imports it. A requirement is written once, by one `INSERT`: no
+statement changes it, and no statement is handed a status (each names the state it sets
+and the state it leaves). Approving is checked under the write lock against what the
+person was shown (the text's SHA-256, the registration's revision, each agent's revision), `--yes` needs the whole
+`--sha256`, which only `assign show` prints, with the text: never print the hash without
+the text, and never add a way to approve several. A refused approval undoes its step and
+leaves a `forge.refused` record. Nothing of Forge is deleted, audit records hold no
+requirement text, no path and no pattern, and a requirement is printed as data: through
+`terminal_safe`, behind the gutter, between delimiter lines with a fresh token. The
+command breaks its lines itself (`TEXT_COLUMNS`) and puts a gutter on every row: never
+print a requirement's line whole, and never let a title or a text reach the margin by
+wrapping. Every statement of the store selects text as `CAST(... AS BLOB)` and decodes it
+row by row, so one cell that is not UTF-8 is one bad row: never select a text column bare.
+A path pattern never names `.git` at any depth or in any case, a writable pattern's `*`
+never matches a hidden name, and protected patterns are matched in any case
+(`path_matches`): the file tools of slice 2 must refuse a path with a `.git` part before
+any pattern, and ask `Approval.all_protected()`, not the copied list alone (ADR-0022,
+section 15.10). A checkout inside another is the same directory: registering refuses it
+within a workspace, and approving looks across all of them (`_SQL_HOLDERS`, the one
+statement that is not scoped).
+**VANTHOR never runs git**: `forge/checkout.py` opens files for reading only, follows no
+link (not in a directory on the way either, and not after the look: `O_NOFOLLOW`, then
+`fstat`), and passes on nothing it read except a commit and a branch name
+(`tests/security/test_forge_gate.py`). The bounds and `PROTECTED_PATHS` in
+`memory/forge.py` are constants: a change to one is an ADR. Who holds a checkout is said in
+three places that must agree (`FREE_OF_CHECKOUT`, the store's check, the unique index): a
+slice that adds a state decides whether it holds one. A database at schema version 14 is
+read as it is by a store that only looks: whoever adds migration 16 decides again.
 
 Don't create empty packages for future subsystems (scheduler, …). Create them when
 the first real code for them lands.

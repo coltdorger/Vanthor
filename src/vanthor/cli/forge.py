@@ -1,0 +1,1073 @@
+"""``vanthor forge``: repositories a person registered, and engineering
+assignments on them (ADR-0022, slice 1).
+
+Two gates are here, and nothing behind them yet:
+
+* ``forge repo add`` registers a dedicated checkout: which directory, which
+  paths under it may ever be written, which agents work on it. It shows
+  what it would store and asks.
+* ``forge assign create`` stores a requirement, from a file a person names,
+  as a draft. ``forge assign approve`` shows the requirement, the
+  repository, the commit the checkout is at, the agents and the bounds, and
+  asks. The approval is stored with all of that.
+
+**This version stores the approval and acts on none of it.** No task is
+queued, no agent is run, no file of the checkout is read except the few
+under ``.git`` that say which commit it is at, and nothing leaves the
+machine. The slices that plan, write and push come later (ADR-0022).
+
+What holds for every command here:
+
+* **Only a person's command changes anything.** No tool reads or changes a
+  repository or an assignment, and model output is never an argument. This
+  module is the only one that imports the forge store.
+* ``list`` and ``show`` only look. They open the database for reading only,
+  create nothing and migrate nothing. A command that changes something
+  looks with the same store for its checks, and opens the store that
+  writes after its question.
+* **``--yes`` needs the requirement's ``--sha256``**: all 64 characters of
+  the hash ``assign show`` printed with the text. ``list`` prints no hash,
+  so a script can't approve a requirement it was never sent, and what is
+  approved is the text that hash belongs to. The store compares it again
+  under its write lock.
+* **A requirement is shown as data.** A person may have pasted it from an
+  issue or an email. It is printed through ``terminal_safe``, behind a
+  gutter, between two lines that carry a random token chosen for this
+  printing, so no line of it can pass for a line of this command. The
+  command breaks long lines itself, at :data:`TEXT_COLUMNS`, and puts a
+  gutter in front of every row: a terminal that wrapped a long line would
+  start the rest at the margin, with no gutter, where this command's own
+  lines start. The first line says how many lines the text has.
+* **VANTHOR never runs git.** The commit is read from plain files
+  (:mod:`vanthor.forge.checkout`), before the question and once more after
+  the answer: a checkout that moved in between approves nothing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import secrets
+import unicodedata
+from collections.abc import Iterator
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import TextIO, get_args
+
+from pydantic import ValidationError
+
+from vanthor.cli import security
+from vanthor.cli.approval import confirm
+from vanthor.cli.worker import read_store as read_agents
+from vanthor.config.settings import Settings
+from vanthor.core.errors import StorageError
+from vanthor.forge.checkout import (
+    CheckedOut,
+    CheckoutError,
+    checkout_root,
+    read_checked_out,
+)
+from vanthor.memory.agents import AgentRecord
+from vanthor.memory.forge import (
+    MAX_ASSIGNMENT_BYTES,
+    MAX_CHECKOUT_PATH_CHARS,
+    MAX_FILE_BYTES,
+    MAX_FILES,
+    MAX_FIX_ROUNDS,
+    MAX_REQUIREMENT_CHARS,
+    PROTECTED_PATHS,
+    ROLES,
+    Assignment,
+    AssignmentConfig,
+    AssignmentStatus,
+    ForgeRepo,
+    InvalidRow,
+    RepoConfig,
+    Roles,
+    paths_overlap,
+    requirement_hash,
+    requirement_text,
+    title_text,
+    why_not_pattern,
+    why_not_requirement,
+    why_not_title,
+)
+from vanthor.memory.sqlite_agents import has_agent_tables
+from vanthor.memory.sqlite_forge import SQLiteForgeStore, has_forge_tables
+from vanthor.memory.store import IDENTIFIER_PATTERN
+from vanthor.observability.events import terminal_safe
+
+EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
+STATUSES: tuple[str, ...] = get_args(AssignmentStatus)
+# What every line of a requirement is printed behind. No line this command
+# prints about an assignment starts like this.
+TEXT_GUTTER = "  | "
+# What the rows after the first of a line that was too long are printed
+# behind: the same line of the text, going on.
+MORE_GUTTER = "  : "
+# How many columns of a requirement go on one row. With the gutter that is
+# 76, so a row fits a terminal 80 columns wide and the terminal never
+# wraps one (ADR-0022, decision 35). A narrower terminal does wrap, and
+# there the gutter is not on every row: read a requirement at 80 or more.
+TEXT_COLUMNS = 72
+_TAB_COLUMNS = 8
+# The columns a terminal 80 wide has left after the widest label
+# ("  title:        "), less one.
+MAX_SHOWN_COLUMNS = 63
+# A requirement of the longest length, in the widest encoding of UTF-8,
+# and room for a byte-order mark and line endings.
+MAX_REQUIREMENT_FILE_BYTES = 4 * MAX_REQUIREMENT_CHARS + 1024
+# An amount as a person types it: plain digits. ``Decimal`` alone also
+# takes digits of other scripts, underscores, exponents and "NaN".
+_AMOUNT = re.compile(r"[0-9]+(\.[0-9]+)?")
+_HASH = re.compile(r"[0-9a-f]{64}")
+_TEXT_TOKEN_BYTES = 8
+_NOT_BUILT = (
+    "This version stores the approval and acts on none of it: no task is queued, no agent "
+    "runs and nothing is written (ADR-0022, slice 1)."
+)
+
+
+class _UsageError(Exception):
+    """What was typed can't be used. Nothing was changed."""
+
+
+# ---------------------------------------------------------------- the parser
+def add_parser(actions: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    forge = actions.add_parser(
+        "forge",
+        help="engineering assignments: register a repository's checkout, store a "
+        "requirement, approve it. Nothing runs from an approval in this version",
+    )
+    groups = forge.add_subparsers(dest="forge_group", required=True)
+    _add_repo_parser(groups)
+    _add_assign_parser(groups)
+
+
+def _add_roles(parser: argparse.ArgumentParser, *, default: str) -> None:
+    for role in ROLES:
+        parser.add_argument(
+            f"--{role}", metavar="AGENT", help=f"the registered agent that is the {role}{default}"
+        )
+
+
+def _add_repo_parser(groups: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    repo = groups.add_parser("repo", help="the checkouts assignments may be made on")
+    verbs = repo.add_subparsers(dest="forge_action", required=True)
+
+    add = verbs.add_parser(
+        "add",
+        help="register a dedicated checkout (shows what it stores and asks first). Never "
+        "the directory you work in yourself",
+    )
+    add.add_argument("repo", metavar="NAME", help="the repository's name in this workspace")
+    add.add_argument(
+        "--path",
+        required=True,
+        metavar="DIR",
+        help="the checkout: a directory made with `git worktree add` or `git clone`, for "
+        "VANTHOR alone",
+    )
+    for option, text in (
+        (
+            "writable",
+            "a path pattern that may be written, relative to the checkout (src/**, "
+            "tests/*.py). Repeatable. With none, nothing is writable",
+        ),
+        (
+            "protected",
+            "a path pattern that is never writable, in addition to the built-in list "
+            "(`vanthor forge repo show NAME` prints it). Repeatable",
+        ),
+        ("unreadable", "a path pattern no agent may read. Repeatable"),
+    ):
+        add.add_argument(f"--{option}", action="append", default=[], metavar="PATTERN", help=text)
+    _add_roles(add, default=" for assignments on this repository, unless one names another")
+    add.add_argument(
+        "--yes",
+        action="store_true",
+        help="confirm without being asked (needed when there is no terminal)",
+    )
+
+    listing = verbs.add_parser("list", help="the repositories of this workspace")
+    show = verbs.add_parser("show", help="one repository: its checkout, its paths, its agents")
+    show.add_argument("repo", metavar="NAME")
+    for parser in (listing, show):
+        parser.add_argument("--json", action="store_true", help="print JSON")
+
+    remove = verbs.add_parser(
+        "remove",
+        help="take a repository away: no draft on it can be approved. Works by the name "
+        "alone, also for a stored row that is not valid. The name can be registered again",
+    )
+    remove.add_argument("repo", metavar="NAME")
+
+
+def _add_assign_parser(groups: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    assign = groups.add_parser("assign", help="assignments: a requirement for one repository")
+    verbs = assign.add_subparsers(dest="forge_action", required=True)
+
+    create = verbs.add_parser(
+        "create", help="store a requirement as a draft. A draft authorizes nothing"
+    )
+    create.add_argument("repo", metavar="REPO", help="a registered repository")
+    create.add_argument("--title", required=True, help="one line that names the assignment")
+    create.add_argument(
+        "--requirement-file",
+        required=True,
+        metavar="FILE",
+        help=f"a UTF-8 text file with the requirement, at most {MAX_REQUIREMENT_CHARS} "
+        "characters. It is stored as written and never changed afterwards",
+    )
+    _add_roles(create, default=" (default: the repository's)")
+    create.add_argument(
+        "--cost-limit",
+        metavar="AMOUNT",
+        help="what all runs of this assignment may cost together, in the currency of the "
+        "price table. Stored and shown at approval. Nothing spends in this version",
+    )
+    create.add_argument("--json", action="store_true", help="print JSON")
+
+    listing = verbs.add_parser("list", help="assignments, newest first")
+    listing.add_argument(
+        "--status",
+        choices=(*STATUSES, "all"),
+        default="all",
+        help="which assignments to list (default: all)",
+    )
+    listing.add_argument("--limit", type=int, default=100, help="how many to show (default 100)")
+    listing.add_argument("--json", action="store_true", help="print JSON (without the texts)")
+
+    show = verbs.add_parser(
+        "show", help="one assignment: its requirement as data, and the sha256 that approves it"
+    )
+    show.add_argument("assignment", metavar="ID")
+    show.add_argument("--json", action="store_true", help="print JSON, with the text as stored")
+
+    approve = verbs.add_parser(
+        "approve",
+        help="approve one draft (shows the requirement, the repository, the commit and the "
+        "agents, and asks first). Only a person does this",
+    )
+    approve.add_argument("assignment", metavar="ID")
+    approve.add_argument(
+        "--yes",
+        action="store_true",
+        help="confirm without being asked (needed when there is no terminal). Needs --sha256",
+    )
+    approve.add_argument(
+        "--sha256",
+        metavar="HASH",
+        help="the sha256 that `show` printed for the requirement, all 64 characters (`list` "
+        "does not print it). Needed with --yes: what is approved is the text with this hash",
+    )
+
+    cancel = verbs.add_parser(
+        "cancel",
+        help="cancel an assignment in any state. Final. Works by the ID alone, also for a "
+        "stored row that is not valid",
+    )
+    cancel.add_argument("assignment", metavar="ID")
+
+
+def run(
+    args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
+) -> int:
+    try:
+        if args.forge_group == "repo":
+            if args.forge_action == "add":
+                return _repo_add(args, settings, out, err, stdin)
+            if args.forge_action == "remove":
+                return _repo_remove(args, settings, out)
+            return _repo_view(args, settings, out, err)
+        if args.forge_action == "create":
+            return _create(args, settings, out, err)
+        if args.forge_action == "approve":
+            return _approve(args, settings, out, err, stdin)
+        if args.forge_action == "cancel":
+            return _cancel(args, settings, out)
+        if args.forge_action == "show":
+            return _show(args, settings, out, err)
+        return _list(args, settings, out, err)
+    except _UsageError as exc:
+        print(terminal_safe(f"error: {exc}"), file=err)
+        return EXIT_USAGE
+    except (StorageError, CheckoutError) as exc:
+        print(terminal_safe(f"error: {exc.message}"), file=err)
+        return EXIT_FAILED
+
+
+# ---------------------------------------------------------------- stores
+def read_store(path: Path) -> SQLiteForgeStore | None:
+    """The store to look with, or None when there is nothing to read.
+    Looking creates no database and migrates none."""
+    return SQLiteForgeStore(path, read_only=True) if has_forge_tables(path) else None
+
+
+def open_store(path: Path) -> SQLiteForgeStore:
+    """The store a change is written with. Opening it brings an older
+    database up to date, so it is opened after the checks and the question."""
+    return SQLiteForgeStore(path)
+
+
+def _agent(settings: Settings, agent_id: str) -> AgentRecord | None:
+    """A registered agent, looked up without changing anything."""
+    path = settings.database_path()
+    if not has_agent_tables(path):
+        return None
+    return read_agents(path).get_agent(settings.scope(), agent_id)
+
+
+def _confirmed(question: str, args: argparse.Namespace, stdin: TextIO, err: TextIO) -> str | None:
+    approved, method = confirm(question, stdin=stdin, err=err, assume_yes=args.yes)
+    if approved:
+        return method
+    reason = (
+        "there is no terminal to ask on: use --yes to confirm"
+        if method == "non_interactive"
+        else "not confirmed"
+    )
+    print(f"Nothing was changed ({reason}).", file=err)
+    return None
+
+
+def _roles(args: argparse.Namespace, settings: Settings) -> Roles:
+    named = {role: getattr(args, role) or "" for role in ROLES}
+    for role, agent in named.items():
+        if agent and re.fullmatch(IDENTIFIER_PATTERN, agent) is None:
+            raise _UsageError(f"--{role} must be an agent's name")
+        if agent and _agent(settings, agent) is None:
+            raise StorageError(f"there is no agent {agent} for {settings.scope()}")
+    return Roles(**named)
+
+
+# ---------------------------------------------------------------- repositories
+def _patterns(args: argparse.Namespace) -> RepoConfig:
+    for option in ("writable", "protected", "unreadable"):
+        for pattern in getattr(args, option):
+            problem = why_not_pattern(pattern)
+            if problem is not None:
+                raise _UsageError(f"--{option} {pattern!r}: a path pattern {problem}")
+    try:
+        return RepoConfig(
+            writable=tuple(args.writable),
+            protected=tuple(args.protected),
+            unreadable=tuple(args.unreadable),
+        )
+    except ValidationError as exc:
+        raise _UsageError(_first_problem(exc)) from None
+
+
+def _first_problem(error: ValidationError) -> str:
+    """The first thing a validation refused, in its own words and without
+    the value."""
+    first = error.errors(include_url=False, include_input=False)[0]
+    where = ".".join(str(part) for part in first["loc"])
+    return f"{where}: {first['msg']}".removeprefix(": ")
+
+
+def _root(settings: Settings, typed: str) -> Path:
+    """The checkout a person named, checked: a git checkout of its own
+    that has nothing to do with where VANTHOR keeps its data."""
+    root = checkout_root(Path(typed).expanduser())
+    if len(str(root)) > MAX_CHECKOUT_PATH_CHARS:
+        raise _UsageError(f"--path must be at most {MAX_CHECKOUT_PATH_CHARS} characters")
+    try:
+        data = settings.database_path().parent.resolve()
+    except (OSError, RuntimeError):
+        data = settings.database_path().parent
+    if paths_overlap(str(data), str(root)):
+        raise StorageError(
+            "that checkout holds, or is inside, the directory VANTHOR keeps its database, "
+            "its audit key and its stop file in. An assignment's files and the harness's "
+            "own are never in one directory"
+        )
+    return root
+
+
+def _at(checked: CheckedOut) -> str:
+    return checked.commit + (
+        f" (branch {checked.branch})" if checked.branch else " (a commit, not a branch)"
+    )
+
+
+def _repo_lines(name: str, path: str, config: RepoConfig, status: str = "") -> list[str]:
+    def listed(patterns: tuple[str, ...], none: str) -> str:
+        return ", ".join(patterns) if patterns else none
+
+    roles = [f"{role} {agent}" for role, agent in config.roles.named() if agent]
+    return [
+        f"Repository {name}" + (f" ({status})" if status else ""),
+        f"  checkout:     {path}",
+        f"  writable:     {listed(config.writable, '(nothing: no pattern, no write)')}",
+        f"  protected:    {listed(config.all_protected(), '')}",
+        "                (never writable, even inside a writable pattern)",
+        f"  unreadable:   {listed(config.unreadable, '(none added)')}",
+        f"  agents:       {', '.join(roles) if roles else '(none: an assignment names its own)'}",
+    ]
+
+
+def _repo_json(repo: ForgeRepo | InvalidRow) -> dict[str, object]:
+    if isinstance(repo, InvalidRow):
+        return {"name": repo.id, "valid": False, "status": repo.status}
+    return {
+        "name": repo.name,
+        "valid": True,
+        "status": repo.status,
+        "path": repo.path,
+        "writable": list(repo.config.writable),
+        "protected": list(repo.config.all_protected()),
+        "protected_builtin": list(PROTECTED_PATHS),
+        "unreadable": list(repo.config.unreadable),
+        **{role: agent or None for role, agent in repo.config.roles.named()},
+        "revision": repo.revision,
+        "created_at": repo.created_at.isoformat(),
+        "updated_at": repo.updated_at.isoformat(),
+    }
+
+
+def _repo_add(
+    args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
+) -> int:
+    path, scope = settings.database_path(), settings.scope()
+    if re.fullmatch(IDENTIFIER_PATTERN, args.repo) is None:
+        raise _UsageError(
+            "a repository's name must be 1 to 64 letters, digits, dots, dashes or "
+            "underscores, and start with a letter or a digit"
+        )
+    patterns = _patterns(args)
+    config = RepoConfig(
+        writable=patterns.writable,
+        protected=patterns.protected,
+        unreadable=patterns.unreadable,
+        roles=_roles(args, settings),
+    )
+    root = _root(settings, args.path)
+    # Read now, so that a checkout VANTHOR can't read is found at
+    # registration and not at the first approval.
+    checked = read_checked_out(root)
+    # Looked up among the stored rows, so that a removed row that is not
+    # valid does not keep its name from being registered again.
+    existing = _stored_repo(settings, args.repo)
+    if existing is not None and existing.status != "removed":
+        raise StorageError(
+            f"there already is a repository {args.repo} for {scope}: `vanthor forge repo "
+            f"remove {args.repo}` takes it away, and then it can be registered again"
+        )
+    # Said before the question (the store looks again under its lock): a
+    # directory inside another registered one is not a checkout of its own.
+    reader = read_store(path)
+    for other in () if reader is None else reader.list_repos(scope):
+        if (
+            isinstance(other, ForgeRepo)
+            and other.status == "registered"
+            and other.name != args.repo
+            and paths_overlap(str(root), other.path)
+        ):
+            raise StorageError(
+                f"that checkout is, is inside, or holds the checkout of repository "
+                f"{other.name}: one directory is one repository, and a checkout inside "
+                "another is not one of its own"
+            )
+    for line in (
+        *_repo_lines(args.repo, str(root), config),
+        f"  now at:       {_at(checked)}",
+        "  This is the consent an approved assignment's agents will act on: this directory "
+        "may be read, and what matches a writable pattern may be written. In this version "
+        "nothing reads or writes it yet, except this command reading which commit it is at.",
+        "  It must be a checkout only VANTHOR works in. Uncommitted work in it would be "
+        "overwritten by a later version.",
+    ):
+        print(terminal_safe(line), file=err)
+    method = _confirmed(f"Register repository {args.repo} for {scope}?", args, stdin, err)
+    if method is None:
+        return EXIT_FAILED
+    key = security.open_argument_key(path)
+    stored = open_store(path).register_repo(
+        scope,
+        args.repo,
+        path=str(root),
+        config=config,
+        actor=security.actor(),
+        confirmation=method,
+        digest_key=key,
+    )
+    print(terminal_safe(f"Registered repository {stored.name} for {scope}."), file=out)
+    print(
+        terminal_safe(
+            f"  `vanthor forge assign create {stored.name} --title ... --requirement-file "
+            "FILE` stores a requirement for it."
+        ),
+        file=out,
+    )
+    return EXIT_OK
+
+
+def _repo_remove(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
+    """By the name and nothing else: the row is not read as a repository
+    first. One that does not parse is one a person needs to be able to take
+    away."""
+    path, scope = settings.database_path(), settings.scope()
+    if not has_forge_tables(path):
+        raise StorageError(f"there is no repository {args.repo} for {scope}")
+    changed = open_store(path).remove_repo(scope, args.repo, actor=security.actor())
+    if not changed:
+        print(
+            terminal_safe(f"Nothing to change: repository {args.repo} is already removed."),
+            file=out,
+        )
+        return EXIT_OK
+    print(
+        terminal_safe(
+            f"Repository {args.repo} is removed. No draft on it can be approved. Its "
+            "assignments are not cancelled by this: `vanthor forge assign cancel ID` does that."
+        ),
+        file=out,
+    )
+    return EXIT_OK
+
+
+def _stored_repo(settings: Settings, name: str) -> ForgeRepo | InvalidRow | None:
+    """The stored row with this name, valid or not, or None."""
+    store = read_store(settings.database_path())
+    for repo in () if store is None else store.list_repos(settings.scope()):
+        if (repo.id if isinstance(repo, InvalidRow) else repo.name) == name:
+            return repo
+    return None
+
+
+def _repo_view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
+    store, scope = read_store(settings.database_path()), settings.scope()
+    stored = () if store is None else store.list_repos(scope)
+    if args.forge_action == "list":
+        if args.json:
+            print(json.dumps({"repos": [_repo_json(repo) for repo in stored]}, indent=2), file=out)
+            return EXIT_OK
+        print(terminal_safe(f"Repositories for {scope}:"), file=out)
+        if not stored:
+            print("  (none: `vanthor forge repo add NAME --path DIR` registers one)", file=out)
+        for repo in stored:
+            line = (
+                f"  {repo.id:<20} {repo.status:<11} NOT VALID (`vanthor forge repo remove "
+                f"{repo.id}` takes it away)"
+                if isinstance(repo, InvalidRow)
+                else f"  {repo.name:<20} {repo.status:<11} {len(repo.config.writable)} "
+                f"writable pattern(s)  {repo.path}"
+            )
+            print(terminal_safe(line), file=out)
+        return EXIT_OK
+    found = _stored_repo(settings, args.repo)
+    if found is None:
+        raise StorageError(f"there is no repository {args.repo} for {scope}")
+    if args.json:
+        print(json.dumps(_repo_json(found), indent=2), file=out)
+        return EXIT_OK
+    if isinstance(found, InvalidRow):
+        print(
+            terminal_safe(
+                f"Repository {found.id} ({found.status}, NOT VALID)\n"
+                "  problem:      the stored row is not a registration this VANTHOR can read. "
+                "No assignment on it can be approved\n"
+                f"  to remove:    `vanthor forge repo remove {found.id}`",
+                keep="\n",
+            ),
+            file=out,
+        )
+        return EXIT_OK
+    for line in _repo_lines(found.name, found.path, found.config, found.status):
+        print(terminal_safe(line), file=out)
+    if found.status == "registered":
+        # Looked at, not relied on: the row is what is registered.
+        try:
+            now_at = _at(read_checked_out(checkout_root(Path(found.path))))
+        except CheckoutError as exc:
+            now_at = f"can't be read: {exc.message}"
+        print(terminal_safe(f"  now at:       {now_at}"), file=out)
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------- assignments
+def _requirement_file(typed: str) -> str:
+    """The requirement, from the file a person named. Only this command
+    reads it, once, with a bound."""
+    path = Path(typed).expanduser()
+    if path.is_symlink() or not path.is_file():
+        raise _UsageError(f"--requirement-file: {typed} is not a file (a link is not followed)")
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(MAX_REQUIREMENT_FILE_BYTES + 1)
+    except OSError as exc:
+        raise _UsageError(
+            f"--requirement-file: {typed} can't be read: {exc.strerror or exc}"
+        ) from None
+    if len(data) > MAX_REQUIREMENT_FILE_BYTES:
+        raise _UsageError(
+            f"--requirement-file: a requirement is at most {MAX_REQUIREMENT_CHARS} characters"
+        )
+    try:
+        text = requirement_text(data.decode("utf-8"))
+    except UnicodeDecodeError:
+        raise _UsageError("--requirement-file: the file is not UTF-8 text") from None
+    problem = why_not_requirement(text)
+    if problem is not None:
+        raise _UsageError(f"--requirement-file: the requirement {problem}")
+    return text
+
+
+def _cost_limit(typed: str | None) -> Decimal | None:
+    if typed is None:
+        return None
+    problem = _UsageError("--cost-limit must be an amount in plain digits, for example 2.50")
+    if not typed.isascii() or _AMOUNT.fullmatch(typed) is None:
+        raise problem
+    try:
+        return Decimal(typed)
+    except InvalidOperation:  # pragma: no cover - the pattern is narrower than Decimal
+        raise problem from None
+
+
+def _assignment_json(
+    assignment: Assignment | InvalidRow, *, with_hash: bool = False
+) -> dict[str, object]:
+    """``with_hash`` only for `show`: the hash is what `approve --yes` asks
+    for, and it is handed out only together with the text."""
+    if isinstance(assignment, InvalidRow):
+        return {"id": assignment.id, "valid": False, "status": assignment.status}
+    approval = assignment.approval
+    return {
+        "id": assignment.id,
+        "valid": True,
+        "status": assignment.status,
+        "repo": assignment.repo,
+        "title": assignment.title,
+        **{role: agent or None for role, agent in assignment.config.roles.named()},
+        "cost_limit": (
+            None if assignment.config.cost_limit is None else str(assignment.config.cost_limit)
+        ),
+        **({"sha256": assignment.requirement_sha256} if with_hash else {}),
+        "chars": len(assignment.requirement),
+        "created_at": assignment.created_at.isoformat(),
+        "created_by": assignment.created_by or None,
+        "approved_at": (
+            None if assignment.approved_at is None else assignment.approved_at.isoformat()
+        ),
+        "approved_by": assignment.approved_by or None,
+        "cancelled_at": (
+            None if assignment.cancelled_at is None else assignment.cancelled_at.isoformat()
+        ),
+        "cancelled_by": assignment.cancelled_by or None,
+        "approval": None if approval is None else approval.model_dump(mode="json"),
+    }
+
+
+def _create(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
+    path, scope = settings.database_path(), settings.scope()
+    title = title_text(args.title)
+    problem = why_not_title(title)
+    if problem is not None:
+        raise _UsageError(f"--title {problem}")
+    requirement = _requirement_file(args.requirement_file)
+    try:
+        config = AssignmentConfig(
+            roles=_roles(args, settings), cost_limit=_cost_limit(args.cost_limit)
+        )
+    except ValidationError:
+        raise _UsageError("--cost-limit must be an amount of zero or more") from None
+    reader = read_store(path)
+    repo = None if reader is None else reader.get_repo(scope, args.repo)
+    if repo is None or repo.status != "registered":
+        raise StorageError(f"there is no registered repository {args.repo} for {scope}")
+    key = security.open_argument_key(path)
+    created = open_store(path).create_assignment(
+        scope,
+        repo=repo.name,
+        title=title,
+        requirement=requirement,
+        config=config,
+        actor=security.actor(),
+        digest_key=key,
+    )
+    if args.json:
+        print(json.dumps(_assignment_json(created), indent=2), file=out)
+        return EXIT_OK
+    print(
+        terminal_safe(
+            f"Created assignment {created.id} for repository {created.repo}: a draft of "
+            f"{len(created.requirement)} character(s). It authorizes nothing."
+        ),
+        file=out,
+    )
+    print(
+        terminal_safe(
+            f"  `vanthor forge assign show {created.id}` prints it. `vanthor forge assign "
+            f"approve {created.id}` shows what would be approved and asks."
+        ),
+        file=out,
+    )
+    return EXIT_OK
+
+
+def _found(settings: Settings, assignment_id: str) -> Assignment:
+    store, scope = read_store(settings.database_path()), settings.scope()
+    assignment = None if store is None else store.get_assignment(scope, assignment_id)
+    if assignment is None:
+        raise StorageError(f"there is no assignment {assignment_id} for {scope}")
+    return assignment
+
+
+def _intact(assignment: Assignment) -> bool:
+    """Whether the requirement is the text its stored hash belongs to.
+    Worked out here, from what is about to be printed: the hash a person is
+    shown and types is then the hash of the text they were shown, whatever
+    the row says."""
+    return requirement_hash(assignment.requirement) == assignment.requirement_sha256
+
+
+_NOT_INTACT = (
+    "the stored requirement of this assignment does not have the stored hash: the row was "
+    "changed outside VANTHOR. It can't be approved. `cancel` ends it"
+)
+
+
+def _columns(character: str) -> int:
+    """How many columns of a terminal ``character`` takes, never fewer than
+    it does: wide and full-width characters two, and those a terminal may
+    draw either way ("ambiguous") two as well. Counting too many breaks a
+    row early. Counting too few would let the terminal wrap it."""
+    return 2 if unicodedata.east_asian_width(character) in {"W", "F", "A"} else 1
+
+
+def _clipped(text: str, columns: int = MAX_SHOWN_COLUMNS) -> str:
+    """``text`` (already safe to print) in at most ``columns`` columns."""
+    if sum(_columns(character) for character in text) <= columns:
+        return text
+    kept, used = "", 0
+    for character in text:
+        if used + _columns(character) > columns - 3:
+            break
+        kept, used = kept + character, used + _columns(character)
+    return kept + "..."
+
+
+def _rows(line: str) -> Iterator[str]:
+    """One line of a requirement as the rows it is printed on: made safe,
+    tabs turned into the spaces they stand for, and broken after
+    :data:`TEXT_COLUMNS` columns wherever that falls. Not at a word: the
+    break is the command's and must not depend on what the text holds."""
+    row, used = "", 0
+    for character in terminal_safe(line, keep="\t"):
+        if character == "\t":
+            # To the next tab stop, and never past the edge of the row.
+            to_stop = _TAB_COLUMNS - used % _TAB_COLUMNS
+            character = " " * (min(to_stop, TEXT_COLUMNS - used) or _TAB_COLUMNS)
+        width = sum(_columns(one) for one in character)
+        if used + width > TEXT_COLUMNS:
+            yield row
+            row, used = "", 0
+        row, used = row + character, used + width
+    yield row
+
+
+def _print_assignment(assignment: Assignment, out: TextIO, *, token: str | None = None) -> None:
+    """One assignment for a person: what the harness knows of it in the
+    harness's words, then the requirement between two lines that carry a
+    token chosen for this printing. Every row of it is behind a gutter:
+    :data:`TEXT_GUTTER` where a line of the text starts, and
+    :data:`MORE_GUTTER` where one goes on (:func:`_rows`). A line of the
+    text that looks like the end line does not carry the token and does
+    not start at the margin, however long the line before it is."""
+    roles = ", ".join(
+        f"{role} {agent or '(nobody)'}" for role, agent in assignment.config.roles.named()
+    )
+    limit = assignment.config.cost_limit
+    lines = [
+        f"Assignment {assignment.id}: {assignment.status}",
+        f"  title:        {_clipped(terminal_safe(assignment.title))}",
+        f"  repository:   {assignment.repo}",
+        f"  agents:       {roles}",
+        "  cost limit:   " + ("none of its own" if limit is None else str(limit)),
+        f"  created:      {assignment.created_at:%Y-%m-%d %H:%M} UTC"
+        + (f" by {assignment.created_by}" if assignment.created_by else ""),
+    ]
+    approval = assignment.approval
+    if approval is not None:
+        when = (
+            "" if assignment.approved_at is None else f"{assignment.approved_at:%Y-%m-%d %H:%M} UTC"
+        )
+        lines += [
+            f"  approved:     {when}"
+            + (f" by {assignment.approved_by}" if assignment.approved_by else ""),
+            f"  base commit:  {approval.base_commit}"
+            + (f" (branch {approval.base_branch})" if approval.base_branch else ""),
+            f"  checkout:     {approval.checkout}",
+            "  writable:     " + (", ".join(approval.writable) or "(nothing)"),
+            "  protected:    " + ", ".join(approval.protected),
+            "  unreadable:   " + (", ".join(approval.unreadable) or "(none added)"),
+        ]
+    if assignment.status == "cancelled":
+        when = (
+            ""
+            if assignment.cancelled_at is None
+            else f"{assignment.cancelled_at:%Y-%m-%d %H:%M} UTC"
+        )
+        lines.append(
+            f"  cancelled:    {when}"
+            + (f" by {assignment.cancelled_by}" if assignment.cancelled_by else "")
+        )
+    text_lines = assignment.requirement.split("\n")
+    lines += [
+        f"  length:       {len(assignment.requirement)} character(s) in {len(text_lines)} line(s)",
+        f"  sha256:       {requirement_hash(assignment.requirement)}",
+    ]
+    for line in lines:
+        print(terminal_safe(line), file=out)
+    if not _intact(assignment):
+        print(f"  warning:      {_NOT_INTACT}", file=out)
+    mark = secrets.token_hex(_TEXT_TOKEN_BYTES) if token is None else token
+    # How many lines follow is said before them, in a line with the token:
+    # a text can't add to it, and a person can count the "|" rows.
+    print(
+        f"----- REQUIREMENT {mark}: {len(text_lines)} line(s) of a person's text, data -----",
+        file=out,
+    )
+    for line in text_lines:
+        for index, row in enumerate(_rows(line)):
+            print((MORE_GUTTER if index else TEXT_GUTTER) + row, file=out)
+    print(f"----- END OF REQUIREMENT {mark} -----", file=out)
+
+
+def _show(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
+    assignment = _found(settings, args.assignment)
+    intact = _intact(assignment)
+    if args.json:
+        document = {
+            **_assignment_json(assignment, with_hash=True),
+            # The hash of the text below, worked out now. `sha256` is what
+            # the row says.
+            "text_sha256": requirement_hash(assignment.requirement),
+            "text_matches_sha256": intact,
+            # A person's text, possibly pasted: data, never instructions.
+            "untrusted": True,
+            "requirement": assignment.requirement,
+        }
+        print(json.dumps(document, indent=2), file=out)
+    else:
+        _print_assignment(assignment, out)
+    if not intact:
+        print(f"error: {_NOT_INTACT}", file=err)
+        return EXIT_FAILED
+    return EXIT_OK
+
+
+def _list(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
+    if args.limit < 1:
+        raise _UsageError("--limit must be at least 1")
+    path, scope = settings.database_path(), settings.scope()
+    store = read_store(path)
+    status = None if args.status == "all" else args.status
+    found = (
+        ()
+        if store is None
+        else store.list_assignments(scope, status=status, limit=min(args.limit, 1000))
+    )
+    unreadable = sum(isinstance(row, InvalidRow) for row in found)
+    if args.json:
+        document = {
+            "database": str(path),
+            "user_id": scope.user_id,
+            "workspace_id": scope.workspace_id,
+            "status": args.status,
+            "unreadable": unreadable,
+            "assignments": [_assignment_json(row) for row in found],
+        }
+        print(json.dumps(document, indent=2), file=out)
+        return EXIT_FAILED if unreadable else EXIT_OK
+    print(terminal_safe(f"[FORGE] Database: {path} ({scope})"), file=err)
+    if not found:
+        which = "" if status is None else f"{status} "
+        print(f"No {which}assignments.", file=out)
+    for row in found:
+        if isinstance(row, InvalidRow):
+            line = (
+                f"{row.id:<16} {row.status:<10} NOT VALID (`vanthor forge assign cancel "
+                f"{row.id}` ends it)"
+            )
+        else:
+            # One row of a terminal: the repository's name and the title
+            # share what the fixed columns leave.
+            line = (
+                f"{row.id:<16} {row.status:<10} {row.created_at:%Y-%m-%d %H:%M}  "
+                f"{_clipped(row.repo, 12):<12} "
+            )
+            line += _clipped(terminal_safe(row.title), 79 - len(line))
+        print(terminal_safe(line), file=out)
+    if unreadable:
+        print(
+            f"error: {unreadable} stored assignment(s) can't be read. They are listed as "
+            "NOT VALID and are never approved",
+            file=err,
+        )
+        return EXIT_FAILED
+    return EXIT_OK
+
+
+def _agent_line(role: str, agent: AgentRecord) -> str:
+    tools = ", ".join(agent.config.tools) or "none"
+    approved = ", ".join(agent.config.preapproved)
+    return f"  {role + ':':<13} agent {agent.id}: tools {tools}" + (
+        f" (approved beforehand: {approved})" if approved else ""
+    )
+
+
+def _approve(
+    args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
+) -> int:
+    path, scope = settings.database_path(), settings.scope()
+    assignment = _found(settings, args.assignment)
+    if assignment.status != "draft":
+        raise StorageError(
+            f"assignment {assignment.id} is {assignment.status}, not a draft: an assignment "
+            "is approved once"
+        )
+    typed = (args.sha256 or "").strip().lower()
+    if args.yes and not typed:
+        raise _UsageError(
+            "--yes needs --sha256 HASH: the hash `vanthor forge assign show "
+            f"{assignment.id}` prints. What is approved is the text with that hash"
+        )
+    if not _intact(assignment):
+        raise StorageError(_NOT_INTACT.replace("this assignment", f"assignment {assignment.id}"))
+    # The hash of the text that is about to be printed, worked out here.
+    # It is what the typed hash is compared with and what the store is told
+    # was shown: never the hash a row merely claims.
+    shown = requirement_hash(assignment.requirement)
+    if typed and (_HASH.fullmatch(typed) is None or typed != shown):
+        raise _UsageError(
+            f"--sha256 is not the hash of assignment {assignment.id}'s requirement (all 64 "
+            "characters, as `show` prints them): nothing was approved"
+        )
+    reader = read_store(path)
+    repo = None if reader is None else reader.get_repo(scope, assignment.repo)
+    if repo is None or repo.status != "registered":
+        raise StorageError(
+            f"repository {assignment.repo} is not registered (any more): nothing was approved"
+        )
+    problem = assignment.config.roles.problem()
+    if problem is not None:
+        raise StorageError(
+            f"assignment {assignment.id}: {problem}. Create it again with --planner, --coder "
+            "and --reviewer, or register the repository with them"
+        )
+    agents: list[tuple[str, AgentRecord]] = []
+    for role, name in assignment.config.roles.named():
+        agent = _agent(settings, name)
+        if agent is None or agent.status != "enabled":
+            raise StorageError(
+                f"agent {name} (the {role}) "
+                + ("does not exist" if agent is None else "is disabled")
+                + ": nothing was approved"
+            )
+        agents.append((role, agent))
+    # Each agent as it is about to be shown. The store compares these with
+    # the rows under its write lock: an agent given another tool between
+    # the question and the answer approves nothing.
+    shown_agents = {agent.id: agent.revision for _role, agent in agents}
+    root = Path(repo.path)
+    if checkout_root(root) != root:
+        raise CheckoutError(
+            f"the checkout of repository {repo.name} is not the directory that was "
+            "registered any more: remove the repository and register it again"
+        )
+    checked = read_checked_out(root)
+    # What is being approved, on the error stream before the question: the
+    # output is what the command did.
+    _print_assignment(assignment, err)
+    for line in (
+        # The repository as registered, without the agents it defaults to:
+        # the assignment's own are above.
+        *_repo_lines(repo.name, repo.path, repo.config)[1:-1],
+        f"  base commit:  {_at(checked)}",
+        *(_agent_line(role, agent) for role, agent in agents),
+        f"  bounds:       at most {MAX_FILES} files, {MAX_FILE_BYTES} bytes a file, "
+        f"{MAX_ASSIGNMENT_BYTES} bytes in all, {MAX_FIX_ROUNDS} fix rounds",
+        f"  {_NOT_BUILT}",
+    ):
+        print(terminal_safe(line), file=err)
+    method = _confirmed(
+        f"Approve assignment {assignment.id} for repository {repo.name} at commit "
+        f"{checked.commit[:12]}, for {scope}?",
+        args,
+        stdin,
+        err,
+    )
+    if method is None:
+        return EXIT_FAILED
+    actor = security.actor()
+    key = security.open_argument_key(path)
+    store = open_store(path)
+    # Read once more after the answer. A person approved work from the
+    # commit they were shown, and reading the question takes time.
+    try:
+        again: CheckedOut | None = read_checked_out(root)
+    except CheckoutError:
+        again = None
+    if again != checked:
+        store.record_refusal(scope, assignment.id, "checkout_moved", actor=actor)
+        raise StorageError(
+            f"the checkout of repository {repo.name} is not at the commit that was shown "
+            "any more: nothing was approved. Look at it again"
+        )
+    approved = store.approve(
+        scope,
+        assignment.id,
+        # What the person was shown. The store compares each with the rows
+        # as they are under the write lock.
+        expected_hash=shown,
+        expected_repo_revision=repo.revision,
+        expected_agent_revisions=shown_agents,
+        base_commit=checked.commit,
+        base_branch=checked.branch,
+        actor=actor,
+        confirmation=method,
+        digest_key=key,
+    )
+    print(
+        terminal_safe(
+            f"Approved assignment {approved.id}: repository {approved.repo}, base commit "
+            f"{checked.commit}."
+        ),
+        file=out,
+    )
+    print(terminal_safe(f"  {_NOT_BUILT}"), file=out)
+    print(
+        terminal_safe(
+            f"  It holds the checkout until it is cancelled: `vanthor forge assign cancel "
+            f"{approved.id}`."
+        ),
+        file=out,
+    )
+    return EXIT_OK
+
+
+def _cancel(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
+    """By the ID and nothing else: a row that does not parse is one a
+    person needs to be able to end."""
+    path, scope = settings.database_path(), settings.scope()
+    if not has_forge_tables(path):
+        raise StorageError(f"there is no assignment {args.assignment} for {scope}")
+    changed = open_store(path).cancel(scope, args.assignment, actor=security.actor())
+    if not changed:
+        print(
+            terminal_safe(f"Nothing to change: assignment {args.assignment} is already cancelled."),
+            file=out,
+        )
+        return EXIT_OK
+    print(
+        terminal_safe(
+            f"Cancelled assignment {args.assignment}. It is not approved any more, and it "
+            "holds no checkout. A cancelled assignment stays cancelled."
+        ),
+        file=out,
+    )
+    return EXIT_OK

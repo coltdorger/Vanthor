@@ -101,6 +101,65 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Added
 
+- **v0.7 slice 1: assignments and the requirement gate** (ADR-0022, section 15, with ten
+  more decisions for the founder, 23 to 32). The first slice of "Forge". **Rows and a
+  person's commands only: an approval is stored and nothing runs from it.** No tool, no
+  agent run, no network, no process.
+  - `vanthor forge repo add | list | show | remove` registers a dedicated checkout: the
+    directory, the path patterns that may ever be written there (`--writable`, none by
+    default), patterns added to the built-in protected list (`--protected`), patterns no
+    agent may read (`--unreadable`), and the planner, coder and reviewer. `add` shows what
+    it stores and asks. A pattern is refused, never repaired: no `..`, no absolute path,
+    nothing under `.git`, not "everything".
+  - `vanthor forge assign create | list | show | approve | cancel`. A requirement comes
+    from a file you name (at most 8,000 characters, only what a terminal draws) and is
+    written once. `approve` shows the requirement as data, the repository, the commit the
+    checkout is at, the agents and the bounds, and asks. Without a terminal it needs
+    `--yes` and all 64 characters of `--sha256`, which only `show` prints, with the text.
+  - The approval is checked under the write lock against what was shown: the hash of the
+    text, the revision of the registration, the agents, and that no other assignment holds
+    the checkout (also held by a unique index, across workspaces). The commit is read
+    again after the answer. A refused approval undoes its step and leaves a `forge.refused`
+    record with one of eleven reasons.
+  - **VANTHOR never runs git.** `forge/checkout.py` reads which commit a checkout is at
+    from `HEAD`, a ref file or `packed-refs`, in a clone or a worktree: read-only, with a
+    bound on each file, following no link, and passing on nothing but a commit and a
+    branch name.
+  - Audit records `forge.repo.registered | removed`, `forge.assignment.created | approved |
+    cancelled` and `forge.refused`, each in the transaction of its change: names, a commit,
+    counts and keyed digests. Never a requirement's text, a path or a pattern. `vanthor
+    audit list` shows `repo`, `assignment`, `base_commit` and `was`.
+  - Migration 15: `forge_repos` and `forge_assignments`. Nothing existing changes, and a
+    command that only looks reads a version 14 database as it is.
+  - A new package `forge/`, which only `cli` imports. The types and the store are in
+    `memory/forge.py` and `memory/sqlite_forge.py`, and only `cli/forge.py` reaches them:
+    the worker, the runtime and every tool name nothing of Forge.
+  - Not built, on purpose: the file tools, the change set, any agent run, the plan gate,
+    GitHub (`--github` and `--token-env` are not options yet), and running code.
+  - **Fixed after an independent review** (ADR-0022, section 15.10, decisions 33 to 35;
+    no High finding):
+    - One stored cell that is not UTF-8 no longer stops `assign list`, `repo add`,
+      `repo remove` or `assign cancel`: text is selected as bytes and decoded row by row.
+    - A path pattern can't name `.git` at any depth or in any case, can't use `*` in a
+      part that starts with a dot, and can't spell a protected path in another case. A
+      `*` in a writable pattern never matches a hidden name, and protected patterns are
+      matched in any case (`path_matches`, with the rules slice 2 must enforce).
+      `.claude/**`, `.gitmodules`, `.gitattributes` and `tests/conftest.py` are protected.
+    - A checkout inside or around another registered one is refused, and approving looks
+      for a held checkout inside or around this one in every workspace.
+    - `show` and `approve` break a requirement's lines at 72 columns and put a gutter on
+      every row (`  | ` starts a line, `  : ` continues one), so a long line can't draw
+      text at the margin of a terminal 80 columns wide. The first line says how many lines
+      follow. A title is at most 60 characters (it was 120).
+    - The `.git` reader follows no link in a directory on the way to a file, opens with
+      `O_NOFOLLOW | O_NONBLOCK` and reads only a regular file, refuses a `.git` file or
+      `commondir` that leads through a link, and no longer says whether the directory a
+      `.git` file names exists. An empty directory where a packed branch's ref file would
+      be is no longer an error.
+    - An approval is bound to the revision of each agent that was shown (`forge.refused`,
+      reason `agents_changed`: twelve reasons now).
+    - `--cost-limit` takes plain ASCII digits only.
+
 - **v0.6 slice 4: shared context and conflicts** (ADR-0021, section 18, with fifteen more
   decisions for the founder, 44 to 58). The last slice of v0.6. Tried with the mock provider
   only.

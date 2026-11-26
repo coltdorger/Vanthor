@@ -831,7 +831,14 @@ def test_m3_every_version_since_the_agents_tables_has_a_way_to_be_read():
     is read as it is, with the newest statements. Migration 10 added a
     column to the usage ledger and a table of pruned keys, and no statement
     a look uses names either. ``tests/unit/test_retention.py`` shows that a
-    look at a version 9 database gives the rows a migrated one gives."""
+    look at a version 9 database gives the rows a migrated one gives.
+
+    Decided for migration 15 (ADR-0022, slice 1, section 15.6): a version 14
+    database is read as it is. Migration 15 added two tables
+    (``forge_repos``, ``forge_assignments``) and changed no column, and a
+    look at a version 14 database finds no repository and no assignment.
+    ``tests/unit/test_forge_store.py`` shows that."""
     assert OLDEST_READABLE_VERSION == 7
-    assert list(range(OLDEST_READABLE_VERSION, LATEST_VERSION + 1)) == [7, 8, 9, 10, 11, 12, 13, 14]
-    assert sorted(READABLE_VERSIONS) == [7, 8, 9, 10, 11, 12, 13, 14]
+    versions = [7, 8, 9, 10, 11, 12, 13, 14, 15]
+    assert list(range(OLDEST_READABLE_VERSION, LATEST_VERSION + 1)) == versions
+    assert sorted(READABLE_VERSIONS) == versions

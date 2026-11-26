@@ -236,7 +236,12 @@ OLDEST_READABLE_VERSION = 7
 # statement of the queue or of delegation names the table. (The other
 # half of the slice, answers that disagree, needs no schema at all: it is
 # worked out from rows a version 11 database already has.)
-READABLE_VERSIONS: frozenset[int] = frozenset({7, 8, 9, 10, 11, 12, 13, 14})
+# Version 14 is read as it is too (ADR-0022, slice 1, section 15.6).
+# Migration 15 added two tables, ``forge_repos`` and ``forge_assignments``,
+# and changed no column. A look at a version 14 database finds no
+# repository and no assignment, which is true of it, and no statement of
+# the queue, of delegation or of proposals names either table.
+READABLE_VERSIONS: frozenset[int] = frozenset({7, 8, 9, 10, 11, 12, 13, 14, 15})
 # The schema version from which a task can have been delegated.
 DELEGATION_VERSION = 11
 # The schema version from which a delegation can carry a deadline for
@@ -247,6 +252,9 @@ VERIFY_VERSION = 13
 # The schema version from which a delegated answer can be proposed as
 # project knowledge.
 PROPOSAL_VERSION = 14
+# The schema version from which a repository can be registered and an
+# assignment stored (ADR-0022).
+FORGE_VERSION = 15
 _TASK_COLUMNS_BEFORE_8 = (
     "id, agent_id, objective, status, attempts, max_attempts, runs, available_at, created_at, "
     "updated_at, started_at, finished_at, lease_owner, lease_expires_at, execution_id, result, "

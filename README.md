@@ -66,6 +66,7 @@ demonstrated too:
 | `vanthor agents create checker --tool calculator`, `vanthor agents trigger add checked reporter completed checker "Calculate 3 plus 4"`, `vanthor agents enqueue reporter "..."`, then `vanthor agents run-due` | When the reporter's task completes, the checker's task is queued and run by the same start |
 | `vanthor agents create lead --tool delegate --tool calculator --delegate-to math`, `vanthor agents enqueue lead "Ask math to calculate 17 times 25"`, `vanthor agents run-due`, then `vanthor agents tree TASK_ID` | One agent asks another, waits in the queue, and answers with what came back. The tree shows which run asked whom (needs `delegate` in `VANTHOR_ALLOWED_TOOLS`, or a rule for it in the workspace's stored policy if it has one, see below) |
 | `vanthor agents update lead --propose-knowledge`, a delegated task, then `vanthor knowledge proposals list \| show ID \| accept ID` | A delegated answer waits as a proposal that no run is shown. It becomes project knowledge only when you accept it, one at a time |
+| `vanthor forge repo add sandbox --path ../forge-checkout --writable 'src/**'`, `vanthor forge assign create sandbox --title "..." --requirement-file req.md`, then `vanthor forge assign approve ID` | An engineering assignment is stored and approved by you, with the commit it starts from. **Nothing runs from it yet** (v0.7, slice 1: see below) |
 | `vanthor audit list` and `vanthor audit verify` | Every policy decision, approval and policy change of this workspace, in a hash-chained log |
 
 ## Quick start
@@ -483,6 +484,69 @@ A crontab line for it could be `*/10 * * * * vanthor agents run-due --quiet`. No
 tried yet with a real model or a real scheduler. The reasoning and the plan for the rest of v0.5
 (per-agent budgets and memory, retention) are in
 [ADR-0020](docs/decisions/0020-v05-plan-persistent-autonomous-agents.md).
+
+### Engineering assignments (v0.7 "Forge", slice 1)
+
+The first piece of v0.7: you register a checkout, store a requirement, and approve it.
+**That is all it does today.** An approval is stored with the commit it is for, and
+nothing acts on it: no task is queued, no agent runs, nothing is written. The agents that
+plan and write code, the pull request and the tests come in later slices
+([ADR-0022](docs/decisions/0022-v07-plan-forge.md)).
+
+```bash
+# once: a checkout only VANTHOR works in. Never the directory you work in yourself
+git worktree add ../forge-checkout main
+
+vanthor agents create planner --yes
+vanthor agents create coder --yes
+vanthor agents create reviewer --yes
+
+# register it (shows what it stores and asks). Only what matches --writable may ever be written
+vanthor forge repo add sandbox --path ../forge-checkout \
+        --writable 'src/**' --writable 'tests/**' \
+        --planner planner --coder coder --reviewer reviewer
+vanthor forge repo list
+vanthor forge repo show sandbox            # its paths, the built-in protected list, the commit it is at
+
+# a requirement, from a file you name: a draft that authorizes nothing
+vanthor forge assign create sandbox --title "Add add()" --requirement-file req.md
+vanthor forge assign list                  # no hash and no text
+vanthor forge assign show ID               # the text, as data, and its sha256
+vanthor forge assign approve ID            # shows everything, asks, stores the approval
+vanthor forge assign cancel ID             # any state. Final
+vanthor forge repo remove sandbox          # no draft on it can be approved
+```
+
+- **Only you approve.** No tool and no model can create, approve, cancel or change an
+  assignment. Without a terminal, `approve` needs `--yes` and `--sha256` with all 64
+  characters that `show` printed with the text.
+- **What you approve is what you were shown.** The store compares the text's hash, the
+  registration and each agent again under its write lock, and the commit is read once
+  more after your answer. If anything changed, nothing is approved and the audit log says why
+  (`forge.refused`).
+- **A requirement is written once.** To change it, cancel the assignment and create
+  another. It is at most 8,000 characters and may hold only what a terminal draws: a file
+  with control or invisible characters is refused, not tidied. A title is at most 60
+  characters.
+- **Read it on a terminal at least 80 columns wide.** `show` and `approve` break long
+  lines themselves: a row that starts with `  | ` begins a line of your text, and one
+  that starts with `  : ` continues it. Nothing of the text is ever at the left margin.
+  The first line says how many lines there are.
+- **Never writable, whatever you list:** `.github/**`, `pyproject.toml`, `uv.lock`,
+  `conftest.py`, `tests/conftest.py`, `AGENTS.md`, `CLAUDE.md`, `SECURITY.md`,
+  `tests/security/**`, `.claude/**`, `.gitmodules` and `.gitattributes`, in any case. A
+  pattern can't name `.git` at any depth, and a `*` in a `--writable` pattern never
+  matches a name that starts with a dot: `--writable 'src/**'` does not cover
+  `src/.env`. Name a hidden file in full if you mean it.
+- **One directory is one repository.** A checkout inside another registered one is
+  refused.
+- **VANTHOR never runs git.** It reads which commit the checkout is at from the plain
+  files under `.git`, and writes nothing there.
+- **Never writable, whatever you list:** `.github/**`, `pyproject.toml`, `uv.lock`,
+  `conftest.py`, `AGENTS.md`, `CLAUDE.md`, `SECURITY.md`, `tests/security/**`. You can
+  add to the list with `--protected` and can't take from it.
+- One assignment per checkout at a time. A pattern is relative, with plain characters and
+  `*`: `../x`, an absolute path, anything under `.git` and "everything" (`**`) are refused.
 
 ### Quality checks (the same ones CI runs)
 
