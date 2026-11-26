@@ -62,7 +62,14 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Literal, Protocol, Self, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from vanthor.core.errors import StorageError
 from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
@@ -83,6 +90,15 @@ RUNNING = "running"
 ABANDONED = "abandoned"
 COMPLETED = "completed"
 LEASE_EXPIRED = "lease_expired"
+# Why a delegated task was cancelled without a person naming it (ADR-0021,
+# section 15 and "Review fixes (slice 2)"): the task that delegated it
+# completed without waiting for it any longer, or a person cancelled its
+# tree. The ``because`` of its ``task.cancelled`` record, and its
+# ``error_code`` when it was cancelled at the end of a run instead of being
+# queued again.
+PARENT_COMPLETED = "parent_completed"
+TREE_CANCELLED = "tree_cancelled"
+ORPHAN_REASONS = (PARENT_COMPLETED, TREE_CANCELLED)
 
 MAX_OBJECTIVE_CHARS = 20_000
 MAX_RESULT_CHARS = 100_000
@@ -169,6 +185,14 @@ Amount = Annotated[
     ),
 ]
 ToolName = Annotated[str, Field(pattern=TOOL_NAME_PATTERN)]
+AgentId = Annotated[str, Field(pattern=IDENTIFIER_PATTERN)]
+# How many agents one agent may be allowed to delegate to (ADR-0021).
+MAX_DELEGATES = 8
+# The bounds of how long a task may wait for what it delegated (ADR-0021,
+# section 15). A minute at least: the finest step of a worker is one start.
+# A week at most: a task that waits longer is waiting for a person.
+MIN_WAIT_SECONDS = 60.0
+MAX_WAIT_SECONDS = 7 * 24 * 3600.0
 
 
 class _Frozen(BaseModel):
@@ -225,9 +249,60 @@ class AgentConfig(_Frozen):
     # apply, and the smaller remainder wins.
     budget_day: Amount | None = None
     budget_month: Amount | None = None
+    # The agents a run of this one may hand a piece of work to (ADR-0021).
+    # Empty: none, and its runs have no way to queue anything. A model picks
+    # a name out of this list and nothing else: the list is the operator's.
+    # It needs the ``delegate`` tool among ``tools`` as well, and the
+    # workspace policy decides every call.
+    delegates: tuple[AgentId, ...] = Field(default=(), max_length=MAX_DELEGATES)
+    # How long a task of this agent waits for a task it delegated, counted
+    # from the moment it was delegated (ADR-0021, section 15). After that
+    # the task is run again and is shown the child as not finished. None:
+    # it waits until every child is over, however long (decision 11).
+    wait_at_most_seconds: float | None = Field(
+        default=None, ge=MIN_WAIT_SECONDS, le=MAX_WAIT_SECONDS, allow_inf_nan=False
+    )
+    # The agent that checks what this agent's tasks delegate (ADR-0021,
+    # section 17). When a task this agent delegated completes, the harness
+    # queues a task for the agent named here: it is shown the request and
+    # the answer and gives a verdict, which the delegating task's next run
+    # is shown beside the answer. None: nothing is checked. A person names
+    # it, and no model can: it is no argument of any tool.
+    verify_with: AgentId | None = None
+    # Shared context (ADR-0021, slice 4, section 18). True: when a task this
+    # agent delegated completes, the harness stores its answer as a
+    # *proposal* for the workspace's project knowledge. A proposal is
+    # retrieved by nobody: a person accepts or rejects each one
+    # (``vanthor knowledge proposals``). A person sets this, and no model
+    # can: it is no argument of any tool.
+    propose_knowledge: bool = False
+
+    @model_serializer(mode="wrap")
+    def _document(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        # An agent that delegates to nobody is written exactly as it was
+        # before ``delegates`` existed. The audit log holds the SHA-256 of
+        # an agent's document (``agent.created``, ``task.claimed``): an
+        # agent stored by v0.5 must still hash to what was recorded then.
+        document: dict[str, object] = handler(self)
+        if not self.delegates:
+            document.pop("delegates", None)
+        # The same for an agent with no wait deadline: one stored by slice 1
+        # must still hash to what its records hold.
+        if self.wait_at_most_seconds is None:
+            document.pop("wait_at_most_seconds", None)
+        # And for an agent with no verifier: one stored by slice 2.
+        if self.verify_with is None:
+            document.pop("verify_with", None)
+        # And for an agent whose delegated answers are not proposed as
+        # knowledge: one stored by slice 3.
+        if not self.propose_knowledge:
+            document.pop("propose_knowledge", None)
+        return document
 
     @model_validator(mode="after")
     def _consistent(self) -> Self:
+        if len(set(self.delegates)) != len(self.delegates):
+            raise ValueError("an agent to delegate to is named twice")
         if len(set(self.tools)) != len(self.tools):
             raise ValueError("a tool is named twice")
         extra = sorted(set(self.preapproved) - set(self.tools))
@@ -346,6 +421,25 @@ class TaskOutcome(_Frozen):
     currency: str = Field(default="", pattern=r"^([A-Z]{3})?$")
     # None when the run's cost can't be computed.
     cost: Amount | None = None
+    # For ``error_code`` ``agent_budget``: the agent whose budget refused
+    # the run, as the reservation named it (a delegated run is counted
+    # against two). Told to the worker, and not stored with the task.
+    refused_agent: str = Field(default="", max_length=64)
+    # What the audit log may hold of the answer where it is proposed as
+    # knowledge (ADR-0021, section 18): a digest under the audit key of the
+    # text as a proposal would store it, worked out by the worker, which
+    # has the key. "": no key, or no answer. Not stored with the task.
+    answer_digest: str = Field(default="", pattern=r"^([0-9a-f]{64})?$")
+    # The answer as it may be proposed as knowledge: in a document's form
+    # (``memory.proposals.proposal_text``) and cleaned of secrets *after*
+    # that, by the worker, which has the secrets. The order matters: a
+    # secret spelled with a zero-width space or fullwidth letters passes a
+    # cleaning of the raw answer, and the document's form spells it plainly
+    # again (ADR-0021, section 18.10, H1). ``answer_digest`` is of this
+    # text. None: nobody prepared one, and the store then proposes the
+    # result only if a document's form would not change it. Not stored with
+    # the task.
+    proposable: str | None = Field(default=None, max_length=MAX_RESULT_CHARS)
 
 
 class DedupeKeyPruned(StorageError):
@@ -421,10 +515,59 @@ class Finished(_Frozen):
     task: TaskRecord | None = None
     # True: the run did nothing and did not use up an attempt.
     handed_back: bool = False
+    # How many tasks the run delegated (ADR-0021). More than 0 for a run
+    # that completed: its task is back in the queue and waits for them.
+    delegated: int = Field(default=0, ge=0)
+    # The queued tasks below this one that were cancelled in the same write,
+    # because it completed without waiting for them any longer (ADR-0021,
+    # section 15): nobody would read what they answer.
+    abandoned: tuple[str, ...] = ()
+    # Tasks below it that were running then. They can't be stopped from the
+    # store: they are marked, and are cancelled instead of queued again if
+    # their run does not end them.
+    left_running: tuple[str, ...] = ()
+    # Not empty: the task itself would have gone back to the queue, and was
+    # cancelled instead because nobody waits for it any more. The reason,
+    # one of ORPHAN_REASONS.
+    orphaned: str = ""
     # What the task's ending set off, in the same write: the tasks triggers
     # queued, and the triggers that were due and queued nothing.
     fired: tuple[Fired, ...] = ()
     trigger_notices: tuple[TriggerNotice, ...] = ()
+    # Verification (ADR-0021, section 17), all in the same write. The task
+    # the harness queued to check this one's answer, and for which agent.
+    verification_task: str = ""
+    verification_agent: str = ""
+    # Not empty: a check was due (the delegating agent names a verifier)
+    # and was not queued. The reason, and a sentence for a person.
+    verification_skipped: str = ""
+    verification_note: str = ""
+    # Not empty: this task was a check, and this is the verdict the harness
+    # read from its answer. ``verdict_parsed`` is False when the answer
+    # held none that could be read, which is recorded as ``unsure``.
+    verdict: str = ""
+    verdict_parsed: bool = True
+    # Shared context (ADR-0021, section 18), in the same write. The
+    # proposal the harness stored of this task's answer, for a person to
+    # decide about. Or, not empty: a proposal was due (the delegating agent
+    # asks for them) and was not stored. The reason, and a sentence.
+    proposal: str = ""
+    proposal_skipped: str = ""
+    proposal_note: str = ""
+
+
+class TreeCancelled(_Frozen):
+    """What ``cancel_tree`` did. IDs only."""
+
+    task: TaskRecord
+    # The tasks that were queued and are cancelled now, the one named first
+    # if it was one of them.
+    cancelled: tuple[str, ...] = ()
+    # Tasks below that are running: they were not stopped, and nothing
+    # below them was touched (their run may still be about to use it). Each
+    # is marked: when its run ends it is not queued again, and what is
+    # queued below it is cancelled then.
+    running: tuple[str, ...] = ()
 
 
 class RunRecord(_Frozen):
@@ -438,7 +581,9 @@ class RunRecord(_Frozen):
     finished_at: datetime | None = None
     # ``running``, ``abandoned``, or the execution's terminal state.
     outcome: str
-    # Whether it used up one of the task's attempts.
+    # Whether it used up one of the task's attempts. False for a run that
+    # was handed back, and for one that completed by delegating (ADR-0021):
+    # its task went back to the queue with the attempt given back.
     counted: bool = True
     execution_id: str = ""
     error_code: str = ""
@@ -463,8 +608,14 @@ class Recovered(_Frozen):
 
     task: TaskRecord
     worker: str
-    # True: back in the queue, it has attempts left. False: failed.
+    # True: back in the queue, it has attempts left. False: failed, or
+    # cancelled (``orphaned`` says why).
     requeued: bool
+    # As in :class:`Finished`: why it was cancelled instead of queued again,
+    # and what went with it.
+    orphaned: str = ""
+    abandoned: tuple[str, ...] = ()
+    left_running: tuple[str, ...] = ()
     # A task that failed here has ended, and its ending sets off triggers
     # like any other: see :class:`Finished`.
     fired: tuple[Fired, ...] = ()
@@ -644,11 +795,14 @@ class TaskQueue(Protocol):
         *,
         agent_id: str | None = None,
         skip_agents: Collection[str] = (),
+        skip_tasks: Collection[str] = (),
     ) -> TaskRecord | None:
         """The task a worker would claim next, changing nothing: the oldest
         queued task of an enabled agent whose time has come. ``skip_agents``
         names agents whose tasks are passed over (a worker that could not
-        set up one agent's runs goes on with the others). The tasks of an
+        set up one agent's runs goes on with the others), and ``skip_tasks``
+        single tasks (one that can't start for a reason of its own, which
+        says nothing about its agent's other tasks). The tasks of an
         agent that runs one at a time are passed over while one is running."""
         ...
 
@@ -727,6 +881,15 @@ class TaskQueue(Protocol):
 
     def cancel_task(self, scope: Scope, task_id: str, *, actor: str) -> TaskRecord:
         """Take a queued task out of the queue. Any other task is an error."""
+        ...
+
+    def cancel_tree(self, scope: Scope, task_id: str, *, actor: str) -> TreeCancelled:
+        """Take a task and every queued task below it in its delegation tree
+        out of the queue, in one write (ADR-0021, section 15). The task
+        named may be over already: what it delegated is cancelled all the
+        same. A task that is running is an error when it is the one named,
+        and is left alone, with everything below it, when it is further
+        down."""
         ...
 
     def retry_task(self, scope: Scope, task_id: str, *, actor: str) -> TaskRecord:

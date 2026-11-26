@@ -44,6 +44,9 @@ class EventType(StrEnum):
     SESSION_SAVED = "session.saved"
     KNOWLEDGE_RETRIEVED = "knowledge.retrieved"
     KNOWLEDGE_DEGRADED = "knowledge.degraded"
+    # ADR-0021: what other agents answered for this run's task was put in
+    # front of the model, as untrusted data.
+    DELEGATED_RESULTS = "delegation.results"
     LIMIT_REACHED = "limit.reached"
     USAGE_REPORTED = "usage.reported"
     # Slice 2 of ADR-0018: the workspace budget and the secrets broker.
@@ -271,6 +274,12 @@ def _render(event: Event) -> str | None:
             )
         case EventType.KNOWLEDGE_DEGRADED:
             return f"[KNOWLEDGE] Semantic search unavailable, using lexical only: {d['reason']}"
+        case EventType.DELEGATED_RESULTS:
+            refs = ", ".join(f"{r['task']} ({r['agent']}, {r['status']})" for r in d["results"])
+            return (
+                f"[DELEGATION] {len(d['results'])} delegated result(s) sent as untrusted "
+                f"data: {refs}"
+            )
         case EventType.LIMIT_REACHED:
             return f"[LIMIT] {d['limit']} reached ({d['detail']})"
         case EventType.USAGE_REPORTED:

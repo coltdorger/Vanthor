@@ -94,10 +94,13 @@ src/vanthor/
   context/        context assembly: what the model sees, and the context budget
   memory/         durable sessions, project knowledge, workspace policies, the audit log,
                   budgets and the usage ledger, registered agents, their task queue,
-                  their schedules and triggers, the stored event log of their runs, and
-                  retention (what a prune removes):
+                  their schedules and triggers, the stored event log of their runs,
+                  retention (what a prune removes), delegations between agents, and
+                  proposals of knowledge with the conflicts between answers:
                   the storage protocols, their SQLite adapters (sqlite.py is the only module
                   that may import sqlite3), chunking and retrieval
+  agents/         what one agent can do with another: the `delegate` tool, built for one
+                  claimed task (ADR-0021). The store it calls is in memory/
   runtime/        execution record, state machine, the agent loop (Core)
   observability/  structured events and sinks
   config/         validated settings from VANTHOR_* env vars
@@ -108,7 +111,7 @@ tests/unit | integration | security | contract (every provider must pass tests/c
 ```
 
 **Dependency direction** (imports flow downward only):
-`cli → {runtime, plugins} → {context, gateway, tools, security, observability, memory} → core`.
+`cli → {runtime, plugins, agents} → {context, gateway, tools, security, observability, memory} → core`.
 `gateway`, `tools`, `security` and `memory` must never import `runtime`.
 `plugins` imports only `tools` and `core`, and only `cli` imports `plugins`: the runtime is
 handed a registry and never loads code. It does not know whether a tool's handler runs in this
@@ -146,7 +149,74 @@ flag that approves a tool: an approval for unattended work is stored with the ag
 no process and opens no listener, also when it loops (`agents work` is a foreground command,
 not a service).
 
-Don't create empty packages for future subsystems (agents, scheduler, …). Create them when
+`agents` imports only `memory`, `tools` and `core`, and only `cli` imports `agents`. Only
+`cli/agents.py` changes the list of agents an agent may delegate to, and only `cli/worker.py`
+builds a `delegate` tool, for the one task it holds, with that task's lease token. A model
+chooses a name out of the stored list and writes the request: the store decides everything
+else (`memory/sqlite_delegation.py`), in one transaction with its audit record, and a child is
+inserted through `insert_task` like every other task. Delegated work never gets a tool, an
+approval or a limit beyond what both agents have (`memory.delegation.narrowed`), and when it
+runs it is narrowed again by what every agent above it may do then (`narrowed_by_tree`):
+never run a delegated task from its stored ceiling alone. A delegated task is in its parent's
+chain (`insert_task(delegated_by=...)`), so that triggers and delegations share one count: a
+new way to queue a task must join that count, not start one. A task that can't start for a
+reason of its tree is passed over as a task (`skip_tasks`), never as its agent. Another
+agent's answer reaches a run only through `memory.delegated.prepared` (cleaned, then cut) and
+the context builder's frame, as data. The bounds in `memory/delegation.py` are constants: a
+change to one is an ADR (ADR-0021). A delegation's row is written once: nothing updates or
+deletes one, so nothing can move a wait deadline (`wait_until`) or reset a count
+(`tests/security/test_parallel_gate.py`). How long a task waits is the agent's stored
+configuration (`--wait-at-most`), never a tool argument. Only `cli/agents.py` cancels a tree
+(`cancel_tree`), and the queue cancels by itself only in a write that ends a run
+(`_end_below`): what a task that completed past a deadline stopped waiting for, and a task
+that would otherwise be queued again for nobody. What is below a task that failed is left
+(ADR-0021, decision 12, and section 16). Only
+`cli/worker.py` binds a ledger to a second agent (`for_agent(payer, also=runner)`): a
+delegated run is counted against the agent that pays and the agent that runs it, and a
+second agent can only narrow what a run may spend. A database at schema version 13 is read
+as it is by a store that only looks (`READABLE_VERSIONS`): whoever adds migration 15
+decides again.
+
+Verification (ADR-0021, section 17): only `cli/agents.py` names an agent's verifier
+(`--verify-with`), and only `finish` in `memory/sqlite_agents.py` queues a check
+(`queue_verification`) and reads a verdict (`parse_verdict`), each in the write that
+completes a task. No tool and no model can ask for a check, name a verifier or state a
+verdict: never add an argument for any of them. A check is a row of `agent_delegations`
+with `verifies` set, so it joins the tree's and the chain's count like delegated work: a
+new kind of harness-queued task must do the same. A checking run gets no tool
+(`memory.verification.for_checking`, applied by the worker after the ceiling): never run a
+check with its agent's own configuration. A verdict is one of three words read from one
+exact line, and anything else is `unsure`, never `accepted`: do not loosen
+`parse_verdict` without an ADR. A verdict causes nothing: `agent_verdicts` has one insert
+and no update, nothing that decides (which task is due, a claim, a cancel, a trigger)
+reads it, and a checking task fires no trigger
+(`tests/security/test_verification_gate.py`).
+
+Shared context (ADR-0021, section 18): a model's text reaches project knowledge only as a
+proposal that a person accepts. Only `finish` in `memory/sqlite_agents.py` stores a proposal
+(`propose_answer`), from the flag a person stored on the agent that asked
+(`--propose-knowledge`, only `cli/agents.py`), and the proposal is the whole answer or
+nothing. No tool and no model can propose, name, title or word one: never add a tool or an
+argument for it. The worker prepares the text (`TaskOutcome.proposable`): in a document's
+form first, cleaned of secrets after that. Never transform a text after it was cleaned of
+secrets: `propose_answer` changes no character and skips what a document's form would still
+change. A proposal holds only what a terminal draws (`shown_as_stored`): refuse, don't strip. Only `cli/proposals.py` calls `accept` and `reject`
+(`memory/sqlite_proposals.py`), one proposal per command, and `--yes` needs the text's
+whole `--sha256`, which only `show` prints, computed from the text it prints: never add a
+way to accept several, or automatically, and never print the hash without the text. `knowledge_proposals` is
+read by no retrieval and by nothing that decides about the queue, a proposal holds no task,
+and a failure to propose never fails the task that answered. A document's rows are written by
+one function (`store_document` in `memory/sqlite_knowledge.py`). Proposed text is model
+output: print it through `terminal_safe` between delimiter lines with a fresh token, each
+line behind the gutter, and
+keep it out of audit records (a keyed digest only). A conflict
+(`memory/conflicts.py`) is worked out on every read from the stored rows and stored
+nowhere: it marks answers (requests compared leniently, answers strictly: calling two
+answers the same hides a mark), and nothing that decides (due, claim, cancel, trigger, check,
+proposal) may read it. The harness never picks between answers
+(`tests/security/test_context_gate.py`).
+
+Don't create empty packages for future subsystems (scheduler, …). Create them when
 the first real code for them lands.
 
 ## 6. Multi-agent coordination

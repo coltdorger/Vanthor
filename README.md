@@ -64,6 +64,8 @@ demonstrated too:
 | `vanthor agents schedule add tick reporter "every 15m" "Calculate 6 times 7" --start-now`, then `vanthor agents run-due` | A schedule queues its task by itself and the worker runs it. Run `run-due` again: nothing is queued twice |
 | `vanthor agents log TASK_ID` | What a background run did, event by event, after the fact. Secrets are removed before anything is stored |
 | `vanthor agents create checker --tool calculator`, `vanthor agents trigger add checked reporter completed checker "Calculate 3 plus 4"`, `vanthor agents enqueue reporter "..."`, then `vanthor agents run-due` | When the reporter's task completes, the checker's task is queued and run by the same start |
+| `vanthor agents create lead --tool delegate --tool calculator --delegate-to math`, `vanthor agents enqueue lead "Ask math to calculate 17 times 25"`, `vanthor agents run-due`, then `vanthor agents tree TASK_ID` | One agent asks another, waits in the queue, and answers with what came back. The tree shows which run asked whom (needs `delegate` in `VANTHOR_ALLOWED_TOOLS`, or a rule for it in the workspace's stored policy if it has one, see below) |
+| `vanthor agents update lead --propose-knowledge`, a delegated task, then `vanthor knowledge proposals list \| show ID \| accept ID` | A delegated answer waits as a proposal that no run is shown. It becomes project knowledge only when you accept it, one at a time |
 | `vanthor audit list` and `vanthor audit verify` | Every policy decision, approval and policy change of this workspace, in a hash-chained log |
 
 ## Quick start
@@ -209,7 +211,8 @@ uv run vanthor knowledge search "staging port"     # what a run would retrieve, 
 uv run vanthor knowledge remove <id>               # delete it, with its chunks and embeddings
 ```
 
-- **Only you add knowledge.** `knowledge add` reads the files you name: plain text and Markdown,
+- **Only you add knowledge.** (An agent's answer can be *proposed*, and still only you
+  decide: see "Agents" below.) `knowledge add` reads the files you name: plain text and Markdown,
   UTF-8, at most 1 MiB each. A directory needs `--recursive`, hidden folders are skipped and
   symbolic links inside it are never followed. A path that is itself a symbolic link is refused
   too (a glob like `notes/*.md` names links without showing them to you) unless you pass
@@ -356,7 +359,80 @@ vanthor agents trigger add checked reporter completed checker "Calculate 3 plus 
 vanthor agents trigger add alarm reporter failed checker "Calculate 1 plus 1"
 vanthor agents trigger list                # what follows what, and how often it fired
 vanthor agents trigger disable alarm       # it queues nothing more
+
+# delegation (asks first): which agents a run of `lead` may ask, and the tool to ask with
+export VANTHOR_ALLOWED_TOOLS=calculator,delegate
+vanthor agents create math --tool calculator --description "Does arithmetic"
+vanthor agents create lead --tool delegate --tool calculator --delegate-to math
+vanthor agents enqueue lead "Ask math to calculate 17 times 25"
+vanthor agents run-due                     # lead asks, math answers, lead is run again
+vanthor agents tree TASK_ID                # which run asked which agent, and how it ended
+vanthor agents enqueue lead "Ask math to calculate 17 times 25 and also ask writer to calculate 2 plus 2"
+vanthor agents update lead --wait-at-most 30m   # wait half an hour for an answer, not for ever
+vanthor agents cancel TASK_ID --tree       # the task and every queued task below it
+vanthor agents update lead --no-delegates  # it can ask nobody any more
+
+# verification (asks first): a second agent reads every answer `lead` gets back
+vanthor agents create reviewer --description "Checks answers"
+vanthor agents update lead --verify-with reviewer
+vanthor agents enqueue lead "Ask math to calculate 17 times 25"
+vanthor agents run-due                     # lead asks, math answers, reviewer checks, lead is run again
+vanthor agents tree TASK_ID                # the check hangs under lead's task, with its verdict
+vanthor agents update lead --no-verify     # nothing is checked any more
+
+# shared context (asks first): answers `lead` gets back are proposed as project knowledge
+vanthor agents update lead --propose-knowledge
+vanthor agents enqueue lead "Ask math to calculate 17 times 25"
+vanthor agents run-due
+vanthor knowledge proposals list           # what waits for you (no hash). No run is shown any of it
+vanthor knowledge proposals show ID        # the text, marked as written by a model, and its sha256
+vanthor knowledge proposals accept ID      # shows it, asks, stores it as a document
+vanthor knowledge proposals reject ID      # it is not stored, and not proposed again
+vanthor agents update lead --no-propose-knowledge
 ```
+
+- **Delegated work never has more authority than the agent that asked.** It gets the tools
+  and approvals both agents have and the smaller of every limit, and is paid for by the
+  agent the tree began with. What you take from an agent afterwards is taken from the work
+  still queued on its behalf, and taking an agent off the list fails that work. A run can
+  ask three agents, a task four times, a tree holds at most 8 tasks and is 2 deep, and one
+  queued task leads to at most 10 more, by delegations and triggers together. An agent
+  you list can pass work on to the agents in *its* list: `--delegate-to` prints where a
+  list leads. A run that asked ends, and its task is run again from the
+  beginning once the answer is there: the answer is shown to it as data from another
+  agent, not as instructions. A task waits for everything it asked for, however long,
+  unless its agent has `--wait-at-most`: then it is run again when that time is up and is
+  told what is not finished (work that is queued and can be started is started first). An agent with a budget of its own can be asked too: its work
+  for others counts against both budgets. Tried with the mock provider only (ADR-0021).
+- **A verifier gives a second opinion, not a guarantee.** With `--verify-with`, VANTHOR
+  itself (no model) queues a check when a delegated task completes. The verifier is shown
+  the request and the answer as data, has no tools, and must end with a `VERDICT` line that
+  carries a random token VANTHOR chose for that check, and `accepted`, `rejected` or
+  `unsure`. Anything VANTHOR can't read as exactly that is recorded as
+  `unsure`, never as accepted. It is never the agent that did the work or one the work
+  was done for. The task that asked waits for the check and is shown the verdict beside
+  the answer. A verdict changes nothing by itself: no retry, no trigger. It is another
+  model reading the first one's output, so give the verifier a different model where you
+  can (`--model`). If a check can't be made (the verifier is disabled, the tree is full),
+  the answer is used without one and the audit log says so.
+- **An agent's answer becomes knowledge only when you say so.** With `--propose-knowledge`,
+  VANTHOR itself (no model, and there is no tool for it) stores each completed answer that
+  agent's tasks get back as a *proposal*: the whole answer, never a part. A proposal is
+  shown to no run. `knowledge proposals accept ID` shows you the text and asks, one
+  proposal at a time, and without a terminal `--yes` works only together with `--sha256`
+  (all 64 characters of the hash `show` printed with the text: `list` prints none). The
+  text is printed behind `  | `, so no line of it can pass for a line of VANTHOR's. An
+  answer with characters a terminal does not draw is not proposed. Be slow here: an accepted text is in front of every later run
+  of every agent of the workspace until you `knowledge remove` it, and it was written by a
+  model. At most 50 proposals wait, an answer over 16,000 characters is not proposed, and
+  a text is proposed once, whatever you decided.
+- **Answers that disagree are marked, not resolved.** When a task asked the same thing of
+  two agents (the same request text) and the answers are not the same text, the task is
+  shown both next to each other, marked `conflict`, and told that nobody chose.
+  `agents tree` shows the mark too. It is a comparison of characters: "4" and "The result
+  is 4." are marked, as are "Yes" and "yes", and two differently worded requests are never
+  compared. No mark does
+  not mean the answers agree.
 
 - **Nobody is asked anything in a background run.** A tool that needs approval is declined,
   unless you approved it for that agent beforehand (`agents create ... --approve TOOL`, which

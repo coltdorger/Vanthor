@@ -12,7 +12,7 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 | v0.3 | Persistent memory | Jan 2027 | Resume conversations and retrieve project knowledge across sessions | 🟡 |
 | v0.4 | Extensibility & security | Feb 2027 | Controlled plugins, enforceable permissions across isolated workspaces | 🟡 |
 | v0.5 | Persistent agents | Mar 2027 | A background agent completes bounded tasks without an interactive session | 🟡 |
-| v0.6 | Multi-agent orchestration | Apr 2027 | Specialized agents collaborate with observable histories | ⬜ |
+| v0.6 | Multi-agent orchestration | Apr 2027 | Specialized agents collaborate with observable histories | 🟡 |
 | v0.7 | Forge | May 2027 | Approved engineering assignment, from requirements to tested PR | ⬜ |
 | v0.8 | Enterprise & Mission Control | Jun – Jul 2027 | Simulated end-to-end enterprise workflow | ⬜ |
 | v0.9 | Ambient intelligence | Aug – Sep 2027 | Personalized voice interaction and authorized device automation | ⬜ |
@@ -161,3 +161,79 @@ written to the usage ledger (44, from the review).
 waiting for review. Slice 3 (stored events and triggers) is on `feat/v05-events`, waiting
 for review. Slice 4 (operate) is on `feat/v05-operate` (PR #67), with the fixes of its
 review (ADR-0020, section 12.9).
+
+## v0.6 Multi-agent orchestration: progress
+
+The plan is [ADR-0021](docs/decisions/0021-v06-plan-multi-agent-orchestration.md), in four
+slices. Slice 1 (the release-gate core: delegation) is implemented on `feat/v06-plan`, with
+its own test through the real CLI in separate processes
+(`tests/security/test_delegation_gate.py`), with the mock provider. Slice 2 (parallel
+children and waiting, ADR-0021 section 15) is implemented on `feat/v06-parallel`. Slice 3
+(independent verification, ADR-0021 section 17) is implemented on `feat/v06-verify`. Slice 4
+(shared context and conflicts, ADR-0021 section 18) is implemented on `feat/v06-context`:
+all four slices are built. **Nothing has been tried
+with a real model**, and that matters more here than in any earlier milestone: whether a
+model ends its run after delegating, and what it does with another agent's answer, is
+behaviour the mock provider can't show (ADR-0021, section 13 and decision 16).
+
+| Objective (FOUNDATION §6.9) | Status |
+|---|---|
+| Task delegation | 🟡 slice 1. A `delegate` tool, built by the worker for one claimed task. An agent may ask only the agents a person listed for it (`agents create \| update --delegate-to`, confirmed and audited). The queue decides, in one transaction with the audit record. At most 2 deep, 3 per run (1 in slice 1), 4 per task, 8 tasks per tree, and never an agent already above the task. Triggers and delegations share one chain: one queued task leads to at most 10 more (review fix, ADR-0021 section 14) |
+| Parent and child executions | 🟡 slice 1. A delegated task names the task and the run that asked. The asking run ends, its task goes back to the queue, is not due while a child is unfinished, and is run again from the beginning with each child's answer as marked, cleaned and bounded data. No run is suspended: the runtime can't do that (ADR-0021, section 8). Slice 2: a person can store how long an agent's tasks wait (`--wait-at-most`, off by default). Past it the task is run again and is shown the child as not finished, and if it completes then, what it left queued is cancelled. `agents cancel --tree` cancels a task and every queued task below it in one write |
+| Specialized agents | 🟡 slice 1: an agent's description is its role, shown to the model that chooses. Its tools, instructions, model and limits make it a specialist. Templates: planned |
+| Resource allocation | 🟡 slice 1. Delegated work gets the tools and approvals both agents have and the smaller of every limit, stored on the child as a ceiling. The agent the tree began with pays for every run in it. Slice 2: an agent with a budget of its own can be delegated to, and its delegated run is counted against both budgets (one ledger row, two names, room needed in both). A share of the budget per child is deferred: ADR-0021, section 15.6 recommends a cost limit per tree instead |
+| Controlled communication | 🟡 slice 1. One channel: an objective down, an answer up. No agent-to-agent message, no shared scratchpad |
+| Observable histories (the release gate) | 🟡 slice 1. `vanthor agents tree TASK`, `agents task` (who delegated it, what it delegated), the stored log of every run (`agents log`, with a `delegation.results` event for what a run was shown), and audit records (`task.enqueued` by `delegation`, `delegation.refused`) |
+| Parallel independent work | 🟡 slice 2. One run can hand work to up to 3 agents, each with a call of its own. Its task waits for all of them (or for the stored deadline) and its next run is shown every child, in the order they were asked. How many run at the same moment is the number of workers, as for any tasks (v0.5) |
+| Independent verification | 🟡 slice 3. A person names a verifier per delegating agent (`agents create \| update --verify-with`, confirmed and audited). When a delegated task completes, the harness (no model) queues a task for the verifier in the same write. It is shown the request and the answer as marked data, runs with no tools, and must end with a `VERDICT` line that carries a random token chosen for that check, and `accepted`, `rejected` or `unsure`: anything else, also a verdict line the work wrote, is recorded as `unsure`, never as accepted. Never the agent that did the work, the agent that asked, one above, or one whose own work is below. The delegating task waits for the check as for the work (same deadline) and is shown the verdict beside the answer. A verdict causes nothing: no retry, no trigger. A check counts in the tree and the chain and is paid for by the agent the tree began with. Not checked: the final answer of the task a person queued. A verdict is a second model's opinion, not proof |
+| Shared project context | 🟡 slice 4. Agents of a workspace already read the same project knowledge (v0.3). New: a delegated answer can be *proposed* as knowledge. The harness (no model, no tool) proposes the whole answer when the agent that asked is stored with `agents create \| update --propose-knowledge` (confirmed and audited). A proposal is a row no run is shown. A person decides each with `vanthor knowledge proposals list \| show \| accept \| reject`: one per command, never automatic, `--yes` only with the text's `--sha256`, document and decision and audit record in one transaction. At most 16,000 characters, 50 waiting, once per text. Where it came from (task, agent, asking task and agent, tree, hash) stays with it. A person's approval is a check, not a proof |
+| Conflict resolution | 🟡 slice 4. Answers of one task's children to the same request text that are not the same text (or the same answer accepted by one check and rejected by another) are shown to the task next to each other and marked, and in `agents tree` and its JSON. **The harness resolves nothing**: it does not choose, hold back or store anything. A comparison of characters, with known misses (differently worded requests) and over-marking (reworded answers) |
+
+**Waiting on the founder** (ADR-0021, "Decisions for the founder", 1 to 18. 17 and 18 are
+from the review: a withdrawn delegation failing the work still queued for it, and one count
+for triggers and delegations): **how a parent
+waits (its task is run again, the decision a later slice can't cheaply undo)**, who may
+delegate to whom (a stored list, four gates in all), **whose budget pays (the agent the tree
+began with)**, authority only narrowing at run time, the bounds, what a parent's next run is
+shown (nothing of its own earlier run), a cycle of agents being refused, roles now and
+templates later, what a prune does to a delegation's row, **a delegated task setting off its
+agent's triggers**, a waiting parent having no deadline, a failed parent not cancelling its
+children, a refusal being an audit record, how verification should be built, `vanthor run`
+not being able to delegate, and **trying slice 1 with a real model before slice 2**.
+From slice 2 (decisions 19 to 28, the last two from its review): 3 children per run, **the
+wait deadline being opt-in per agent**, **whether a parent that failed should cancel its
+queued children too** (built only for one that completed past a deadline, and only for what
+it stopped waiting for), `agents cancel` cascading only with `--tree`, **a
+delegated run counted against two budgets** (this lifts slice 1's refusal of a specialist
+with a budget), **exit 0 for a task that waits for a disabled agent** (was 1), a cost limit
+per tree instead of budget shares, and **a real model before slice 3**.
+From slice 3 (decisions 29 to 43): a check being a task of the tree, the three verdict
+words, **how strictly a verdict is read**, **a check having no tools at all** (narrower than
+planned), who may not check, a check counting in the tree's 8 tasks, the work's deadline
+covering its check, **verification failing open** (an answer whose check could not be made
+is used without a verdict: the decision I am least sure of), a check setting off no trigger,
+a withdrawn verifier failing queued checks, **checking the first task's own answer next**,
+the checker's reason being shown to the parent, a different model being a note, and **a
+real model before slice 4** (decisions 16 and 26 are still open, and this slice depends on
+the answer more than any other).
+From slice 4 (decisions 44 to 58): **who proposes knowledge (the harness, from a stored
+flag: no tool and no model)**, a proposal being a row and never a task, the whole answer or
+nothing up to 16,000 characters, 50 waiting, **a text being proposed once whatever was
+decided**, a decision emptying the stored text, **one accept per command and `--yes` only
+with `--sha256`**, the title never being the model's, a keyed digest in the audit log, a
+verdict holding no proposal back, **what "disagree" means (the same request text, different
+answer text)**, a conflict being a view with nothing stored, conflicting answers shown next
+to each other, a version 13 database read as it is, and **a real model before v0.6 is
+called done** (16, 26 and 42 are still open). From its review (decisions 59 to 63, and 50
+and 54 amended): **a proposal holding only what a terminal draws**, the store changing no
+character of a proposed text, an answer nobody waits for not being proposed, the gutter, and
+an accepted proposal whose document was removed.
+
+**Agent:** Claude Code. The plan and slice 1 are on `feat/v06-plan` (PR #70), with the fixes
+of its review (ADR-0021, section 14: an unbounded loop of a trigger and a delegation list,
+a held task holding its agent's queue, authority revoked after a delegation, an unreadable
+delegation row, and two flaky tests). Two more decisions for the founder came out of it
+(17 and 18). Slice 2 is on `feat/v06-parallel` and merged into `milestone/v0.6` with its
+review fixes (section 16). Slice 3 is on `feat/v06-verify`, merged with its review fixes
+(section 17.11). Slice 4 is on `feat/v06-context`, with the fixes of its review (section
+18.10).

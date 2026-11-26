@@ -85,6 +85,7 @@ from vanthor.cli import budget as budget_cli
 from vanthor.cli import knowledge as knowledge_cli
 from vanthor.cli import plugins as plugins_cli
 from vanthor.cli import policy as policy_cli
+from vanthor.cli import proposals as proposals_cli
 from vanthor.cli import runlog as runlog_cli
 from vanthor.cli import secrets as secrets_cli
 from vanthor.cli import security
@@ -188,7 +189,7 @@ def build_parser() -> argparse.ArgumentParser:
         "tools", help="list the tools of this workspace and what its policy says about them"
     )
     sessions_cli.add_parser(sub)
-    knowledge_cli.add_parser(sub)
+    proposals_cli.add_parser(knowledge_cli.add_parser(sub))
     plugins_cli.add_parser(sub)
     policy_cli.add_parser(sub)
     audit_cli.add_parser(sub)
@@ -253,6 +254,8 @@ def _dispatch(
     if args.command == "sessions":
         return sessions_cli.run(args, settings, out, err)
     if args.command == "knowledge":
+        if args.action == "proposals":
+            return proposals_cli.run(args, settings, out, err, answers)
         return knowledge_cli.run(args, settings, out, err)
     if args.command == "agents":
         return agents_cli.run(

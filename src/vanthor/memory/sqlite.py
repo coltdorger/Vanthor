@@ -562,6 +562,181 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 10",
         ),
     ),
+    Migration(
+        # Delegation (ADR-0021, slice 1). One row per task that another
+        # task's run delegated: which run of which task asked for it, the
+        # first task of its tree, how deep it is, whose budget its runs are
+        # counted against, and the ceiling of what its runs may do. The task
+        # itself is an ordinary row of agent_tasks, and no column of that
+        # table changes: a task with no row here was queued by a person, a
+        # schedule or a trigger, as before.
+        # No foreign key to agent_tasks, on purpose: a prune removes a
+        # finished task (ADR-0020, section 12.1) and this row stays, as the
+        # audit log's records of the same delegation do. It holds no
+        # objective and no answer.
+        version=11,
+        name="delegated tasks",
+        statements=(
+            """
+            CREATE TABLE agent_delegations (
+                user_id         TEXT    NOT NULL,
+                workspace_id    TEXT    NOT NULL,
+                task_id         TEXT    NOT NULL,
+                agent_id        TEXT    NOT NULL,
+                parent_task_id  TEXT    NOT NULL,
+                parent_agent_id TEXT    NOT NULL,
+                parent_run      INTEGER NOT NULL CHECK (parent_run >= 1),
+                root_task_id    TEXT    NOT NULL,
+                depth           INTEGER NOT NULL CHECK (depth >= 1),
+                payer_agent_id  TEXT    NOT NULL,
+                authority       TEXT    NOT NULL,
+                created_at      TEXT    NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, task_id),
+                CHECK (task_id != parent_task_id)
+            )
+            """,
+            """
+            CREATE INDEX agent_delegations_by_parent
+                ON agent_delegations (user_id, workspace_id, parent_task_id)
+            """,
+            """
+            CREATE INDEX agent_delegations_by_root
+                ON agent_delegations (user_id, workspace_id, root_task_id)
+            """,
+            "PRAGMA user_version = 11",
+        ),
+    ),
+    Migration(
+        # Parallel children and waiting (ADR-0021, slice 2, section 15). Two
+        # columns, each with a default that means "as before":
+        # * agent_delegations.wait_until: until when the delegating task
+        #   waits for this child. NULL: until the child is over, which is
+        #   what every row written before this migration means.
+        # * usage_runs.also_agent_id: the second agent a run is counted
+        #   against. For a delegated run ``agent_id`` is the agent that pays
+        #   (the one its tree began with) and this is the agent that ran it,
+        #   so that a budget of its own holds what it runs for others too.
+        #   '': nobody else, which is true of every row written before.
+        # Neither changes what an existing column means. A store that only
+        # looks reads a version 11 database with the statements of before
+        # these columns (sqlite_agents.READABLE_VERSIONS).
+        version=12,
+        name="a deadline for waiting, and a second agent on a ledger row",
+        statements=(
+            "ALTER TABLE agent_delegations ADD COLUMN wait_until TEXT",
+            "ALTER TABLE usage_runs ADD COLUMN also_agent_id TEXT NOT NULL DEFAULT ''",
+            """
+            CREATE INDEX usage_runs_by_also_agent
+                ON usage_runs (user_id, workspace_id, also_agent_id, month)
+                WHERE also_agent_id != ''
+            """,
+            "PRAGMA user_version = 12",
+        ),
+    ),
+    Migration(
+        # Verification (ADR-0021, slice 3, section 17). A task the harness
+        # queued to check a delegated answer is a row of agent_delegations
+        # like the work it checks: it hangs under the same parent, in the
+        # same tree, is waited for until the same deadline, and is counted
+        # against the same payer. One column says which task it checks:
+        # * agent_delegations.verifies: the task whose answer this task
+        #   checks. '': it checks nothing and is delegated work, which is
+        #   what every row written before this migration means.
+        # * agent_delegations.verdict_token: for a check, a random token the
+        #   harness chose when it queued the check, after the work was
+        #   answered. The verifier is told it, and only a last line that
+        #   carries it is read as a verdict: the work can't have written
+        #   one. '' for every other row. Never shown in a view or a record.
+        # And one table holds the verdict the harness read, written once in
+        # the write that completes the checking task. It is a table of its
+        # own because a delegation's row is never updated (section 15.2).
+        # The reason is the checker's own words, already cleaned of secrets
+        # when its answer was stored, and cut.
+        # No existing column changes its meaning. A store that only looks
+        # reads a version 12 database with the statements of before
+        # (sqlite_agents.READABLE_VERSIONS).
+        version=13,
+        name="tasks that check a delegated answer, and their verdicts",
+        statements=(
+            "ALTER TABLE agent_delegations ADD COLUMN verifies TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE agent_delegations ADD COLUMN verdict_token TEXT NOT NULL DEFAULT ''",
+            """
+            CREATE INDEX agent_delegations_by_verified
+                ON agent_delegations (user_id, workspace_id, verifies)
+                WHERE verifies != ''
+            """,
+            """
+            CREATE TABLE agent_verdicts (
+                user_id         TEXT    NOT NULL,
+                workspace_id    TEXT    NOT NULL,
+                task_id         TEXT    NOT NULL,
+                subject_task_id TEXT    NOT NULL,
+                verdict         TEXT    NOT NULL
+                                CHECK (verdict IN ('accepted', 'rejected', 'unsure')),
+                parsed          INTEGER NOT NULL CHECK (parsed IN (0, 1)),
+                reason          TEXT    NOT NULL DEFAULT '',
+                decided_at      TEXT    NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, task_id)
+            )
+            """,
+            "PRAGMA user_version = 13",
+        ),
+    ),
+    Migration(
+        # Shared context (ADR-0021, slice 4, section 18). A delegated answer
+        # that may become project knowledge is first a *proposal*: a row
+        # here, which no retrieval reads. A person accepts or rejects each
+        # one, and accepting is the write that stores the document.
+        # * text: the answer as a document would hold it, cleaned of secrets
+        #   when the answer was stored. Kept only while the proposal is
+        #   pending: the write that decides it empties the column (an
+        #   accepted text is in ``documents``, a rejected one is nowhere).
+        # * content_hash: SHA-256 of that text. It stays, so that the same
+        #   text is not put before a person twice.
+        # * the task and agent that answered, the task and agent that
+        #   asked, and the tree's first task: where the text came from.
+        # No foreign key to a task: a prune removes tasks and must not fail
+        # on, or cascade into, this table (as for agent_delegations).
+        # Nothing existing changes. A store that only looks reads a version
+        # 13 database with the statements of before and finds no proposal
+        # (sqlite_agents.READABLE_VERSIONS).
+        version=14,
+        name="delegated answers proposed as project knowledge",
+        statements=(
+            """
+            CREATE TABLE knowledge_proposals (
+                user_id         TEXT    NOT NULL,
+                workspace_id    TEXT    NOT NULL,
+                id              TEXT    NOT NULL,
+                task_id         TEXT    NOT NULL,
+                agent_id        TEXT    NOT NULL,
+                parent_task_id  TEXT    NOT NULL,
+                parent_agent_id TEXT    NOT NULL,
+                root_task_id    TEXT    NOT NULL,
+                text            TEXT    NOT NULL,
+                content_hash    TEXT    NOT NULL,
+                char_count      INTEGER NOT NULL CHECK (char_count >= 0),
+                status          TEXT    NOT NULL
+                                CHECK (status IN ('pending', 'accepted', 'rejected')),
+                created_at      TEXT    NOT NULL,
+                decided_at      TEXT,
+                decided_by      TEXT    NOT NULL DEFAULT '',
+                document_id     TEXT    NOT NULL DEFAULT '',
+                seq             INTEGER NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE INDEX knowledge_proposals_by_status
+                ON knowledge_proposals (user_id, workspace_id, status, seq)
+            """,
+            """
+            CREATE INDEX knowledge_proposals_by_hash
+                ON knowledge_proposals (user_id, workspace_id, content_hash)
+            """,
+            "PRAGMA user_version = 14",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

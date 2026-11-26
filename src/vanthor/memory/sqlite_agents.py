@@ -40,7 +40,7 @@ import hmac
 import re
 import secrets
 import uuid
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -55,6 +55,7 @@ from vanthor.memory.agents import (
     DEFAULT_LEASE_SECONDS,
     DEFAULT_RETRY_DELAY_SECONDS,
     DEFAULT_TREND_PERIODS,
+    FINAL_STATUSES,
     HAND_BACK_CODES,
     HANDED_BACK_TOO_OFTEN,
     LEASE_EXPIRED,
@@ -65,11 +66,15 @@ from vanthor.memory.agents import (
     MAX_HAND_BACKS,
     MAX_LEASE_SECONDS,
     MAX_OBJECTIVE_CHARS,
+    MAX_RESULT_CHARS,
     MAX_TREND_PERIODS,
     MAX_TRIGGERS_PER_SOURCE,
     MIN_LEASE_SECONDS,
+    ORPHAN_REASONS,
+    PARENT_COMPLETED,
     RUNNING,
     TASK_STATUSES,
+    TREE_CANCELLED,
     AgentConfig,
     AgentMetrics,
     AgentRecord,
@@ -85,6 +90,7 @@ from vanthor.memory.agents import (
     TaskOutcome,
     TaskRecord,
     TaskStatus,
+    TreeCancelled,
     TrendBy,
     TrendPeriod,
     TriggerNotice,
@@ -95,6 +101,8 @@ from vanthor.memory.agents import (
 from vanthor.memory.audit import (
     AGENT_CHANGED,
     AGENT_CREATED,
+    KNOWLEDGE_PROPOSAL_SKIPPED,
+    KNOWLEDGE_PROPOSED,
     TASK_CANCELLED,
     TASK_CLAIMED,
     TASK_ENQUEUED,
@@ -102,7 +110,18 @@ from vanthor.memory.audit import (
     TASK_LEASE_EXPIRED,
     TASK_REQUEUED,
     TRIGGER_SKIPPED,
+    VERIFICATION_SKIPPED,
+    VERIFICATION_VERDICT,
     AuditEntry,
+)
+from vanthor.memory.delegation import MAX_TREE_TASKS, Authority, DelegationRecord
+from vanthor.memory.knowledge import content_hash
+from vanthor.memory.proposals import (
+    MAX_PENDING_PROPOSALS,
+    PROPOSAL_ACTOR,
+    ProposalSkip,
+    proposal_text,
+    why_not_text,
 )
 from vanthor.memory.sqlite import (
     DEFAULT_BUSY_TIMEOUT_SECONDS,
@@ -114,6 +133,15 @@ from vanthor.memory.sqlite import (
 from vanthor.memory.sqlite_security import append_record
 from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
 from vanthor.memory.triggers import TriggerRecord
+from vanthor.memory.verification import (
+    VERIFICATION_ACTOR,
+    VERIFICATION_OBJECTIVE,
+    VERIFIER_WITHDRAWN,
+    SkipReason,
+    checking_ceiling,
+    new_verdict_token,
+    parse_verdict,
+)
 
 # Who the audit log names for what a worker did to a task. Like ``runtime``,
 # it is the harness speaking, not a person.
@@ -183,7 +211,42 @@ OLDEST_READABLE_VERSION = 7
 # column to the usage ledger and a table of pruned keys, and no statement a
 # look uses names either (ADR-0020, section 12.7). Whoever adds migration 11
 # decides again, and a test fails until this says how version 10 is read.
-READABLE_VERSIONS: frozenset[int] = frozenset({7, 8, 9, 10})
+# Version 10 is read as it is too (ADR-0021, section 11): migration 11 added
+# one table, ``agent_delegations``, and changed no column. A look at a
+# version 10 database uses the statements of before that table existed
+# where today's name it (:data:`_SQL_NEXT_DUE_BEFORE_11`), and treats the
+# database as having no delegations, which is true of it.
+# Version 11 is read as it is as well (ADR-0021, section 15.7). Migration
+# 12 added two columns, each with a default that means "as before": a
+# deadline for waiting on a delegation's row (NULL: none) and a second agent
+# on a ledger row ('': none). A look at a version 11 database uses the
+# statements of before those columns where today's name one
+# (:data:`_SQL_NEXT_DUE_OF_11`, the delegation's columns, an agent's runs in
+# the ledger), and finds no deadline and no second agent, which is true of
+# such a database.
+# Version 12 is read as it is too (ADR-0021, section 17.8). Migration 13
+# added one column with a default that means "as before" (``verifies``: ''
+# for a task that checks nothing) and one table (``agent_verdicts``). A
+# look at a version 12 database selects ``'' AS verifies`` and finds no
+# check and no verdict, which is true of such a database. No statement of
+# the queue itself (which task is due, the claim) names either.
+# Version 13 is read as it is too (ADR-0021, section 18.6). Migration 14
+# added one table, ``knowledge_proposals``, and changed no column. A look
+# at a version 13 database finds no proposal, which is true of it, and no
+# statement of the queue or of delegation names the table. (The other
+# half of the slice, answers that disagree, needs no schema at all: it is
+# worked out from rows a version 11 database already has.)
+READABLE_VERSIONS: frozenset[int] = frozenset({7, 8, 9, 10, 11, 12, 13, 14})
+# The schema version from which a task can have been delegated.
+DELEGATION_VERSION = 11
+# The schema version from which a delegation can carry a deadline for
+# waiting, and a ledger row a second agent.
+WAIT_VERSION = 12
+# The schema version from which a task can check another task's answer.
+VERIFY_VERSION = 13
+# The schema version from which a delegated answer can be proposed as
+# project knowledge.
+PROPOSAL_VERSION = 14
 _TASK_COLUMNS_BEFORE_8 = (
     "id, agent_id, objective, status, attempts, max_attempts, runs, available_at, created_at, "
     "updated_at, started_at, finished_at, lease_owner, lease_expires_at, execution_id, result, "
@@ -206,12 +269,181 @@ _SQL_GET_TASK_V7 = f"SELECT {_TASK_COLUMNS_V7} FROM agent_tasks {_TASK_WHERE}"  
 _SQL_GET_TASK_V8 = f"SELECT {_TASK_COLUMNS_V8} FROM agent_tasks {_TASK_WHERE}"  # noqa: S608 - constants only
 _SQL_LIST_TASKS_V7 = f"SELECT {_TASK_COLUMNS_V7} FROM agent_tasks {_TASKS_WHERE}"  # noqa: S608 - constants only
 _SQL_LIST_TASKS_V8 = f"SELECT {_TASK_COLUMNS_V8} FROM agent_tasks {_TASKS_WHERE}"  # noqa: S608 - constants only
-_SQL_NEXT_DUE = (
+_SQL_NEXT_DUE_BEFORE_11 = (
     "SELECT id, agent_id FROM agent_tasks "
     "WHERE user_id = ? AND workspace_id = ? AND status = 'queued' AND available_at <= ? "
     "AND (? IS NULL OR agent_id = ?) AND agent_id IN ("
     "SELECT id FROM agents WHERE user_id = ? AND workspace_id = ? AND status = 'enabled') "
     "ORDER BY queue_seq"
+)
+# The same, and not a task that waits for a child (ADR-0021): a task whose
+# run delegated is back in the queue, and is not due while a task it
+# delegated is still queued or running. Nothing wakes it: this is asked
+# again at every look, so there is no moment at which a child has ended and
+# its parent was not told. A child whose row is gone (a prune) holds nobody.
+_SQL_NEXT_DUE_OF_11 = (
+    "SELECT id, agent_id FROM agent_tasks "
+    "WHERE user_id = ? AND workspace_id = ? AND status = 'queued' AND available_at <= ? "
+    "AND (? IS NULL OR agent_id = ?) AND agent_id IN ("
+    "SELECT id FROM agents WHERE user_id = ? AND workspace_id = ? AND status = 'enabled') "
+    "AND id NOT IN ("
+    "SELECT parent_task_id FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
+    "AND task_id IN (SELECT id FROM agent_tasks WHERE user_id = ? AND workspace_id = ? "
+    "AND status IN ('queued', 'running'))) "
+    "ORDER BY queue_seq"
+)
+# The same, and a child holds its parent only until the deadline stored
+# with its delegation (ADR-0021, section 15): ``wait_until`` is NULL for a
+# child that is waited for until it is over, and a moment otherwise. Like
+# the waiting itself, nothing wakes the task when the deadline passes: the
+# question simply returns it from then on. The stamps are UTC text that
+# sorts the way time does (:func:`_stamp`), as ``available_at`` is.
+_SQL_NEXT_DUE = (
+    "SELECT id, agent_id FROM agent_tasks "
+    "WHERE user_id = ? AND workspace_id = ? AND status = 'queued' AND available_at <= ? "
+    "AND (? IS NULL OR agent_id = ?) AND agent_id IN ("
+    "SELECT id FROM agents WHERE user_id = ? AND workspace_id = ? AND status = 'enabled') "
+    "AND id NOT IN ("
+    "SELECT parent_task_id FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
+    "AND (wait_until IS NULL OR wait_until > ?) "
+    "AND task_id IN (SELECT id FROM agent_tasks WHERE user_id = ? AND workspace_id = ? "
+    "AND status IN ('queued', 'running'))) "
+    "ORDER BY queue_seq"
+)
+# Whether a task has a child that is not over and is still waited for. The
+# claim asks this under the write lock: what a look saw may have changed
+# since.
+_SQL_OPEN_CHILD = (
+    "SELECT 1 FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
+    "AND parent_task_id = ? AND (wait_until IS NULL OR wait_until > ?) AND task_id IN ("
+    "SELECT id FROM agent_tasks WHERE user_id = ? AND workspace_id = ? "
+    "AND status IN ('queued', 'running')) LIMIT 1"
+)
+# The tasks one task delegated, in the order they were delegated, and what
+# cancelling down a tree needs of each (no row: the task is gone).
+_SQL_CHILD_IDS = (
+    "SELECT task_id, wait_until FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
+    "AND parent_task_id = ? ORDER BY rowid LIMIT ?"
+)
+_SQL_TASK_STATUS = (
+    "SELECT status, agent_id, updated_at FROM agent_tasks "
+    "WHERE user_id = ? AND workspace_id = ? AND id = ?"
+)
+# Who delegated a task, and until when it is waited for (no row: nobody did).
+_SQL_DELEGATED_FROM = (
+    "SELECT parent_task_id, wait_until FROM agent_delegations "
+    "WHERE user_id = ? AND workspace_id = ? AND task_id = ?"
+)
+# The tasks one task delegated that are still queued, in queue order: what a
+# look asks before it lets a task past its deadline go ahead of them.
+_SQL_QUEUED_CHILDREN = (
+    "SELECT id, agent_id, available_at FROM agent_tasks "
+    "WHERE user_id = ? AND workspace_id = ? AND status = 'queued' AND id IN ("
+    "SELECT task_id FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
+    "AND parent_task_id = ?) ORDER BY queue_seq LIMIT ?"
+)
+# A running task can't be stopped from the store. What can be written is
+# that it is not to be queued again: the word is kept in ``error_code``
+# while the task runs (the write that ends the claim always replaces it,
+# and a new claim clears it), and is read by ``finish`` and
+# ``recover_expired`` under the write lock (ADR-0021, "Review fixes
+# (slice 2)").
+_SQL_MARK_RUNNING = (
+    "UPDATE agent_tasks SET error_code = ?, updated_at = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND id = ? AND status = 'running'"
+)
+_ORPHAN_MESSAGES = {
+    PARENT_COMPLETED: (
+        "the task was not queued again: the task that delegated it completed without "
+        "waiting for it any longer, and nobody would read what it answers"
+    ),
+    TREE_CANCELLED: (
+        "the task was not queued again: its tree was cancelled while it was running "
+        "(`vanthor agents cancel --tree`)"
+    ),
+}
+# More rows than any tree can hold are not followed (64 is well past the
+# tree's bound, and only bounds a walk over rows somebody edited).
+_MAX_TREE_WALK = 64
+# How many tasks one run of a task delegated. A run that delegated and
+# completed does not complete its task: it goes back to the queue.
+_SQL_DELEGATED_BY_RUN_OF_12 = (
+    "SELECT COUNT(*) FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
+    "AND parent_task_id = ? AND parent_run = ?"
+)
+# The same since tasks can check (ADR-0021, section 17): a check hangs under
+# the task that waits for it and carries the number of the run that asked
+# for the *work*. The harness queued it, the run did not, so it is not
+# counted as something the run delegated.
+_SQL_DELEGATED_BY_RUN = _SQL_DELEGATED_BY_RUN_OF_12 + " AND verifies = ''"
+# What the end of a delegated task needs of its delegation's row: whether it
+# is a check, and what a check of it would hang under.
+_SQL_LINK = (
+    "SELECT parent_task_id, parent_agent_id, parent_run, root_task_id, depth, "
+    "payer_agent_id, authority, wait_until, verifies, verdict_token, created_at "
+    "FROM agent_delegations WHERE user_id = ? AND workspace_id = ? AND task_id = ?"
+)
+# The work one task delegated (never the checks under it), in the order it
+# was delegated: whose work an answer may be built on.
+_SQL_WORK_BELOW = (
+    "SELECT task_id, agent_id FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
+    "AND parent_task_id = ? AND verifies = '' ORDER BY rowid LIMIT ?"
+)
+# The queued checks one agent would run, and the queued checks of work one
+# agent asked for: what a write that switches a verifier off, or changes
+# who checks, ends in the same transaction (section 17, review fixes).
+_SQL_QUEUED_CHECKS_BY = (
+    "SELECT task_id, agent_id, parent_task_id, verifies FROM agent_delegations "
+    "WHERE user_id = ? AND workspace_id = ? AND verifies != '' AND agent_id = ? "
+    "AND task_id IN (SELECT id FROM agent_tasks WHERE user_id = ? AND workspace_id = ? "
+    "AND status = 'queued') ORDER BY rowid"
+)
+_SQL_QUEUED_CHECKS_FOR = (
+    "SELECT task_id, agent_id, parent_task_id, verifies FROM agent_delegations "
+    "WHERE user_id = ? AND workspace_id = ? AND verifies != '' AND parent_agent_id = ? "
+    "AND task_id IN (SELECT id FROM agent_tasks WHERE user_id = ? AND workspace_id = ? "
+    "AND status = 'queued') ORDER BY rowid"
+)
+_SQL_CHECK_OF = (
+    "SELECT task_id FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
+    "AND verifies = ? LIMIT 1"
+)
+_SQL_AGENT_ABOVE = (
+    "SELECT parent_task_id, parent_agent_id FROM agent_delegations "
+    "WHERE user_id = ? AND workspace_id = ? AND task_id = ?"
+)
+_SQL_COUNT_TREE = (
+    "SELECT COUNT(*) FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
+    "AND root_task_id = ?"
+)
+_SQL_INSERT_CHECK = (
+    "INSERT INTO agent_delegations (user_id, workspace_id, task_id, agent_id, parent_task_id, "
+    "parent_agent_id, parent_run, root_task_id, depth, payer_agent_id, authority, created_at, "
+    "wait_until, verifies, verdict_token) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+# Proposed knowledge (section 18). Whether this exact text was proposed
+# before in this workspace, whatever became of it, how many proposals wait
+# for a person, and the row itself.
+_SQL_PROPOSAL_BY_HASH = (
+    "SELECT id FROM knowledge_proposals WHERE user_id = ? AND workspace_id = ? "
+    "AND content_hash = ? LIMIT 1"
+)
+_SQL_COUNT_PENDING_PROPOSALS = (
+    "SELECT COUNT(*) FROM knowledge_proposals WHERE user_id = ? AND workspace_id = ? "
+    "AND status = 'pending'"
+)
+_SQL_NEXT_PROPOSAL_SEQ = (
+    "SELECT COALESCE(MAX(seq), 0) + 1 FROM knowledge_proposals "
+    "WHERE user_id = ? AND workspace_id = ?"
+)
+_SQL_INSERT_PROPOSAL = (
+    "INSERT INTO knowledge_proposals (user_id, workspace_id, id, task_id, agent_id, "
+    "parent_task_id, parent_agent_id, root_task_id, text, content_hash, char_count, status, "
+    "created_at, seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)"
+)
+_SQL_INSERT_VERDICT = (
+    "INSERT INTO agent_verdicts (user_id, workspace_id, task_id, subject_task_id, verdict, "
+    "parsed, reason, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
 )
 _SQL_EXPIRED_TASKS = (
     "SELECT id FROM agent_tasks "
@@ -251,7 +483,12 @@ _SQL_AGENT_IS_RUNNING = (
 _SQL_CLAIM_TASK = (
     "UPDATE agent_tasks SET status = 'running', attempts = attempts + 1, runs = runs + 1, "
     "lease_token = ?, lease_owner = ?, lease_expires_at = ?, lease_deadline = ?, "
-    "started_at = ?, finished_at = NULL, updated_at = ? "
+    "started_at = ?, finished_at = NULL, updated_at = ?, "
+    # A new run: the word that kept an earlier one from being queued again
+    # (``_SQL_MARK_RUNNING``) is not about this one. A person put the task
+    # back, and it gets its run.
+    "error_code = CASE WHEN error_code IN ('parent_completed', 'tree_cancelled') "
+    "THEN '' ELSE error_code END "
     "WHERE user_id = ? AND workspace_id = ? AND id = ? AND status = 'queued'"
 )
 _SQL_EXTEND_LEASE = (
@@ -515,6 +752,17 @@ class SQLiteAgentStore:
                 ),
             )
             append_record(connection, scope, entry, now)
+            if readable_version(self._database, connection) >= VERIFY_VERSION:
+                _withdraw_checks(
+                    connection,
+                    scope,
+                    agent_id,
+                    off=new_status != "enabled",
+                    checker=new_config.verify_with,
+                    changed=new_config.verify_with != existing.config.verify_with,
+                    actor=actor,
+                    now=now,
+                )
             updated = _get_agent(connection, scope, agent_id)
         if updated is None:  # pragma: no cover - it was written in this transaction
             raise StorageError(f"agent {agent_id} disappeared while it was being stored")
@@ -644,6 +892,7 @@ class SQLiteAgentStore:
         *,
         agent_id: str | None = None,
         skip_agents: Collection[str] = (),
+        skip_tasks: Collection[str] = (),
     ) -> TaskRecord | None:
         key = (scope.user_id, scope.workspace_id)
         with self._database.transaction(write=False) as connection:
@@ -656,14 +905,52 @@ class SQLiteAgentStore:
                 for row in connection.execute(_SQL_RUNNING_AGENTS, key).fetchall()
                 if _one_at_a_time(connection, scope, str(row[0]))
             }
-            cursor = connection.execute(
-                _SQL_NEXT_DUE, (*key, _stamp(self._clock()), agent_id, agent_id, *key)
-            )
-            found = next(
-                (str(row[0]) for row in cursor if row[1] not in skip_agents and row[1] not in held),
-                None,
-            )
+            version = readable_version(self._database, connection)
+            moment = _stamp(self._clock())
+            if version < DELEGATION_VERSION:
+                cursor = connection.execute(
+                    _SQL_NEXT_DUE_BEFORE_11,
+                    (*key, moment, agent_id, agent_id, *key),
+                )
+            elif version < WAIT_VERSION:
+                cursor = connection.execute(
+                    _SQL_NEXT_DUE_OF_11,
+                    (*key, moment, agent_id, agent_id, *key, *key, *key),
+                )
+            else:
+                cursor = connection.execute(
+                    _SQL_NEXT_DUE,
+                    (*key, moment, agent_id, agent_id, *key, *key, moment, *key),
+                )
+
+            def startable(task: object, agent: object) -> bool:
+                return agent not in skip_agents and agent not in held and task not in skip_tasks
+
+            found: str | None = None
+            behind: str | None = None
+            for row in cursor:
+                if not startable(row[0], row[1]):
+                    continue
+                if version >= WAIT_VERSION and _queued_work_below(
+                    connection, scope, str(row[0]), moment, agent_id, startable
+                ):
+                    # Its deadline has passed (it would not be here
+                    # otherwise) and a task it delegated is queued and could
+                    # be started by this very look. That one goes first: a
+                    # deadline is for a child that is stuck, not for one
+                    # that only stands behind its parent in the queue
+                    # (ADR-0021, 15.2). The task is returned again by the
+                    # look that finds nothing queued below it to start.
+                    behind = behind or str(row[0])
+                    continue
+                found = str(row[0])
+                break
             cursor.close()
+            if found is None:
+                # Only with rows that point at each other, which no
+                # delegation writes: the order is a courtesy, and never the
+                # reason a queue stands still.
+                found = behind
             if found is None:
                 return None
             return read_task(self._database, connection, scope, found)
@@ -685,6 +972,16 @@ class SQLiteAgentStore:
             now = self._clock()
             task = _get_task(connection, scope, task_id)
             if task is None or not task.is_due(now):
+                return None
+            if (
+                readable_version(self._database, connection) >= DELEGATION_VERSION
+                and connection.execute(
+                    _SQL_OPEN_CHILD, (*key, task_id, _stamp(now), *key)
+                ).fetchone()
+                is not None
+            ):
+                # It waits for a task it delegated (ADR-0021), and the
+                # deadline for that, if it has one, has not passed.
                 return None
             agent = _get_agent(connection, scope, task.agent_id)
             if agent is None or agent.status != "enabled" or agent.revision != agent_revision:
@@ -793,8 +1090,35 @@ class SQLiteAgentStore:
             hand_backs = task.hand_backs + (1 if handed_back else 0)
             error_code, error_message = outcome.error_code, outcome.error_message
             delay = retry_delay_seconds
+            version = readable_version(self._database, connection)
+            # Written on the row while it ran: a walk down its tree found it
+            # running and could not stop it.
+            mark = task.error_code if task.error_code in ORPHAN_REASONS else ""
             status: TaskStatus
-            if completed:
+            # A run that delegated (ADR-0021) and completed has not answered
+            # its task: it asked someone else. The runtime can't suspend a
+            # run, so the run is over and the task is not. It goes back to
+            # the queue, is not due while a child of it is unfinished, and
+            # its next run is shown what the children answered. The attempt
+            # is given back: nothing failed. How often this can happen is
+            # bounded where a delegation is made (MAX_DELEGATIONS_PER_TASK).
+            delegated = 0
+            if completed and version >= VERIFY_VERSION:
+                (delegated,) = connection.execute(
+                    _SQL_DELEGATED_BY_RUN, (*key, task_id, task.runs)
+                ).fetchone()
+            elif completed and version >= DELEGATION_VERSION:
+                (delegated,) = connection.execute(
+                    _SQL_DELEGATED_BY_RUN_OF_12, (*key, task_id, task.runs)
+                ).fetchone()
+            delegated = int(delegated)
+            if delegated:
+                status, error_code, error_message = "queued", "", ""
+                attempts, delay = task.attempts - 1, 0.0
+                # The attempt is given back, and the run's row and the audit
+                # record say so: ``counted`` means "used up an attempt".
+                counted = False
+            elif completed:
                 status, error_code, error_message = "completed", "", ""
             elif handed_back and hand_backs >= MAX_HAND_BACKS:
                 # Bounded: a task nobody can start is not claimed forever.
@@ -814,6 +1138,18 @@ class SQLiteAgentStore:
                 delay = backoff_seconds(delay, hand_backs if handed_back else attempts)
             else:
                 status = "failed"
+            # A delegated task that would go back to the queue for nobody is
+            # cancelled instead, in this write (ADR-0021, "Review fixes
+            # (slice 2)"): another run of it would be work, and perhaps more
+            # delegations, that no task will ever read.
+            orphaned = (
+                (mark or _nobody_waits(connection, scope, task_id, now))
+                if status == "queued" and version >= WAIT_VERSION
+                else ""
+            )
+            if orphaned:
+                status = "cancelled"
+                error_code, error_message = orphaned, _ORPHAN_MESSAGES[orphaned]
             available = now + timedelta(seconds=delay) if status == "queued" else task.available_at
             connection.execute(
                 _SQL_END_CLAIM,
@@ -824,7 +1160,9 @@ class SQLiteAgentStore:
                     _stamp(available),
                     None if status == "queued" else _stamp(now),
                     outcome.execution_id,
-                    outcome.result if completed else None,
+                    # What a run said when it delegated is not its task's
+                    # answer, and is not kept as one.
+                    outcome.result if completed and not delegated else None,
                     error_code,
                     error_message,
                     _stamp(now),
@@ -866,10 +1204,50 @@ class SQLiteAgentStore:
                         "state": outcome.state,
                         "counted": counted,
                         "status": status,
+                        **({"delegated": delegated} if delegated else {}),
+                        **({"because": orphaned} if orphaned else {}),
                     },
                 ),
                 now,
             )
+            abandoned, left_running = _end_below(
+                connection, scope, task, status, mark, orphaned, now, version
+            )
+            # Verification (ADR-0021, section 17), in this same write. A
+            # check that completed: the harness reads its verdict. Delegated
+            # work that completed: the harness queues its check, if the
+            # agent that asked for the work names a verifier. Each is a step
+            # of its own: the ending is recorded whatever becomes of it.
+            link = (
+                connection.execute(_SQL_LINK, (*key, task_id)).fetchone()
+                if version >= VERIFY_VERSION
+                else None
+            )
+            is_check = link is not None and bool(link[8])
+            checked = _Checked()
+            if link is not None and status == "completed":
+                checked = (
+                    _record_verdict(self._database, connection, scope, task, link, outcome, now)
+                    if is_check
+                    else queue_verification(
+                        self._database, connection, scope, task, link, now, marked=bool(mark)
+                    )
+                )
+            # Shared context (section 18), in this same write and a step of
+            # its own. Delegated work that completed: its answer is stored
+            # as a proposal for a person, if the agent that asked for the
+            # work is stored that way. A check is never proposed: it is the
+            # harness's question, and its answer is a verdict.
+            proposed = _Proposed()
+            if (
+                link is not None
+                and status == "completed"
+                and not is_check
+                and version >= PROPOSAL_VERSION
+            ):
+                proposed = propose_answer(
+                    self._database, connection, scope, task, link, outcome, now, marked=bool(mark)
+                )
             ended = _get_task(connection, scope, task_id)
             # A task that failed because it was handed back too often never
             # ran: every start ended before a first model call (the stop
@@ -882,17 +1260,33 @@ class SQLiteAgentStore:
             never_ran = status == "failed" and error_code == HANDED_BACK_TOO_OFTEN
             # The ending and what it sets off are one write: a follow-up
             # can't exist without the ending it follows, or the other way.
+            # A check sets off no trigger either, however it ends: it is the
+            # harness's bookkeeping about another task's answer, not work
+            # its agent was given, and a verdict must cause nothing.
             fired, notices = (
                 ((), ())
-                if never_ran
+                if never_ran or is_check
                 else fire_triggers(self._database, connection, scope, ended, now)
             )
             return Finished(
                 accepted=True,
                 task=ended,
                 handed_back=handed_back,
+                delegated=delegated,
+                abandoned=abandoned,
+                left_running=left_running,
+                orphaned=orphaned,
                 fired=fired,
                 trigger_notices=notices,
+                verification_task=checked.task_id,
+                verification_agent=checked.agent_id,
+                verification_skipped=checked.skipped,
+                verification_note=checked.note,
+                verdict=checked.verdict,
+                verdict_parsed=checked.parsed,
+                proposal=proposed.proposal_id,
+                proposal_skipped=proposed.skipped,
+                proposal_note=proposed.note,
             )
 
     def recover_expired(self, scope: Scope) -> tuple[Recovered, ...]:
@@ -907,6 +1301,16 @@ class SQLiteAgentStore:
                     continue
                 requeue = task.attempts < task.max_attempts
                 status: TaskStatus = "queued" if requeue else "failed"
+                mark = task.error_code if task.error_code in ORPHAN_REASONS else ""
+                # As in ``finish``: not back to the queue for nobody.
+                version = readable_version(self._database, connection)
+                orphaned = (
+                    (mark or _nobody_waits(connection, scope, task.id, now))
+                    if requeue and version >= WAIT_VERSION
+                    else ""
+                )
+                if orphaned:
+                    requeue, status = False, "cancelled"
                 connection.execute(
                     _SQL_END_CLAIM,
                     (
@@ -918,9 +1322,10 @@ class SQLiteAgentStore:
                         None if requeue else _stamp(now),
                         "",
                         None,
-                        LEASE_EXPIRED,
+                        orphaned or LEASE_EXPIRED,
                         "the worker that held this task stopped reporting before the run "
-                        "ended. What the run did before that is not known",
+                        "ended. What the run did before that is not known"
+                        + (f". And {_ORPHAN_MESSAGES[orphaned]}" if orphaned else ""),
                         _stamp(now),
                         *key,
                         task.id,
@@ -958,19 +1363,34 @@ class SQLiteAgentStore:
                             "run": task.runs,
                             "worker": task.lease_owner,
                             "status": status,
+                            **({"because": orphaned} if orphaned else {}),
                         },
                     ),
                     now,
                 )
+                abandoned, left_running = _end_below(
+                    connection, scope, task, status, mark, orphaned, now, version
+                )
                 after = _get_task(connection, scope, task.id)
                 if after is not None:
-                    # A task that failed here has ended like any other.
-                    fired, notices = fire_triggers(self._database, connection, scope, after, now)
+                    # A task that failed here has ended like any other. A
+                    # check sets off nothing, as in ``finish``.
+                    fired, notices = (
+                        ((), ())
+                        if version >= VERIFY_VERSION
+                        and (found := connection.execute(_SQL_LINK, (*key, task.id)).fetchone())
+                        is not None
+                        and found[8]
+                        else fire_triggers(self._database, connection, scope, after, now)
+                    )
                     recovered.append(
                         Recovered(
                             task=after,
                             worker=task.lease_owner,
                             requeued=requeue,
+                            orphaned=orphaned,
+                            abandoned=abandoned,
+                            left_running=left_running,
                             fired=fired,
                             trigger_notices=notices,
                         )
@@ -1002,6 +1422,40 @@ class SQLiteAgentStore:
                 now,
             )
             return _existing(connection, scope, task_id)
+
+    def cancel_tree(self, scope: Scope, task_id: str, *, actor: str) -> TreeCancelled:
+        key = (scope.user_id, scope.workspace_id)
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            task = _existing(connection, scope, task_id)
+            if task.status == "running":
+                raise StorageError(
+                    f"task {task_id} is running, and a running task can't be cancelled. "
+                    "`vanthor stop` ends every run before its next step. Nothing below it "
+                    "was cancelled either: its run may be about to use it"
+                )
+            cancelled: list[str] = []
+            if task.status == "queued":
+                connection.execute(_SQL_CANCEL_TASK, (_stamp(now), _stamp(now), *key, task_id))
+                append_record(
+                    connection,
+                    scope,
+                    AuditEntry(
+                        type=TASK_CANCELLED,
+                        actor=actor,
+                        data={"task": task_id, "agent": task.agent_id, "tree": True},
+                    ),
+                    now,
+                )
+                cancelled.append(task_id)
+            below, running = cancel_queued_below(
+                connection, scope, task_id, now=now, actor=actor, because=TREE_CANCELLED
+            )
+            return TreeCancelled(
+                task=_existing(connection, scope, task_id),
+                cancelled=(*cancelled, *below),
+                running=running,
+            )
 
     def retry_task(self, scope: Scope, task_id: str, *, actor: str) -> TaskRecord:
         key = (scope.user_id, scope.workspace_id)
@@ -1180,6 +1634,226 @@ def read_task(
 
 
 # ---------------------------------------------------------------- shared with the schedules
+def cancel_queued_below(
+    connection: Connection,
+    scope: Scope,
+    task_id: str,
+    *,
+    now: datetime,
+    actor: str,
+    because: str,
+    through_finished: bool = True,
+    past_deadline_only: bool = False,
+    untouched_since: datetime | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Cancel the queued tasks below ``task_id`` in its delegation tree,
+    each with its audit record, in the caller's write transaction. Returns
+    the tasks cancelled and the tasks found running, as IDs.
+
+    A queued task is cancelled, and the walk goes on below it. A task that
+    is **running** can't be stopped from here. It is marked instead
+    (``_SQL_MARK_RUNNING``): when its run ends it is not queued again, and
+    what is queued below it is cancelled then, in that write. Until then
+    nothing below it is touched: its run may be about to read it.
+
+    Three switches make the walk as narrow as who asked for it:
+
+    * ``through_finished``: whether to go on below a task that is over
+      (completed, failed, cancelled). A person who cancels a tree means all
+      of it. A task that completes means only what *it* stopped waiting
+      for: what is queued below a child that failed is decision 12's, and
+      is left as it was.
+    * ``past_deadline_only``: directly below ``task_id``, only the tasks
+      whose stored deadline (``wait_until``) has passed. A task that was
+      delegated without one is never abandoned by this walk.
+    * ``untouched_since``: only queued tasks nobody wrote to since that
+      moment. A task a person put back in the queue after that is the
+      person's, and is left alone with everything below it.
+
+    A cancelled task sets off no trigger, as one a person cancels sets off
+    none: a trigger is about work that ended, and this work was not done.
+
+    Bounded by rows, not by trust in them: each task is visited once, and
+    no more than ``_MAX_TREE_WALK`` in all.
+    """
+    key = (scope.user_id, scope.workspace_id)
+    cancelled: list[str] = []
+    running: list[str] = []
+    seen = {task_id}
+    pending = [task_id]
+    moment = _stamp(now)
+    while pending and len(seen) <= _MAX_TREE_WALK:
+        parent = pending.pop(0)
+        rows = connection.execute(_SQL_CHILD_IDS, (*key, parent, _MAX_TREE_WALK)).fetchall()
+        for found, wait_until in rows:
+            child = str(found)
+            if child in seen:
+                continue
+            seen.add(child)
+            if (
+                past_deadline_only
+                and parent == task_id
+                and (wait_until is None or str(wait_until) > moment)
+            ):
+                continue
+            facts = connection.execute(_SQL_TASK_STATUS, (*key, child)).fetchone()
+            state = None if facts is None else facts[0]
+            if state == "running":
+                connection.execute(_SQL_MARK_RUNNING, (because, moment, *key, child))
+                running.append(child)
+                continue
+            if facts is not None and state == "queued":
+                if untouched_since is not None and str(facts[2]) >= _stamp(untouched_since):
+                    continue
+                connection.execute(_SQL_CANCEL_TASK, (moment, moment, *key, child))
+                append_record(
+                    connection,
+                    scope,
+                    AuditEntry(
+                        type=TASK_CANCELLED,
+                        actor=actor,
+                        data={
+                            "task": child,
+                            "agent": str(facts[1]),
+                            "because": because,
+                            "above": task_id,
+                        },
+                    ),
+                    now,
+                )
+                cancelled.append(child)
+            elif not through_finished:
+                continue
+            pending.append(child)
+    return tuple(cancelled), tuple(running)
+
+
+def _nobody_waits(connection: Connection, scope: Scope, task_id: str, now: datetime) -> str:
+    """Why a delegated task that would go back to the queue has nobody to
+    answer to, or ``""``: the task that delegated it has completed, and the
+    deadline it was delegated with has passed. Without a deadline nothing is
+    decided here: a task delegated by an agent that waits without limit is
+    queued again as it always was.
+    """
+    key = (scope.user_id, scope.workspace_id)
+    row = connection.execute(_SQL_DELEGATED_FROM, (*key, task_id)).fetchone()
+    if row is None or row[1] is None or str(row[1]) > _stamp(now):
+        return ""
+    parent = connection.execute(_SQL_TASK_STATUS, (*key, str(row[0]))).fetchone()
+    return PARENT_COMPLETED if parent is not None and parent[0] == "completed" else ""
+
+
+def _end_below(
+    connection: Connection,
+    scope: Scope,
+    task: TaskRecord,
+    status: str,
+    mark: str,
+    orphaned: str,
+    now: datetime,
+    version: int,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """What the end of ``task``'s run cancels below it, in the same write:
+    the tasks cancelled and the tasks found running (and marked).
+
+    * The task was cancelled instead of queued again (``orphaned``): it gets
+      its own ``task.cancelled`` record, which says why, and what it
+      delegated goes with it.
+    * A person cancelled its tree while it ran (``mark``) and it ended some
+      other way: what is queued below it is cancelled now, as it would have
+      been then.
+    * It completed: the tasks it stopped waiting for, and only those. See
+      :func:`cancel_queued_below` for how narrow that is.
+    """
+    if version < DELEGATION_VERSION:
+        return (), ()
+    key = (scope.user_id, scope.workspace_id)
+    if orphaned:
+        above = connection.execute(_SQL_DELEGATED_FROM, (*key, task.id)).fetchone()
+        append_record(
+            connection,
+            scope,
+            AuditEntry(
+                type=TASK_CANCELLED,
+                actor=WORKER_ACTOR,
+                data={
+                    "task": task.id,
+                    "agent": task.agent_id,
+                    "because": orphaned,
+                    **({} if above is None else {"above": str(above[0])}),
+                    "run": task.runs,
+                },
+            ),
+            now,
+        )
+    reason = orphaned or (mark if mark == TREE_CANCELLED else "")
+    if reason:
+        return cancel_queued_below(
+            connection,
+            scope,
+            task.id,
+            now=now,
+            actor=WORKER_ACTOR,
+            because=reason,
+            through_finished=reason == TREE_CANCELLED,
+        )
+    if status == "completed" and version >= WAIT_VERSION:
+        return cancel_queued_below(
+            connection,
+            scope,
+            task.id,
+            now=now,
+            actor=WORKER_ACTOR,
+            because=PARENT_COMPLETED,
+            through_finished=False,
+            past_deadline_only=True,
+            untouched_since=task.started_at or now,
+        )
+    return (), ()
+
+
+def _queued_work_below(
+    connection: Connection,
+    scope: Scope,
+    task_id: str,
+    moment: str,
+    agent_id: str | None,
+    startable: Callable[[object, object], bool],
+) -> bool:
+    """Whether a queued task below ``task_id`` could be started by the look
+    that asks: it is due, its agent is enabled and is one the look serves,
+    and it does not wait for a task of its own. A queued task that can't be
+    started is looked below (it may wait for one that can). A running or
+    finished one is not: what is below it is its own business.
+    """
+    key = (scope.user_id, scope.workspace_id)
+    seen = {task_id}
+    pending = [task_id]
+    while pending and len(seen) <= _MAX_TREE_WALK:
+        parent = pending.pop(0)
+        rows = connection.execute(
+            _SQL_QUEUED_CHILDREN, (*key, *key, parent, _MAX_TREE_WALK)
+        ).fetchall()
+        for found, agent, available_at in rows:
+            child = str(found)
+            if child in seen:
+                continue
+            seen.add(child)
+            pending.append(child)
+            if (
+                str(available_at) > moment
+                or (agent_id is not None and agent != agent_id)
+                or not startable(child, agent)
+            ):
+                continue
+            record = _get_agent(connection, scope, str(agent))
+            if record is None or record.status != "enabled":
+                continue
+            if connection.execute(_SQL_OPEN_CHILD, (*key, child, moment, *key)).fetchone() is None:
+                return True
+    return False
+
+
 def backoff_seconds(base: float, times: int) -> float:
     """How long to wait after the ``times``-th failure in a row: ``base``,
     then twice as long each time, and never more than a week.
@@ -1214,6 +1888,8 @@ def insert_task(
     missed: int = 0,
     trigger_id: str = "",
     source: TaskRecord | None = None,
+    delegation: Mapping[str, object] | None = None,
+    delegated_by: TaskRecord | None = None,
 ) -> str:
     """Add a queued task and its audit record, inside the caller's write
     transaction. The one place a task row is created, whoever queues it: a
@@ -1223,13 +1899,26 @@ def insert_task(
     ``source`` is the task whose ending a trigger answers. The new task is
     one deeper in that task's chain, and the chain's first task is carried
     on: both are worked out here, from the stored row, so no caller can
-    hand in a depth of its own."""
+    hand in a depth of its own.
+
+    ``delegation`` is what the audit record of a delegated task says about
+    where it came from (ADR-0021). The store that delegates works it out,
+    under the same write lock, and writes the delegation's own row.
+
+    ``delegated_by`` is the task whose run delegated the new one. The new
+    task is part of that task's chain: it carries the same first task and
+    the same depth (a delegation is not a follow-up, so it is not deeper).
+    So the tasks a trigger queues and the tasks a run delegates are counted
+    in one chain, and neither starts the other's bounds afresh."""
     key = (scope.user_id, scope.workspace_id)
     task_id = f"tsk_{uuid.uuid4().hex[:16]}"
     attempts = agent.config.max_attempts if max_attempts is None else max_attempts
     chained = bool(trigger_id) and source is not None
     root = (source.chain_root or source.id) if chained and source is not None else ""
     depth = source.chain_depth + 1 if chained and source is not None else 0
+    if delegated_by is not None and not chained:
+        root = delegated_by.chain_root or delegated_by.id
+        depth = delegated_by.chain_depth
     (sequence,) = connection.execute(_SQL_NEXT_QUEUE_SEQ, key).fetchone()
     connection.execute(
         _SQL_INSERT_TASK,
@@ -1265,8 +1954,650 @@ def insert_task(
         }
     if chained and source is not None:
         data |= {"trigger": trigger_id, "source_task": source.id, "depth": depth}
+    if delegation:
+        data |= delegation
     append_record(connection, scope, AuditEntry(type=TASK_ENQUEUED, actor=actor, data=data), now)
     return task_id
+
+
+# ---------------------------------------------------------------- verification
+class _Checked:
+    """What the end of a task did about verification, for ``Finished``."""
+
+    def __init__(
+        self,
+        *,
+        task_id: str = "",
+        agent_id: str = "",
+        skipped: str = "",
+        note: str = "",
+        verdict: str = "",
+        parsed: bool = True,
+    ) -> None:
+        self.task_id, self.agent_id = task_id, agent_id
+        self.skipped, self.note = skipped, note
+        self.verdict, self.parsed = verdict, parsed
+
+
+def queue_verification(
+    database: SQLiteDatabase,
+    connection: Connection,
+    scope: Scope,
+    child: TaskRecord,
+    link: tuple[object, ...],
+    now: datetime,
+    *,
+    marked: bool = False,
+) -> _Checked:
+    """Queue the check of ``child``'s answer, inside the write transaction
+    that completed it (ADR-0021, section 17). ``link`` is the child's
+    delegation row (``_SQL_LINK``).
+
+    Nothing a model said decides any of this. Whether there is a check is
+    the stored configuration of the agent that asked for the work, read
+    now (``verify_with``). Who checks is the agent named there, and it is
+    refused when it is not independent of the work: the agent that did it,
+    the agent that asked, or an agent above in the tree. What the check may
+    do is the work's own stored ceiling with every tool taken out. It hangs
+    under the task that waits for the work, with the work's deadline, in the
+    work's tree and chain, against the work's payer.
+
+    A check that is due and is not queued leaves a ``verification.skipped``
+    record with the reason. The step is a savepoint: whatever goes wrong in
+    it is undone and reported, and the child's ending stays recorded.
+    """
+    key = (scope.user_id, scope.workspace_id)
+    parent_id, asking_id = str(link[0]), str(link[1])
+    name: str | None = None
+    try:
+        with database.step(connection):
+            asking = _get_agent(connection, scope, asking_id)
+            name = None if asking is None else asking.config.verify_with
+            if asking is None or name is None:
+                return _Checked()
+            if connection.execute(_SQL_CHECK_OF, (*key, child.id)).fetchone() is not None:
+                # It has its check: a task completes once, and this is only
+                # for rows somebody edited.
+                return _Checked()
+            verifier = _get_agent(connection, scope, name)
+            parent = _get_task(connection, scope, parent_id)
+            root, payer = str(link[3]), str(link[5])
+            deadline = None if link[7] is None else str(link[7])
+            # The agents this work was done for, nearest first: none of
+            # them may judge it, and neither may the one that did it.
+            involved = {child.agent_id, asking_id, payer}
+            step = parent_id
+            for _ in range(_MAX_TREE_WALK):
+                above = connection.execute(_SQL_AGENT_ABOVE, (*key, step)).fetchone()
+                if above is None:
+                    break
+                involved.add(str(above[1]))
+                step = str(above[0])
+            # And the agents whose work is below this work: the answer was
+            # built on what they answered, so one of them would be judging
+            # its own work at one remove. The checks down there are not
+            # work, and the agents that ran them are not counted.
+            seen = {child.id}
+            pending = [child.id]
+            while pending and len(seen) <= _MAX_TREE_WALK:
+                rows = connection.execute(
+                    _SQL_WORK_BELOW, (*key, pending.pop(0), _MAX_TREE_WALK)
+                ).fetchall()
+                for below, agent in rows:
+                    if str(below) not in seen:
+                        seen.add(str(below))
+                        pending.append(str(below))
+                        involved.add(str(agent))
+            why: tuple[SkipReason, str] | None = None
+            ceiling = ""
+            if not _usable_link(child, link):
+                why = ("invalid", f"the stored delegation of task {child.id} is not valid")
+            elif verifier is None or verifier.status != "enabled":
+                why = ("verifier_unavailable", f"agent {name} is gone or switched off")
+            elif verifier.id in involved:
+                why = (
+                    "not_independent",
+                    f"agent {name} did this work, asked for it, is above it in its tree, or "
+                    "did work below it that the answer is built on: an agent does not check "
+                    "work it has a part in",
+                )
+            elif (
+                marked
+                or parent is None
+                or parent.status in {"completed", "failed", "cancelled"}
+                # A parent that is running waits for this work only if the
+                # run that is going on is the one that asked for it: it then
+                # ends by delegating, and its task waits. Any other run was
+                # started without this answer (the deadline passed, or the
+                # work had failed and a person put it back) and has been
+                # shown how the work stood then.
+                or (parent.status == "running" and link[2] != parent.runs)
+            ):
+                why = (
+                    "nobody_waits",
+                    f"task {parent_id}, which asked for the work, is over or went on without "
+                    "waiting: nobody would read the verdict",
+                )
+            elif (
+                int(connection.execute(_SQL_COUNT_TREE, (*key, root)).fetchone()[0]) + 1
+                >= MAX_TREE_TASKS
+            ):
+                why = (
+                    "tree_limit",
+                    f"the tree of task {root} already has {MAX_TREE_TASKS} tasks, and a check "
+                    "is a task of the tree like any other",
+                )
+            elif (
+                parent is not None
+                and int(
+                    connection.execute(
+                        _SQL_COUNT_CHAIN, (*key, parent.chain_root or parent.id)
+                    ).fetchone()[0]
+                )
+                >= MAX_CHAIN_TASKS
+            ):
+                why = (
+                    "chain_limit",
+                    f"the work task {parent_id} is part of already led to {MAX_CHAIN_TASKS} "
+                    "more tasks, and that is as many as it may",
+                )
+            else:
+                try:
+                    ceiling = checking_ceiling(
+                        Authority.model_validate_json(str(link[6]))
+                    ).model_dump_json()
+                except ValidationError:
+                    why = ("invalid", f"the stored authority of task {child.id} is not valid")
+            if why is not None or verifier is None or parent is None:
+                reason, note = why or ("invalid", "a stored row could not be used")
+                append_record(
+                    connection,
+                    scope,
+                    _skipped_entry(child, parent_id, asking_id, name, reason),
+                    now,
+                )
+                return _Checked(
+                    skipped=reason,
+                    note=f"the answer of task {child.id} is not checked: {note}",
+                )
+            depth = link[4]
+            task_id = insert_task(
+                connection,
+                scope,
+                verifier,
+                VERIFICATION_OBJECTIVE,
+                now=now,
+                actor=VERIFICATION_ACTOR,
+                delegated_by=parent,
+                delegation={
+                    "verifies_task": child.id,
+                    "verifies_agent": child.agent_id,
+                    "for_task": parent_id,
+                    "for_agent": asking_id,
+                    "delegation_depth": depth,
+                    "root_task": root,
+                    "payer": payer,
+                    "authority_sha256": hashlib.sha256(ceiling.encode("utf-8")).hexdigest(),
+                    **({} if deadline is None else {"wait_until": deadline}),
+                },
+            )
+            connection.execute(
+                _SQL_INSERT_CHECK,
+                (
+                    *key,
+                    task_id,
+                    verifier.id,
+                    parent_id,
+                    asking_id,
+                    link[2],
+                    root,
+                    depth,
+                    payer,
+                    ceiling,
+                    _stamp(now),
+                    deadline,
+                    child.id,
+                    # Chosen now: the work was answered before this token
+                    # existed. It goes into no record and no view.
+                    new_verdict_token(),
+                ),
+            )
+            return _Checked(task_id=task_id, agent_id=verifier.id)
+    except StorageError as exc:
+        # The step was undone, and with it any record it wrote. That a
+        # check was due and is not there is still said, in a step of its
+        # own: an answer nobody checked must not look like one nobody was
+        # to check.
+        _record_alone(
+            database,
+            connection,
+            scope,
+            _skipped_entry(child, parent_id, asking_id, name or "", "failed"),
+            now,
+        )
+        return _Checked(
+            skipped="failed",
+            note=(
+                f"the check of task {child.id} could not be queued, and its answer is not "
+                f"checked: {exc.message}"
+            ),
+        )
+
+
+def _skipped_entry(
+    child: TaskRecord, parent_id: str, asking_id: str, verifier: str, reason: SkipReason
+) -> AuditEntry:
+    """The record of a check that was due for ``child``'s answer and was
+    not queued."""
+    return AuditEntry(
+        type=VERIFICATION_SKIPPED,
+        actor=VERIFICATION_ACTOR,
+        data={
+            "task": child.id,
+            "agent": child.agent_id,
+            "for_task": parent_id,
+            "for_agent": asking_id,
+            "verifier": verifier,
+            "reason": reason,
+        },
+    )
+
+
+def _record_alone(
+    database: SQLiteDatabase,
+    connection: Connection,
+    scope: Scope,
+    entry: AuditEntry,
+    now: datetime,
+) -> None:
+    """Append ``entry`` in a step of its own, after the step it is about
+    was undone. If even that can't be written, the ending it belongs to is
+    still recorded: the caller reports the failure in what it returns."""
+    try:
+        with database.step(connection):
+            append_record(connection, scope, entry, now)
+    except StorageError:
+        pass
+
+
+def _usable_link(child: TaskRecord, link: tuple[object, ...]) -> bool:
+    """Whether the delegation row of ``child`` is one a check can be hung
+    beside: every value a check's row copies from it is what a delegation
+    writes (the same model the reads use). A row somebody edited is copied
+    nowhere."""
+    try:
+        DelegationRecord(
+            task_id=child.id,
+            agent_id=child.agent_id,
+            parent_task_id=str(link[0]),
+            parent_agent_id=str(link[1]),
+            parent_run=link[2],  # type: ignore[arg-type]  # validated by the model
+            root_task_id=str(link[3]),
+            depth=link[4],  # type: ignore[arg-type]
+            payer_agent_id=str(link[5]),
+            authority=str(link[6]),
+            created_at=_moment(link[10], "a delegation"),
+            wait_until=_optional_moment(link[7], "a delegation"),
+            verifies=str(link[8]),
+        )
+    except (ValidationError, StorageError):
+        return False
+    return (
+        isinstance(link[2], int)
+        and isinstance(link[4], int)
+        and all(re.fullmatch(IDENTIFIER_PATTERN, str(link[index])) is not None for index in (1, 5))
+    )
+
+
+def _withdraw_checks(
+    connection: Connection,
+    scope: Scope,
+    agent_id: str,
+    *,
+    off: bool,
+    checker: str | None,
+    changed: bool,
+    actor: str,
+    now: datetime,
+) -> None:
+    """Cancel the queued checks that the change of agent ``agent_id`` left
+    with nobody to run them or nobody who asked for them, each with its
+    record, in the write that changes the agent.
+
+    * ``off``: the agent is not enabled after this write. A check queued
+      for it would never be claimed, and a task that waits without a
+      deadline would wait for it for ever.
+    * ``changed``: who checks what the agent delegates is someone else now
+      (``checker``), or nobody. The checks queued for the agent named
+      before were asked for by a configuration that no longer says so.
+
+    A check that is running is left to end: its run is bounded, and the
+    verdict of a check that was withdrawn meanwhile is advice like any
+    other. A cancelled check gives no verdict, so the task that waits is
+    shown the answer as not checked (decision 36)."""
+    key = (scope.user_id, scope.workspace_id)
+    rows: list[tuple[object, ...]] = []
+    if off:
+        rows += connection.execute(_SQL_QUEUED_CHECKS_BY, (*key, agent_id, *key)).fetchall()
+    if changed:
+        rows += [
+            row
+            for row in connection.execute(_SQL_QUEUED_CHECKS_FOR, (*key, agent_id, *key)).fetchall()
+            if str(row[1]) != checker
+        ]
+    moment = _stamp(now)
+    done: set[str] = set()
+    for task, verifier, parent, subject in rows:
+        if str(task) in done:
+            continue
+        done.add(str(task))
+        connection.execute(_SQL_CANCEL_TASK, (moment, moment, *key, str(task)))
+        append_record(
+            connection,
+            scope,
+            AuditEntry(
+                type=TASK_CANCELLED,
+                actor=actor,
+                data={
+                    "task": str(task),
+                    "agent": str(verifier),
+                    "because": VERIFIER_WITHDRAWN,
+                    "above": str(parent),
+                    "verifies_task": str(subject),
+                },
+            ),
+            now,
+        )
+
+
+def _record_verdict(
+    database: SQLiteDatabase,
+    connection: Connection,
+    scope: Scope,
+    check: TaskRecord,
+    link: tuple[object, ...],
+    outcome: TaskOutcome,
+    now: datetime,
+) -> _Checked:
+    """Read the verdict of a check that has just completed and store it,
+    with its audit record, inside the write that completed the check.
+
+    The verdict is read once, here, by :func:`parse_verdict`, and kept: what
+    a parent's run and a person are shown later is this row, not a second
+    reading of the answer. An answer with no verdict that can be read is
+    ``unsure`` and says so (``parsed`` is 0). The audit record holds the
+    word and the tasks, never the checker's reason. Nothing else is written:
+    a verdict changes no task.
+    """
+    key = (scope.user_id, scope.workspace_id)
+    verdict, parsed, reason = parse_verdict(outcome.result, str(link[9]))
+    try:
+        with database.step(connection):
+            connection.execute(
+                _SQL_INSERT_VERDICT,
+                (*key, check.id, str(link[8]), verdict, 1 if parsed else 0, reason, _stamp(now)),
+            )
+            append_record(
+                connection,
+                scope,
+                AuditEntry(
+                    type=VERIFICATION_VERDICT,
+                    actor=VERIFICATION_ACTOR,
+                    execution_id=outcome.execution_id,
+                    data={
+                        "task": check.id,
+                        "agent": check.agent_id,
+                        "run": check.runs,
+                        "verifies_task": str(link[8]),
+                        "for_task": str(link[0]),
+                        "verdict": verdict,
+                        "parsed": parsed,
+                    },
+                ),
+                now,
+            )
+    except StorageError as exc:
+        # As in ``queue_verification``: the step and its record are undone,
+        # and that there is no verdict is recorded by itself.
+        _record_alone(
+            database,
+            connection,
+            scope,
+            AuditEntry(
+                type=VERIFICATION_SKIPPED,
+                actor=VERIFICATION_ACTOR,
+                execution_id=outcome.execution_id,
+                data={
+                    "task": str(link[8]),
+                    "check": check.id,
+                    "for_task": str(link[0]),
+                    "for_agent": str(link[1]),
+                    "verifier": check.agent_id,
+                    "reason": "failed",
+                },
+            ),
+            now,
+        )
+        return _Checked(
+            skipped="failed",
+            note=f"the verdict of task {check.id} could not be stored: {exc.message}",
+        )
+    return _Checked(verdict=verdict, parsed=parsed)
+
+
+# ---------------------------------------------------------------- proposals
+class _Proposed:
+    """What the end of a task did about proposing its answer as knowledge,
+    for ``Finished``."""
+
+    def __init__(self, *, proposal_id: str = "", skipped: str = "", note: str = "") -> None:
+        self.proposal_id, self.skipped, self.note = proposal_id, skipped, note
+
+
+def new_proposal_id() -> str:
+    return f"kp_{uuid.uuid4().hex[:16]}"
+
+
+def propose_answer(
+    database: SQLiteDatabase,
+    connection: Connection,
+    scope: Scope,
+    child: TaskRecord,
+    link: tuple[object, ...],
+    outcome: TaskOutcome,
+    now: datetime,
+    *,
+    marked: bool = False,
+) -> _Proposed:
+    """Store the answer of ``child`` as a proposal for the workspace's
+    project knowledge, inside the write transaction that completed it
+    (ADR-0021, section 18). ``link`` is the child's delegation row
+    (``_SQL_LINK``).
+
+    Nothing a model said decides any of this. Whether there is a proposal
+    is the stored configuration of the agent that asked for the work, read
+    now (``propose_knowledge``). What is proposed is the text the worker
+    prepared (``outcome.proposable``: the answer in a document's form,
+    cleaned of secrets after it was put in that form), whole. **This
+    function changes no character of it**: a text that was cleaned and is
+    then normalized can spell a secret plainly again (section 18.10, H1).
+    A text that a document's form would still change is not proposed
+    (``not_canonical``), also where nobody prepared one and the stored
+    result is all there is. No title, no tag and no summary comes from a
+    model. An answer nobody is going to read (a cancelled tree, a task
+    that is over, an agent that is switched off) is not proposed either.
+    A proposal is a row no retrieval reads, and no task: nothing waits for
+    it, so a proposal nobody decides holds nothing up.
+
+    A proposal that is due and is not stored leaves a
+    ``knowledge.proposal_skipped`` record with the reason. The step is a
+    savepoint: whatever goes wrong in it is undone and reported, in a
+    record of its own, and the child's ending stays recorded.
+    """
+    key = (scope.user_id, scope.workspace_id)
+    parent_id, asking_id = str(link[0]), str(link[1])
+    try:
+        with database.step(connection):
+            asking = _get_agent(connection, scope, asking_id)
+            if asking is None or not asking.config.propose_knowledge:
+                return _Proposed()
+            prepared = outcome.proposable
+            text = (prepared if prepared is not None else outcome.result or "").strip()
+            digest = content_hash(text)
+            why: tuple[ProposalSkip, str] | None = None
+            unusable = why_not_text(text)
+            parent = _get_task(connection, scope, parent_id)
+            if not _usable_link(child, link):
+                why = ("invalid", f"the stored delegation of task {child.id} is not valid")
+            elif asking.status != "enabled":
+                why = ("asker_disabled", f"agent {asking_id}, which asked for it, is switched off")
+            elif (
+                marked
+                or parent is None
+                or parent.status in FINAL_STATUSES
+                # The rule a check has (``queue_verification``): a parent
+                # that is running waits for this work only if the run that
+                # is going on is the one that asked for it.
+                or (parent.status == "running" and link[2] != parent.runs)
+            ):
+                why = (
+                    "nobody_waits",
+                    "the task that asked for it was cancelled, is over or went on without it",
+                )
+            elif len(outcome.result or "") >= MAX_RESULT_CHARS:
+                # The stored answer may have been cut to that length, and a
+                # text with its end missing is not proposed.
+                why = (
+                    "too_long",
+                    "it is as long as an answer may be stored, so its end may be missing",
+                )
+            elif unusable == "empty" or not proposal_text(text):
+                why = ("empty", "there is no text in it")
+            elif unusable == "too_long":
+                why = (
+                    "too_long",
+                    "it is longer than a proposal may be, and a text is not proposed with "
+                    "its end cut off",
+                )
+            elif proposal_text(text) != text:
+                why = (
+                    "not_canonical",
+                    "putting it in a document's form would change it after its secrets were "
+                    "removed, and that could spell one of them again",
+                )
+            elif unusable is not None:
+                why = (
+                    unusable,
+                    "it holds characters a terminal does not draw (controls, unassigned or "
+                    "invisible ones), so a person could not read all of what would be stored",
+                )
+            elif connection.execute(_SQL_PROPOSAL_BY_HASH, (*key, digest)).fetchone() is not None:
+                why = (
+                    "duplicate",
+                    "this exact text was proposed before, and a person is asked about a text once",
+                )
+            elif (
+                int(connection.execute(_SQL_COUNT_PENDING_PROPOSALS, key).fetchone()[0])
+                >= MAX_PENDING_PROPOSALS
+            ):
+                why = (
+                    "queue_full",
+                    f"{MAX_PENDING_PROPOSALS} proposals already wait for a person "
+                    "(`vanthor knowledge proposals list`), and that is as many as may",
+                )
+            if why is not None:
+                reason, note = why
+                append_record(
+                    connection,
+                    scope,
+                    _proposal_skipped(child, parent_id, asking_id, reason, outcome),
+                    now,
+                )
+                return _Proposed(
+                    skipped=reason,
+                    note=f"the answer of task {child.id} is not proposed as knowledge: {note}",
+                )
+            proposal_id = new_proposal_id()
+            root = str(link[3])
+            (seq,) = connection.execute(_SQL_NEXT_PROPOSAL_SEQ, key).fetchone()
+            connection.execute(
+                _SQL_INSERT_PROPOSAL,
+                (
+                    *key,
+                    proposal_id,
+                    child.id,
+                    child.agent_id,
+                    parent_id,
+                    asking_id,
+                    root,
+                    text,
+                    digest,
+                    len(text),
+                    _stamp(now),
+                    int(seq),
+                ),
+            )
+            append_record(
+                connection,
+                scope,
+                AuditEntry(
+                    type=KNOWLEDGE_PROPOSED,
+                    actor=PROPOSAL_ACTOR,
+                    execution_id=outcome.execution_id,
+                    data={
+                        "proposal": proposal_id,
+                        "task": child.id,
+                        "agent": child.agent_id,
+                        "run": child.runs,
+                        "for_task": parent_id,
+                        "for_agent": asking_id,
+                        "root_task": root,
+                        "chars": len(text),
+                        # Under the audit key, worked out by the worker: a
+                        # plain hash of a short answer can be confirmed by
+                        # guessing (ADR-0018). Left out without a key.
+                        **({"text_digest": outcome.answer_digest} if outcome.answer_digest else {}),
+                    },
+                ),
+                now,
+            )
+            return _Proposed(proposal_id=proposal_id)
+    except StorageError as exc:
+        # The step was undone, and with it any record it wrote. That a
+        # proposal was due and is not there is still said, in a step of
+        # its own.
+        _record_alone(
+            database,
+            connection,
+            scope,
+            _proposal_skipped(child, parent_id, asking_id, "failed", outcome),
+            now,
+        )
+        return _Proposed(
+            skipped="failed",
+            note=(
+                f"the answer of task {child.id} could not be proposed as knowledge: {exc.message}"
+            ),
+        )
+
+
+def _proposal_skipped(
+    child: TaskRecord, parent_id: str, asking_id: str, reason: ProposalSkip, outcome: TaskOutcome
+) -> AuditEntry:
+    """The record of a proposal that was due for ``child``'s answer and was
+    not stored. Names and a reason, never the text."""
+    return AuditEntry(
+        type=KNOWLEDGE_PROPOSAL_SKIPPED,
+        actor=PROPOSAL_ACTOR,
+        execution_id=outcome.execution_id,
+        data={
+            "task": child.id,
+            "agent": child.agent_id,
+            "for_task": parent_id,
+            "for_agent": asking_id,
+            "reason": reason,
+        },
+    )
 
 
 # ---------------------------------------------------------------- triggers
@@ -1332,7 +2663,8 @@ def fire_triggers(
                     why = (
                         "chain_limit",
                         f"the chain that began with task {root} already has {MAX_CHAIN_TASKS} "
-                        "triggered tasks, and that is as many as one chain may have",
+                        "triggered or delegated tasks, and that is as many as one chain may "
+                        "have",
                     )
                 elif target is None or target.status != "enabled":
                     why = (
@@ -1504,6 +2836,16 @@ def _agent_entry(
                 ),
                 "config_sha256": config_hash(document),
                 "confirmation": confirmation,
+                # Who it may hand work to is a decision like its tools
+                # (ADR-0021). Named only when there is someone.
+                **({"delegates": list(config.delegates)} if config.delegates else {}),
+                **(
+                    {"wait_at_most_seconds": config.wait_at_most_seconds}
+                    if config.wait_at_most_seconds is not None
+                    else {}
+                ),
+                # And who checks what it delegates (section 17).
+                **({"verify_with": config.verify_with} if config.verify_with else {}),
             },
         )
     except ValueError as exc:
@@ -1612,8 +2954,17 @@ def _run_record(row: tuple[object, ...]) -> RunRecord:
 def _metrics(agent_id: str, tasks: dict[str, int], runs: list[RunRecord]) -> AgentMetrics:
     """Add up one agent's runs. Amounts are added as decimals, per currency."""
     in_progress = [run for run in runs if run.outcome == RUNNING]
-    handed_back = [run for run in runs if run.outcome != RUNNING and not run.counted]
-    ended = [run for run in runs if run.outcome != RUNNING and run.counted]
+    # A run that completed and was not counted delegated (ADR-0021): its
+    # attempt was given back, and it is a run like any other in every sum
+    # here. A hand-back never completed.
+    ended = [
+        run for run in runs if run.outcome != RUNNING and (run.counted or run.outcome == COMPLETED)
+    ]
+    handed_back = [
+        run
+        for run in runs
+        if run.outcome != RUNNING and not run.counted and run.outcome != COMPLETED
+    ]
     abandoned = [run for run in ended if run.outcome == ABANDONED]
     completed = [run for run in ended if run.outcome == COMPLETED]
     timed = [

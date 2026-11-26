@@ -1013,7 +1013,7 @@ def test_the_import_scanner_sees_every_way_of_writing_an_import():
     assert "vanthor.cli" in scan("def f():\n    from vanthor import cli\n", "vanthor.core.x")
 
 
-# AGENTS.md §5: `cli -> {runtime, plugins} -> {context, gateway, tools,
+# AGENTS.md §5: `cli -> {runtime, plugins, agents} -> {context, gateway, tools,
 # security, observability, memory} -> core`, with imports flowing downward only. For each
 # package, the packages above it, which it must never import. A provider
 # adapter, a tool, a policy or an event sink that could reach the runtime (or
@@ -1031,6 +1031,12 @@ _LAYERS_ABOVE["runtime"] = _ABOVE_THE_RUNTIME
 # imports it.
 _LAYERS_ABOVE["plugins"] = ("vanthor.runtime", *_ABOVE_THE_RUNTIME)
 _LAYERS_ABOVE["config"] = ("vanthor.cli",)
+# agents/ (ADR-0021) sits beside the runtime, like plugins/: the CLI builds
+# the delegate tool for one claimed task and hands the runtime a registry.
+# It never imports the runtime, the settings or the CLI.
+# tests/security/test_delegation_gate.py holds the other half: exactly which
+# modules it may import, and that nothing below the CLI imports it.
+_LAYERS_ABOVE["agents"] = ("vanthor.runtime", "vanthor.plugins", *_ABOVE_THE_RUNTIME)
 
 
 def _source_imports(package: str) -> list[tuple[str, set[str]]]:

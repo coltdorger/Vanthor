@@ -278,14 +278,21 @@ def test_schedules_are_changed_by_a_persons_commands_and_fired_by_the_worker_onl
     by_a_person = {"create_schedule", "update_schedule", "disable_schedule"}
     assert _callers(by_a_person) == {name: {"cli/schedules.py"} for name in by_a_person}
     assert _callers({"fire_due"}) == {"fire_due": {"cli/worker.py"}}
-    # The one function that inserts a task row is used by the two stores and
-    # nothing else: there is no third way for a task to come into being.
+    # The one function that inserts a task row is used by the stores that
+    # queue and nothing else: a person's enqueue and a trigger's firing
+    # (sqlite_agents), a schedule's firing (sqlite_schedules) and, since
+    # v0.6, a delegation (sqlite_delegation, ADR-0021). There is no fourth
+    # way for a task to come into being.
     users = {
         path.relative_to(SRC).as_posix()
         for path in sorted(SRC.rglob("*.py"))
         if "insert_task" in path.read_text(encoding="utf-8")
     }
-    assert users == {"memory/sqlite_agents.py", "memory/sqlite_schedules.py"}
+    assert users == {
+        "memory/sqlite_agents.py",
+        "memory/sqlite_delegation.py",
+        "memory/sqlite_schedules.py",
+    }
 
 
 def test_only_the_worker_claims_extends_and_finishes_a_task():
@@ -494,6 +501,9 @@ def test_a_claim_and_its_end_are_written_with_their_audit_record():
         "finish",
         "recover_expired",
         "cancel_task",
+        # Slice 2 of v0.6 (ADR-0021, section 15.3): a person's cancel of a
+        # whole tree. One more writer, with a record per task it cancels.
+        "cancel_tree",
         "retry_task",
     }
     # A task row is inserted in one function, and that function appends the

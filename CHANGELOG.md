@@ -6,7 +6,255 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Review fixes for v0.6 slice 4** (ADR-0021, section 18.10). None of this was released.
+  - **A proposal could spell a redacted secret plainly.** Secrets were removed from the raw
+    answer, and the proposal was then put in a document's form, which folds fullwidth
+    letters and removes zero-width characters and soft hyphens: a secret written with one
+    of those was reassembled, stored, shown, and after an accept retrievable. The worker
+    now cleans the text after it is in that form, and the store changes no character of
+    it (a text that form would still change is skipped as `not_canonical`).
+  - A proposal holds only characters a terminal draws. An answer with variation selectors
+    (which can hide bytes), unassigned or private-use characters, unusual spaces or a form
+    feed is not proposed (`not_text`), and `accept` refuses such a stored text.
+  - `knowledge proposals list` prints no hash, in text or JSON, and `accept --yes` needs all
+    64 characters of `--sha256` (was: 12 or more, which `list` printed).
+  - `show` and `accept` compute the hash of the text they print and refuse a row whose text
+    and hash do not belong together (`text_matches_sha256` in `show --json`).
+  - An answer is not proposed after its tree was cancelled, when the task that asked is over
+    or went on without it (`nobody_waits`), or when the asking agent is switched off
+    (`asker_disabled`).
+  - Conflicts: answers are compared strictly (only line endings and trailing white space are
+    passed over). `10⁵` and `105`, `True` and `true`, or code that differs in indentation
+    are now marked. Requests are still compared ignoring case and spacing.
+  - Proposed text is printed behind a gutter (`  | `), so no line of it can pass for a line
+    of the command.
+  - `show` says when the document of an accepted proposal was removed since
+    (`document_stored` in JSON).
+
+- **Review fixes for v0.6 slice 2** (ADR-0021, section 16). None of this was released.
+  - **A delegated task that was running when nobody waited for it any more could be
+    queued and run again, for nobody**: after its parent completed past the deadline, or
+    after `agents cancel --tree`. When such a task's run ends without finishing it (it
+    failed with attempts left, its lease ran out, or it delegated), the task is now
+    cancelled instead of queued again, in the same write, with a `task.cancelled` record
+    (`because: parent_completed` or `tree_cancelled`), and what it delegated is cancelled
+    with it. A run that answers is kept. `run-due --json` lists the tasks a completing
+    task left running (`left_running`), and `cancel --tree` says what becomes of them.
+  - **Past its deadline a task could be run before the tasks it delegated had ever been
+    started**, and then cancelled them (one worker, a child slower than the deadline).
+    The worker now starts a queued task below it first if it can, and the parent after.
+    A child that can't be started (its agent is off, it waits for its next attempt, the
+    worker serves another agent) does not hold the parent.
+  - **A task that completed cancelled more than it had stopped waiting for, also for
+    agents without `--wait-at-most`**: the queued work below a child that had failed, and
+    a child a person had retried while the parent ran. It now cancels only the tasks it
+    delegated itself whose deadline has passed and that nobody put back since its run was
+    claimed, and nothing below a task that is over. An agent without a deadline cancels
+    nothing, as in slice 1.
+  - Whose budget refused a delegated run is said by the refusal
+    (`AgentBudgetExceeded.agent_id`), not read from the ledger a second time.
+  - The index on a ledger row's second agent is now used (the statement is two halves
+    joined by `UNION ALL`).
+
+- **Review fixes for v0.6 slice 1** (ADR-0021, section 14). None of this was released.
+  - **A trigger and a delegation list could loop without end.** A trigger that answered a
+    delegated task with a task that delegates again began a new tree and a new chain each
+    time round (240 runs from one queued task, in the review). A delegated task is now
+    part of its parent's chain: one count of 10 tasks and 3 follow-ups for triggers and
+    delegations together, and the new refusal `chain_limit`.
+  - **A delegated task that could not start held its agent's whole queue**, at every
+    start: when its payer was switched off or out of budget, or its own agent had been
+    given a budget. Only that task is passed over now.
+  - **Authority taken from the delegating agent after a delegation did not reach the
+    queued child.** A child's run is now narrowed by the stored ceiling and by what every
+    agent above it may do when it runs. A child whose delegation was withdrawn (its agent
+    was taken off the list, or the `delegate` tool was taken away) fails as
+    `delegation_revoked`. One whose agent above is switched off waits.
+  - **A delegation row that can't be read** left its task queued for ever and made
+    `agents task` and `agents tree` end with an error. The task now fails
+    (`invalid_delegation`), and the views and the parent's next run show the row as
+    `unreadable`.
+  - `--delegate-to` prints the agents reachable *through* each agent named.
+  - A run that delegated is recorded with `counted: false` (its attempt was given back),
+    shown as `[delegated]` in a task's runs, and still counted in the metrics.
+  - In the frame a run is shown, the request and the answer each have delimiters of their
+    own, and the first line says whether there is an answer.
+  - The `delegate` tool's `agent` argument must look like a name, and an objective that
+    grows past its bound when secrets are removed is refused in plain words.
+  - Two tests that searched random hex for three digits (and failed one run in twenty)
+    assert on words.
+
+### Changed
+
+- **An agent with a budget of its own can be delegated to** (slice 1 refused it with
+  `target_budget`, and held a queued task whose agent was given a budget afterwards). Its
+  delegated runs are now counted against both budgets. An agent's own budget therefore
+  also counts the work it does for other agents.
+- **A start of the worker no longer exits with 1 for a delegated task that waits because an
+  agent above it, or the agent that pays for it, is switched off.** The task is listed
+  under `held` and said in a line. It still exits with 1 when a budget has no room or an
+  agent above is gone.
+- The mock provider hands over each part of "Ask A to ... and also ask B to ..." in one
+  turn, and quotes every delegated answer it is shown (it quoted the first).
+
 ### Added
+
+- **v0.6 slice 4: shared context and conflicts** (ADR-0021, section 18, with fifteen more
+  decisions for the founder, 44 to 58). The last slice of v0.6. Tried with the mock provider
+  only.
+  - `vanthor agents create | update --propose-knowledge` has the answers an agent's tasks
+    get back stored as *proposals* of project knowledge, and `agents update
+    --no-propose-knowledge` switches it off. Confirmed and audited like every change to an
+    agent. An agent without the option is stored exactly as before.
+  - **The harness proposes, never a model.** In the write that completes a delegated task.
+    There is no tool and no argument for it. The proposal is the whole answer or nothing: at
+    most 16,000 characters, plain text, at most 50 waiting per workspace, and a text is
+    proposed once whatever was decided. Each answer that was due and not proposed leaves a
+    `knowledge.proposal_skipped` record with the reason.
+  - `vanthor knowledge proposals list | show | accept | reject`. A proposal is shown to no
+    run. `accept` shows the text (marked as written by a model, between delimiter lines
+    with a random token), asks, and stores the document, the decision and the audit record
+    in one transaction, after comparing the text's SHA-256 with what was shown. One
+    proposal per command. Without a terminal, `--yes` needs `--sha256` (all 64 characters,
+    which only `show` prints). The document's
+    source is `proposal:<id>` and its title is the harness's or `--title`. A decision
+    empties the proposal's stored text.
+  - **Conflicts.** Children of one task that were given the same request (the same text,
+    ignoring case and spacing) and whose answers are not the same text (compared strictly:
+    see the review fixes above) are shown to the task
+    next to each other, marked `conflict: N (answers differ)` on a delimiter line. The same
+    answer accepted by one check and rejected by another is marked `verdicts differ`. The
+    harness chooses nothing and stores nothing about it. `agents tree` and `agents task`
+    show the mark, and `agents tree --json` gains `conflicts` and a per-task `conflict`.
+  - New audit record types `knowledge.proposed`, `knowledge.proposal_skipped`,
+    `knowledge.proposal_accepted`, `knowledge.proposal_rejected`. They hold a keyed digest
+    of the text, never the text.
+  - Migration 14 (one table, `knowledge_proposals`). Read-only commands read a version 13
+    database as it is.
+  - Changed for existing setups: conflicting answers are placed next to each other in the
+    message a task is shown, so their order can differ from slice 3. `run-due --json` gains
+    `proposal` and `proposal_skipped` on a task's entry.
+  - Limits, as documented: a person's approval is a check and not a proof. The conflict
+    rule compares characters, so it misses differently worded requests and marks reworded
+    answers. Decided proposals are not pruned.
+
+- **v0.6 slice 3: independent verification** (ADR-0021, section 17, with fourteen more
+  decisions for the founder, 29 to 43). Tried with the mock provider only.
+  - `vanthor agents create | update --verify-with AGENT` names an agent that checks what
+    this agent's tasks delegate, and `agents update --no-verify` takes it away. Confirmed
+    and audited like every change to an agent. Before the question the command says what a
+    check is given and what it may use. An agent without the option is stored exactly as
+    before.
+  - When a delegated task completes, **the harness queues a task for the verifier, in the
+    same write**. No model asks for it and none can prevent it. The verifier is shown what
+    was asked and what was answered as delimited, untrusted data, under an objective that
+    is the harness's own, and runs with **no tools**, nobody to delegate to, and limits no
+    larger than the work's.
+  - The verifier must end its answer with `VERDICT <token>: accepted`,
+    `VERDICT <token>: rejected` or `VERDICT <token>: unsure`. The token is random, chosen by
+    the harness for each check after the work was answered, and stated to the verifier
+    outside the work: a verdict line in the work itself, also one the checker quotes last,
+    has no token and is not read. The harness reads the line strictly, once, and stores it.
+    Anything else (another word, another case, a second mention of a verdict, no answer) is
+    recorded as `unsure` and marked as not readable. In delegated text a model is shown,
+    the word "verdict" is hyphenated.
+  - Never the agent that did the work, the agent that asked for it, an agent above it in
+    the tree, or an agent whose own work is below it.
+  - `agents disable` of a verifier, `agents update --no-verify` and `--verify-with OTHER`
+    cancel the checks that are queued for it, in the same write (`task.cancelled`, because
+    `verifier_withdrawn`): the task that waits goes on with the answer shown as not
+    checked. A check that is due and is not queued (the verifier is off, is not
+    independent, the tree is full) leaves a `verification.skipped` record with the reason.
+  - The delegating task waits for the check as it waits for the work, until the same
+    deadline (`--wait-at-most`), and its next run is shown the verdict beside the answer,
+    with the checker's reason (at most 300 characters) as data.
+  - **A verdict changes nothing by itself**: no retry, no trigger, no cancel. A checking
+    task sets off no trigger of its agent.
+  - A check is one of the at most 8 tasks of its tree and 10 of its chain, and is not
+    counted against what a run (3) or a task (4) may delegate. The agent the tree began
+    with pays, and the verifier is the second name on the ledger row.
+  - `agents tree` shows a check under the task that waits for it, with the task it checks
+    and its verdict. `agents task` shows who checked an answer, and what a check checked.
+    `--json`: `verifies`, `verdict`, `verdict_parsed` in the tree, `verification` and
+    `verdict` on a task, and `verification`, `verification_skipped`, `verdict` in
+    `run-due`.
+  - Audit: `task.enqueued` with the actor `verification`, `verification.skipped` and
+    `verification.verdict` (the word and the tasks, never the checker's reason).
+  - Migration 13: `agent_delegations.verifies` and the table `agent_verdicts`. A read-only
+    command reads a version 12 database as it is.
+  - Not built: checking the final answer of the task a person queued, a rule that a task
+    must not go on without a verdict (verification fails open), and a verifier with tools.
+- **v0.6 slice 2: parallel children and waiting** (ADR-0021, section 15, with ten more
+  decisions for the founder, 19 to 28). Tested with the mock provider only.
+  - **One run can hand work to several agents.** Up to 3 `delegate` calls in one run
+    (`MAX_DELEGATIONS_PER_RUN`, was 1). The task waits for all of them and its next run is
+    shown every child, in the order they were asked. The bounds per task (4), per tree
+    (8) and per chain (10) are unchanged.
+  - **A deadline for waiting, off unless you set it.** `vanthor agents create | update
+    --wait-at-most 30m` (1m to 7d, `update --no-wait-limit` removes it). The queue works
+    out the moment when a child is delegated and stores it with the child. Past it the
+    asking task is run again and is shown the child as not finished. Nothing moves a
+    stored deadline: not a retry, a cancel or a later change of the agent.
+  - **A task that completes past a deadline cancels the queued tasks it stopped waiting
+    for**, in the same write, with a `task.cancelled` record each (`because:
+    parent_completed`). A start's summary lists them (`abandoned`). A task that *failed*
+    leaves its children, as before, and so does every task of an agent without a deadline.
+  - **`vanthor agents cancel TASK --tree`** cancels the task and every queued task below
+    it in its delegation tree in one write. A running task below is not stopped: it ends
+    its run, and is cancelled then if the run did not finish it. The task named may be
+    over already. Without `--tree` the
+    command does what it did, and now says what it left queued.
+  - **A delegated run is counted against two budgets.** The agent the tree began with
+    still pays. The agent that ran the work is the second name on the ledger row
+    (`also_agent_id`), and the run needs room in both budgets, checked in one reservation.
+  - `agents tree --json` and `agents task --json` have `wait_until`. `run-due --json` has
+    `held`.
+  - Migration 12: `agent_delegations.wait_until` and `usage_runs.also_agent_id`. A
+    read-only command reads a version 11 database as it is.
+
+- **v0.6 plan and slice 1: delegation** (ADR-0021, with the four slices, the reasoning, what
+  is planned and not built, and sixteen decisions for the founder). Tested with the mock
+  provider only.
+  - **An agent can ask another agent.** `vanthor agents create | update --delegate-to ID`
+    (repeatable, at most 8, `update --no-delegates` removes them) stores which agents an
+    agent's runs may ask. The command asks first, prints what the list puts behind a
+    model's choice, and is audited. The agent also needs the tool (`--tool delegate`), and
+    the workspace has to allow it like any built-in tool: by a rule in its stored policy,
+    or, where it has no stored policy, by the name in `VANTHOR_ALLOWED_TOOLS`.
+  - **The `delegate` tool** (`agent`, `task`). The worker builds it for one claimed task.
+    The model's part is a name out of the stored list and a text. The queue decides, under
+    the write lock, and the new task and its `task.enqueued` audit record (actor
+    `delegation`) are one transaction. A refused call is a `delegation.refused` record
+    with a reason from a fixed set. The model is told the reason in the harness's words, and
+    the run goes on.
+  - **Authority only narrows.** Delegated work runs with the tools and pre-approvals both
+    agents have and the smaller of every limit. The ceiling is stored with the task and
+    applied when it runs, together with what every agent above it may do at that moment:
+    a later change to any of them can only narrow it further.
+  - **Bounds.** At most 2 delegations deep, 1 per run, 4 per task, 8 tasks in a tree, and
+    never an agent that is already above the task. A delegated task is part of its
+    parent's chain, so triggers and delegations together lead from one queued task to at
+    most 10 more. Constants, not settings.
+  - **Budget.** Every run of a tree is counted against the agent the tree began with. An
+    agent with a budget of its own can't be delegated to yet (`target_budget`).
+  - **Waiting.** A run that delegated ends, and its task goes back to the queue (shown as
+    `delegated` in the worker's summary, not a failure, and not an attempt). It is not due
+    while a task it delegated is queued or running. Then it is run again from the
+    beginning, and is shown what each child was asked and answered: cleaned of secrets,
+    then cut (500 and 4,000 characters), in a frame marked as data from another agent,
+    each text between delimiters of its own.
+  - **Histories.** `vanthor agents tree TASK [--json]` prints the tree a task belongs to.
+    `agents task` shows who delegated a task and what it delegated. `agents show` lists
+    the agents that may delegate to an agent. A run's stored log has a
+    `delegation.results` event for what it was shown.
+  - Migration 11 (one new table, `agent_delegations`, and no change to an existing one). A
+    command that only looks reads a version 10 database as it is.
+  - A new package, `vanthor.agents`, for the tool. `cli` is the only importer, and it
+    imports nothing above `memory` and `tools` (`tests/security/test_security_invariants.py`).
+  - The mock provider delegates when the objective says "Ask NAME to ..." and the tool is
+    offered, and quotes a delegated answer it is shown.
 
 - **v0.5 slice 4: operate** (ADR-0020, section 12, with the reasoning, what was deliberately
   not built, and ten more decisions for the founder).

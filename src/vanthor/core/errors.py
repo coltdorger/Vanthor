@@ -129,6 +129,14 @@ class AgentBudgetExceeded(BudgetExceeded):
 
     code = "agent_budget"
 
+    def __init__(self, message: str, *, agent_id: str = "") -> None:
+        super().__init__(message)
+        # Whose budget refused. A delegated run is counted against two
+        # agents (ADR-0021, 15.4), and what follows a refusal depends on
+        # which of them it was: said here, by the check that refused, so
+        # that nobody has to work it out afterwards.
+        self.agent_id = agent_id
+
 
 class SecretUnavailable(VanthorError):
     """A secret a tool asked for is not available to it (ADR-0018, slice 2).

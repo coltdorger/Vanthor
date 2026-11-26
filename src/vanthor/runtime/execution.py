@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from vanthor.core.messages import Message, Usage
 from vanthor.gateway.accounting import CostReport, PriceTable, UsageLedger
+from vanthor.memory.delegated import DelegatedResult
 from vanthor.memory.retrieval import RetrievedChunk
 from vanthor.runtime.state import ExecutionState, check_transition
 
@@ -121,6 +122,11 @@ class Execution:
     # context, not conversation: it is never part of ``messages`` and so is
     # never saved to the session.
     knowledge: tuple[RetrievedChunk, ...] = ()
+    # What the children of this run's task answered (ADR-0021), shown to
+    # every model call of the run as delimited, untrusted data. Handed in by
+    # whoever starts the run, already cleaned and cut. Like ``knowledge`` it
+    # is context, not conversation.
+    delegated: tuple[DelegatedResult, ...] = ()
     # How many of the oldest messages the context budget last left out.
     context_dropped: int = 0
     iterations: int = 0
@@ -142,6 +148,9 @@ class Execution:
     result: str | None = None
     error_code: str | None = None
     error_message: str | None = None
+    # For a run that an *agent's* budget refused (``agent_budget``): which
+    # agent's, as the reservation said. None otherwise.
+    refused_agent: str | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     finished_at: datetime | None = None
 

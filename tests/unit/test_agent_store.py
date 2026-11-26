@@ -982,12 +982,21 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
         "agents",
         # Slice 4 (migration 10): the keys of pruned tasks.
         "agent_pruned_keys",
+        # v0.6 (migration 11, ADR-0021): delegated tasks.
+        "agent_delegations",
+        # And migration 13 (ADR-0021, section 17): the verdicts of checks.
+        "agent_verdicts",
+        # And migration 14 (ADR-0021, section 18): the proposals of knowledge.
+        "knowledge_proposals",
     ):
         connection.execute(f"DROP TABLE {table}")
     # And migration 10's column on the ledger, so that this is a version 6
     # database and not a newer one with a lower number.
     connection.execute("DROP INDEX usage_runs_by_agent")
     connection.execute("ALTER TABLE usage_runs DROP COLUMN agent_id")
+    # And migration 12's (ADR-0021, section 15): the second agent of a row.
+    connection.execute("DROP INDEX usage_runs_by_also_agent")
+    connection.execute("ALTER TABLE usage_runs DROP COLUMN also_agent_id")
     connection.execute("PRAGMA user_version = 6")
     connection.commit()
     connection.close()

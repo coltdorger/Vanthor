@@ -104,6 +104,33 @@ TRIGGER_SKIPPED = "trigger.skipped"
 # said here, in the transaction that removes it: counts and the moments it
 # cut at, never an objective or an answer.
 RETENTION_PRUNED = "retention.pruned"
+# v0.6: delegation (ADR-0021). A task that a run delegated is a
+# ``task.enqueued`` record whose actor is ``delegation`` and which names the
+# task and the run that asked, the depth and whose budget pays. A delegation
+# that was asked for and queued nothing says so here, with the reason: a
+# model reaching a bound or naming an agent it may not use is worth knowing.
+DELEGATION_REFUSED = "delegation.refused"
+# v0.6 slice 3: verification (ADR-0021, section 17). A task the harness
+# queued to check a delegated answer is a ``task.enqueued`` record whose
+# actor is ``verification`` and which names the task it checks. A check
+# that was due and was not queued says so here, with the reason. And the
+# verdict the harness read from a check's answer is a record of its own,
+# written with the ending of the checking task: the word, whether it could
+# be read, and the tasks it is about. Never the checker's reason.
+VERIFICATION_SKIPPED = "verification.skipped"
+VERIFICATION_VERDICT = "verification.verdict"
+# v0.6 slice 4: shared context (ADR-0021, section 18). A delegated answer
+# that the harness put before a person as possible project knowledge is a
+# ``knowledge.proposed`` record: the proposal, the task and agent that
+# answered, the task and agent that asked, the tree, and a keyed digest of
+# the text. One that was due and was not stored says so, with the reason.
+# A person's decision about a proposal is a record of its own, in the write
+# that makes it: accepting is the only way a model's text becomes knowledge.
+# Never the text.
+KNOWLEDGE_PROPOSED = "knowledge.proposed"
+KNOWLEDGE_PROPOSAL_SKIPPED = "knowledge.proposal_skipped"
+KNOWLEDGE_PROPOSAL_ACCEPTED = "knowledge.proposal_accepted"
+KNOWLEDGE_PROPOSAL_REJECTED = "knowledge.proposal_rejected"
 
 
 class _Frozen(BaseModel):

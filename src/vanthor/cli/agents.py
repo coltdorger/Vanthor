@@ -55,8 +55,11 @@ from vanthor.memory.agents import (
     MAX_AMOUNT_DECIMAL_PLACES,
     MAX_ATTEMPTS,
     MAX_CHAIN_DEPTH,
+    MAX_DELEGATES,
     MAX_HAND_BACKS,
     MAX_TREND_PERIODS,
+    MAX_WAIT_SECONDS,
+    MIN_WAIT_SECONDS,
     TASK_STATUSES,
     TREND_PERIODS,
     AgentConfig,
@@ -68,12 +71,26 @@ from vanthor.memory.agents import (
     TaskRecord,
     TaskStatus,
 )
+from vanthor.memory.conflicts import CONFLICT_WORDS
+from vanthor.memory.delegated import Verification
+from vanthor.memory.delegation import (
+    DELEGATE_TOOL,
+    MAX_DELEGATION_DEPTH,
+    MAX_DELEGATIONS_PER_RUN,
+    MAX_DELEGATIONS_PER_TASK,
+    MAX_TREE_TASKS,
+    TreeNode,
+    authority_of,
+    narrowed,
+)
+from vanthor.memory.proposals import MAX_PENDING_PROPOSALS, MAX_PROPOSAL_CHARS
 from vanthor.memory.runlog import InvalidEvent, StoredEvent
 from vanthor.memory.sqlite_agents import SQLiteAgentStore, has_agent_tables
 from vanthor.memory.sqlite_runlog import has_run_log_table
 from vanthor.memory.sqlite_schedules import has_schedule_table
 from vanthor.memory.sqlite_usage import read_agent_periods
 from vanthor.memory.usage import AgentAllowance, PeriodStatus
+from vanthor.memory.verification import VERDICTS, checking_ceiling, for_checking
 from vanthor.observability.events import terminal_safe
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
@@ -107,6 +124,30 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
         parser.add_argument("agent", metavar="ID", help="the agent's name: its identity")
         _add_config_options(parser)
     update.add_argument("--no-tools", action="store_true", help="give the agent no tools")
+    update.add_argument(
+        "--no-delegates",
+        action="store_true",
+        help="let the agent delegate to nobody any more",
+    )
+    update.add_argument(
+        "--no-wait-limit",
+        action="store_true",
+        help="let the agent's tasks wait for what they delegate until it is over, however "
+        "long. Tasks that are already delegated keep the deadline they were given",
+    )
+    update.add_argument(
+        "--no-verify",
+        action="store_true",
+        help="have nothing check what the agent's tasks delegate any more. A check that is "
+        "already queued is cancelled in the same write, and the task that waits for it goes "
+        "on with the answer shown as not checked",
+    )
+    update.add_argument(
+        "--no-propose-knowledge",
+        action="store_true",
+        help="no longer store what the agent's tasks delegate as proposals for project "
+        "knowledge. Proposals that already wait for a person stay until they are decided",
+    )
     update.add_argument(
         "--no-approve", action="store_true", help="withdraw every approval given beforehand"
     )
@@ -184,6 +225,14 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
 
     cancel = actions.add_parser("cancel", help="take a queued task out of the queue")
     cancel.add_argument("task", metavar="TASK_ID")
+    cancel.add_argument(
+        "--tree",
+        action="store_true",
+        help="also cancel every queued task below it in its delegation tree, in one write. "
+        "TASK_ID may be over already. A task below that is running is not stopped: it is "
+        "marked, and is cancelled instead of queued again if its run does not finish it, "
+        "with what is queued below it",
+    )
     retry = actions.add_parser(
         "retry",
         help="put a failed or cancelled task back in the queue, with one more attempt",
@@ -214,6 +263,13 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
         f"(default {DEFAULT_TREND_PERIODS})",
     )
     metrics.add_argument("--json", action="store_true", help="print JSON")
+
+    tree = actions.add_parser(
+        "tree",
+        help="the delegation tree a task is part of: which task handed work to which agent",
+    )
+    tree.add_argument("task", metavar="TASK_ID")
+    tree.add_argument("--json", action="store_true", help="print JSON")
 
     prune.add_parser(actions)
     schedules.add_parser(actions)
@@ -246,6 +302,51 @@ def _add_config_options(parser: argparse.ArgumentParser) -> None:
         help="approve EVERY call of this tool by this agent beforehand, whatever its "
         "arguments (repeatable). In a background run nobody can be asked: a tool that needs "
         "approval and is not named here is declined",
+    )
+    parser.add_argument(
+        "--delegate-to",
+        action="append",
+        default=[],
+        metavar="AGENT",
+        help="an agent this one's runs may hand a piece of work to (repeatable, at most "
+        f"{MAX_DELEGATES}). The agent also needs the tool `{DELEGATE_TOOL}` (--tool), and "
+        "the workspace policy decides every call. Delegated work never gets more than this "
+        "agent has: the tools and approvals both have, the smaller of every limit, and "
+        "this agent's budget",
+    )
+    parser.add_argument(
+        "--wait-at-most",
+        metavar="TIME",
+        help="how long a task of this agent waits for a task it delegated, counted from the "
+        "moment it was delegated: 30m, 2h or 1d (1 minute to 7 days). After that the task "
+        "is run again and is shown that task as not finished, unless that task is still "
+        "queued and could be started: then it is started first (a deadline is for work "
+        "that is stuck or still running, not for work that only stands behind its parent "
+        "in the queue). A task that completes past the deadline cancels the queued tasks "
+        "it stopped waiting for. Without it, a task waits until everything it delegated "
+        "is over",
+    )
+    parser.add_argument(
+        "--verify-with",
+        metavar="AGENT",
+        help="an agent that checks what this one's tasks delegate. When a delegated task "
+        "completes, the harness (no model) queues a task for AGENT: it is shown the request "
+        "and the answer as data, has no tools, and gives a verdict (accepted, rejected or "
+        "unsure). The delegating task waits for the check as it waits for the work, and its "
+        "next run is shown the verdict beside the answer. A verdict changes nothing by "
+        "itself. AGENT must be another agent than this one and than the one that did the "
+        "work. The check is counted against this agent's budget and the tree's bounds",
+    )
+    parser.add_argument(
+        "--propose-knowledge",
+        action="store_true",
+        default=None,
+        help="when a task this agent delegated completes, the harness (no model) stores its "
+        "answer as a PROPOSAL for this workspace's project knowledge. A proposal is "
+        "retrieved by nobody: a person reads each one and accepts or rejects it "
+        "(`vanthor knowledge proposals`). Only an accepted one is stored as knowledge, and "
+        f"every later run of every agent here may then be shown it. At most "
+        f"{MAX_PENDING_PROPOSALS} proposals wait at a time",
     )
     parser.add_argument("--max-iterations", type=int, help="model calls per run")
     parser.add_argument("--max-tool-calls", type=int, help="tool calls per run")
@@ -305,6 +406,8 @@ def run(
             return prune.run(args, settings, out, err, stdin)
         if args.action == "log":
             return _log(args, settings, out)
+        if args.action == "tree":
+            return _tree(args, settings, out)
         if args.action in {"create", "update"}:
             return _create_or_update(args, settings, out, err, stdin)
         if args.action in {"enable", "disable"}:
@@ -397,11 +500,150 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
         if store is None or task is None:
             raise StorageError(f"there is no task {args.task} for {scope}")
         runs = store.list_runs(scope, task_id=task.id, limit=100)
+        delegations = worker.read_delegations(settings.database_path())
+        # A look shows what is there. A delegation row that can't be read
+        # is said to be that, with the task it belongs to still shown: the
+        # row a person is looking for is likely that one.
+        unreadable = ""
+        try:
+            origin = delegations.delegation_of(scope, task.id)
+        except StorageError as exc:
+            origin, unreadable = None, exc.message
+        children = delegations.results_for(scope, task.id)
+        # The same for the row of the task that checks this one's answer:
+        # the task is shown, and its check is said to be unreadable.
+        bad_check = ""
+        checked = own_verdict = None
+        try:
+            checked = delegations.verification_of(scope, task.id)
+            if origin is not None and origin.verifies:
+                own_verdict = delegations.verification_of(scope, origin.verifies)
+        except StorageError as exc:
+            bad_check = exc.message
         if args.json:
-            shown = {**_task_json(task, full=True), "runs": [_run_json(run) for run in runs]}
+            shown = {
+                **_task_json(task, full=True),
+                "runs": [_run_json(run) for run in runs],
+                "delegated_by": (
+                    ({"unreadable": True, "message": unreadable} if unreadable else None)
+                    if origin is None
+                    else {
+                        "task": origin.parent_task_id,
+                        "agent": origin.parent_agent_id,
+                        "run": origin.parent_run,
+                        "depth": origin.depth,
+                        "root_task": origin.root_task_id,
+                        "payer": origin.payer_agent_id,
+                        "wait_until": _iso(origin.wait_until),
+                        # Only for a task that checks another's answer
+                        # (section 17): delegated work is shown as before.
+                        **({"verifies": origin.verifies} if origin.verifies else {}),
+                    }
+                ),
+                "delegated": [
+                    {
+                        "task": child.task_id,
+                        "agent": child.agent_id,
+                        "run": child.parent_run,
+                        "status": child.status,
+                        **(
+                            {}
+                            if child.verification is None
+                            else {"verification": _verification_json(child.verification)}
+                        ),
+                        # Only for answers that were given to the same
+                        # request and do not agree (section 18).
+                        **(
+                            {
+                                "conflict": {
+                                    "group": child.conflict,
+                                    "kind": child.conflict_kind,
+                                }
+                            }
+                            if child.conflict
+                            else {}
+                        ),
+                    }
+                    for child in children
+                ],
+                # The check of this task's own answer, and for a task that
+                # is a check, the verdict it gave (section 17).
+                "verification": _verification_json(checked),
+                "verdict": _verification_json(own_verdict),
+                # Only when the row of a check can't be read.
+                **({"check_unreadable": bad_check} if bad_check else {}),
+            }
             print(json.dumps(shown, indent=2), file=out)
             return EXIT_OK
         _print_task(task, runs, out)
+        if origin is not None:
+            print(
+                terminal_safe(
+                    (
+                        f"  checks:     the answer of task {origin.verifies}, for task "
+                        f"{origin.parent_task_id} (agent {origin.parent_agent_id}). Queued by "
+                        "the harness, runs with no tools. Verdict: "
+                        f"{_verdict_text(own_verdict)}. Counted against the budget of agent "
+                        if origin.verifies
+                        else f"  delegated by: run {origin.parent_run} of task "
+                        f"{origin.parent_task_id} (agent {origin.parent_agent_id}), "
+                        f"{origin.depth} of at most {MAX_DELEGATION_DEPTH} deep. Counted "
+                        "against the budget of agent "
+                    )
+                    + f"{origin.payer_agent_id}"
+                    + (
+                        ""
+                        if origin.payer_agent_id == task.agent_id
+                        else f", and against agent {task.agent_id}'s own if it has one"
+                    )
+                    + (
+                        ""
+                        if origin.wait_until is None
+                        else f". Waited for until {_stamp(origin.wait_until)} UTC"
+                    )
+                ),
+                file=out,
+            )
+        for child in children:
+            print(
+                terminal_safe(
+                    f"  delegated:  task {child.task_id} to agent {child.agent_id}, by run "
+                    f"{child.parent_run}: {child.status}"
+                    + (
+                        ""
+                        if child.verification is None
+                        else f". Checked by agent {child.verification.agent_id} (task "
+                        f"{child.verification.task_id}): {_verdict_text(child.verification)}"
+                    )
+                    + _conflict_text(child.conflict, child.conflict_kind)
+                ),
+                file=out,
+            )
+        if any(child.conflict for child in children):
+            print(f"  {CONFLICT_LEGEND}", file=out)
+        if checked is not None:
+            print(
+                terminal_safe(
+                    f"  checked by: agent {checked.agent_id} (task {checked.task_id}): "
+                    f"{_verdict_text(checked)}. A verdict is an opinion, and changed nothing"
+                ),
+                file=out,
+            )
+        if bad_check:
+            print(
+                terminal_safe(f"  checked by: not known: its check can't be read ({bad_check})"),
+                file=out,
+            )
+        if unreadable:
+            print(
+                terminal_safe(
+                    f"  delegated by: not known: {unreadable}. A worker fails this task "
+                    f"({worker.INVALID_DELEGATION}) instead of running it"
+                ),
+                file=out,
+            )
+        if origin is not None or children or unreadable:
+            print(terminal_safe(f"  `vanthor agents tree {task.id}` shows the tree"), file=out)
         return EXIT_OK
     if not 1 <= getattr(args, "limit", 1) <= 1000:
         raise _UsageError("--limit must be between 1 and 1000")
@@ -466,6 +708,136 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
         print(terminal_safe(f"{metrics.agent_id}:"), file=out)
         for line in _metrics_lines(metrics):
             print(terminal_safe(line), file=out)
+    return EXIT_OK
+
+
+def _tree(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
+    """``agents tree``: the delegation tree a task is part of (ADR-0021).
+
+    Reads only. It shows which task handed work to which agent, by which of
+    its runs, and how each stands. No objective and no answer: those are in
+    ``agents task``, and what happened in a run is in ``agents log``. Like
+    the log, this is a view of rows that can be changed and removed, and
+    nothing may be concluded from it about what was *allowed*: the audit
+    log has a ``task.enqueued`` record for every task shown here.
+    """
+    store, scope = _store(settings), settings.scope()
+    nodes = (
+        ()
+        if store is None
+        else worker.read_delegations(settings.database_path()).tree(scope, args.task)
+    )
+    if not nodes:
+        raise StorageError(f"there is no task {args.task} for {scope}")
+    if args.json:
+        shown = {
+            "root": nodes[0].task_id,
+            "audit_record": False,
+            "bounds": {
+                "depth": MAX_DELEGATION_DEPTH,
+                "per_run": MAX_DELEGATIONS_PER_RUN,
+                "per_task": MAX_DELEGATIONS_PER_TASK,
+                "tasks": MAX_TREE_TASKS,
+            },
+            # How many groups of answers do not agree. The harness marks
+            # them and resolves none.
+            "conflicts": len({node.conflict for node in nodes if node.conflict}),
+            "tasks": [
+                {
+                    "task": node.task_id,
+                    "agent": node.agent_id or None,
+                    "status": node.status,
+                    "waiting": node.waiting,
+                    "run_count": node.runs,
+                    "delegated_by_task": node.parent_task_id or None,
+                    "delegated_by_run": node.parent_run or None,
+                    "depth": node.depth,
+                    "unreadable": node.unreadable,
+                    "error_code": node.error_code or None,
+                    "wait_until": _iso(node.wait_until),
+                    # For a task that checks another's answer (section 17):
+                    # the task it checks and the verdict the harness read.
+                    "verifies": node.verifies or None,
+                    "verdict": node.verdict or None,
+                    "verdict_parsed": node.verdict_parsed if node.verdict else None,
+                    # For answers of one task's children that were given to
+                    # the same request and do not agree (section 18): the
+                    # number those tasks share, and how they differ.
+                    "conflict": (
+                        {"group": node.conflict, "kind": node.conflict_kind}
+                        if node.conflict
+                        else None
+                    ),
+                    "created_at": _iso(node.created_at),
+                    "finished_at": _iso(node.finished_at),
+                }
+                for node in nodes
+            ],
+        }
+        print(json.dumps(shown, indent=2), file=out)
+        return EXIT_OK
+    print(
+        terminal_safe(
+            f"Delegation tree of task {nodes[0].task_id} for {scope}: {len(nodes)} task(s), "
+            f"at most {MAX_TREE_TASKS}"
+        ),
+        file=out,
+    )
+    print(
+        "  (a view to read, not the audit record: `vanthor audit list` has a record for "
+        "every task here)",
+        file=out,
+    )
+    children: dict[str, list[TreeNode]] = {}
+    for node in nodes[1:]:
+        children.setdefault(node.parent_task_id, []).append(node)
+
+    def line(node: TreeNode) -> str:
+        state: str = node.status
+        if node.waiting:
+            state += ", waits for what it delegated"
+        elif node.error_code and node.status != "completed":
+            state += f" ({node.error_code})"
+        by = f"  <- run {node.parent_run} of {node.parent_task_id}" if node.parent_task_id else ""
+        if node.verifies:
+            # Queued by the harness, for the task that waits for the work.
+            verdict = node.verdict or "no verdict"
+            if node.verdict and not node.verdict_parsed:
+                verdict += " (no verdict could be read)"
+            by = f"  <- checks {node.verifies} for {node.parent_task_id}: {verdict}"
+        if node.unreadable:
+            by += "  (its stored delegation can't be read: where it hangs is a guess)"
+        if node.wait_until is not None and node.status in {"queued", "running"}:
+            by += f"  (waited for until {_stamp(node.wait_until)} UTC)"
+        by += _conflict_text(node.conflict, node.conflict_kind, lead="  ! ")
+        marker = "*" if node.task_id == args.task else " "
+        return (
+            f"{marker} {'  ' * node.depth}{node.task_id}  {node.agent_id or '?'}  {state}  "
+            f"{node.runs} run(s){by}"
+        )
+
+    # Depth first, each task once: a stored row that points back up is
+    # shown where it is first met and never followed twice.
+    shown_ids: set[str] = set()
+    pending = [nodes[0]]
+    while pending:
+        node = pending.pop()
+        if node.task_id in shown_ids:
+            continue
+        shown_ids.add(node.task_id)
+        print(terminal_safe(line(node)), file=out)
+        pending.extend(reversed(children.get(node.task_id, [])))
+    for node in nodes[1:]:
+        if node.task_id not in shown_ids:
+            # Its parent is not among this tree's rows. Shown all the same.
+            print(terminal_safe(line(node)), file=out)
+    if any(node.conflict for node in nodes):
+        print(f"  ! {CONFLICT_LEGEND}", file=out)
+    print(
+        "  `vanthor agents task ID` shows one task with its answer, `vanthor agents log ID` "
+        "what happened in its runs.",
+        file=out,
+    )
     return EXIT_OK
 
 
@@ -577,6 +949,30 @@ def _config(args: argparse.Namespace, base: AgentConfig) -> AgentConfig:
         if removing:
             raise _UsageError(f"--no-budget and {field} can't both be given")
         changes[option] = _amount(value, field, "0.50")
+    if getattr(args, "no_delegates", False):
+        if args.delegate_to:
+            raise _UsageError("--no-delegates and --delegate-to can't both be given")
+        changes["delegates"] = ()
+    elif args.delegate_to:
+        changes["delegates"] = tuple(dict.fromkeys(args.delegate_to))
+    if getattr(args, "no_wait_limit", False):
+        if args.wait_at_most is not None:
+            raise _UsageError("--no-wait-limit and --wait-at-most can't both be given")
+        changes["wait_at_most_seconds"] = None
+    elif args.wait_at_most is not None:
+        changes["wait_at_most_seconds"] = _wait_seconds(args.wait_at_most)
+    if getattr(args, "no_verify", False):
+        if args.verify_with is not None:
+            raise _UsageError("--no-verify and --verify-with can't both be given")
+        changes["verify_with"] = None
+    elif args.verify_with is not None:
+        changes["verify_with"] = args.verify_with
+    if getattr(args, "no_propose_knowledge", False):
+        if args.propose_knowledge:
+            raise _UsageError("--no-propose-knowledge and --propose-knowledge can't both be given")
+        changes["propose_knowledge"] = False
+    elif args.propose_knowledge:
+        changes["propose_knowledge"] = True
     if getattr(args, "no_tools", False):
         changes["tools"] = ()
     elif args.tool:
@@ -660,7 +1056,14 @@ def _create_or_update(
             f"{', '.join(unknown)} is not a tool of {scope} (see `vanthor tools`): "
             "an agent can only be given tools that exist here"
         )
+    delegation_lines = [
+        *_delegation_lines(settings, args.agent, config),
+        *_verification_lines(settings, args.agent, config),
+        *_proposal_lines(config),
+    ]
     for line in _agent_lines(args.agent, config):
+        print(terminal_safe(line), file=err)
+    for line in delegation_lines:
         print(terminal_safe(line), file=err)
     if config.max_cost is not None and settings.price_table is None:
         print(
@@ -798,9 +1201,36 @@ def _queuing_by_itself(
     in ``owed`` is due: its task is queued the next time a worker looks.
     Reads only.
     """
+    store = _store(settings)
+    delegating = sorted(
+        agent.id
+        for agent in (() if store is None else store.list_agents(settings.scope()))
+        if agent_id in agent.config.delegates and agent.status == "enabled"
+    )
+    checking = sorted(
+        agent.id
+        for agent in (() if store is None else store.list_agents(settings.scope()))
+        if agent.config.verify_with == agent_id and agent.status == "enabled"
+    )
     return [
         *schedules.queuing_for(settings, agent_id, owed=owed),
         *triggers.queuing_for(settings, agent_id),
+        *(
+            [
+                f"  agents whose delegated work it checks: {', '.join(checking)} (a check "
+                "has no tools, whatever this agent is given)"
+            ]
+            if checking
+            else []
+        ),
+        *(
+            [
+                f"  agents whose runs may delegate work to it: {', '.join(delegating)} "
+                "(delegated work gets no more than the delegating agent has)"
+            ]
+            if delegating
+            else []
+        ),
     ]
 
 
@@ -913,6 +1343,29 @@ def _enqueue(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
     return EXIT_OK
 
 
+_WAIT = re.compile(r"([1-9][0-9]{0,5})([mhd])")
+_WAIT_UNITS = {"m": 60.0, "h": 3600.0, "d": 86400.0}
+
+
+def _wait_seconds(text: str) -> float:
+    """``30m``, ``2h`` or ``1d`` as seconds, within what an agent may have."""
+    match = _WAIT.fullmatch(text.strip())
+    seconds = 0.0 if match is None else int(match.group(1)) * _WAIT_UNITS[match.group(2)]
+    if not MIN_WAIT_SECONDS <= seconds <= MAX_WAIT_SECONDS:
+        raise _UsageError(
+            "--wait-at-most needs a time as a whole number of minutes, hours or days, from "
+            "1m to 7d, for example 30m or 2h"
+        )
+    return seconds
+
+
+def _wait_text(seconds: float) -> str:
+    for unit, size in (("d", 86400.0), ("h", 3600.0), ("m", 60.0)):
+        if seconds >= size and seconds % size == 0:
+            return f"{int(seconds // size)}{unit}"
+    return f"{seconds:g} s"
+
+
 def _cancel_or_retry(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
     reader, scope = _store(settings), settings.scope()
     if reader is None or reader.get_task(scope, args.task) is None:
@@ -920,9 +1373,64 @@ def _cancel_or_retry(args: argparse.Namespace, settings: Settings, out: TextIO) 
         # in a task's ID changes nothing, not even the schema version.
         raise StorageError(f"there is no task {args.task} for {scope}")
     store = _writer(settings)
-    if args.action == "cancel":
+    if args.action == "cancel" and args.tree:
+        done = store.cancel_tree(scope, args.task, actor=security.actor())
+        task = done.task
+        if done.cancelled:
+            print(
+                terminal_safe(
+                    f"Cancelled {len(done.cancelled)} queued task(s) of the tree below "
+                    f"{task.id}: {', '.join(done.cancelled)}. They will not run."
+                ),
+                file=out,
+            )
+        else:
+            print(
+                terminal_safe(f"Nothing was queued at or below task {task.id}: nothing changed."),
+                file=out,
+            )
+        if done.running:
+            print(
+                terminal_safe(
+                    f"  still running and not stopped: {', '.join(done.running)}. A running "
+                    "task can't be cancelled, so each is marked: when its run ends without "
+                    "finishing it, it is cancelled instead of queued again, and what is "
+                    "queued below it is cancelled then. Until then nothing below it was "
+                    "touched. `vanthor stop` ends every run before its next step."
+                ),
+                file=out,
+            )
+    elif args.action == "cancel":
         task = store.cancel_task(scope, args.task, actor=security.actor())
         print(terminal_safe(f"Cancelled task {task.id}. It will not run."), file=out)
+        below = [
+            found
+            for child in worker.read_delegations(settings.database_path()).results_for(
+                scope, task.id
+            )
+            for found, state in (
+                (child.task_id, child.status),
+                # The check of a child's answer hangs under this task too.
+                *(
+                    []
+                    if child.verification is None
+                    else [(child.verification.task_id, child.verification.status)]
+                ),
+            )
+            if state in {"queued", "running"}
+        ]
+        if below:
+            # As before slice 2, a cancelled task's children are left as
+            # they are (ADR-0021, decision 12). Said, with the way to end
+            # them too.
+            print(
+                terminal_safe(
+                    f"  {len(below)} task(s) it delegated are not over and were left as they "
+                    f"are: {', '.join(below)}. `vanthor agents cancel {task.id} --tree` "
+                    "cancels the queued ones too."
+                ),
+                file=out,
+            )
     else:
         task = store.retry_task(scope, args.task, actor=security.actor())
         print(
@@ -984,8 +1492,181 @@ def _agent_lines(agent_id: str, config: AgentConfig, status: str = "") -> list[s
         lines.append(
             f"  all its runs:  at most {' and '.join(budgets)}, in the price table's currency"
         )
+    if config.delegates:
+        lines.append(f"  may delegate to: {', '.join(config.delegates)}")
+    if config.wait_at_most_seconds is not None:
+        lines.append(
+            f"  waits at most: {_wait_text(config.wait_at_most_seconds)} for a task it "
+            "delegated, then is run again without its answer"
+        )
+    if config.verify_with is not None:
+        lines.append(f"  checked by:    {config.verify_with} (what its tasks delegate)")
+    if config.propose_knowledge:
+        lines.append(
+            "  proposes:      what its tasks delegate, as project knowledge for a person to decide"
+        )
     if config.instructions:
         lines.append(f"  instructions:  {config.instructions}")
+    return lines
+
+
+def _proposal_lines(config: AgentConfig) -> list[str]:
+    """What a person is shown, before the question, about answers being
+    proposed as project knowledge (ADR-0021, section 18): who proposes,
+    what a proposal is and is not, and what accepting one means."""
+    if not config.propose_knowledge:
+        return []
+    lines = [
+        "  proposed knowledge: when a task this agent delegated completes, the harness "
+        "stores its answer as a proposal. No model asks for it, and no model chooses the "
+        "text: it is the answer, whole.",
+        "    a proposal is not knowledge: no run is shown it. `vanthor knowledge proposals "
+        "list | show | accept | reject` is where a person decides each one.",
+        "    an accepted answer is stored as project knowledge, and every later run of "
+        "every agent of this workspace may be shown it, as untrusted reference data. It is "
+        "a model's text: read it before you accept it.",
+        f"    at most {MAX_PENDING_PROPOSALS} proposals wait at a time, each at most "
+        f"{MAX_PROPOSAL_CHARS} characters, and a text is proposed once.",
+    ]
+    if not config.delegates:
+        lines.append("    note: this agent delegates to nobody, so there is nothing to propose.")
+    return lines
+
+
+def _verification_lines(settings: Settings, agent_id: str, config: AgentConfig) -> list[str]:
+    """What a person is shown, before the question, about the agent that
+    checks what this one delegates (ADR-0021, section 17): what a check is
+    given, what it may use, who pays and what it counts against. Raises
+    :class:`_UsageError` for a verifier that can't be stored: itself, or an
+    agent that is not registered.
+    """
+    name = config.verify_with
+    if name is None:
+        return []
+    if name == agent_id:
+        raise _UsageError("an agent can't check its own work: --verify-with needs another agent")
+    store, scope = _store(settings), settings.scope()
+    verifier = None if store is None else store.get_agent(scope, name)
+    if verifier is None:
+        raise _UsageError(
+            f"there is no agent {name} for {scope}: only an agent that is registered can "
+            "check another's work"
+        )
+    usable = for_checking(narrowed(verifier.config, checking_ceiling(authority_of(config))))
+    lines = [
+        f"  verification: when a task this agent delegated completes, the harness queues a "
+        f"task for agent {name}. No model asks for it.",
+        "    it is shown what was asked and what was answered, as data, and must end with "
+        f"one of: {', '.join(VERDICTS)}. Anything else is recorded as unsure.",
+        f"    a check runs with no tools and nobody to delegate to, at most "
+        f"{_limits_text(usable)}, with {name}'s own instructions and model.",
+        "    a verdict changes nothing by itself: no retry, no trigger. This agent's task "
+        "waits for the check as it waits for the work, and is shown the verdict beside the "
+        "answer.",
+        f"    a check is one of the at most {MAX_TREE_TASKS} tasks of its tree, and is "
+        "counted against THIS agent's budget"
+        + (
+            f" and against {name}'s own"
+            if (verifier.config.budget_day, verifier.config.budget_month) != (None, None)
+            else ""
+        )
+        + ".",
+    ]
+    if verifier.status != "enabled":
+        lines.append(f"    note: {name} is disabled: nothing is checked while it is.")
+    if name in config.delegates:
+        lines.append(
+            f"    note: {name} is also in --delegate-to. Work {name} does itself is not "
+            "checked: an agent does not check its own work."
+        )
+    if not config.delegates:
+        lines.append("    note: this agent delegates to nobody, so there is nothing to check.")
+    if verifier.config.model == config.model and verifier.config.provider == config.provider:
+        lines.append(
+            f"    note: {name} answers with the same provider and model as this agent. A "
+            "second model reading the first one's output shares fewer blind spots when it "
+            "is a different one (--model). A verdict is an opinion, not proof."
+        )
+    return lines
+
+
+def _delegation_lines(settings: Settings, agent_id: str, config: AgentConfig) -> list[str]:
+    """What a person is shown, before the question, about the agents this
+    one may delegate to (ADR-0021): for each, the tools and approvals that
+    are being put behind a model's choice, cut to what delegated work can
+    really use. Raises :class:`_UsageError` for a list that can't be stored.
+    """
+    if not config.delegates:
+        return []
+    if agent_id in config.delegates:
+        raise _UsageError("an agent can't delegate to itself")
+    store, scope = _store(settings), settings.scope()
+    lines = [
+        "  delegation: a run of this agent may queue a task for each agent below, with an "
+        "objective the model writes.",
+        f"    at most {MAX_DELEGATIONS_PER_RUN} per run, {MAX_DELEGATIONS_PER_TASK} per task, "
+        f"{MAX_DELEGATION_DEPTH} deep and {MAX_TREE_TASKS} tasks in all for one task a person "
+        "queued.",
+        (
+            "    a task waits until everything it delegated is over, however long "
+            "(--wait-at-most sets a deadline)."
+            if config.wait_at_most_seconds is None
+            else f"    a task waits at most {_wait_text(config.wait_at_most_seconds)} for each "
+            "task it delegated, and is then run again and shown it as not finished. If it "
+            "completes then, what it delegated and is still queued is cancelled."
+        ),
+        "    delegated work is counted against THIS agent's budget, and gets the tools and "
+        "approvals both agents have:",
+    ]
+    ceiling = authority_of(config)
+    for name in config.delegates:
+        target = None if store is None else store.get_agent(scope, name)
+        if target is None:
+            raise _UsageError(
+                f"there is no agent {name} for {scope}: an agent can only delegate to an "
+                "agent that is registered"
+            )
+        usable = narrowed(target.config, ceiling)
+        approved = ", ".join(_approved(tool, usable) for tool in usable.preapproved) or "none"
+        note = "" if target.status == "enabled" else "  (disabled: nothing is delegated to it)"
+        if (target.config.budget_day, target.config.budget_month) != (None, None):
+            note += (
+                "  (has a budget of its own: delegated work is counted against it as well, "
+                "and needs room in both)"
+            )
+        lines.append(
+            f"    {name}: tools {', '.join(usable.tools) or 'none'}; approved beforehand: "
+            f"{approved}{note}"
+        )
+        # Reach is transitive: what this agent asks of `name`, a run of
+        # `name` may hand on to the agents in *its* list, as deep as a
+        # delegation goes. A person who lists `name` is shown where that
+        # leads, with what would be left of each agent's authority there.
+        reached = {agent_id, name}
+        level = [(name, usable)]
+        for _ in range(MAX_DELEGATION_DEPTH - 1):
+            following: list[tuple[str, AgentConfig]] = []
+            for via, via_config in level:
+                if DELEGATE_TOOL not in via_config.tools:
+                    continue
+                for further in via_config.delegates:
+                    onward = None if store is None else store.get_agent(scope, further)
+                    if onward is None or further in reached:
+                        continue
+                    reached.add(further)
+                    left = narrowed(onward.config, authority_of(via_config))
+                    lines.append(
+                        f"      and through {via}, whose own list names it: {further}, with "
+                        f"tools {', '.join(left.tools) or 'none'}; approved beforehand: "
+                        f"{', '.join(_approved(tool, left) for tool in left.preapproved) or 'none'}"
+                    )
+                    following.append((further, left))
+            level = following
+    if DELEGATE_TOOL not in config.tools:
+        lines.append(
+            f"    note: without the tool `{DELEGATE_TOOL}` (--tool {DELEGATE_TOOL}) its runs "
+            "have no way to delegate."
+        )
     return lines
 
 
@@ -1065,6 +1746,46 @@ def _approved(tool: str, config: AgentConfig) -> str:
     if origin is None:
         return f"{tool} (origin not stored: declined until it is approved again)"
     return f"{tool} (built-in)" if origin == BUILTIN_ORIGIN else f"{tool} (plugin {origin})"
+
+
+# Said once under a view that shows a conflict: what the mark means, and
+# what it does not.
+CONFLICT_LEGEND = (
+    "conflict N: these tasks were asked the same thing by the same task and their answers "
+    "(or the verdicts on one answer) are not the same. Found by comparing texts. The "
+    "harness chose none of them: the task that asked is shown all, marked."
+)
+
+
+def _conflict_text(group: int, kind: str, *, lead: str = ". ") -> str:
+    """How a view says that a task's answer and a sibling's do not agree."""
+    if not group:
+        return ""
+    return f"{lead}conflict {group} ({CONFLICT_WORDS.get(kind, 'differ')})"
+
+
+def _verdict_text(check: Verification | None) -> str:
+    """A check's verdict in words: the one the harness read, or that there
+    is none and how the checking task stands."""
+    if check is None:
+        return "none"
+    if check.verdict is None:
+        return f"none (the check is {check.status})"
+    return check.verdict + ("" if check.parsed else " (no verdict could be read)")
+
+
+def _verification_json(check: Verification | None) -> dict[str, object] | None:
+    """A check for ``--json``: IDs, the status and the verdict. The
+    checker's reason is in its own task's answer (``agents task``)."""
+    if check is None:
+        return None
+    return {
+        "task": check.task_id,
+        "agent": check.agent_id,
+        "status": check.status,
+        "verdict": check.verdict,
+        "parsed": check.parsed if check.verdict is not None else None,
+    }
 
 
 def _agent_json(agent: AgentRecord) -> dict[str, object]:
@@ -1168,7 +1889,11 @@ def _run_line(run: RunRecord) -> str:
     seconds = run.seconds
     took = "-" if seconds is None else f"{seconds:.1f}s"
     detail = f" ({run.error_code})" if run.error_code else ""
-    counted = "" if run.counted else " [handed back]"
+    # Not counted as an attempt: handed back before a first model call, or
+    # (a run that completed) it delegated and its task was queued again.
+    counted = (
+        "" if run.counted else " [delegated]" if run.outcome == "completed" else " [handed back]"
+    )
     return (
         f"{_stamp(run.started_at)}  {run.task_id} #{run.run}  {run.agent_id:<16} "
         f"{run.outcome + detail + counted:<32} {took:>8}  {run.model_calls} model, "

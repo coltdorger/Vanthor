@@ -250,17 +250,6 @@ class SQLiteKnowledgeStore:
     def _table_exists(connection: Connection, name: str) -> bool:
         return connection.execute(_DDL_TABLE_EXISTS, (name,)).fetchone() is not None
 
-    def _ensure_index(self, connection: Connection, scope: Scope) -> _ScopeIndex:
-        """``scope``'s index, created and filled from its chunks if it is missing.
-
-        Needs the write lock, so two processes can't both create it.
-        """
-        index = _ScopeIndex.of(scope)
-        if not self._table_exists(connection, index.name):
-            connection.execute(index.create)
-            connection.execute(index.fill, (scope.user_id, scope.workspace_id))
-        return index
-
     def _stale_indexes(self, connection: Connection) -> tuple[bool, list[Scope]]:
         """Whether the old shared index is still there, and who has chunks but no index."""
         legacy = self._table_exists(connection, _LEGACY_INDEX_NAME)
@@ -294,17 +283,11 @@ class SQLiteKnowledgeStore:
                 if legacy:
                     connection.execute(_DDL_DROP_LEGACY_INDEX)
                 for scope in missing:
-                    self._ensure_index(connection, scope)
+                    _ensure_index(connection, scope)
         except StorageError as exc:
             raise _without_fts5(exc) from exc
 
     # ================================================================ documents
-    def _find(self, connection: Connection, scope: Scope, source: str) -> DocumentRecord | None:
-        row = connection.execute(
-            _SQL_FIND_DOCUMENT, (scope.user_id, scope.workspace_id, source)
-        ).fetchone()
-        return None if row is None else _document_record(scope, row)
-
     def put_document(
         self, scope: Scope, *, source: str, title: str, text: str, chunks: Sequence[str]
     ) -> AddResult:
@@ -324,39 +307,17 @@ class SQLiteKnowledgeStore:
         self, scope: Scope, source: str, title: str, text: str, chunks: Sequence[str], digest: str
     ) -> AddResult:
         with self._database.transaction(write=True) as connection:
-            existing = self._find(connection, scope, source)
-            if existing is not None and existing.content_hash == digest:
-                return AddResult(record=existing, outcome=AddOutcome.UNCHANGED)
-            now = self._clock().isoformat()
-            index = self._ensure_index(connection, scope)
-            if existing is None:
-                document_id = self._id_factory()
-                key = (scope.user_id, scope.workspace_id, document_id)
-                connection.execute(
-                    _SQL_INSERT_DOCUMENT,
-                    (*key, source, title, digest, len(text), len(chunks), now, now),
-                )
-                outcome = AddOutcome.ADDED
-            else:
-                document_id = existing.id
-                key = (scope.user_id, scope.workspace_id, document_id)
-                # The old text goes completely: its chunks, its index entries
-                # and its embeddings. Each is deleted by name as well as by
-                # ON DELETE CASCADE, so nothing depends on a pragma.
-                connection.execute(_SQL_DELETE_VECTORS, key)
-                connection.execute(index.delete, key)
-                connection.execute(_SQL_DELETE_CHUNKS, key)
-                connection.execute(
-                    _SQL_UPDATE_DOCUMENT, (title, digest, len(text), len(chunks), now, *key)
-                )
-                outcome = AddOutcome.UPDATED
-            rows = [(*key, position, chunk) for position, chunk in enumerate(chunks)]
-            connection.executemany(_SQL_INSERT_CHUNK, rows)
-            connection.executemany(index.insert, rows)
-            row = connection.execute(_SQL_GET_DOCUMENT, key).fetchone()
-        if row is None:  # pragma: no cover - it was written in this transaction
-            raise StorageError("a document disappeared while it was being stored")
-        return AddResult(record=_document_record(scope, row), outcome=outcome)
+            return store_document(
+                connection,
+                scope,
+                source=source,
+                title=title,
+                text=text,
+                chunks=chunks,
+                digest=digest,
+                now=self._clock(),
+                new_id=self._id_factory,
+            )
 
     def get_document(self, scope: Scope, document_id: str) -> DocumentRecord | None:
         with self._database.transaction(write=False) as connection:
@@ -495,6 +456,81 @@ class SQLiteKnowledgeStore:
             )
             for document_id, position, dimensions, blob in rows
         )
+
+
+def find_document(connection: Connection, scope: Scope, source: str) -> DocumentRecord | None:
+    row = connection.execute(
+        _SQL_FIND_DOCUMENT, (scope.user_id, scope.workspace_id, source)
+    ).fetchone()
+    return None if row is None else _document_record(scope, row)
+
+
+def _ensure_index(connection: Connection, scope: Scope) -> _ScopeIndex:
+    """``scope``'s index, created and filled from its chunks if it is missing.
+
+    Needs the write lock, so two processes can't both create it.
+    """
+    index = _ScopeIndex.of(scope)
+    if connection.execute(_DDL_TABLE_EXISTS, (index.name,)).fetchone() is None:
+        connection.execute(index.create)
+        connection.execute(index.fill, (scope.user_id, scope.workspace_id))
+    return index
+
+
+def store_document(
+    connection: Connection,
+    scope: Scope,
+    *,
+    source: str,
+    title: str,
+    text: str,
+    chunks: Sequence[str],
+    digest: str,
+    now: datetime,
+    new_id: Callable[[], str] = _new_document_id,
+) -> AddResult:
+    """Store a document, or replace the one with the same ``source``, inside
+    the caller's write transaction.
+
+    The one place a document's rows are written. :class:`SQLiteKnowledgeStore`
+    calls it for ``vanthor knowledge add``, and the proposal store calls it
+    for a proposal a person accepted (ADR-0021, section 18), so that the
+    document, the decision and its audit record are one write. The caller
+    has validated the texts and holds the write lock.
+    """
+    existing = find_document(connection, scope, source)
+    if existing is not None and existing.content_hash == digest:
+        return AddResult(record=existing, outcome=AddOutcome.UNCHANGED)
+    moment = now.isoformat()
+    index = _ensure_index(connection, scope)
+    if existing is None:
+        document_id = new_id()
+        key = (scope.user_id, scope.workspace_id, document_id)
+        connection.execute(
+            _SQL_INSERT_DOCUMENT,
+            (*key, source, title, digest, len(text), len(chunks), moment, moment),
+        )
+        outcome = AddOutcome.ADDED
+    else:
+        document_id = existing.id
+        key = (scope.user_id, scope.workspace_id, document_id)
+        # The old text goes completely: its chunks, its index entries
+        # and its embeddings. Each is deleted by name as well as by
+        # ON DELETE CASCADE, so nothing depends on a pragma.
+        connection.execute(_SQL_DELETE_VECTORS, key)
+        connection.execute(index.delete, key)
+        connection.execute(_SQL_DELETE_CHUNKS, key)
+        connection.execute(
+            _SQL_UPDATE_DOCUMENT, (title, digest, len(text), len(chunks), moment, *key)
+        )
+        outcome = AddOutcome.UPDATED
+    rows = [(*key, position, chunk) for position, chunk in enumerate(chunks)]
+    connection.executemany(_SQL_INSERT_CHUNK, rows)
+    connection.executemany(index.insert, rows)
+    row = connection.execute(_SQL_GET_DOCUMENT, key).fetchone()
+    if row is None:  # pragma: no cover - it was written in this transaction
+        raise StorageError("a document disappeared while it was being stored")
+    return AddResult(record=_document_record(scope, row), outcome=outcome)
 
 
 def count_stored_documents(path: Path, scope: Scope) -> int:

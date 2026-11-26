@@ -84,6 +84,76 @@ _EXCERPT = re.compile(
     re.DOTALL,
 )
 _MAX_QUOTE_CHARS = 300
+# Delegation (ADR-0021). "Ask NAME to ..." is handed to the agent NAME when
+# the request offers a ``delegate`` tool, and a request that carries what a
+# delegated task answered is answered by quoting that. Several such parts
+# joined by "and also" ("Ask A to ... and also ask B to ...") are handed
+# over in one turn, one call each (slice 2: parallel children), and are
+# answered by quoting each. Like everything in this provider it is a fixed
+# rule: nothing in a result changes what it does.
+_ALSO = re.compile(r"\s+and\s+also\s+(?=ask\s)", re.IGNORECASE)
+_DELEGATE = re.compile(
+    r"\bask\s+([A-Za-z0-9][A-Za-z0-9._-]{0,63})\s+to\s+(.+)", re.IGNORECASE | re.DOTALL
+)
+_DELEGATED = re.compile(
+    r"<<<VANTHOR_DELEGATED (\d+) ([0-9a-f]+) \| agent: (\S+) \| task: (\S+) "
+    r"\| status: (\w+)[^\n]*>>>\n"
+    r"(.*?)<<<END_VANTHOR_DELEGATED \1 \2>>>",
+    re.DOTALL,
+)
+# The answer is what is between the ANSWER delimiters that carry the
+# block's own number and token, and nothing else.
+_DELEGATED_ANSWER = (
+    "<<<VANTHOR_DELEGATED_ANSWER {0} {1}>>>\n(.*?)\n<<<END_VANTHOR_DELEGATED_ANSWER {0} {1}>>>"
+)
+# Verification (ADR-0021, section 17). An objective that begins with these
+# words is the harness asking for a check of the work shown before it. The
+# mock checks by three fixed rules, on the answer alone: it accepts an
+# answer in the mock's own way of stating a result or of quoting, rejects
+# the mock's own "I can only handle simple arithmetic" (which answers
+# nothing), and is unsure about everything else, also about work with no
+# answer. tests/unit/test_mock_provider.py holds these words against the
+# real objective (``memory.verification``), which this package can't import.
+VERIFICATION_OPENING = "VERIFICATION TASK."
+_ACCEPTABLE = re.compile(
+    r"^(?:The (?:previous )?result (?:is|was) |According to |Agent \S+ answered)"
+)
+_NO_ANSWER = "I can only handle simple arithmetic in mock mode"
+
+
+# Where a check's frame states the token its verdict line must carry: in the
+# harness's words above the first delimiter, never inside a text.
+_VERDICT_TOKEN = re.compile(r"Your verdict token is ([0-9a-f]{16})\.")
+
+
+def _verdict_on_delegated(messages: Sequence[Message]) -> str:
+    """The mock's check of the first piece of work it is shown. Its last
+    line carries the token the frame states, as a real verifier's must."""
+    for message in messages:
+        if message.role is not Role.USER or not message.text:
+            continue
+        block = _DELEGATED.search(message.text)
+        if block is None:
+            continue
+        stated = _VERDICT_TOKEN.search(message.text[: block.start()])
+        line = "VERDICT: " if stated is None else f"VERDICT {stated.group(1)}: "
+        number, token, agent, _task, _status, body = block.groups()
+        answer = re.search(_DELEGATED_ANSWER.format(number, token), body, re.DOTALL)
+        if answer is None:
+            return f"Agent {agent} gave no answer to check.\n{line}unsure"
+        text = answer.group(1).strip()
+        if text.startswith(_NO_ANSWER):
+            return f"Agent {agent} did not do what was asked.\n{line}rejected"
+        if _ACCEPTABLE.match(text):
+            return f"Agent {agent} answered what was asked.\n{line}accepted"
+        return f"I can't tell whether agent {agent} did what was asked.\n{line}unsure"
+    return "There is no work to check.\nVERDICT: unsure"
+
+
+_DELEGATED_VERDICT = (
+    r"<<<VANTHOR_DELEGATED_VERDICT {0} {1} \| checked by agent: (\S+) \| task: \S+ "
+    r"\| verdict: ([^>\n]*)>>>"
+)
 
 
 def _estimate_tokens(request: ModelRequest) -> int:
@@ -133,6 +203,44 @@ def _answer_from_reference(messages: Sequence[Message], objective: str) -> str |
     return None
 
 
+# A conflict, as the harness wrote it on a result's first delimiter line
+# (ADR-0021, section 18). The mock says that it saw the mark and chooses
+# nothing, which is all a fixed rule can do with a disagreement.
+_DELEGATED_CONFLICT = re.compile(r"\| conflict: (\d+) \(([a-z ]+)\)>>>$")
+
+
+def _answer_from_delegated(messages: Sequence[Message]) -> str | None:
+    """What the delegated tasks answered, each quoted, in the order they
+    are shown, or None without any."""
+    for message in messages:
+        if message.role is not Role.USER or not message.text:
+            continue
+        said: list[str] = []
+        for block in _DELEGATED.finditer(message.text):
+            number, token, agent, task, status, body = block.groups()
+            answer = re.search(_DELEGATED_ANSWER.format(number, token), body, re.DOTALL)
+            said.append(
+                f"Agent {agent} gave no answer (task {task} is {status})."
+                if answer is None
+                else f"Agent {agent} answered (task {task}): {answer.group(1)[:_MAX_QUOTE_CHARS]}"
+            )
+            # The verdict of a check, as the harness wrote it on the
+            # delimiter line (section 17). Said after the answer, and
+            # nothing else is done with it.
+            checked = re.search(_DELEGATED_VERDICT.format(number, token), body)
+            if checked is not None and answer is not None:
+                said[-1] += f" [checked by agent {checked.group(1)}: {checked.group(2)}]"
+            conflict = _DELEGATED_CONFLICT.search(block.group(0).split("\n", 1)[0])
+            if conflict is not None and answer is not None:
+                said[-1] += (
+                    f" [marked as conflict {conflict.group(1)}: {conflict.group(2)}. "
+                    "I have not chosen between them]"
+                )
+        if said:
+            return " ".join(said)
+    return None
+
+
 def _operation_on_previous(objective: str) -> tuple[str, int | float] | None:
     """``(operation, operand)`` when the objective applies one to "that"."""
     match = _ON_PREVIOUS.search(objective)
@@ -168,6 +276,33 @@ class ArithmeticMockProvider:
         objective = next(
             (m.text for m in reversed(request.messages) if m.role is Role.USER and m.text), ""
         )
+        if objective.startswith(VERIFICATION_OPENING):
+            return self._final(_verdict_on_delegated(request.messages), usage_in)
+        handing = _DELEGATE.search(objective)
+        if handing is not None and any(t.name == "delegate" for t in request.tools):
+            # What was delegated has been answered: say so, and stop. If
+            # not, hand it over, once.
+            if (answered := _answer_from_delegated(request.messages)) is not None:
+                return self._final(answered, usage_in)
+            calls: list[ToolCall] = []
+            for part in _ALSO.split(objective[handing.start() :]):
+                piece = _DELEGATE.match(part.strip())
+                if piece is None:
+                    continue
+                self._call_counter += 1
+                calls.append(
+                    ToolCall(
+                        id=f"mock_call_{self._call_counter}",
+                        name="delegate",
+                        arguments={"agent": piece.group(1), "task": piece.group(2).strip()},
+                    )
+                )
+            return ModelResponse(
+                message=Message.assistant(tool_calls=tuple(calls)),
+                stop_reason=StopReason.TOOL_USE,
+                usage=Usage(input_tokens=usage_in, output_tokens=12),
+                model=self._model,
+            )
         match = _ARITHMETIC.search(objective)
         tool_available = any(t.name == "calculator" for t in request.tools)
         arguments: dict[str, str | int | float] | None = None
@@ -217,7 +352,18 @@ class ArithmeticMockProvider:
 
     def _answer_from_results(self, results: Sequence[ToolResult], usage_in: int) -> ModelResponse:
         result = results[0]
-        if result.is_error:
+        delegated: object = None
+        if not result.is_error:
+            try:
+                delegated = json.loads(result.content)
+            except ValueError:
+                delegated = None
+        if isinstance(delegated, dict) and delegated.get("delegated") is True:
+            text = (
+                f"I handed this to agent {delegated.get('agent')} as task "
+                f"{delegated.get('task')}. Its answer is not available yet."
+            )
+        elif result.is_error:
             text = f"I could not complete the calculation: {result.content}"
         else:
             try:
