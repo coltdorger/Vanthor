@@ -11,7 +11,7 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 | v0.2 | Intelligence gateway | Dec 2026 | Same workflows across multiple providers with no core changes | 🟡 |
 | v0.3 | Persistent memory | Jan 2027 | Resume conversations and retrieve project knowledge across sessions | 🟡 |
 | v0.4 | Extensibility & security | Feb 2027 | Controlled plugins, enforceable permissions across isolated workspaces | 🟡 |
-| v0.5 | Persistent agents | Mar 2027 | A background agent completes bounded tasks without an interactive session | ⬜ |
+| v0.5 | Persistent agents | Mar 2027 | A background agent completes bounded tasks without an interactive session | 🟡 |
 | v0.6 | Multi-agent orchestration | Apr 2027 | Specialized agents collaborate with observable histories | ⬜ |
 | v0.7 | Forge | May 2027 | Approved engineering assignment, from requirements to tested PR | ⬜ |
 | v0.8 | Enterprise & Mission Control | Jun – Jul 2027 | Simulated end-to-end enterprise workflow | ⬜ |
@@ -102,3 +102,62 @@ validation after the policy decision is acceptable for hosted plugins, a real sa
 child, Windows process trees, whether `in_process` should survive, and resource limits.
 
 **Agent:** Claude Code. Slices 1 to 3 are merged into `milestone/v0.4` (PRs #54, #56, #58), and go to `main` together. Slice 4 starts with the HTTP API. Deferred review findings: #55, #57, #59.
+
+## v0.5 Persistent autonomous agents: progress
+
+The plan is [ADR-0020](docs/decisions/0020-v05-plan-persistent-autonomous-agents.md), in four
+slices. Slice 1 (the release-gate core) is merged into `milestone/v0.5` (PR #61). Slice 2
+(scheduling) is implemented on `feat/v05-scheduling`, with its own test through the real CLI
+in separate processes (`tests/security/test_scheduling_gate.py`). Slice 3 (events: a stored
+log per run, and triggers) is implemented on `feat/v05-events`, with its own test through the
+real CLI (`tests/security/test_events_gate.py`). Slice 4 (operate: pruning, trends and a
+budget per agent) is implemented on `feat/v05-operate`, with its own test through the real
+CLI (`tests/security/test_operate_gate.py`). It deliberately did not build agent memory, an
+approval inbox or policy rules per agent: ADR-0020, sections 12.4 to 12.6 say why. The release gate
+has an end-to-end test that runs the real CLI in separate processes with no terminal
+(`tests/security/test_agent_security.py`), with the mock provider, and a second one in which a
+real worker process dies in the middle of a task. Nothing has been tried yet with a real model,
+with cron or with Task Scheduler.
+
+| Objective | Status |
+|---|---|
+| Agent registry (`vanthor agents create \| list \| show \| update \| enable \| disable`) | ✅ slice 1. An ID is never reused and there is no delete |
+| Agent configuration (tools, pre-approved tools, provider and model, instructions, run limits, attempts) | ✅ slice 1. One validated document per agent, every change confirmed and audited |
+| Persistent agent identities | 🟡 slice 1: the ID is in every task, run, event and audit record. An agent's own memory across tasks was planned for slice 4 and is **deferred**: it is the first channel from one run's output into another run's input, a decision for the founder (decisions 6 and 40), and not evaluated against a real model. ADR-0020, section 12.5 has the form it should take |
+| Task queues (`agents enqueue \| tasks \| task \| cancel \| retry`) | ✅ slice 1. Durable, first in first out, per workspace |
+| Background execution (`agents run-due`, `agents work`) | ✅ slice 1: a command that runs what is due and exits, for cron or Task Scheduler. No daemon, no listener. ✅ slice 2: `agents work --poll`, the same start in a foreground loop that ends on Ctrl-C and on the stop file |
+| Execution recovery | ✅ slice 1. Leases with heartbeats and fencing tokens. One attempt by default: a task whose worker died is `failed` until a person retries it. A run that made no model call because of the budget, the stop file or a cancellation is handed back, at most 8 times. ✅ slice 2: the wait doubles after every failed attempt (backoff), `--one-at-a-time` per agent, `--dedupe-key` on enqueue |
+| Agent performance tracking (`agents history`, `agents metrics`) | ✅ slice 1. Per run and per agent. ✅ slice 4: `agents metrics --by day \| week --periods N`, the same arithmetic per UTC day or week, an empty period shown as a line, and no verdict. Metrics count the runs that are stored, and say since when (`oldest run`) |
+| Task scheduler (`agents schedule add \| update \| list \| show \| enable \| disable`) | ✅ slice 2. `every 15m` and `daily 06:30` (UTC). One task per firing, also with several workers. After missed firings, one task, not one each. Confirmed and audited like an agent |
+| Internal event system (`agents log`, `agents trigger add \| update \| list \| show \| enable \| disable`) | ✅ slice 3. Each background run's events are stored, cleaned of secrets before they are cut, and read with `agents log TASK`: a log, not the audit record. A trigger queues a fixed objective for another agent when a task ends, in the same transaction, and passes nothing of that task on. A chain is at most 3 deep and 10 tasks. Retention of the log: `agents prune`, slice 4 |
+| Retention (`agents prune`) | ✅ slice 4. Removes the stored events of old finished tasks (`--events-older-than`), or the tasks with their runs and events (`--older-than`). No default age. Looks only, unless `--apply`, and then asks. Never a queued or running task, never the audit log or the usage ledger. One `retention.pruned` audit record per write, in the same transaction. A pruned task's dedupe key stays taken. Nothing prunes by itself |
+| Budget per agent (`agents create \| update --budget-day \| --budget-month`) | ✅ slice 4. The v0.4 reservation with one more thing to compare: it can only narrow what the workspace allows. An agent with nothing left is passed over and its tasks stay queued |
+| Policy rules per agent | ⚪ not built: every rule the present policy could express per agent already exists as the agent's `tools` and `preapproved` lists. Rules about a call's arguments are their own ADR (ADR-0020, section 12.4) |
+| Approval inbox | ⚪ deferred to v0.8 (Mission Control): it needs a run that can be suspended and resumed, which the runtime can't do (ADR-0020, section 12.6) |
+
+**Waiting on the founder** (ADR-0020, "Decisions for the founder"): how background work is
+started (cron only, a polling loop, a service), the default of one attempt, approvals with
+nobody there (a stored list now, an inbox later), whether a pre-approval is too coarse, whether
+a background run on a hosted provider must have a spending limit, agent memory, always-on audit
+for background runs, missed schedule firings, one task at a time per agent, who may queue a
+task, retention, an `agents/` package, lease defaults, and the worker's exit code. From
+slice 2 (decisions 15 to 22): the schedule syntax, **the time zone of a schedule (UTC only
+today)**, where an interval's grid starts, a schedule not queuing behind its own unfinished
+task, what the two off switches mean for a schedule, no delete for schedules, how
+`agents work` ends, and the backoff. From slice 3 (decisions 24 to 33): **whether a trigger
+may pass anything of the ended task on (nothing today)**, the bounds of a chain (3 deep, 10
+tasks, 4 triggers per agent), a loop of triggers being bounded instead of refused, a disabled
+target agent, **what the stored log holds (content, cleaned of known secrets)**, no digest of
+the log in the audit log, the stored answer being cleaned of secrets, retention now being
+urgent, and the worker's exit code when a bound was reached or a log was not stored. From
+slice 4 (decisions 34 to 44): pruning being manual with no default age, pruned runs leaving
+the metrics, a pruned task's dedupe key staying taken, what a prune keeps back and never
+touches, no `VACUUM`, **an agent over its budget waiting instead of failing**, **agent
+memory (deferred)**, **the approval inbox (deferred to v0.8)**, no policy rules per agent,
+trends being plain UTC days and weeks with no verdict, and whether every background run is
+written to the usage ledger (44, from the review).
+
+**Agent:** Claude Code. Slice 1 is merged (PR #61). Slice 2 is on `feat/v05-scheduling`,
+waiting for review. Slice 3 (stored events and triggers) is on `feat/v05-events`, waiting
+for review. Slice 4 (operate) is on `feat/v05-operate` (PR #67), with the fixes of its
+review (ADR-0020, section 12.9).

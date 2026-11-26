@@ -69,6 +69,41 @@ BUDGET_RELEASED = "budget.released"
 SECRET_MAPPED = "secret.mapped"  # noqa: S105 - an event type
 SECRET_UNMAPPED = "secret.unmapped"  # noqa: S105 - an event type
 RUN_CANCELLED = "run.cancelled"
+# v0.5: agents and their task queue (ADR-0020). An agent being registered or
+# changed is a person's decision. The ``task.`` records are the trail of
+# background work: who put a task in the queue, which worker took it, how
+# its run ended, and what happened to it when a worker died.
+AGENT_CREATED = "agent.created"
+AGENT_CHANGED = "agent.changed"
+TASK_ENQUEUED = "task.enqueued"
+TASK_CLAIMED = "task.claimed"
+TASK_FINISHED = "task.finished"
+TASK_LEASE_EXPIRED = "task.lease_expired"
+TASK_CANCELLED = "task.cancelled"
+TASK_REQUEUED = "task.requeued"
+# v0.5 slice 2: schedules. Storing or changing one is a person's decision,
+# like an agent. A firing that queues a task is a ``task.enqueued`` record
+# that names the schedule and says how many firings went by without one.
+SCHEDULE_CREATED = "schedule.created"
+SCHEDULE_CHANGED = "schedule.changed"
+# What the harness did to a schedule by itself (the review of slice 2):
+# switched it off after too many failed tasks in a row, or put its next
+# moment back on the grid after a clock that was wrong.
+SCHEDULE_AUTO_DISABLED = "schedule.auto_disabled"
+SCHEDULE_REALIGNED = "schedule.realigned"
+# v0.5 slice 3: triggers. Storing or changing one is a person's decision,
+# like a schedule. A trigger that queues a task is a ``task.enqueued`` record
+# that names the trigger and the task that set it off. A trigger that was due
+# and queued nothing (the chain was at its bound, the agent it is for is
+# switched off) says so here, with the reason.
+TRIGGER_CREATED = "trigger.created"
+TRIGGER_CHANGED = "trigger.changed"
+TRIGGER_SKIPPED = "trigger.skipped"
+# v0.5 slice 4: retention. A prune removes finished tasks, their runs and
+# their stored events, and never a record of this log. What it removed is
+# said here, in the transaction that removes it: counts and the moments it
+# cut at, never an objective or an answer.
+RETENTION_PRUNED = "retention.pruned"
 
 
 class _Frozen(BaseModel):

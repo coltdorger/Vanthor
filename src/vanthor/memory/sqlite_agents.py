@@ -1,0 +1,1651 @@
+"""The SQLite agent registry and task queue (ADR-0020).
+
+Agents, their tasks and every attempt at one, in the same file as sessions,
+knowledge, policies, the audit log and the usage ledger (migrations 7 to 10
+in :mod:`vanthor.memory.sqlite`). The connection rules are that module's: one
+connection per operation, explicit transactions, bound parameters only, the
+scope in every key and every statement.
+
+What is specific to this store:
+
+* **A claim happens under the write lock.** :meth:`SQLiteAgentStore.claim`
+  begins with ``BEGIN IMMEDIATE``, then reads the task, then writes the
+  claim. Two workers that go for the same task are served one after the
+  other, and the second one finds it ``running``.
+* **Every write by a worker names its lease token.** The token is compared
+  inside the transaction that writes. A worker whose lease was recovered
+  holds a token the task no longer has, so its report changes nothing.
+* **Whatever happens to a task leaves an audit record**, written in the same
+  transaction by the function that extends the chain for a policy change.
+  A task can't be claimed, finished, recovered, cancelled or retried without
+  one, because a failed insert rolls the whole change back.
+* **A task that ends sets off its agent's triggers in the same write**
+  (slice 3, :func:`fire_triggers`). Each trigger is a step of its own in
+  that transaction: one that can't be handled is undone and reported, and
+  never keeps the task's ending from being recorded. The bounds on a chain
+  of triggers are checked here, under the write lock, from what the task
+  that ended carries.
+* **Rows are untrusted when read back.** A stored agent configuration that
+  does not validate is a storage error, never a default: the default might
+  allow what the stored one did not.
+* **Timestamps that SQL compares have one width.** ``available_at`` and
+  ``lease_expires_at`` are compared as text, so they are always written in
+  UTC with microseconds.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import re
+import secrets
+import uuid
+from collections.abc import Callable, Collection
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from vanthor.core.errors import StorageError
+from vanthor.memory.agents import (
+    ABANDONED,
+    COMPLETED,
+    DEDUPE_KEY_PATTERN,
+    DEFAULT_LEASE_SECONDS,
+    DEFAULT_RETRY_DELAY_SECONDS,
+    DEFAULT_TREND_PERIODS,
+    HAND_BACK_CODES,
+    HANDED_BACK_TOO_OFTEN,
+    LEASE_EXPIRED,
+    LEASE_GRACE_SECONDS,
+    MAX_ATTEMPTS,
+    MAX_CHAIN_DEPTH,
+    MAX_CHAIN_TASKS,
+    MAX_HAND_BACKS,
+    MAX_LEASE_SECONDS,
+    MAX_OBJECTIVE_CHARS,
+    MAX_TREND_PERIODS,
+    MAX_TRIGGERS_PER_SOURCE,
+    MIN_LEASE_SECONDS,
+    RUNNING,
+    TASK_STATUSES,
+    AgentConfig,
+    AgentMetrics,
+    AgentRecord,
+    AgentStatus,
+    AgentTrend,
+    Claim,
+    DedupeKeyPruned,
+    Enqueued,
+    Finished,
+    Fired,
+    Recovered,
+    RunRecord,
+    TaskOutcome,
+    TaskRecord,
+    TaskStatus,
+    TrendBy,
+    TrendPeriod,
+    TriggerNotice,
+    TriggerNoticeKind,
+    bucket_start,
+    period_starts,
+)
+from vanthor.memory.audit import (
+    AGENT_CHANGED,
+    AGENT_CREATED,
+    TASK_CANCELLED,
+    TASK_CLAIMED,
+    TASK_ENQUEUED,
+    TASK_FINISHED,
+    TASK_LEASE_EXPIRED,
+    TASK_REQUEUED,
+    TRIGGER_SKIPPED,
+    AuditEntry,
+)
+from vanthor.memory.sqlite import (
+    DEFAULT_BUSY_TIMEOUT_SECONDS,
+    LATEST_VERSION,
+    Connection,
+    SQLiteDatabase,
+    schema_version,
+)
+from vanthor.memory.sqlite_security import append_record
+from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
+from vanthor.memory.triggers import TriggerRecord
+
+# Who the audit log names for what a worker did to a task. Like ``runtime``,
+# it is the harness speaking, not a person.
+WORKER_ACTOR = "worker"
+# Who the audit log names for a task a trigger queued, and for a trigger that
+# queued nothing. A person stored the trigger (that is its own record), and
+# the trigger queued the task.
+TRIGGER_ACTOR = "trigger"
+WORKER_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$"
+MAX_LIST_LIMIT = 1000
+MAX_RETRY_DELAY_SECONDS = 7 * 24 * 3600.0
+
+_SQL_TABLE_EXISTS = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?"
+
+_SQL_AGENT_COLUMNS = "id, status, config, revision, created_at, updated_at"
+_SQL_GET_AGENT = (
+    f"SELECT {_SQL_AGENT_COLUMNS} FROM agents "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND id = ?"
+)
+_SQL_LIST_AGENTS = (
+    f"SELECT {_SQL_AGENT_COLUMNS} FROM agents "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? ORDER BY id"
+)
+_SQL_INSERT_AGENT = (
+    "INSERT INTO agents (user_id, workspace_id, id, status, config, revision, created_at, "
+    "updated_at) VALUES (?, ?, ?, 'enabled', ?, ?, ?, ?)"
+)
+_SQL_UPDATE_AGENT = (
+    "UPDATE agents SET status = ?, config = ?, revision = ?, updated_at = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND id = ? AND revision = ?"
+)
+
+_SQL_TASK_COLUMNS = (
+    "id, agent_id, objective, status, attempts, max_attempts, runs, available_at, created_at, "
+    "updated_at, started_at, finished_at, lease_owner, lease_expires_at, execution_id, result, "
+    "error_code, error_message, hand_backs, dedupe_key, schedule_id, scheduled_for, "
+    "trigger_id, source_task_id, chain_root, chain_depth"
+)
+_SQL_GET_TASK = (
+    f"SELECT {_SQL_TASK_COLUMNS} FROM agent_tasks "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND id = ?"
+)
+# The token and the hard end of a claim. Read only to compare and to bound an
+# extension: neither is ever part of a record handed to a caller.
+_SQL_GET_LEASE = (
+    "SELECT status, lease_token, lease_deadline FROM agent_tasks "
+    "WHERE user_id = ? AND workspace_id = ? AND id = ?"
+)
+_SQL_LIST_TASKS = (
+    f"SELECT {_SQL_TASK_COLUMNS} FROM agent_tasks "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND (? IS NULL OR status = ?) "
+    "AND (? IS NULL OR agent_id = ?) ORDER BY queue_seq DESC LIMIT ?"
+)
+# First in, first out, among the tasks whose time has come and whose agent a
+# person has not disabled.
+# No LIMIT: the reader takes rows until one is of an agent it does not skip,
+# and stops there. The rows come off the index in order, one at a time.
+# For a store that only looks (``read_only``): the same two statements for a
+# database that has not had a later migration. Every column a later
+# migration added has a constant default, so a reader names that default
+# where the column is not there yet, and gets the row the migration would
+# have made. Version 7 is slice 1 (no key, no schedule), version 8 is
+# slice 2 (no trigger, no chain).
+OLDEST_READABLE_VERSION = 7
+# Every version a look can read, and how. 7 and 8 have statements of their
+# own below. 9 is read with the newest statements: migration 10 added a
+# column to the usage ledger and a table of pruned keys, and no statement a
+# look uses names either (ADR-0020, section 12.7). Whoever adds migration 11
+# decides again, and a test fails until this says how version 10 is read.
+READABLE_VERSIONS: frozenset[int] = frozenset({7, 8, 9, 10})
+_TASK_COLUMNS_BEFORE_8 = (
+    "id, agent_id, objective, status, attempts, max_attempts, runs, available_at, created_at, "
+    "updated_at, started_at, finished_at, lease_owner, lease_expires_at, execution_id, result, "
+    "error_code, error_message, hand_backs"
+)
+_TASK_COLUMNS_OF_9 = "'' AS trigger_id, '' AS source_task_id, '' AS chain_root, 0 AS chain_depth"
+_TASK_COLUMNS_V7 = (
+    f"{_TASK_COLUMNS_BEFORE_8}, '' AS dedupe_key, '' AS schedule_id, NULL AS scheduled_for, "
+    f"{_TASK_COLUMNS_OF_9}"
+)
+_TASK_COLUMNS_V8 = (
+    f"{_TASK_COLUMNS_BEFORE_8}, dedupe_key, schedule_id, scheduled_for, {_TASK_COLUMNS_OF_9}"
+)
+_TASK_WHERE = "WHERE user_id = ? AND workspace_id = ? AND id = ?"
+_TASKS_WHERE = (
+    "WHERE user_id = ? AND workspace_id = ? AND (? IS NULL OR status = ?) "
+    "AND (? IS NULL OR agent_id = ?) ORDER BY queue_seq DESC LIMIT ?"
+)
+_SQL_GET_TASK_V7 = f"SELECT {_TASK_COLUMNS_V7} FROM agent_tasks {_TASK_WHERE}"  # noqa: S608 - constants only
+_SQL_GET_TASK_V8 = f"SELECT {_TASK_COLUMNS_V8} FROM agent_tasks {_TASK_WHERE}"  # noqa: S608 - constants only
+_SQL_LIST_TASKS_V7 = f"SELECT {_TASK_COLUMNS_V7} FROM agent_tasks {_TASKS_WHERE}"  # noqa: S608 - constants only
+_SQL_LIST_TASKS_V8 = f"SELECT {_TASK_COLUMNS_V8} FROM agent_tasks {_TASKS_WHERE}"  # noqa: S608 - constants only
+_SQL_NEXT_DUE = (
+    "SELECT id, agent_id FROM agent_tasks "
+    "WHERE user_id = ? AND workspace_id = ? AND status = 'queued' AND available_at <= ? "
+    "AND (? IS NULL OR agent_id = ?) AND agent_id IN ("
+    "SELECT id FROM agents WHERE user_id = ? AND workspace_id = ? AND status = 'enabled') "
+    "ORDER BY queue_seq"
+)
+_SQL_EXPIRED_TASKS = (
+    "SELECT id FROM agent_tasks "
+    "WHERE user_id = ? AND workspace_id = ? AND status = 'running' AND lease_expires_at <= ? "
+    "ORDER BY queue_seq"
+)
+_SQL_NEXT_QUEUE_SEQ = (
+    "SELECT COALESCE(MAX(queue_seq), 0) + 1 FROM agent_tasks WHERE user_id = ? AND workspace_id = ?"
+)
+_SQL_INSERT_TASK = (
+    "INSERT INTO agent_tasks (user_id, workspace_id, id, agent_id, objective, status, "
+    "queue_seq, attempts, max_attempts, runs, available_at, created_at, updated_at, "
+    "dedupe_key, schedule_id, scheduled_for, trigger_id, source_task_id, chain_root, "
+    "chain_depth) "
+    "VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+_SQL_TASK_BY_KEY = (
+    "SELECT id FROM agent_tasks "
+    "WHERE user_id = ? AND workspace_id = ? AND agent_id = ? AND dedupe_key = ?"
+)
+# A key whose task was pruned (slice 4) is still taken: the prune writes it
+# here in the transaction that removes the task.
+_SQL_PRUNED_KEY = (
+    "SELECT task_id, pruned_at FROM agent_pruned_keys "
+    "WHERE user_id = ? AND workspace_id = ? AND agent_id = ? AND dedupe_key = ?"
+)
+# The agents that have a task running now. Asked for the agents that run one
+# task at a time: their other tasks wait.
+_SQL_RUNNING_AGENTS = (
+    "SELECT DISTINCT agent_id FROM agent_tasks "
+    "WHERE user_id = ? AND workspace_id = ? AND status = 'running'"
+)
+_SQL_AGENT_IS_RUNNING = (
+    "SELECT 1 FROM agent_tasks "
+    "WHERE user_id = ? AND workspace_id = ? AND agent_id = ? AND status = 'running' LIMIT 1"
+)
+_SQL_CLAIM_TASK = (
+    "UPDATE agent_tasks SET status = 'running', attempts = attempts + 1, runs = runs + 1, "
+    "lease_token = ?, lease_owner = ?, lease_expires_at = ?, lease_deadline = ?, "
+    "started_at = ?, finished_at = NULL, updated_at = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND id = ? AND status = 'queued'"
+)
+_SQL_EXTEND_LEASE = (
+    "UPDATE agent_tasks SET lease_expires_at = ?, updated_at = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND id = ? AND status = 'running' "
+    "AND lease_token = ?"
+)
+# How a claim ends, whoever ends it: the lease is cleared with the same write
+# that says what became of the task.
+_SQL_END_CLAIM = (
+    "UPDATE agent_tasks SET status = ?, attempts = ?, hand_backs = ?, available_at = ?, "
+    "finished_at = ?, execution_id = ?, result = ?, error_code = ?, error_message = ?, "
+    "updated_at = ?, "
+    "lease_token = '', lease_owner = '', lease_expires_at = NULL, lease_deadline = NULL "
+    "WHERE user_id = ? AND workspace_id = ? AND id = ? AND status = 'running'"
+)
+_SQL_CANCEL_TASK = (
+    "UPDATE agent_tasks SET status = 'cancelled', finished_at = ?, updated_at = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND id = ? AND status = 'queued'"
+)
+_SQL_REQUEUE_TASK = (
+    "UPDATE agent_tasks SET status = 'queued', max_attempts = ?, hand_backs = 0, "
+    "available_at = ?, finished_at = NULL, updated_at = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND id = ? AND status IN ('failed', 'cancelled')"
+)
+_SQL_COUNT_TASKS = (
+    "SELECT agent_id, status, COUNT(*) FROM agent_tasks "
+    "WHERE user_id = ? AND workspace_id = ? GROUP BY agent_id, status"
+)
+
+_SQL_RUN_COLUMNS = (
+    "task_id, run, agent_id, worker, started_at, finished_at, outcome, counted, execution_id, "
+    "error_code, iterations, tool_calls, model_calls, input_tokens, output_tokens, currency, cost"
+)
+_SQL_INSERT_RUN = (
+    "INSERT INTO agent_runs (user_id, workspace_id, task_id, run, agent_id, worker, started_at, "
+    "outcome, counted) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', 1)"
+)
+_SQL_END_RUN = (
+    "UPDATE agent_runs SET finished_at = ?, outcome = ?, counted = ?, execution_id = ?, "
+    "error_code = ?, iterations = ?, tool_calls = ?, model_calls = ?, input_tokens = ?, "
+    "output_tokens = ?, currency = ?, cost = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND task_id = ? AND run = ? AND outcome = 'running'"
+)
+# In the order the runs were claimed. Not by ``started_at``: two claims can
+# share a timestamp on a coarse clock, and the row order can't tie.
+_SQL_LIST_RUNS = (
+    f"SELECT {_SQL_RUN_COLUMNS} FROM agent_runs "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND (? IS NULL OR agent_id = ?) "
+    "AND (? IS NULL OR task_id = ?) ORDER BY rowid DESC LIMIT ?"
+)
+_SQL_ALL_RUNS = (
+    f"SELECT {_SQL_RUN_COLUMNS} FROM agent_runs "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND (? IS NULL OR agent_id = ?) "
+    "ORDER BY rowid"
+)
+# The runs that started at or after a moment, for a trend. ``started_at`` is
+# written with one width (:func:`_stamp`), so text compares as time does.
+_SQL_RUNS_SINCE = (
+    f"SELECT {_SQL_RUN_COLUMNS} FROM agent_runs "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND (? IS NULL OR agent_id = ?) "
+    "AND started_at >= ? ORDER BY rowid"
+)
+
+# Triggers (slice 3). The columns of a stored trigger, in the order
+# :func:`trigger_record` reads them: shared with the trigger store, which is
+# the only thing that writes one.
+TRIGGER_COLUMNS = (
+    "id, source_agent_id, on_status, target_agent_id, objective, status, max_attempts, fired, "
+    "skipped, last_fired_at, last_task_id, revision, created_at, updated_at"
+)
+# The enabled triggers an ending of this agent's task sets off, in a fixed
+# order, and never more than a bounded number of them.
+_SQL_TRIGGERS_FOR = (
+    f"SELECT {TRIGGER_COLUMNS} FROM agent_triggers "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND source_agent_id = ? AND status = 'enabled' "
+    "AND on_status IN (?, 'any') ORDER BY id LIMIT ?"
+)
+_SQL_TASK_OF_TRIGGER = (
+    "SELECT id FROM agent_tasks "
+    "WHERE user_id = ? AND workspace_id = ? AND trigger_id = ? AND source_task_id = ?"
+)
+_SQL_COUNT_CHAIN = (
+    "SELECT COUNT(*) FROM agent_tasks WHERE user_id = ? AND workspace_id = ? AND chain_root = ?"
+)
+_SQL_TRIGGER_FIRED = (
+    "UPDATE agent_triggers SET fired = fired + 1, last_fired_at = ?, last_task_id = ?, "
+    "updated_at = ? WHERE user_id = ? AND workspace_id = ? AND id = ?"
+)
+_SQL_TRIGGER_SKIPPED = (
+    "UPDATE agent_triggers SET skipped = skipped + 1, updated_at = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND id = ?"
+)
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _stamp(moment: datetime) -> str:
+    """UTC, always with microseconds: text that sorts the way time does."""
+    try:
+        return moment.astimezone(UTC).isoformat(timespec="microseconds")
+    except (OverflowError, ValueError):
+        # 9999-12-31T23:59:59-12:00 is a valid moment that has no UTC form
+        # in a four-digit year.
+        raise StorageError("a date and time must be expressible in UTC") from None
+
+
+def _moment(value: object, what: str) -> datetime:
+    try:
+        moment = datetime.fromisoformat(str(value))
+    except ValueError:
+        raise StorageError(f"{what} is not a stored date and time") from None
+    if moment.tzinfo is None:
+        raise StorageError(f"{what} is not a stored date and time")
+    return moment
+
+
+def _optional_moment(value: object, what: str) -> datetime | None:
+    return None if value is None else _moment(value, what)
+
+
+def _money(amount: Decimal) -> str:
+    return format(amount.normalize(), "f") if amount else "0"
+
+
+def config_hash(document: str) -> str:
+    """SHA-256 of an agent's configuration, as the text that is stored."""
+    return hashlib.sha256(document.encode("utf-8")).hexdigest()
+
+
+class SQLiteAgentStore:
+    """An :class:`~vanthor.memory.agents.AgentRegistry` and
+    :class:`~vanthor.memory.agents.TaskQueue` in one SQLite file.
+
+    Creating the store creates the file (and its directory) if needed and
+    brings the schema up to date. It never keeps a connection open.
+
+    ``read_only=True`` is the store of a command that only looks (ADR-0020,
+    section 11.7). It creates nothing and migrates nothing: the file is read
+    at the schema version it has, from slice 1's on
+    (:data:`OLDEST_READABLE_VERSION`). Every method that writes raises
+    :class:`~vanthor.core.errors.StorageError`, and so does a read of a
+    version this code has no statement for.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        busy_timeout_seconds: float = DEFAULT_BUSY_TIMEOUT_SECONDS,
+        clock: Callable[[], datetime] = _now,
+        read_only: bool = False,
+    ) -> None:
+        self._database = SQLiteDatabase(
+            path,
+            busy_timeout_seconds=busy_timeout_seconds,
+            label="agent database",
+            read_only=read_only,
+        )
+        self._clock = clock
+        if not read_only:
+            self._database.prepare()
+
+    @property
+    def path(self) -> Path:
+        return self._database.path
+
+    # ================================================================ agents
+    def get_agent(self, scope: Scope, agent_id: str) -> AgentRecord | None:
+        with self._database.transaction(write=False) as connection:
+            readable_version(self._database, connection)
+            return _get_agent(connection, scope, agent_id)
+
+    def list_agents(self, scope: Scope) -> tuple[AgentRecord, ...]:
+        with self._database.transaction(write=False) as connection:
+            readable_version(self._database, connection)
+            rows = connection.execute(
+                _SQL_LIST_AGENTS, (scope.user_id, scope.workspace_id)
+            ).fetchall()
+        return tuple(_agent_record(scope, row) for row in rows)
+
+    def create_agent(
+        self, scope: Scope, agent_id: str, config: AgentConfig, *, actor: str, confirmation: str
+    ) -> AgentRecord:
+        if re.fullmatch(IDENTIFIER_PATTERN, agent_id) is None:
+            raise StorageError(
+                "an agent ID must be 1 to 64 letters, digits, dots, dashes or underscores, "
+                "and start with a letter or a digit"
+            )
+        document = config.model_dump_json()
+        entry = _agent_entry(
+            AGENT_CREATED, actor, agent_id, "enabled", config, document, confirmation
+        )
+        with self._database.transaction(write=True) as connection:
+            if _get_agent(connection, scope, agent_id) is not None:
+                # An ID is an identity: its history must stay one agent's.
+                raise StorageError(
+                    f"there already is an agent {agent_id} for {scope}: an agent's ID is "
+                    "never reused"
+                )
+            now = self._clock()
+            stamp = now.isoformat()
+            connection.execute(
+                _SQL_INSERT_AGENT,
+                (
+                    scope.user_id,
+                    scope.workspace_id,
+                    agent_id,
+                    document,
+                    uuid.uuid4().hex,
+                    stamp,
+                    stamp,
+                ),
+            )
+            append_record(connection, scope, entry, now)
+            created = _get_agent(connection, scope, agent_id)
+        if created is None:  # pragma: no cover - it was written in this transaction
+            raise StorageError(f"agent {agent_id} disappeared while it was being stored")
+        return created
+
+    def update_agent(
+        self,
+        scope: Scope,
+        agent_id: str,
+        *,
+        expected_revision: str,
+        config: AgentConfig | None = None,
+        status: AgentStatus | None = None,
+        actor: str,
+        confirmation: str,
+    ) -> AgentRecord:
+        with self._database.transaction(write=True) as connection:
+            existing = _get_agent(connection, scope, agent_id)
+            if existing is None:
+                raise StorageError(f"there is no agent {agent_id} for {scope}")
+            if existing.revision != expected_revision:
+                raise StorageError(
+                    f"agent {agent_id} was changed by another command in the meantime: "
+                    "nothing was written, run the command again"
+                )
+            new_config = existing.config if config is None else config
+            new_status = existing.status if status is None else status
+            document = new_config.model_dump_json()
+            entry = _agent_entry(
+                AGENT_CHANGED, actor, agent_id, new_status, new_config, document, confirmation
+            )
+            now = self._clock()
+            connection.execute(
+                _SQL_UPDATE_AGENT,
+                (
+                    new_status,
+                    document,
+                    uuid.uuid4().hex,
+                    now.isoformat(),
+                    scope.user_id,
+                    scope.workspace_id,
+                    agent_id,
+                    expected_revision,
+                ),
+            )
+            append_record(connection, scope, entry, now)
+            updated = _get_agent(connection, scope, agent_id)
+        if updated is None:  # pragma: no cover - it was written in this transaction
+            raise StorageError(f"agent {agent_id} disappeared while it was being stored")
+        return updated
+
+    # ================================================================ the queue
+    def enqueue(
+        self,
+        scope: Scope,
+        agent_id: str,
+        objective: str,
+        *,
+        actor: str,
+        max_attempts: int | None = None,
+        available_at: datetime | None = None,
+    ) -> TaskRecord:
+        return self._enqueue(scope, agent_id, objective, "", actor, max_attempts, available_at).task
+
+    def enqueue_once(
+        self,
+        scope: Scope,
+        agent_id: str,
+        objective: str,
+        *,
+        dedupe_key: str,
+        actor: str,
+        max_attempts: int | None = None,
+        available_at: datetime | None = None,
+    ) -> Enqueued:
+        if re.fullmatch(DEDUPE_KEY_PATTERN, dedupe_key) is None:
+            raise StorageError(
+                "a task's key must be 1 to 64 letters, digits or . _ : - and start with a "
+                "letter or a digit"
+            )
+        return self._enqueue(
+            scope, agent_id, objective, dedupe_key, actor, max_attempts, available_at
+        )
+
+    def _enqueue(
+        self,
+        scope: Scope,
+        agent_id: str,
+        objective: str,
+        dedupe_key: str,
+        actor: str,
+        max_attempts: int | None,
+        available_at: datetime | None,
+    ) -> Enqueued:
+        check_objective(objective)
+        if max_attempts is not None and not 1 <= max_attempts <= MAX_ATTEMPTS:
+            raise StorageError(f"a task may have 1 to {MAX_ATTEMPTS} attempts")
+        if available_at is not None and available_at.tzinfo is None:
+            raise StorageError("a task's start time needs a time zone")
+        with self._database.transaction(write=True) as connection:
+            agent = _get_agent(connection, scope, agent_id)
+            if agent is None:
+                raise StorageError(f"there is no agent {agent_id} for {scope}")
+            if dedupe_key:
+                # Looked up under the write lock that the insert below is
+                # made under: of two callers with one key, the second finds
+                # the first one's task here. Nothing is written for it, so
+                # there is nothing for the audit log to say.
+                row = connection.execute(
+                    _SQL_TASK_BY_KEY, (scope.user_id, scope.workspace_id, agent_id, dedupe_key)
+                ).fetchone()
+                if row is not None:
+                    return Enqueued(task=_existing(connection, scope, str(row[0])), created=False)
+                pruned = connection.execute(
+                    _SQL_PRUNED_KEY, (scope.user_id, scope.workspace_id, agent_id, dedupe_key)
+                ).fetchone()
+                if pruned is not None:
+                    # The task that held the key is gone, and the key is
+                    # not free: "one task per key, ever" outlives the task.
+                    # There is no task to hand back, so this is its own
+                    # kind of answer, which says what happened.
+                    raise DedupeKeyPruned(
+                        f"agent {agent_id} already had a task with the key {dedupe_key} "
+                        f"(task {pruned[0]}, removed by `vanthor agents prune` on "
+                        f"{str(pruned[1])[:10]}). A key is never free again: nothing was "
+                        "queued. Use another key to queue this as new work",
+                        agent_id=agent_id,
+                        dedupe_key=dedupe_key,
+                        task_id=str(pruned[0]),
+                        pruned_at=str(pruned[1]),
+                    )
+            now = self._clock()
+            task_id = insert_task(
+                connection,
+                scope,
+                agent,
+                objective,
+                now=now,
+                actor=actor,
+                max_attempts=max_attempts,
+                available_at=available_at,
+                dedupe_key=dedupe_key,
+            )
+            return Enqueued(task=_existing(connection, scope, task_id), created=True)
+
+    def get_task(self, scope: Scope, task_id: str) -> TaskRecord | None:
+        with self._database.transaction(write=False) as connection:
+            return read_task(self._database, connection, scope, task_id)
+
+    def list_tasks(
+        self,
+        scope: Scope,
+        *,
+        status: TaskStatus | None = None,
+        agent_id: str | None = None,
+        limit: int = 50,
+    ) -> tuple[TaskRecord, ...]:
+        _check_limit(limit)
+        values = (scope.user_id, scope.workspace_id, status, status, agent_id, agent_id, limit)
+        with self._database.transaction(write=False) as connection:
+            version = readable_version(self._database, connection)
+            if version == 7:
+                rows = connection.execute(_SQL_LIST_TASKS_V7, values).fetchall()
+            elif version == 8:
+                rows = connection.execute(_SQL_LIST_TASKS_V8, values).fetchall()
+            else:
+                rows = connection.execute(_SQL_LIST_TASKS, values).fetchall()
+        return tuple(_task_record(scope, row) for row in rows)
+
+    def next_due(
+        self,
+        scope: Scope,
+        *,
+        agent_id: str | None = None,
+        skip_agents: Collection[str] = (),
+    ) -> TaskRecord | None:
+        key = (scope.user_id, scope.workspace_id)
+        with self._database.transaction(write=False) as connection:
+            # Agents that run one task at a time and have one running: their
+            # other tasks are not due until it is over. (This only keeps a
+            # worker from looking at them. What keeps two of them from
+            # running is the same check in ``claim``, under the write lock.)
+            held = {
+                str(row[0])
+                for row in connection.execute(_SQL_RUNNING_AGENTS, key).fetchall()
+                if _one_at_a_time(connection, scope, str(row[0]))
+            }
+            cursor = connection.execute(
+                _SQL_NEXT_DUE, (*key, _stamp(self._clock()), agent_id, agent_id, *key)
+            )
+            found = next(
+                (str(row[0]) for row in cursor if row[1] not in skip_agents and row[1] not in held),
+                None,
+            )
+            cursor.close()
+            if found is None:
+                return None
+            return read_task(self._database, connection, scope, found)
+
+    def claim(
+        self,
+        scope: Scope,
+        task_id: str,
+        *,
+        worker: str,
+        agent_revision: str,
+        lease_seconds: float = DEFAULT_LEASE_SECONDS,
+    ) -> Claim | None:
+        _check_lease(lease_seconds)
+        if re.fullmatch(WORKER_PATTERN, worker) is None:
+            raise StorageError("a worker's name must be 1 to 64 letters, digits or . _ : -")
+        key = (scope.user_id, scope.workspace_id)
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            task = _get_task(connection, scope, task_id)
+            if task is None or not task.is_due(now):
+                return None
+            agent = _get_agent(connection, scope, task.agent_id)
+            if agent is None or agent.status != "enabled" or agent.revision != agent_revision:
+                return None
+            if (
+                agent.config.one_at_a_time
+                and connection.execute(_SQL_AGENT_IS_RUNNING, (*key, agent.id)).fetchone()
+                is not None
+            ):
+                # Decided here, under the write lock, and nowhere else: of
+                # two workers that each go for a task of this agent, the
+                # second one finds the first one's task running.
+                return None
+            token = secrets.token_hex(16)
+            # A claim can be extended, but never past the end of the longest
+            # run its agent may have: a worker that is still extending it
+            # then is stuck, not working.
+            deadline = now + timedelta(seconds=agent.config.timeout_seconds + LEASE_GRACE_SECONDS)
+            expires = min(now + timedelta(seconds=lease_seconds), deadline)
+            run = task.runs + 1
+            connection.execute(
+                _SQL_CLAIM_TASK,
+                (
+                    token,
+                    worker,
+                    _stamp(expires),
+                    _stamp(deadline),
+                    _stamp(now),
+                    _stamp(now),
+                    *key,
+                    task_id,
+                ),
+            )
+            connection.execute(_SQL_INSERT_RUN, (*key, task_id, run, agent.id, worker, _stamp(now)))
+            append_record(
+                connection,
+                scope,
+                AuditEntry(
+                    type=TASK_CLAIMED,
+                    actor=WORKER_ACTOR,
+                    data={
+                        "task": task_id,
+                        "agent": agent.id,
+                        "run": run,
+                        "attempt": task.attempts + 1,
+                        "worker": worker,
+                        "config_sha256": config_hash(agent.config.model_dump_json()),
+                    },
+                ),
+                now,
+            )
+            claimed = _get_task(connection, scope, task_id)
+        if claimed is None:  # pragma: no cover - it was written in this transaction
+            raise StorageError(f"task {task_id} disappeared while it was being claimed")
+        return Claim(task=claimed, agent=agent, lease_token=token, run=run)
+
+    def heartbeat(
+        self,
+        scope: Scope,
+        task_id: str,
+        lease_token: str,
+        *,
+        lease_seconds: float = DEFAULT_LEASE_SECONDS,
+    ) -> bool:
+        _check_lease(lease_seconds)
+        key = (scope.user_id, scope.workspace_id)
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            deadline = _held(connection, scope, task_id, lease_token)
+            if deadline is None or deadline <= now:
+                return False
+            expires = min(now + timedelta(seconds=lease_seconds), deadline)
+            connection.execute(
+                _SQL_EXTEND_LEASE, (_stamp(expires), _stamp(now), *key, task_id, lease_token)
+            )
+            return True
+
+    def finish(
+        self,
+        scope: Scope,
+        task_id: str,
+        lease_token: str,
+        outcome: TaskOutcome,
+        *,
+        retry_delay_seconds: float = DEFAULT_RETRY_DELAY_SECONDS,
+    ) -> Finished:
+        if not 0 <= retry_delay_seconds <= MAX_RETRY_DELAY_SECONDS:
+            raise StorageError("a retry delay must be between 0 seconds and 7 days")
+        key = (scope.user_id, scope.workspace_id)
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            task = _get_task(connection, scope, task_id)
+            if task is None or _held(connection, scope, task_id, lease_token) is None:
+                # Not this worker's any more. Whatever it did, the task's
+                # story has gone on without it, and is not rewritten.
+                return Finished(accepted=False, task=task)
+            completed = outcome.state == COMPLETED
+            # Handed back: the run made no model call, and for a reason that
+            # passes by itself. Anything else that ended early would end the
+            # same way next time, so it is an attempt like any other.
+            handed_back = (
+                not completed and not outcome.attempted and outcome.error_code in HAND_BACK_CODES
+            )
+            counted = not handed_back
+            attempts = task.attempts if counted else task.attempts - 1
+            hand_backs = task.hand_backs + (1 if handed_back else 0)
+            error_code, error_message = outcome.error_code, outcome.error_message
+            delay = retry_delay_seconds
+            status: TaskStatus
+            if completed:
+                status, error_code, error_message = "completed", "", ""
+            elif handed_back and hand_backs >= MAX_HAND_BACKS:
+                # Bounded: a task nobody can start is not claimed forever.
+                status = "failed"
+                error_message = (
+                    f"the task was handed back {hand_backs} times before a first model call "
+                    f"(the last time: {outcome.error_code}) and is not tried again by itself"
+                )
+                error_code = HANDED_BACK_TOO_OFTEN
+            elif attempts < task.max_attempts:
+                status = "queued"
+                # Backoff. Twice as long after every hand-back: whatever kept
+                # the run from starting is given more time each time. And
+                # twice as long after every attempt that failed, for the
+                # same reason: a provider that is down is not helped by
+                # being asked again at once, or at a steady beat.
+                delay = backoff_seconds(delay, hand_backs if handed_back else attempts)
+            else:
+                status = "failed"
+            available = now + timedelta(seconds=delay) if status == "queued" else task.available_at
+            connection.execute(
+                _SQL_END_CLAIM,
+                (
+                    status,
+                    attempts,
+                    hand_backs,
+                    _stamp(available),
+                    None if status == "queued" else _stamp(now),
+                    outcome.execution_id,
+                    outcome.result if completed else None,
+                    error_code,
+                    error_message,
+                    _stamp(now),
+                    *key,
+                    task_id,
+                ),
+            )
+            connection.execute(
+                _SQL_END_RUN,
+                (
+                    _stamp(now),
+                    outcome.state,
+                    1 if counted else 0,
+                    outcome.execution_id,
+                    "" if completed else outcome.error_code,
+                    outcome.iterations,
+                    outcome.tool_calls,
+                    outcome.model_calls,
+                    outcome.input_tokens,
+                    outcome.output_tokens,
+                    outcome.currency,
+                    None if outcome.cost is None else _money(outcome.cost),
+                    *key,
+                    task_id,
+                    task.runs,
+                ),
+            )
+            append_record(
+                connection,
+                scope,
+                AuditEntry(
+                    type=TASK_FINISHED,
+                    actor=WORKER_ACTOR,
+                    execution_id=outcome.execution_id,
+                    data={
+                        "task": task_id,
+                        "agent": task.agent_id,
+                        "run": task.runs,
+                        "state": outcome.state,
+                        "counted": counted,
+                        "status": status,
+                    },
+                ),
+                now,
+            )
+            ended = _get_task(connection, scope, task_id)
+            # A task that failed because it was handed back too often never
+            # ran: every start ended before a first model call (the stop
+            # file, a budget with no room). A `failed` trigger is about work
+            # that was tried and went wrong, and its follow-up would be
+            # queued into the same stop or the same empty budget. So nothing
+            # fires, and nothing is recorded as skipped: no trigger was due.
+            # A person who retries the task gets its triggers when that run
+            # ends.
+            never_ran = status == "failed" and error_code == HANDED_BACK_TOO_OFTEN
+            # The ending and what it sets off are one write: a follow-up
+            # can't exist without the ending it follows, or the other way.
+            fired, notices = (
+                ((), ())
+                if never_ran
+                else fire_triggers(self._database, connection, scope, ended, now)
+            )
+            return Finished(
+                accepted=True,
+                task=ended,
+                handed_back=handed_back,
+                fired=fired,
+                trigger_notices=notices,
+            )
+
+    def recover_expired(self, scope: Scope) -> tuple[Recovered, ...]:
+        key = (scope.user_id, scope.workspace_id)
+        recovered: list[Recovered] = []
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            rows = connection.execute(_SQL_EXPIRED_TASKS, (*key, _stamp(now))).fetchall()
+            for (task_id,) in rows:
+                task = _get_task(connection, scope, str(task_id))
+                if task is None:  # pragma: no cover - selected in this transaction
+                    continue
+                requeue = task.attempts < task.max_attempts
+                status: TaskStatus = "queued" if requeue else "failed"
+                connection.execute(
+                    _SQL_END_CLAIM,
+                    (
+                        status,
+                        # Counted: nobody can say how far the run got.
+                        task.attempts,
+                        task.hand_backs,
+                        _stamp(now) if requeue else _stamp(task.available_at),
+                        None if requeue else _stamp(now),
+                        "",
+                        None,
+                        LEASE_EXPIRED,
+                        "the worker that held this task stopped reporting before the run "
+                        "ended. What the run did before that is not known",
+                        _stamp(now),
+                        *key,
+                        task.id,
+                    ),
+                )
+                connection.execute(
+                    _SQL_END_RUN,
+                    (
+                        _stamp(now),
+                        ABANDONED,
+                        1,
+                        "",
+                        LEASE_EXPIRED,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        "",
+                        None,
+                        *key,
+                        task.id,
+                        task.runs,
+                    ),
+                )
+                append_record(
+                    connection,
+                    scope,
+                    AuditEntry(
+                        type=TASK_LEASE_EXPIRED,
+                        actor=WORKER_ACTOR,
+                        data={
+                            "task": task.id,
+                            "agent": task.agent_id,
+                            "run": task.runs,
+                            "worker": task.lease_owner,
+                            "status": status,
+                        },
+                    ),
+                    now,
+                )
+                after = _get_task(connection, scope, task.id)
+                if after is not None:
+                    # A task that failed here has ended like any other.
+                    fired, notices = fire_triggers(self._database, connection, scope, after, now)
+                    recovered.append(
+                        Recovered(
+                            task=after,
+                            worker=task.lease_owner,
+                            requeued=requeue,
+                            fired=fired,
+                            trigger_notices=notices,
+                        )
+                    )
+        return tuple(recovered)
+
+    def cancel_task(self, scope: Scope, task_id: str, *, actor: str) -> TaskRecord:
+        key = (scope.user_id, scope.workspace_id)
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            task = _existing(connection, scope, task_id)
+            if task.status != "queued":
+                hint = (
+                    ": it is running. `vanthor stop` ends every run before its next step"
+                    if task.status == "running"
+                    else ""
+                )
+                raise StorageError(
+                    f"task {task_id} is {task.status}, and only a queued task can be "
+                    f"cancelled{hint}"
+                )
+            connection.execute(_SQL_CANCEL_TASK, (_stamp(now), _stamp(now), *key, task_id))
+            append_record(
+                connection,
+                scope,
+                AuditEntry(
+                    type=TASK_CANCELLED, actor=actor, data={"task": task_id, "agent": task.agent_id}
+                ),
+                now,
+            )
+            return _existing(connection, scope, task_id)
+
+    def retry_task(self, scope: Scope, task_id: str, *, actor: str) -> TaskRecord:
+        key = (scope.user_id, scope.workspace_id)
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            task = _existing(connection, scope, task_id)
+            if task.status not in {"failed", "cancelled"}:
+                raise StorageError(
+                    f"task {task_id} is {task.status}: only a failed or cancelled task can be "
+                    "put back in the queue"
+                )
+            allowed = max(task.max_attempts, task.attempts + 1)
+            # A task that was cancelled before its time still waits for it.
+            connection.execute(
+                _SQL_REQUEUE_TASK,
+                (allowed, _stamp(max(now, task.available_at)), _stamp(now), *key, task_id),
+            )
+            append_record(
+                connection,
+                scope,
+                AuditEntry(
+                    type=TASK_REQUEUED,
+                    actor=actor,
+                    data={"task": task_id, "agent": task.agent_id, "max_attempts": allowed},
+                ),
+                now,
+            )
+            return _existing(connection, scope, task_id)
+
+    # ================================================================ history
+    def list_runs(
+        self,
+        scope: Scope,
+        *,
+        agent_id: str | None = None,
+        task_id: str | None = None,
+        limit: int = 50,
+    ) -> tuple[RunRecord, ...]:
+        _check_limit(limit)
+        with self._database.transaction(write=False) as connection:
+            readable_version(self._database, connection)
+            rows = connection.execute(
+                _SQL_LIST_RUNS,
+                (scope.user_id, scope.workspace_id, agent_id, agent_id, task_id, task_id, limit),
+            ).fetchall()
+        return tuple(_run_record(row) for row in rows)
+
+    def metrics(self, scope: Scope, *, agent_id: str | None = None) -> tuple[AgentMetrics, ...]:
+        key = (scope.user_id, scope.workspace_id)
+        with self._database.transaction(write=False) as connection:
+            readable_version(self._database, connection)
+            agents = [
+                str(row[0])
+                for row in connection.execute(_SQL_LIST_AGENTS, key).fetchall()
+                if agent_id is None or row[0] == agent_id
+            ]
+            counts = connection.execute(_SQL_COUNT_TASKS, key).fetchall()
+            rows = connection.execute(_SQL_ALL_RUNS, (*key, agent_id, agent_id)).fetchall()
+        runs = [_run_record(row) for row in rows]
+        return tuple(
+            _metrics(
+                name,
+                {str(status): int(count) for agent, status, count in counts if agent == name},
+                [run for run in runs if run.agent_id == name],
+            )
+            for name in agents
+        )
+
+    def trends(
+        self,
+        scope: Scope,
+        *,
+        by: TrendBy,
+        periods: int = DEFAULT_TREND_PERIODS,
+        agent_id: str | None = None,
+    ) -> tuple[AgentTrend, ...]:
+        if not 1 <= periods <= MAX_TREND_PERIODS:
+            raise StorageError(f"a trend has 1 to {MAX_TREND_PERIODS} periods")
+        key = (scope.user_id, scope.workspace_id)
+        starts = period_starts(self._clock(), by, periods)
+        with self._database.transaction(write=False) as connection:
+            readable_version(self._database, connection)
+            agents = [
+                str(row[0])
+                for row in connection.execute(_SQL_LIST_AGENTS, key).fetchall()
+                if agent_id is None or row[0] == agent_id
+            ]
+            rows = connection.execute(
+                _SQL_RUNS_SINCE, (*key, agent_id, agent_id, _stamp(starts[0]))
+            ).fetchall()
+        runs = [_run_record(row) for row in rows]
+        return tuple(
+            AgentTrend(
+                agent_id=name,
+                by=by,
+                periods=tuple(
+                    TrendPeriod(
+                        key=f"{start:%Y-%m-%d}",
+                        start=start,
+                        # The same arithmetic as the totals, over the runs
+                        # that started in this period. A run that started
+                        # before the period's end and ended after it is in
+                        # the period it started in.
+                        metrics=_metrics(
+                            name,
+                            {},
+                            [
+                                run
+                                for run in runs
+                                if run.agent_id == name
+                                and bucket_start(run.started_at, by) == start
+                            ],
+                        ),
+                    )
+                    for start in starts
+                ),
+            )
+            for name in agents
+        )
+
+
+def has_agent_tables(path: Path) -> bool:
+    """Whether the database at ``path`` exists and has the agents' tables.
+    Changes nothing: a reader treats a missing or older database as empty."""
+    if not path.is_file():
+        return False
+    database = SQLiteDatabase(path, label="agent database")
+    with database.transaction(write=False) as connection:
+        return connection.execute(_SQL_TABLE_EXISTS, ("agent_tasks",)).fetchone() is not None
+
+
+def readable_version(database: SQLiteDatabase, connection: Connection) -> int:
+    """The schema version a look reads ``connection``'s database at.
+
+    A store that brought its database up to date reads the latest, and is
+    not asked twice. One that only looks (``read_only``) reads the file as
+    it is: this returns the version it has, and raises
+    :class:`~vanthor.core.errors.StorageError` for one this code has no
+    statements for. Asked inside the transaction that reads, so that a
+    migration by another process can't come between the question and the
+    read.
+    """
+    if not database.read_only:
+        return LATEST_VERSION
+    version = schema_version(connection)
+    if version > LATEST_VERSION:
+        raise StorageError(
+            f"the agent database at {database.path} has schema version {version}, and this "
+            f"VANTHOR only knows versions up to {LATEST_VERSION}: upgrade VANTHOR to use it"
+        )
+    if version not in READABLE_VERSIONS:
+        # No statement here was written for this version. Guessing which
+        # columns it has is how a reader shows wrong rows, so it says what
+        # brings the file up to date instead.
+        raise StorageError(
+            f"the agent database at {database.path} has schema version {version}, which this "
+            "VANTHOR can't read without bringing it up to date. A command that changes "
+            "something does that, for example `vanthor agents run-due`"
+        )
+    return version
+
+
+def read_task(
+    database: SQLiteDatabase, connection: Connection, scope: Scope, task_id: str
+) -> TaskRecord | None:
+    """One task, for a look: read at the schema version the database has."""
+    version = readable_version(database, connection)
+    key = (scope.user_id, scope.workspace_id, task_id)
+    if version == 7:
+        row = connection.execute(_SQL_GET_TASK_V7, key).fetchone()
+    elif version == 8:
+        row = connection.execute(_SQL_GET_TASK_V8, key).fetchone()
+    else:
+        row = connection.execute(_SQL_GET_TASK, key).fetchone()
+    return None if row is None else _task_record(scope, row)
+
+
+# ---------------------------------------------------------------- shared with the schedules
+def backoff_seconds(base: float, times: int) -> float:
+    """How long to wait after the ``times``-th failure in a row: ``base``,
+    then twice as long each time, and never more than a week.
+
+    No random part (jitter). Jitter keeps many clients from retrying in
+    step against one server. Here one worker runs one task at a time, and a
+    wait that can be computed by hand is worth more than one that can't.
+    """
+    return min(base * (1 << min(max(times - 1, 0), 32)), MAX_RETRY_DELAY_SECONDS)
+
+
+def check_objective(objective: str) -> None:
+    if not objective.strip():
+        raise StorageError("a task needs an objective")
+    if len(objective) > MAX_OBJECTIVE_CHARS:
+        raise StorageError(f"an objective must fit in {MAX_OBJECTIVE_CHARS} characters")
+
+
+def insert_task(
+    connection: Connection,
+    scope: Scope,
+    agent: AgentRecord,
+    objective: str,
+    *,
+    now: datetime,
+    actor: str,
+    max_attempts: int | None = None,
+    available_at: datetime | None = None,
+    dedupe_key: str = "",
+    schedule_id: str = "",
+    scheduled_for: datetime | None = None,
+    missed: int = 0,
+    trigger_id: str = "",
+    source: TaskRecord | None = None,
+) -> str:
+    """Add a queued task and its audit record, inside the caller's write
+    transaction. The one place a task row is created, whoever queues it: a
+    person (``enqueue``), a schedule's firing or a trigger. Returns the
+    task's ID.
+
+    ``source`` is the task whose ending a trigger answers. The new task is
+    one deeper in that task's chain, and the chain's first task is carried
+    on: both are worked out here, from the stored row, so no caller can
+    hand in a depth of its own."""
+    key = (scope.user_id, scope.workspace_id)
+    task_id = f"tsk_{uuid.uuid4().hex[:16]}"
+    attempts = agent.config.max_attempts if max_attempts is None else max_attempts
+    chained = bool(trigger_id) and source is not None
+    root = (source.chain_root or source.id) if chained and source is not None else ""
+    depth = source.chain_depth + 1 if chained and source is not None else 0
+    (sequence,) = connection.execute(_SQL_NEXT_QUEUE_SEQ, key).fetchone()
+    connection.execute(
+        _SQL_INSERT_TASK,
+        (
+            *key,
+            task_id,
+            agent.id,
+            objective,
+            sequence,
+            attempts,
+            _stamp(now if available_at is None else available_at),
+            _stamp(now),
+            _stamp(now),
+            dedupe_key,
+            schedule_id,
+            None if scheduled_for is None else _stamp(scheduled_for),
+            trigger_id if chained else "",
+            source.id if chained and source is not None else "",
+            root,
+            depth,
+        ),
+    )
+    # The task and the agent, never the objective: the log is forever, and a
+    # task's text is its owner's to delete one day.
+    data: dict[str, object] = {"task": task_id, "agent": agent.id, "max_attempts": attempts}
+    if dedupe_key:
+        data["key"] = dedupe_key
+    if schedule_id and scheduled_for is not None:
+        data |= {
+            "schedule": schedule_id,
+            "scheduled_for": _stamp(scheduled_for),
+            "missed": missed,
+        }
+    if chained and source is not None:
+        data |= {"trigger": trigger_id, "source_task": source.id, "depth": depth}
+    append_record(connection, scope, AuditEntry(type=TASK_ENQUEUED, actor=actor, data=data), now)
+    return task_id
+
+
+# ---------------------------------------------------------------- triggers
+def fire_triggers(
+    database: SQLiteDatabase,
+    connection: Connection,
+    scope: Scope,
+    ended: TaskRecord | None,
+    now: datetime,
+) -> tuple[tuple[Fired, ...], tuple[TriggerNotice, ...]]:
+    """Apply the agent's enabled triggers to a task that has just ended,
+    inside the write transaction that ended it.
+
+    A task that is ``completed`` or ``failed`` has ended. One that went back
+    to the queue has not, and one a person cancelled never sets anything
+    off. (Neither does one that failed without ever having run: ``finish``
+    does not ask for it.) For each trigger that matches, one task is queued
+    for its agent, or nothing is and a ``trigger.skipped`` record says why:
+
+    * the chain is as deep as it may be, or has as many tasks as it may;
+    * the agent the task would be for is disabled or gone.
+
+    A trigger that already queued a task for this source task (the task
+    failed, a person retried it, it ended again) is passed over without a
+    word: it happened.
+
+    Each trigger is a step of its own (a savepoint). What goes wrong with
+    one is undone for that one and comes back as a notice. The ending is
+    recorded whatever a trigger does.
+    """
+    if ended is None or ended.status not in {"completed", "failed"}:
+        return (), ()
+    key = (scope.user_id, scope.workspace_id)
+    fired: list[Fired] = []
+    notices: list[TriggerNotice] = []
+    rows = connection.execute(
+        _SQL_TRIGGERS_FOR, (*key, ended.agent_id, ended.status, MAX_TRIGGERS_PER_SOURCE)
+    ).fetchall()
+    for row in rows:
+        trigger_id = str(row[0])[:64]
+        try:
+            with database.step(connection):
+                trigger = trigger_record(scope, row)
+                already = connection.execute(
+                    _SQL_TASK_OF_TRIGGER, (*key, trigger.id, ended.id)
+                ).fetchone()
+                if already is not None:
+                    continue
+                depth = ended.chain_depth + 1
+                root = ended.chain_root or ended.id
+                target = _get_agent(connection, scope, trigger.target_agent_id)
+                why: tuple[TriggerNoticeKind, str] | None = None
+                if depth > MAX_CHAIN_DEPTH:
+                    why = (
+                        "depth_limit",
+                        f"task {ended.id} is already {ended.chain_depth} follow-up(s) deep in "
+                        f"its chain, and a chain is at most {MAX_CHAIN_DEPTH} deep",
+                    )
+                elif (
+                    int(connection.execute(_SQL_COUNT_CHAIN, (*key, root)).fetchone()[0])
+                    >= MAX_CHAIN_TASKS
+                ):
+                    why = (
+                        "chain_limit",
+                        f"the chain that began with task {root} already has {MAX_CHAIN_TASKS} "
+                        "triggered tasks, and that is as many as one chain may have",
+                    )
+                elif target is None or target.status != "enabled":
+                    why = (
+                        "target_unavailable",
+                        f"agent {trigger.target_agent_id} is disabled, and a trigger queues "
+                        "nothing behind a switch that is off",
+                    )
+                if why is not None or target is None:
+                    kind, reason = why or ("target_unavailable", "its agent is gone")
+                    connection.execute(_SQL_TRIGGER_SKIPPED, (_stamp(now), *key, trigger.id))
+                    append_record(
+                        connection,
+                        scope,
+                        AuditEntry(
+                            type=TRIGGER_SKIPPED,
+                            actor=TRIGGER_ACTOR,
+                            data={
+                                "trigger": trigger.id,
+                                "source_task": ended.id,
+                                "agent": trigger.target_agent_id,
+                                "reason": kind,
+                                "depth": depth,
+                            },
+                        ),
+                        now,
+                    )
+                    notices.append(
+                        TriggerNotice(
+                            trigger_id=trigger.id,
+                            source_task_id=ended.id,
+                            kind=kind,
+                            message=(
+                                f"trigger {trigger.id} queued nothing after task {ended.id}: "
+                                f"{reason}"
+                            ),
+                        )
+                    )
+                    continue
+                # The objective is the trigger's own, as a person stored it.
+                # Nothing of the task that ended goes into it.
+                task_id = insert_task(
+                    connection,
+                    scope,
+                    target,
+                    trigger.objective,
+                    now=now,
+                    actor=TRIGGER_ACTOR,
+                    max_attempts=trigger.max_attempts,
+                    trigger_id=trigger.id,
+                    source=ended,
+                )
+                connection.execute(
+                    _SQL_TRIGGER_FIRED, (_stamp(now), task_id, _stamp(now), *key, trigger.id)
+                )
+                fired.append(
+                    Fired(
+                        trigger_id=trigger.id,
+                        source_task_id=ended.id,
+                        agent_id=target.id,
+                        task_id=task_id,
+                        depth=depth,
+                    )
+                )
+        except StorageError as exc:
+            notices.append(
+                TriggerNotice(
+                    trigger_id=trigger_id,
+                    source_task_id=ended.id,
+                    kind="failed",
+                    message=(
+                        f"trigger {trigger_id} could not be applied after task {ended.id} and "
+                        f"queued nothing: {exc.message}. `vanthor agents trigger disable "
+                        f"{trigger_id}` keeps it from being tried"
+                    ),
+                )
+            )
+    return tuple(fired), tuple(notices)
+
+
+def trigger_record(scope: Scope, row: tuple[object, ...]) -> TriggerRecord:
+    """A stored row as a trigger. One that does not validate is a storage
+    error, never a guess at what was meant."""
+    what = f"the stored trigger {str(row[0])[:64]}"
+    try:
+        return TriggerRecord(
+            id=str(row[0]),
+            scope=scope,
+            source_agent_id=str(row[1]),
+            on=row[2],  # type: ignore[arg-type]  # validated by the model
+            target_agent_id=str(row[3]),
+            objective=str(row[4]),
+            status=row[5],  # type: ignore[arg-type]
+            max_attempts=row[6],  # type: ignore[arg-type]
+            fired=row[7],  # type: ignore[arg-type]
+            skipped=row[8],  # type: ignore[arg-type]
+            last_fired_at=_optional_moment(row[9], what),
+            last_task_id=str(row[10]),
+            revision=str(row[11]),
+            created_at=_moment(row[12], what),
+            updated_at=_moment(row[13], what),
+        )
+    except ValidationError as exc:
+        raise StorageError(f"{what} is not valid and can't be used") from exc
+
+
+# ---------------------------------------------------------------- checks
+def _check_limit(limit: int) -> None:
+    if not 1 <= limit <= MAX_LIST_LIMIT:
+        raise ValueError(f"limit must be between 1 and {MAX_LIST_LIMIT}")
+
+
+def _check_lease(lease_seconds: float) -> None:
+    if not MIN_LEASE_SECONDS <= lease_seconds <= MAX_LEASE_SECONDS:
+        raise StorageError(
+            f"a lease must last {MIN_LEASE_SECONDS:g} to {MAX_LEASE_SECONDS:g} seconds"
+        )
+
+
+def _held(connection: Connection, scope: Scope, task_id: str, lease_token: str) -> datetime | None:
+    """The hard end of the claim ``lease_token`` names, or None when the
+    task is not running under that token (any more)."""
+    row = connection.execute(
+        _SQL_GET_LEASE, (scope.user_id, scope.workspace_id, task_id)
+    ).fetchone()
+    if row is None or row[0] != "running" or not lease_token:
+        return None
+    if not hmac.compare_digest(str(row[1]).encode(), lease_token.encode()):
+        return None
+    return _moment(row[2], f"the lease of task {task_id}")
+
+
+def _one_at_a_time(connection: Connection, scope: Scope, agent_id: str) -> bool:
+    agent = _get_agent(connection, scope, agent_id)
+    return agent is not None and agent.config.one_at_a_time
+
+
+def _existing(connection: Connection, scope: Scope, task_id: str) -> TaskRecord:
+    task = _get_task(connection, scope, task_id)
+    if task is None:
+        raise StorageError(f"there is no task {task_id} for {scope}")
+    return task
+
+
+def _agent_entry(
+    type_: str,
+    actor: str,
+    agent_id: str,
+    status: str,
+    config: AgentConfig,
+    document: str,
+    confirmation: str,
+) -> AuditEntry:
+    """The record of what a person decided about an agent: what it may be
+    shown, what was approved beforehand, and the hash of all of it."""
+    try:
+        return AuditEntry(
+            type=type_,
+            actor=actor,
+            data={
+                "agent": agent_id,
+                "status": status,
+                "tools": list(config.tools),
+                "preapproved": list(config.preapproved),
+                # Amounts as text, or null: what the agent may spend is a
+                # decision like what it may be shown.
+                "budget_day": None if config.budget_day is None else _money(config.budget_day),
+                "budget_month": (
+                    None if config.budget_month is None else _money(config.budget_month)
+                ),
+                "config_sha256": config_hash(document),
+                "confirmation": confirmation,
+            },
+        )
+    except ValueError as exc:
+        # No record, no change.
+        raise StorageError("this change can't be described in one audit record") from exc
+
+
+# ---------------------------------------------------------------- reading rows
+def _get_agent(connection: Connection, scope: Scope, agent_id: str) -> AgentRecord | None:
+    row = connection.execute(
+        _SQL_GET_AGENT, (scope.user_id, scope.workspace_id, agent_id)
+    ).fetchone()
+    return None if row is None else _agent_record(scope, row)
+
+
+def _get_task(connection: Connection, scope: Scope, task_id: str) -> TaskRecord | None:
+    row = connection.execute(_SQL_GET_TASK, (scope.user_id, scope.workspace_id, task_id)).fetchone()
+    return None if row is None else _task_record(scope, row)
+
+
+def _agent_record(scope: Scope, row: tuple[object, ...]) -> AgentRecord:
+    agent_id, status, config, revision, created_at, updated_at = row
+    what = f"the stored agent {agent_id}"
+    try:
+        return AgentRecord(
+            id=str(agent_id),
+            scope=scope,
+            status=status,  # type: ignore[arg-type]  # validated by the model
+            config=AgentConfig.model_validate_json(str(config)),
+            revision=str(revision),
+            created_at=_moment(created_at, what),
+            updated_at=_moment(updated_at, what),
+        )
+    except ValidationError as exc:
+        raise StorageError(f"{what} is not valid and can't be used") from exc
+
+
+def _task_record(scope: Scope, row: tuple[object, ...]) -> TaskRecord:
+    what = f"the stored task {row[0]}"
+    try:
+        return TaskRecord(
+            id=str(row[0]),
+            scope=scope,
+            agent_id=str(row[1]),
+            objective=str(row[2]),
+            status=row[3],  # type: ignore[arg-type]  # validated by the model
+            attempts=row[4],  # type: ignore[arg-type]
+            max_attempts=row[5],  # type: ignore[arg-type]
+            runs=row[6],  # type: ignore[arg-type]
+            available_at=_moment(row[7], what),
+            created_at=_moment(row[8], what),
+            updated_at=_moment(row[9], what),
+            started_at=_optional_moment(row[10], what),
+            finished_at=_optional_moment(row[11], what),
+            lease_owner=str(row[12]),
+            lease_expires_at=_optional_moment(row[13], what),
+            execution_id=str(row[14]),
+            result=None if row[15] is None else str(row[15]),
+            error_code=str(row[16]),
+            error_message=str(row[17]),
+            hand_backs=row[18],  # type: ignore[arg-type]
+            dedupe_key=str(row[19]),
+            schedule_id=str(row[20]),
+            scheduled_for=_optional_moment(row[21], what),
+            trigger_id=str(row[22]),
+            source_task_id=str(row[23]),
+            chain_root=str(row[24]),
+            chain_depth=row[25],  # type: ignore[arg-type]
+        )
+    except ValidationError as exc:
+        raise StorageError(f"{what} is not valid and can't be used") from exc
+
+
+def _run_record(row: tuple[object, ...]) -> RunRecord:
+    what = f"the stored run {row[1]} of task {row[0]}"
+    cost: Decimal | None = None
+    if row[16] is not None:
+        try:
+            cost = Decimal(str(row[16]))
+        except InvalidOperation:
+            raise StorageError(f"{what} has a cost that is not an amount") from None
+    try:
+        return RunRecord(
+            task_id=str(row[0]),
+            run=row[1],  # type: ignore[arg-type]  # validated by the model
+            agent_id=str(row[2]),
+            worker=str(row[3]),
+            started_at=_moment(row[4], what),
+            finished_at=_optional_moment(row[5], what),
+            outcome=str(row[6]),
+            counted=bool(row[7]),
+            execution_id=str(row[8]),
+            error_code=str(row[9]),
+            iterations=row[10],  # type: ignore[arg-type]
+            tool_calls=row[11],  # type: ignore[arg-type]
+            model_calls=row[12],  # type: ignore[arg-type]
+            input_tokens=row[13],  # type: ignore[arg-type]
+            output_tokens=row[14],  # type: ignore[arg-type]
+            currency=str(row[15]),
+            cost=cost,
+        )
+    except ValidationError as exc:
+        raise StorageError(f"{what} is not valid and can't be used") from exc
+
+
+def _metrics(agent_id: str, tasks: dict[str, int], runs: list[RunRecord]) -> AgentMetrics:
+    """Add up one agent's runs. Amounts are added as decimals, per currency."""
+    in_progress = [run for run in runs if run.outcome == RUNNING]
+    handed_back = [run for run in runs if run.outcome != RUNNING and not run.counted]
+    ended = [run for run in runs if run.outcome != RUNNING and run.counted]
+    abandoned = [run for run in ended if run.outcome == ABANDONED]
+    completed = [run for run in ended if run.outcome == COMPLETED]
+    timed = [
+        seconds
+        for run in ended
+        if run.outcome != ABANDONED and (seconds := run.seconds) is not None
+    ]
+    costs: dict[str, Decimal] = {}
+    unknown = 0
+    for run in ended:
+        if run.cost is not None and run.currency:
+            costs[run.currency] = costs.get(run.currency, Decimal(0)) + run.cost
+        elif run.model_calls:
+            unknown += 1
+    return AgentMetrics(
+        agent_id=agent_id,
+        tasks=tuple((status, tasks.get(status, 0)) for status in TASK_STATUSES),
+        runs=len(ended),
+        completed=len(completed),
+        failed=len(ended) - len(completed) - len(abandoned),
+        abandoned=len(abandoned),
+        handed_back=len(handed_back),
+        in_progress=len(in_progress),
+        average_seconds=sum(timed) / len(timed) if timed else None,
+        longest_seconds=max(timed) if timed else None,
+        iterations=sum(run.iterations for run in ended),
+        tool_calls=sum(run.tool_calls for run in ended),
+        model_calls=sum(run.model_calls for run in ended),
+        input_tokens=sum(run.input_tokens for run in ended),
+        output_tokens=sum(run.output_tokens for run in ended),
+        costs=tuple(sorted(costs.items())),
+        cost_unknown=unknown,
+        last_run_at=max((run.started_at for run in runs), default=None),
+        oldest_run_at=min((run.started_at for run in runs), default=None),
+    )

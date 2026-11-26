@@ -31,10 +31,13 @@ every tool result of that run before the result is put in an event, in the
 conversation or anywhere else (:func:`redact`). The whole result is searched
 *before* it is cut to size, so a secret can't survive as the half that fell
 before the cut. A value is caught as it is, as JSON escapes it (once, and
-twice: a cut result is JSON inside JSON), as a URL percent-encodes it and as
-``repr()`` writes it. It is not caught when the plugin transformed it some
-other way (base64, split, reversed), and nothing is done about a plugin that
-sends the value somewhere itself: an enabled plugin is trusted code.
+twice: a cut result is JSON inside JSON, and also with the hex digits of a
+``\\uXXXX`` escape in upper case and with ``/`` written ``\\/``), as a URL
+percent-encodes it and as ``repr()`` writes it. It is not caught when the
+plugin transformed it some other way (base64, split, reversed, HTML
+entities, another Unicode normalization form), and nothing is done about a
+plugin that sends the value somewhere itself: an enabled plugin is trusted
+code. SECURITY.md has the list of what is not caught.
 
 **A value shorter than** :data:`MIN_SECRET_CHARS` **is not handed out.**
 Removing every copy of ``abc`` from a result would shred it and say little,
@@ -49,7 +52,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from types import MappingProxyType
 from typing import Protocol, runtime_checkable
 from urllib.parse import quote, quote_plus
@@ -185,6 +188,23 @@ class EnvironmentSecretBroker:
                 found[name] = SecretValue(value)
         return MappingProxyType(found) if found else NO_SECRETS
 
+    def known_values(self) -> frozenset[str]:
+        """Every value this broker could hand to any tool of its workspace,
+        read from the environment now.
+
+        For redaction only: what a background run stores about itself (its
+        event log, its answer) is cleaned of all of them, also of one no
+        tool happened to be handed in that run. Nothing is told apart here:
+        the caller gets strings to remove and no names.
+        """
+        return frozenset(
+            value
+            for mapping in self._granted.values()
+            for variable in mapping.values()
+            if (value := self._environ.get(variable))
+            and MIN_SECRET_CHARS <= len(value) <= MAX_SECRET_CHARS
+        )
+
     def too_short(
         self, tool: Tool, *, capabilities: frozenset[str], user_id: str, workspace_id: str
     ) -> tuple[str, ...]:
@@ -198,10 +218,22 @@ class EnvironmentSecretBroker:
 _PERCENT_ESCAPE = re.compile(r"%[0-9A-F]{2}")
 
 
+_UNICODE_ESCAPE = re.compile(r"\\u[0-9a-f]{4}")
+
+
 def _inside_json(text: str) -> set[str]:
-    """``text`` as JSON writes it inside a string, with and without non-ASCII
-    characters kept."""
-    return {json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1]}
+    """``text`` as JSON writes it inside a string: with and without non-ASCII
+    characters kept, and in the two other spellings some encoders use for
+    the same string. ``\\u00E4`` for ``\\u00e4`` (the hex digits of an
+    escape in upper case, as .NET and Java write them), and ``\\/`` for
+    ``/`` (PHP's default, and what a server does to keep ``</script>`` out
+    of a page). Each alone and both together."""
+    written = {json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1]}
+    written |= {
+        _UNICODE_ESCAPE.sub(lambda match: "\\u" + match.group(0)[2:].upper(), form)
+        for form in written
+    }
+    return written | {form.replace("/", "\\/") for form in written}
 
 
 def _percent_encoded(value: str) -> tuple[str, ...]:
@@ -221,7 +253,9 @@ def secret_forms(value: str) -> set[str]:
     """The ways ``value`` is looked for in a tool's result.
 
     * as it is;
-    * as JSON escapes it, because a result is JSON text;
+    * as JSON escapes it, because a result is JSON text: also with upper
+      case hex in a ``\\uXXXX`` escape and with ``/`` written as ``\\/``,
+      which other encoders write for the same string;
     * as JSON escapes *that*, because a result that was cut to size is JSON
       inside JSON, and a tool may return a JSON document as a string;
     * percent-encoded, as it appears in a URL a server echoes back;
@@ -250,13 +284,23 @@ def redact(text: str, values: Iterable[str]) -> str:
     Longest first, so that a secret that contains another is removed whole.
     Each value is looked for in every form :func:`secret_forms` knows.
     """
+    return redactor(values)(text)
+
+
+def redactor(values: Iterable[str]) -> Callable[[str], str]:
+    """:func:`redact` for one set of values, prepared once: for a caller
+    that cleans many texts of the same secrets."""
     forms: set[str] = set()
     for value in values:
         if value:
             forms |= secret_forms(value)
     if not forms:
-        return text
+        return _unchanged
     # One pass over the text, so that a short secret can't be "found" inside
     # a marker this function has just written.
     pattern = re.compile("|".join(re.escape(form) for form in sorted(forms, key=len, reverse=True)))
-    return pattern.sub(REDACTED, text)
+    return lambda text: pattern.sub(REDACTED, text)
+
+
+def _unchanged(text: str) -> str:
+    return text

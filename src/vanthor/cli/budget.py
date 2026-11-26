@@ -67,9 +67,17 @@ MAX_BUDGET_DECIMALS = 9
 MAX_REPORT_DAYS = 3660
 
 
+def now() -> datetime:
+    """The moment every budget of this process is read and written at:
+    which UTC day and month a run counts for. One function, so that the
+    ledger, ``agents show`` and the worker's look can't disagree about
+    what day it is. Replaced in tests."""
+    return datetime.now(UTC)
+
+
 def open_store(path: Path) -> SQLiteUsageStore:
     """The one place the CLI chooses the usage backend."""
-    return SQLiteUsageStore(path)
+    return SQLiteUsageStore(path, clock=lambda: now())
 
 
 def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:

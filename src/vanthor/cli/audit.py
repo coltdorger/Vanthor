@@ -165,8 +165,9 @@ def _summary(record: AuditRecord) -> str:
     data = record.data
     parts = []
     keys = (
-        *("plugin", "tool", "period", "secret", "variable", "run", "source"),
-        *("from", "to", "version", "method", "confirmation", "code"),
+        *("plugin", "tool", "period", "secret", "variable", "agent", "task", "run", "source"),
+        *("from", "to", "version", "method", "confirmation", "code", "state", "status"),
+        "worker",
     )
     for key in keys:
         value = data.get(key)

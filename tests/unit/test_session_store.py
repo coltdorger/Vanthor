@@ -446,8 +446,19 @@ def test_a_new_database_is_at_the_latest_version(store, db):
     tables = {name for (name,) in raw(db, "SELECT name FROM sqlite_master WHERE type = 'table'")}
     # Sessions (migration 1), project knowledge (migration 2, ADR-0017), and
     # workspace policies with the audit log (migration 4, ADR-0018), budgets and
-    # the usage ledger (migration 6, ADR-0018 slice 2).
+    # the usage ledger (migration 6, ADR-0018 slice 2), and agents with their
+    # task queue and run history (migration 7, ADR-0020), and their schedules
+    # (migration 8, ADR-0020 slice 2), and their triggers and the event logs of
+    # their runs (migration 9, ADR-0020 slice 3), and the keys of pruned tasks
+    # (migration 10, ADR-0020 slice 4).
     assert tables == {
+        "agent_pruned_keys",
+        "agent_triggers",
+        "agent_run_events",
+        "agents",
+        "agent_tasks",
+        "agent_runs",
+        "agent_schedules",
         "sessions",
         "messages",
         "documents",

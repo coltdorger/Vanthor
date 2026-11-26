@@ -30,7 +30,7 @@ import argparse
 import json
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TextIO
 
 from vanthor.cli import security
@@ -41,6 +41,7 @@ from vanthor.memory.audit import SECRET_MAPPED, SECRET_UNMAPPED
 from vanthor.observability.events import terminal_safe
 from vanthor.security.secrets import (
     MIN_SECRET_CHARS,
+    RESERVED_VARIABLES,
     SECRETS_CAPABILITY,
     EnvironmentSecretBroker,
     reserved_variable,
@@ -61,6 +62,30 @@ def broker(settings: Settings, document: WorkspacePolicy) -> EnvironmentSecretBr
     return EnvironmentSecretBroker(
         document, user_id=scope.user_id, workspace_id=scope.workspace_id, environ=os.environ
     )
+
+
+def stored_text_secrets(
+    settings: Settings, broker: EnvironmentSecretBroker | None
+) -> Callable[[], frozenset[str]]:
+    """What must never be in anything a background run stores about itself
+    (ADR-0020, slice 3): asked for each time something is about to be
+    stored, so that no value is held between two writes.
+
+    Every secret the workspace's broker could hand to a tool, and the
+    harness's own credentials: a provider's error message can quote the key
+    it was called with. The values are read here, where the environment may
+    be read, and go to :func:`vanthor.security.secrets.redactor` and nowhere
+    else.
+    """
+
+    def values() -> frozenset[str]:
+        found = set(broker.known_values()) if broker is not None else set()
+        found |= {os.environ.get(name, "") for name in RESERVED_VARIABLES}
+        if settings.anthropic_api_key is not None:
+            found.add(settings.anthropic_api_key.get_secret_value())
+        return frozenset(value for value in found if len(value) >= MIN_SECRET_CHARS)
+
+    return values
 
 
 def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:

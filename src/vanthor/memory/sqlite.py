@@ -300,6 +300,268 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 6",
         ),
     ),
+    Migration(
+        # Agents, their task queue and their run history (ADR-0020). An agent
+        # row is never deleted: its ID is its identity, and every task and
+        # run names it. ``lease_token`` is what makes a claim exclusive: it
+        # is written with the claim and named by every later write.
+        version=7,
+        name="agents, the task queue and run history",
+        statements=(
+            """
+            CREATE TABLE agents (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                id           TEXT NOT NULL,
+                status       TEXT NOT NULL CHECK (status IN ('enabled', 'disabled')),
+                config       TEXT NOT NULL,
+                revision     TEXT NOT NULL,
+                created_at   TEXT NOT NULL,
+                updated_at   TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE TABLE agent_tasks (
+                user_id          TEXT    NOT NULL,
+                workspace_id     TEXT    NOT NULL,
+                id               TEXT    NOT NULL,
+                agent_id         TEXT    NOT NULL,
+                objective        TEXT    NOT NULL,
+                status           TEXT    NOT NULL CHECK (
+                    status IN ('queued', 'running', 'completed', 'failed', 'cancelled')
+                ),
+                queue_seq        INTEGER NOT NULL,
+                attempts         INTEGER NOT NULL CHECK (attempts >= 0),
+                max_attempts     INTEGER NOT NULL CHECK (max_attempts >= 1),
+                runs             INTEGER NOT NULL CHECK (runs >= 0),
+                hand_backs       INTEGER NOT NULL DEFAULT 0 CHECK (hand_backs >= 0),
+                available_at     TEXT    NOT NULL,
+                created_at       TEXT    NOT NULL,
+                updated_at       TEXT    NOT NULL,
+                started_at       TEXT,
+                finished_at      TEXT,
+                lease_token      TEXT    NOT NULL DEFAULT '',
+                lease_owner      TEXT    NOT NULL DEFAULT '',
+                lease_expires_at TEXT,
+                lease_deadline   TEXT,
+                execution_id     TEXT    NOT NULL DEFAULT '',
+                result           TEXT,
+                error_code       TEXT    NOT NULL DEFAULT '',
+                error_message    TEXT    NOT NULL DEFAULT '',
+                PRIMARY KEY (user_id, workspace_id, id),
+                FOREIGN KEY (user_id, workspace_id, agent_id)
+                    REFERENCES agents (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE INDEX agent_tasks_by_status
+                ON agent_tasks (user_id, workspace_id, status, queue_seq)
+            """,
+            """
+            CREATE TABLE agent_runs (
+                user_id       TEXT    NOT NULL,
+                workspace_id  TEXT    NOT NULL,
+                task_id       TEXT    NOT NULL,
+                run           INTEGER NOT NULL CHECK (run >= 1),
+                agent_id      TEXT    NOT NULL,
+                worker        TEXT    NOT NULL,
+                started_at    TEXT    NOT NULL,
+                finished_at   TEXT,
+                outcome       TEXT    NOT NULL,
+                counted       INTEGER NOT NULL CHECK (counted IN (0, 1)),
+                execution_id  TEXT    NOT NULL DEFAULT '',
+                error_code    TEXT    NOT NULL DEFAULT '',
+                iterations    INTEGER NOT NULL DEFAULT 0 CHECK (iterations >= 0),
+                tool_calls    INTEGER NOT NULL DEFAULT 0 CHECK (tool_calls >= 0),
+                model_calls   INTEGER NOT NULL DEFAULT 0 CHECK (model_calls >= 0),
+                input_tokens  INTEGER NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+                output_tokens INTEGER NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+                currency      TEXT    NOT NULL DEFAULT '',
+                cost          TEXT,
+                PRIMARY KEY (user_id, workspace_id, task_id, run),
+                FOREIGN KEY (user_id, workspace_id, task_id)
+                    REFERENCES agent_tasks (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE INDEX agent_runs_by_agent
+                ON agent_runs (user_id, workspace_id, agent_id, started_at)
+            """,
+            "PRAGMA user_version = 7",
+        ),
+    ),
+    Migration(
+        # Scheduling (ADR-0020, slice 2). A schedule is a row that says when
+        # a task is owed next. A firing becomes a task under the write lock,
+        # and the two unique indexes are what make "one task per firing" and
+        # "one task per key" true even if that code were wrong: the database
+        # refuses the second row. Both are partial, so the tasks that have
+        # neither a schedule nor a key (all of slice 1's) are not in them.
+        version=8,
+        name="schedules, firings and task keys",
+        statements=(
+            """
+            CREATE TABLE agent_schedules (
+                user_id       TEXT    NOT NULL,
+                workspace_id  TEXT    NOT NULL,
+                id            TEXT    NOT NULL,
+                agent_id      TEXT    NOT NULL,
+                spec          TEXT    NOT NULL,
+                objective     TEXT    NOT NULL,
+                status        TEXT    NOT NULL CHECK (status IN ('enabled', 'disabled')),
+                missed        TEXT    NOT NULL,
+                max_attempts  INTEGER,
+                next_fire_at  TEXT    NOT NULL,
+                last_fired_at TEXT,
+                last_task_id  TEXT    NOT NULL DEFAULT '',
+                fired         INTEGER NOT NULL DEFAULT 0 CHECK (fired >= 0),
+                passed_over   INTEGER NOT NULL DEFAULT 0 CHECK (passed_over >= 0),
+                consecutive_failures INTEGER NOT NULL DEFAULT 0
+                    CHECK (consecutive_failures >= 0),
+                counted_task_id TEXT  NOT NULL DEFAULT '',
+                disabled_reason TEXT  NOT NULL DEFAULT '',
+                revision      TEXT    NOT NULL,
+                created_at    TEXT    NOT NULL,
+                updated_at    TEXT    NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, id),
+                FOREIGN KEY (user_id, workspace_id, agent_id)
+                    REFERENCES agents (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE INDEX agent_schedules_by_next
+                ON agent_schedules (user_id, workspace_id, status, next_fire_at)
+            """,
+            "ALTER TABLE agent_tasks ADD COLUMN dedupe_key TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE agent_tasks ADD COLUMN schedule_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE agent_tasks ADD COLUMN scheduled_for TEXT",
+            """
+            CREATE UNIQUE INDEX agent_tasks_one_per_key
+                ON agent_tasks (user_id, workspace_id, agent_id, dedupe_key)
+                WHERE dedupe_key != ''
+            """,
+            """
+            CREATE UNIQUE INDEX agent_tasks_one_per_firing
+                ON agent_tasks (user_id, workspace_id, schedule_id, scheduled_for)
+                WHERE schedule_id != ''
+            """,
+            "PRAGMA user_version = 8",
+        ),
+    ),
+    Migration(
+        # Events (ADR-0020, slice 3). Two things. ``agent_run_events`` is a
+        # run's stored event log: what the run published, after secrets were
+        # removed and long values were cut. It is a log to read, not the
+        # audit record, and unlike that one its rows can be removed later
+        # (retention is slice 4). ``agent_triggers`` is a rule a person
+        # stored: "when a task of this agent ends like this, queue that task
+        # for that agent". The four new task columns say which trigger and
+        # which task a task came from and how far down its chain it is, and
+        # the unique index makes "one task per trigger per source task" true
+        # whatever the code does.
+        version=9,
+        name="run event logs and triggers",
+        statements=(
+            """
+            CREATE TABLE agent_triggers (
+                user_id         TEXT    NOT NULL,
+                workspace_id    TEXT    NOT NULL,
+                id              TEXT    NOT NULL,
+                source_agent_id TEXT    NOT NULL,
+                on_status       TEXT    NOT NULL CHECK (
+                    on_status IN ('completed', 'failed', 'any')
+                ),
+                target_agent_id TEXT    NOT NULL,
+                objective       TEXT    NOT NULL,
+                status          TEXT    NOT NULL CHECK (status IN ('enabled', 'disabled')),
+                max_attempts    INTEGER,
+                fired           INTEGER NOT NULL DEFAULT 0 CHECK (fired >= 0),
+                skipped         INTEGER NOT NULL DEFAULT 0 CHECK (skipped >= 0),
+                last_fired_at   TEXT,
+                last_task_id    TEXT    NOT NULL DEFAULT '',
+                revision        TEXT    NOT NULL,
+                created_at      TEXT    NOT NULL,
+                updated_at      TEXT    NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, id),
+                FOREIGN KEY (user_id, workspace_id, source_agent_id)
+                    REFERENCES agents (user_id, workspace_id, id),
+                FOREIGN KEY (user_id, workspace_id, target_agent_id)
+                    REFERENCES agents (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE INDEX agent_triggers_by_source
+                ON agent_triggers (user_id, workspace_id, source_agent_id, status)
+            """,
+            "ALTER TABLE agent_tasks ADD COLUMN trigger_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE agent_tasks ADD COLUMN source_task_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE agent_tasks ADD COLUMN chain_root TEXT NOT NULL DEFAULT ''",
+            """
+            ALTER TABLE agent_tasks ADD COLUMN chain_depth INTEGER NOT NULL DEFAULT 0
+                CHECK (chain_depth >= 0)
+            """,
+            """
+            CREATE UNIQUE INDEX agent_tasks_one_per_trigger
+                ON agent_tasks (user_id, workspace_id, trigger_id, source_task_id)
+                WHERE trigger_id != ''
+            """,
+            """
+            CREATE INDEX agent_tasks_by_chain
+                ON agent_tasks (user_id, workspace_id, chain_root)
+                WHERE chain_root != ''
+            """,
+            """
+            CREATE TABLE agent_run_events (
+                user_id      TEXT    NOT NULL,
+                workspace_id TEXT    NOT NULL,
+                task_id      TEXT    NOT NULL,
+                run          INTEGER NOT NULL CHECK (run >= 1),
+                seq          INTEGER NOT NULL CHECK (seq >= 0),
+                at           TEXT    NOT NULL,
+                type         TEXT    NOT NULL,
+                data         TEXT    NOT NULL,
+                cut          INTEGER NOT NULL DEFAULT 0 CHECK (cut IN (0, 1)),
+                PRIMARY KEY (user_id, workspace_id, task_id, run, seq),
+                FOREIGN KEY (user_id, workspace_id, task_id, run)
+                    REFERENCES agent_runs (user_id, workspace_id, task_id, run)
+            )
+            """,
+            "PRAGMA user_version = 9",
+        ),
+    ),
+    Migration(
+        # Operating agents (ADR-0020, slice 4). Two things. A run's row in the
+        # usage ledger says which agent it was a run of ('' for a run at the
+        # terminal), so that an agent's own budget can be reserved against by
+        # the function that reserves against the workspace's. And a task that
+        # was pruned leaves its dedupe key behind: "one task per key, ever"
+        # must still be true when the task that held the key is gone.
+        # Nothing that existed changes its meaning, and no store that only
+        # looks reads either addition (section 12.7).
+        version=10,
+        name="the agent of a ledger row, and the keys of pruned tasks",
+        statements=(
+            "ALTER TABLE usage_runs ADD COLUMN agent_id TEXT NOT NULL DEFAULT ''",
+            """
+            CREATE INDEX usage_runs_by_agent
+                ON usage_runs (user_id, workspace_id, agent_id, month)
+                WHERE agent_id != ''
+            """,
+            """
+            CREATE TABLE agent_pruned_keys (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                agent_id     TEXT NOT NULL,
+                dedupe_key   TEXT NOT NULL,
+                task_id      TEXT NOT NULL,
+                pruned_at    TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, agent_id, dedupe_key)
+            )
+            """,
+            "PRAGMA user_version = 10",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 
@@ -373,6 +635,12 @@ class SQLiteDatabase:
 
     Shared by the stores that keep their tables in the file. It never keeps a
     connection open. ``label`` is how error messages name the file.
+
+    ``read_only`` is for a command that only looks (ADR-0020, section 11.7):
+    such a database opens no write transaction, and its connections are told
+    by SQLite itself to change nothing (``PRAGMA query_only``). Its owner
+    does not call :meth:`prepare`, so the file is read at the schema version
+    it has.
     """
 
     def __init__(
@@ -381,10 +649,16 @@ class SQLiteDatabase:
         *,
         busy_timeout_seconds: float = DEFAULT_BUSY_TIMEOUT_SECONDS,
         label: str = "session database",
+        read_only: bool = False,
     ) -> None:
         self._path = Path(path)
         self._busy_timeout = busy_timeout_seconds
         self._label = label
+        self._read_only = read_only
+
+    @property
+    def read_only(self) -> bool:
+        return self._read_only
 
     @property
     def path(self) -> Path:
@@ -392,6 +666,8 @@ class SQLiteDatabase:
 
     def prepare(self) -> None:
         """Create the directory and file if needed and bring the schema up to date."""
+        if self._read_only:
+            raise StorageError(f"the {self._label} at {self._path} was opened for reading only")
         try:
             # Private to the user where the platform has file modes. An
             # existing directory keeps the mode its owner gave it.
@@ -412,6 +688,13 @@ class SQLiteDatabase:
         SQLite message is kept (``database is locked``, ``file is not a
         database``): it names the problem and never contains stored text.
         """
+        if self._read_only:
+            if write:
+                raise StorageError(f"the {self._label} at {self._path} was opened for reading only")
+            if not self._path.is_file():
+                # Connecting would create an empty file, and a look creates
+                # nothing.
+                raise StorageError(f"there is no {self._label} at {self._path}")
         try:
             # isolation_level=None is autocommit: transactions begin and end
             # only where this module says so.
@@ -419,6 +702,8 @@ class SQLiteDatabase:
                 sqlite3.connect(self._path, timeout=self._busy_timeout, isolation_level=None)
             ) as connection:
                 connection.execute("PRAGMA foreign_keys = ON")
+                if self._read_only:
+                    connection.execute("PRAGMA query_only = ON")
                 connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 try:
                     yield connection
@@ -429,6 +714,29 @@ class SQLiteDatabase:
                 connection.execute("COMMIT")
         except sqlite3.Error as exc:
             raise StorageError(f"the {self._label} at {self._path} failed: {exc}") from exc
+
+    @contextlib.contextmanager
+    def step(self, connection: sqlite3.Connection) -> Iterator[None]:
+        """One part of a write transaction that may fail without the rest.
+
+        A savepoint: what the block wrote is undone if it raises, and what
+        the transaction wrote before it stays. A ``sqlite3`` failure leaves
+        here as a :class:`StorageError`, like one from :meth:`transaction`,
+        so the caller can report it and go on with the next part. (Only this
+        module may name ``sqlite3``, so only it can catch one.)
+        """
+        connection.execute("SAVEPOINT step")
+        try:
+            yield
+        except BaseException as exc:
+            # Back to where the step began, and then the savepoint itself is
+            # given up: what remains is the transaction as it was before.
+            connection.execute("ROLLBACK TO step")
+            connection.execute("RELEASE step")
+            if isinstance(exc, sqlite3.Error):
+                raise StorageError(f"the {self._label} at {self._path} failed: {exc}") from exc
+            raise
+        connection.execute("RELEASE step")
 
     def _migrate(self) -> None:
         with self.transaction(write=False) as connection:
@@ -639,6 +947,12 @@ class SQLiteSessionStore:
             # a conversation doesn't depend on a pragma being switched on.
             connection.execute(_SQL_DELETE_MESSAGES_FROM, (*key, 0))
             return connection.execute(_SQL_DELETE_SESSION, key).rowcount > 0
+
+
+def schema_version(connection: sqlite3.Connection) -> int:
+    """The schema version of the database ``connection`` is open on. For a
+    store that reads a database it has not brought up to date."""
+    return _user_version(connection)
 
 
 def _user_version(connection: sqlite3.Connection) -> int:

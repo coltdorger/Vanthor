@@ -370,8 +370,13 @@ def _wait_until_dead(pid: int) -> bool:
         except ProcessLookupError:
             return True
         # A killed process nobody has reaped yet still has a PID: it is a zombie.
-        stat = Path(f"/proc/{pid}/stat")
-        if stat.exists() and stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+        # It can also be reaped between the check above and this read, and
+        # then reading its /proc entry fails with ESRCH or ENOENT: it is gone.
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except (ProcessLookupError, FileNotFoundError):
+            return True
+        if state == "Z":
             return True
         time.sleep(0.05)
     return False

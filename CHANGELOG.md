@@ -6,8 +6,258 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **v0.5 slice 4: operate** (ADR-0020, section 12, with the reasoning, what was deliberately
+  not built, and ten more decisions for the founder).
+  - **Pruning.** `vanthor agents prune [--older-than AGE] [--events-older-than AGE]
+    [--agent ID] [--apply] [--yes] [--json]`. `--events-older-than 7d` removes the stored
+    events of tasks that ended more than 7 days ago and keeps the tasks, their answers and
+    their metrics. `--older-than 90d` removes the tasks themselves, with their runs and
+    events. An age is `Nh` or `Nd`, at least one hour, and there is no default.
+  - **It looks first.** Without `--apply` nothing changes: the database is opened for
+    reading only and the command prints what would go. With `--apply` it asks, or needs
+    `--yes` where there is no terminal.
+  - **What a prune can't remove:** a queued or running task (every `DELETE` repeats the
+    status in its own `WHERE`), the audit log, the usage ledger, another workspace's rows.
+    It keeps back a task whose trigger chain is still alive and the tasks a schedule or a
+    trigger still points at, and counts them. A pruned task's `--dedupe-key` stays taken
+    (`agent_pruned_keys`). Each write appends one `retention.pruned` audit record in the
+    same transaction, at most 500 tasks per transaction, with a pause between two. The
+    worker never prunes.
+  - **Trends.** `vanthor agents metrics --by day | week [--periods N]`: runs, completed
+    rate, average duration and cost per UTC day or week (Monday), 7 periods by default, at
+    most 90. An empty period is a line. No verdict is printed. `agents metrics` also says
+    since when it counts (`oldest run`, `oldest_run_at` in JSON), because pruned runs are
+    no longer in it.
+  - **A budget per agent.** `--budget-day` and `--budget-month` on `agents create` and
+    `agents update`, `update --no-budget` to remove both. The v0.4 reservation, with the
+    agent's own spending as one more thing to compare, in the same transaction: it can only
+    narrow what the workspace allows. An agent with nothing left is passed over before a
+    claim, its tasks stay queued, and the start exits with 1. A reservation refused for
+    the agent's budget has the new code `agent_budget` and is handed back. `agents show`
+    prints what the budgets hold. A budget needs a price for every model that may answer.
+  - Migration 10 (`usage_runs.agent_id` and its index, `agent_pruned_keys`). One audit
+    event type (`retention.pruned`). An agent's audit record carries its budgets.
+    `run-due --json` and `work --json` have `over_budget`.
+  - A read-only store reads a version 9 database as it is (the question ADR-0020,
+    section 11.7 left for migration 10): nothing those stores select was added.
+  - **Not built, on purpose:** agent memory (deferred, with the form it should take),
+    the approval inbox (deferred to v0.8), policy rules per agent (nothing is left to build
+    without per-argument rules).
+
+- **Review of v0.5 slice 4** (ADR-0020, section 12.9, which explains each).
+  - **A large prune no longer starves other writers.** Its writes followed each other at
+    once, and SQLite does not hand its lock out in turn, so a worker that waited was
+    refused ("database is locked") while 60,000 tasks were pruned. The command now waits
+    0.25 s between two writes with the database closed, a batch no longer repeats the
+    look's counts, and `--events-older-than` is removed 500 tasks' events at a time instead
+    of in one statement. A large prune is slower on purpose.
+  - **`--budget-day 0` (or `--max-cost 0` beside a budget) with a priced model holds the
+    agent's tasks** instead of handing them back until they failed. The worker's look now
+    has both rules of the reservation, and the line it prints after a refused reservation
+    is the reservation's own.
+  - **`agents prune --apply` never removes more than it showed.** The first write refuses
+    the prune if more would go now, and a task that becomes removable while it runs is left
+    (`more_than_shown` in JSON, and a note).
+  - `agents enqueue --dedupe-key` with the key of a pruned task exits with 0 again and says
+    what happened (JSON: `"status": "pruned"`, `"created": false`). It was an error.
+  - An agent that waits for its budget no longer costs a run setup at every look, and
+    `agents work` says so once, not at every poll. The exit code is unchanged.
+  - A note when an agent gets a budget and has no `--max-cost`: each run then reserves all
+    the budget has left.
+  - `--budget-day`, `--budget-month` and `--max-cost` are at most 10^12, with at most 18
+    decimal places. `1e999999` was accepted and printed as a megabyte of zeros.
+  - Corrected: an agent's budget counts earlier spending only if the usage ledger was
+    already open for its runs (a workspace budget, or `VANTHOR_RECORD_USAGE`).
+  - The budget tests no longer depend on the real UTC day.
+
+- **v0.5 slice 3: events** (ADR-0020, section 11, with the reasoning and ten more decisions
+  for the founder).
+  - **A stored event log per background run.** `vanthor agents log TASK [--run N] [--json]`
+    shows what a run did that nobody watched: every event except the pieces of streamed
+    text, in the words the console uses. It is a log to read, not the audit record: it holds
+    content, has no hash chain, and its rows can be removed later.
+  - **No secret is stored in it.** Every string, key and number of an event is cleaned with
+    the secrets broker's redaction, over every secret of the workspace and the harness's own
+    credentials, and only then cut to size (2,000 characters a value, 8,000 an event, 2,000
+    events and a million characters a run). A log that ends early says so in its last row.
+  - **Triggers.** `vanthor agents trigger add | update | list | show | enable | disable`.
+    "When a task of agent A ends as completed (or failed, or either), queue this fixed
+    objective for agent B." Confirmed and audited like an agent, never deleted. Nothing of
+    the task that ended is passed on: not its objective, its answer or its error.
+  - **A trigger fires in the write that ends the task**, so the ending and the follow-up are
+    one transaction. A chain is bounded: 3 follow-ups deep, 10 per chain, 4 enabled triggers
+    per source agent, one task per trigger and source task (a unique index), and never from
+    an agent to itself. A bound that is reached is recorded (`trigger.skipped`), counted on
+    the trigger, and makes that start exit with 1.
+  - Migration 9 (`agent_triggers`, `agent_run_events`, four columns on `agent_tasks`, two
+    indexes). Three audit event types (`trigger.created`, `trigger.changed`,
+    `trigger.skipped`). A follow-up is a `task.enqueued` record whose actor is `trigger`.
+  - `run-due --json` and `work --json` have `triggered` and `trigger_notices`, and each task
+    entry has `events_stored`. `agents task` shows the trigger and the chain of a follow-up.
+
+- **v0.5 slice 2: scheduling** (ADR-0020, section 10, with the reasoning and eight more
+  decisions for the founder).
+  - **Recurring schedules.** `vanthor agents schedule add | update | list | show | enable |
+    disable`. A schedule queues one objective for one agent again and again. Two forms:
+    `every 15m` (units `m`, `h`, `d`: on the grid that starts at 1970-01-01 00:00 UTC, so at
+    :00, :15, :30 and :45) and `daily 06:30`, **in UTC**. No cron syntax and no local time, on
+    purpose. Storing, changing and enabling one is confirmed by a person (typed, or `--yes`)
+    and written to the audit log with the hash of its objective. `--start-now` also queues one
+    task at the next look. A schedule is never deleted: `disable` is the off switch.
+  - **One task per firing.** `agents run-due` now queues what the schedules owe before it
+    looks at the queue. The firing is made under the database's write lock, in one transaction
+    with its audit record, and a unique index on (schedule, moment) refuses a second task even
+    if that logic were wrong. Tested with eight threads and with four real worker processes.
+  - **Missed firings run once.** After three days off, a daily schedule queues one task, not
+    three, and its audit record says how many firings went by. A schedule queues nothing
+    while its previous task is still queued or running, nothing for a disabled agent, and
+    nothing while the stop file exists. The policy (`once`) is stored with each schedule.
+  - **`vanthor agents work --poll S`.** `run-due` in a foreground loop: every look is a whole
+    start. It ends on Ctrl-C (exit 130, after recording a task that was running) and when the
+    stop file appears (exit 1, within half a second while it waits). `--max-rounds N` ends it
+    after N looks. Not a service: it opens no port and nothing restarts it.
+  - **Backoff.** A task with attempts left waits `--retry-delay` after its first failed
+    attempt, twice that after the second, and so on, up to a week. No random part.
+  - **One task at a time.** `agents create | update --one-at-a-time`: a task of that agent is
+    claimed only while none of its tasks is running, however many workers there are. Decided
+    under the write lock, in the claim. Off by default. `update --several-at-a-time` turns it
+    off again.
+  - **Keys for enqueue.** `agents enqueue ... --dedupe-key KEY` queues a task only if that
+    agent never had one with that key. The second time it queues nothing, shows the task that
+    is there and exits 0. A key is never free again, and is per agent.
+  - Migration 8 (`agent_schedules`, three columns on `agent_tasks`, two partial unique
+    indexes). Two audit event types (`schedule.created`, `schedule.changed`). A firing is a
+    `task.enqueued` record whose actor is `schedule`.
+  - **Review fixes** (ADR-0020, section 10.10).
+    - *One schedule that can't be fired no longer stops the others.* Each schedule is a
+      savepoint of its own in the look. A stored row that does not parse, or a write the
+      database refuses, is reported as a problem (exit 1) and the queue is still worked. A
+      firing whose task already exists counts as fired. `schedule list` and `show` print an
+      invalid row as `NOT VALID`, and `schedule disable` works by the ID alone.
+    - *A schedule stranded by a wrong clock is realigned.* An enabled schedule whose next
+      moment is more than one period and five minutes away is put back on the grid, with a
+      `schedule.realigned` record and a problem line.
+    - *A schedule whose tasks keep failing is switched off.* After 5 failed tasks in a row
+      the worker disables it (`schedule.auto_disabled`, exit 1). `schedule show` has the
+      count and the reason. `schedule enable` starts the count again. Three more columns in
+      migration 8, which exists only on this branch.
+    - `agents enable` names the schedules that will fire at the next look, `schedule enable`
+      shows the schedule and its objective before it asks, and `schedule add` checks the ID
+      first (exit 2) and says when the schedule first fires.
+    - Further lines of a stored multi-line text start with `| `, and long runs of spaces are
+      cut, in the schedule views, `agents task` and the worker's problem lines.
+    - The objective's digest in a schedule's audit records is an HMAC under the audit key
+      (`objective_hmac_sha256`).
+    - A Ctrl-C between a claim and the run's own handler ends the run. An enqueue with a key
+      that is already there still says when the agent is disabled.
+    - `run-due --json` and `work --json` have `schedule_notices`. `schedule list | show
+      --json` have `valid`, `consecutive_failures`, `consecutive_failures_limit` and
+      `disabled_reason`.
+  - Tests: every scheduling test has its clock handed to it, and the loop's one wait is
+    replaced in tests, so none sleeps. `tests/security/test_scheduling_gate.py` runs the real
+    CLI in separate processes with no terminal: a scheduled agent fires and completes with the
+    mock provider, four workers make one task of one firing, and a looping worker is ended by
+    `vanthor stop`.
+- **v0.5 slice 1: persistent agents and background tasks** (ADR-0020, which has the plan for
+  the milestone, the tradeoffs, and fourteen decisions for the founder).
+  - **An agent registry.** `vanthor agents create | list | show | update | enable | disable`.
+    An agent is a stored identity for one user and workspace: the tools its runs are shown
+    (none unless named with `--tool`), the tools approved beforehand (`--approve`), a provider
+    and model, standing instructions, the limits of each run and how many attempts a task gets.
+    Creating, changing and enabling one is confirmed by a person (typed, or `--yes`) and
+    written to the audit log with the hash of its configuration. An ID is never reused and
+    there is no delete.
+  - **A durable task queue.** `vanthor agents enqueue | tasks | task | cancel | retry`. A task
+    is an objective addressed to an agent, optionally `--not-before` a moment. Its answer is
+    stored with it.
+  - **Background execution without a daemon.** `vanthor agents run-due` takes back the tasks of
+    workers that died, runs the tasks that are due one after the other, and exits. It is made
+    to be started by cron or Task Scheduler, asks nothing, opens no listener and starts no
+    process. Exit code 1 when a task it ran did not complete, it could not start one, or a
+    task it took back has no attempts left.
+  - **Leases and recovery.** A worker claims a task under the database's write lock, with a
+    lease it keeps extending and a random token every later write names. A dead worker's task
+    is taken back by the next start. A worker that was only slow can't overwrite what happened
+    since. By default a task has one attempt: after a crash it is `failed (lease_expired)`
+    until `vanthor agents retry`, because nobody knows how far the run got. `--max-attempts`
+    opts in to running it again. A run that ended before its first model call because of the
+    budget, the stop file or a cancellation is handed back without using an attempt.
+  - **The v0.4 controls apply to background runs.** They are built by the same code as
+    `vanthor run`: workspace policy, plugins, budgets, stop file. Nobody is ever asked: a tool
+    that needs approval runs only if it was approved for that agent beforehand, on a terminal
+    or not. The audit log is always on, and every claim, end and recovery of a task is a
+    record in the same transaction as the change.
+  - **Run history and metrics.** `vanthor agents history` and `vanthor agents metrics`: every
+    attempt, and per agent the runs, completed, abandoned, durations, tokens and known cost.
+  - Migration 7 (`agents`, `agent_tasks`, `agent_runs`). Eight audit event types (`agent.*`,
+    `task.*`), shown by `vanthor audit list` with the agent, task and worker.
+  - Tests: the release gate through the real CLI in separate processes with no terminal, and a
+    real worker process that dies in the middle of a task (`tests/security/test_agent_security.py`).
+
 ### Fixed
 
+- **Review of v0.5 slice 3** (ADR-0020, section 11.7).
+  - **A background run's `--events-file` held the secrets its stored log refused.** The
+    events file and the console lines of `agents run-due` and `agents work` are now cleaned
+    with the same cleaner as the stored log (and not cut). The events file of `vanthor run`
+    is cleaned the same way. The console and the answer of `vanthor run` are unchanged.
+  - **Commands that only look no longer migrate an older database.** `agents list | show |
+    tasks | task | log`, `schedule list | show` and `trigger list | show` read a database of
+    schema version 7 or 8 as it is. Commands that change something check what was typed,
+    show their preview and ask their question first, and bring the database up to date only
+    with the write: a typo or a "no" leaves it as it was.
+  - A write to the stored log that failed is tried again after a pause (2 to 30 seconds)
+    and at the end of the run, not at every model call and tool call.
+  - One stored-log row the database refuses (a sequence number that is taken) is left out
+    by itself. It used to cost the run every event after it.
+  - A task that failed as `handed_back_too_often` never ran and sets off no trigger.
+  - A cut log keeps a place for the event that ends the run, its last row has the time it
+    was written, and a run whose claim was lost reports `"events_stored": false`.
+  - `agents log --json` is strict JSON: a NaN or an infinity is a string.
+  - `terminal_safe` turns five printable characters that draw nothing (U+2800, U+3164,
+    U+115F, U+1160, U+FFA0) into spaces, so a run of them is shortened like a run of spaces.
+  - Redaction also finds a secret in JSON with upper case `\uXXXX` escapes and with `/`
+    written `\/`. SECURITY.md lists the forms it does not find.
+
+- Review fixes for v0.5 slice 1, persistent agents (ADR-0020, section 9, which explains each
+  tradeoff):
+  - A completed run is no longer lost when the database is busy at the moment its outcome is
+    written. The worker used to stop at the first "database is locked", and the task was later
+    taken back as `lease_expired`, and run again if it had attempts left. The write is now
+    tried again for about 45 seconds while the lease is kept alive, and a Ctrl-C between the
+    end of a run and that write waits for it. A task whose outcome could not be written at all
+    is reported as `unreported`, and the worker stops with exit code 1.
+  - Handing a task back is bounded. Only a run that made no model call *because of* the
+    workspace budget, the stop file or a cancellation is handed back. Any other early failure
+    is a counted attempt, where it used to be handed back forever. A task is handed back at
+    most 8 times, waiting twice as long each time, and is then `failed`
+    (`handed_back_too_often`) until `vanthor agents retry`. The worker stops after a hand-back
+    for the budget or the stop file instead of claiming every other task only to hand it back.
+    `agents task` shows the count. Migration 7 gained the column `hand_backs` (the migration
+    is not released: a database created by an earlier commit of this branch must be recreated).
+  - One agent whose run can't be set up no longer holds up the workspace's queue. The worker
+    passes that agent over for the rest of the start, runs the other agents' tasks, and still
+    exits 1.
+  - A start that takes back a dead worker's task and finds it has no attempts left exits 1,
+    where it exited 0 and printed "Nothing is due". Recovered tasks are lines of the summary,
+    also under `--quiet`.
+  - An approval given beforehand is stored with the tool's origin (a plugin, or the built-in
+    tools) and is declined in a background run when the tool of that name now comes from
+    somewhere else. `agents show` prints the origin.
+  - Three heartbeats in a row that fail with a storage error count as a lost lease and end the
+    run, where they were retried without end.
+  - `agents task` indents the further lines of an objective and an answer, so stored text
+    can't draw a line that looks like one of the command's own.
+  - `agents enqueue --not-before 9999-12-31T23:59:59-12:00` is a usage error (exit 2) instead
+    of a traceback.
+  - `agents run-due` exits 1 when the stop file is present even if there is no database yet,
+    and `--agent` with a name that is not an agent is a usage error (exit 2) instead of
+    "Nothing is due".
+  - The test that checks that no objective and no answer reaches the audit log searched for
+    "425", which random hex contains now and then. It searches for sentinels that can't occur
+    by chance.
 - Review fixes for v0.4 slice 3, the plugin host (ADR-0019, section 9, which explains each
   tradeoff):
   - Secrets are removed from the whole message of a failed plugin call before it is cut. The
@@ -62,6 +312,14 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Changed
 
+- `agents enable` and `agents update` list, before their question, the enabled schedules
+  of the agent and the enabled triggers that queue work for it.
+
+- **A background task's stored answer and error message are cleaned of secrets** before they
+  are stored (ADR-0020, decision 30). An answer in which a model repeated a known secret now
+  holds `[secret removed]` in its place. `vanthor run` at a terminal is unchanged.
+- `run-due` and `agents work` can exit with 1 although every task completed: when a trigger
+  chain met its bound, a trigger could not be applied, or a run's log was not stored whole.
 - A hosted plugin tool that raises a `ToolExecutionError` subclass with its own `code` is
   reported as `tool_execution_error` (the message is unchanged). `host_process.interpreter()`
   and `CHILD_ERROR_CODES` are new, and the plugin host's frames may contain non-ASCII UTF-8.

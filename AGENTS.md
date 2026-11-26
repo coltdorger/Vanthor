@@ -93,13 +93,17 @@ src/vanthor/
                   process, both only for a plugin a person enabled
   context/        context assembly: what the model sees, and the context budget
   memory/         durable sessions, project knowledge, workspace policies, the audit log,
-                  budgets and the usage ledger:
+                  budgets and the usage ledger, registered agents, their task queue,
+                  their schedules and triggers, the stored event log of their runs, and
+                  retention (what a prune removes):
                   the storage protocols, their SQLite adapters (sqlite.py is the only module
                   that may import sqlite3), chunking and retrieval
   runtime/        execution record, state machine, the agent loop (Core)
   observability/  structured events and sinks
   config/         validated settings from VANTHOR_* env vars
-  cli/            the `vanthor` command
+  cli/            the `vanthor` command, and the worker that runs queued tasks and
+                  queues what schedules owe (`vanthor agents run-due`, `agents work`,
+                  ADR-0020)
 tests/unit | integration | security | contract (every provider must pass tests/contract)
 ```
 
@@ -118,6 +122,29 @@ and the plugin host is handed the environment by `cli` and passes on an allowlis
 `memory` imports only `core`, and `gateway` and `memory` never import each other: what one needs
 from the other (an embedder) is a protocol in `memory`, implemented in `gateway`, wired in `cli`.
 Only `cli` reads files a user names. The model gets no file or knowledge tool.
+Only `cli/agents.py` creates or changes an agent and queues, cancels or retries a task, and only
+`cli/worker.py` claims, extends and finishes one (ADR-0020). Only `cli/schedules.py` creates or
+changes a schedule, and only `cli/worker.py` fires one. Only `cli/triggers.py` creates or
+changes a trigger, and only the queue fires one, in the write that ends a task
+(`memory/sqlite_agents.py`): nothing of that task may go into the follow-up. Only
+`cli/runlog.py` writes a run's stored events, and only through `memory.runlog.stored_data`,
+which cleans a text of secrets before it cuts it. `memory` gets the cleaning function handed
+in: it does not import `security`. What a run writes outside the database
+(`--events-file`, a background run's console lines) goes through the same cleaning, in
+`cli/runlog.py`. An `agents` command that only looks (this includes `agents prune` without `--apply`) opens
+its store with `read_only=True`: such a
+store migrates nothing and can't write, and a command that changes something opens the
+writing store only after its checks and its question. This is a rule of the `agents`
+commands: `budget show` still migrates the database it reads (issue #66). Only `cli/prune.py` prunes, and only
+`memory/sqlite_retention.py` has a `DELETE` for a task, a run or a stored event: each repeats
+the finished statuses in its own `WHERE`, none names the audit log or the usage ledger, and the
+audit record is appended in the same transaction. The worker never prunes. An agent's budget
+is changed only by `cli/agents.py`, and only `cli/worker.py` binds a ledger to an agent
+(`for_agent`): it can only narrow what the workspace allows. Nothing below `cli` imports the
+agent registry, the queue, the schedules, the triggers, the run log or retention. The worker never asks a person anything and has no
+flag that approves a tool: an approval for unattended work is stored with the agent. It starts
+no process and opens no listener, also when it loops (`agents work` is a foreground command,
+not a service).
 
 Don't create empty packages for future subsystems (agents, scheduler, …). Create them when
 the first real code for them lands.

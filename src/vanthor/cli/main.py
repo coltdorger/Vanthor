@@ -22,6 +22,9 @@ Examples::
     vanthor usage --by model
     vanthor secrets map weather api_token WEATHER_TOKEN
     vanthor stop
+    vanthor agents create reporter --tool calculator
+    vanthor agents enqueue reporter "Calculate 25 multiplied by 17"
+    vanthor agents run-due
 
 Progress lines go to stderr and the final answer goes to stdout, so
 ``vanthor run ... > answer.txt`` captures only the answer. The exit code is 0
@@ -55,6 +58,13 @@ as cancelled, cleanly, and a second Ctrl-C exits at once. A stop file
 (``vanthor stop``) halts every run that uses the same data directory. A
 plugin's secrets come from the environment variables a person mapped with
 ``vanthor secrets map`` and from nowhere else (ADR-0018, slice 2).
+
+An agent (``vanthor agents create``) is a stored identity with its own tools
+and limits, and a queue of tasks. ``vanthor agents run-due`` runs the tasks
+that are due and exits: it is what cron or Task Scheduler starts. Nobody is
+asked anything there, so a tool that needs approval runs only if it was
+approved for that agent beforehand. The workspace's policy, budget, audit
+log and stop file all apply (ADR-0020).
 """
 
 from __future__ import annotations
@@ -69,11 +79,13 @@ from pathlib import Path
 from typing import TextIO
 
 from vanthor import __version__
+from vanthor.cli import agents as agents_cli
 from vanthor.cli import audit as audit_cli
 from vanthor.cli import budget as budget_cli
 from vanthor.cli import knowledge as knowledge_cli
 from vanthor.cli import plugins as plugins_cli
 from vanthor.cli import policy as policy_cli
+from vanthor.cli import runlog as runlog_cli
 from vanthor.cli import secrets as secrets_cli
 from vanthor.cli import security
 from vanthor.cli import sessions as sessions_cli
@@ -81,6 +93,7 @@ from vanthor.cli import stop as stop_cli
 from vanthor.cli.approval import ConsoleApprover
 from vanthor.cli.interrupt import EXIT_INTERRUPTED, InterruptHandler, handling_interrupts
 from vanthor.cli.scenarios import SCENARIOS, build_scenario
+from vanthor.cli.worker import RunParts, RunUnavailable
 from vanthor.config.settings import Settings
 from vanthor.context.builder import ContextBuilder
 from vanthor.core.errors import ConfigurationError, PluginError, StorageError
@@ -95,7 +108,7 @@ from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink, termi
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import CancellationToken, Execution
 from vanthor.runtime.state import ExecutionState
-from vanthor.security.secrets import SecretBroker
+from vanthor.security.secrets import EnvironmentSecretBroker
 from vanthor.security.workspace import WorkspacePermissionPolicy
 from vanthor.tools.registry import ToolRegistry
 
@@ -182,6 +195,7 @@ def build_parser() -> argparse.ArgumentParser:
     budget_cli.add_parsers(sub)
     secrets_cli.add_parser(sub)
     stop_cli.add_parser(sub)
+    agents_cli.add_parser(sub)
     return parser
 
 
@@ -240,6 +254,16 @@ def _dispatch(
         return sessions_cli.run(args, settings, out, err)
     if args.command == "knowledge":
         return knowledge_cli.run(args, settings, out, err)
+    if args.command == "agents":
+        return agents_cli.run(
+            args,
+            settings,
+            out,
+            err,
+            answers,
+            open_run=_open_background_run,
+            stop_reason=stop_cli.stop_check(settings.stop_file_path()),
+        )
     return _cmd_run(args, settings, out, err, answers)
 
 
@@ -347,7 +371,15 @@ def _cmd_run(
     if verbose:
         events.add(ConsoleSink(err, live_text=args.stream))
     if args.events_file:
-        events.add(JsonlSink(args.events_file))
+        # The file outlives the run, so it is cleaned as a background run's
+        # is: of every secret of the workspace and of the harness's own
+        # credentials. (The console is not: a person is watching it, and the
+        # answer they asked for is printed as the model wrote it.)
+        events.add(
+            runlog_cli.CleanedSink(
+                JsonlSink(args.events_file), secrets_cli.stored_text_secrets(settings, broker)
+            )
+        )
 
     granted = [
         name
@@ -475,10 +507,71 @@ def _open_session(
     return store, session_id
 
 
+def _open_background_run(
+    settings: Settings, err: TextIO, *, announce: bool, agent_budget: bool = False
+) -> RunParts:
+    """What one background run is made of: the provider, and the workspace's
+    controls, opened the way ``run`` opens them (ADR-0020).
+
+    The same functions as an interactive run, so a background run can't be
+    given a looser policy, a missing budget or no stop check by a second
+    copy of the wiring drifting away from the first. Two things differ, both
+    in the cautious direction: nothing is approved on the command line, and
+    the audit log is always on.
+    """
+    nothing = argparse.Namespace(approve=[], deny_tool=[], scenario=None, knowledge=None)
+    try:
+        provider_config = settings.provider_config()
+        provider, model = build_provider(provider_config), provider_config.resolved_model()
+        prices = settings.prices()
+        retriever = _open_knowledge(nothing, settings, err, announce=announce)
+        registry, policy, audit, audit_key, broker = _open_security(
+            nothing, settings, err, announce=announce, always_audit=True
+        )
+        spending = _open_spending(
+            nothing,
+            settings,
+            prices,
+            provider.name,
+            model,
+            err,
+            announce=announce,
+            agent_budget=agent_budget,
+        )
+    except ConfigurationError as exc:
+        raise RunUnavailable(exc.message) from exc
+    except _SessionUnavailable as exc:
+        raise RunUnavailable(str(exc)) from exc
+    if audit is None:  # pragma: no cover - always_audit opens it or raises
+        raise RunUnavailable("the audit log could not be opened")
+    return RunParts(
+        provider=provider,
+        model=model,
+        prices=prices,
+        registry=registry,
+        policy=policy,
+        audit=audit,
+        audit_key=audit_key,
+        broker=broker,
+        spending=spending,
+        knowledge=retriever,
+        stored_text_secrets=secrets_cli.stored_text_secrets(settings, broker),
+    )
+
+
 def _open_security(
-    args: argparse.Namespace, settings: Settings, err: TextIO, *, announce: bool
+    args: argparse.Namespace,
+    settings: Settings,
+    err: TextIO,
+    *,
+    announce: bool,
+    always_audit: bool = False,
 ) -> tuple[
-    ToolRegistry, WorkspacePermissionPolicy, AuditLog | None, bytes | None, SecretBroker | None
+    ToolRegistry,
+    WorkspacePermissionPolicy,
+    AuditLog | None,
+    bytes | None,
+    EnvironmentSecretBroker | None,
 ]:
     """The tools, the policy and the audit log of this run's workspace (ADR-0018).
 
@@ -489,13 +582,14 @@ def _open_security(
     The audit log is used when the workspace has a stored policy, or when
     ``VANTHOR_AUDIT`` asks for it everywhere. It is opened here so that a log
     that can't be opened stops the run before it starts, instead of failing
-    every tool call one by one.
+    every tool call one by one. A background run is always audited
+    (``always_audit``): nobody watched it, so the log is the only witness.
     """
     path, scope = settings.database_path(), settings.scope()
     try:
         loaded = security.load_policy(settings)
         registry, plugins = security.build_registry(settings, loaded.document, environ=os.environ)
-        audited = loaded.stored is not None or settings.audit
+        audited = always_audit or loaded.stored is not None or settings.audit
         audit = security.open_store(path) if audited else None
         audit_key = security.open_argument_key(path) if audited else None
     except (StorageError, PluginError) as exc:
@@ -557,6 +651,7 @@ def _open_spending(
     err: TextIO,
     *,
     announce: bool,
+    agent_budget: bool = False,
 ) -> SpendingLedger | None:
     """The spending ledger this run is admitted by, or None (ADR-0018, slice 2).
 
@@ -564,27 +659,42 @@ def _open_spending(
     only written with ``VANTHOR_RECORD_USAGE``, so a plain run still creates
     no file. A budget that can't be enforced for this run (no price for the
     model it would use) stops the run here, before it costs anything.
+
+    ``agent_budget``: the run is a registered agent's, and that agent has a
+    budget of its own (ADR-0020, slice 4). It is enforced by the same
+    ledger, so the ledger is opened for it and the same rule about prices
+    holds, whether or not the workspace has a budget.
     """
     path, scope = settings.database_path(), settings.scope()
     try:
         budgets = read_budgets(path, scope)
-        if not budgets and not settings.record_usage:
+        if not budgets and not settings.record_usage and not agent_budget:
             return None
-        problem = budget_cli.budget_problem(
-            budgets,
-            prices,
-            budget_cli.priced_models(
-                settings, scenario=bool(args.scenario), provider_name=provider_name, model=model
-            ),
-            scope,
+        models = budget_cli.priced_models(
+            settings, scenario=bool(args.scenario), provider_name=provider_name, model=model
         )
+        problem = budget_cli.budget_problem(budgets, prices, models, scope)
+        if problem is None and agent_budget:
+            missing = budget_cli.unpriced(prices, models)
+            if missing:
+                problem = (
+                    f"the agent has a spending budget, and there is no price for "
+                    f"{', '.join(missing)} in VANTHOR_PRICE_TABLE: a run whose cost can't be "
+                    "computed is not started. Add a price (0 for a model that costs nothing)"
+                )
         if problem is not None:
             raise _SessionUnavailable(problem)
         ledger = budget_cli.open_store(path)
     except (StorageError, ConfigurationError) as exc:
         raise _SessionUnavailable(exc.message) from exc
     if announce:
-        what = "Enforcing this workspace's budget" if budgets else "Recording usage"
+        what = (
+            "Enforcing this workspace's budget"
+            if budgets
+            else "Enforcing the agent's budget"
+            if agent_budget
+            else "Recording usage"
+        )
         print(terminal_safe(f"[BUDGET] {what} in {path} ({scope})"), file=err)
     return ledger
 

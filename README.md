@@ -60,6 +60,10 @@ demonstrated too:
 | `vanthor budget set day 2.00` then `vanthor budget show` and `vanthor usage` | A spending limit for all runs of a workspace per UTC day, what is spent and reserved, and usage by day or model (see below) |
 | `vanthor run x --scenario slow`, then Ctrl-C | The run ends as `cancelled`, cleanly, with exit code 130. `vanthor stop` from another terminal does the same for every run |
 | `vanthor secrets map PLUGIN NAME VARIABLE` and `vanthor secrets list` | A plugin is handed one named secret from an environment variable. Values are never shown or stored |
+| `vanthor agents create reporter --tool calculator`, `vanthor agents enqueue reporter "..."`, then `vanthor agents run-due` | A registered agent completes queued tasks with nobody at the terminal, and the answers are there afterwards (see below) |
+| `vanthor agents schedule add tick reporter "every 15m" "Calculate 6 times 7" --start-now`, then `vanthor agents run-due` | A schedule queues its task by itself and the worker runs it. Run `run-due` again: nothing is queued twice |
+| `vanthor agents log TASK_ID` | What a background run did, event by event, after the fact. Secrets are removed before anything is stored |
+| `vanthor agents create checker --tool calculator`, `vanthor agents trigger add checked reporter completed checker "Calculate 3 plus 4"`, `vanthor agents enqueue reporter "..."`, then `vanthor agents run-due` | When the reporter's task completes, the checker's task is queued and run by the same start |
 | `vanthor audit list` and `vanthor audit verify` | Every policy decision, approval and policy change of this workspace, in a hash-chained log |
 
 ## Quick start
@@ -316,6 +320,93 @@ vanthor secrets list                                  # names, and whether each 
 
 The reasoning, and the plan for the rest of v0.4 (a secret store, authentication), are in
 [ADR-0018](docs/decisions/0018-v04-plan-plugins-permissions-and-audit.md).
+
+### Agents and background tasks
+
+An agent is a stored identity with its own tools and limits. A task is an objective in its
+queue. `run-due` runs what is due and exits: it is the command you hand to cron or Task
+Scheduler. VANTHOR starts no service and opens no port.
+
+```bash
+vanthor agents create reporter --tool calculator --description "adds things up"   # asks first
+vanthor agents enqueue reporter "Calculate 25 multiplied by 17"
+vanthor agents enqueue reporter "Calculate 6 times 7" --not-before 2026-11-27T06:00:00Z
+vanthor agents run-due                     # runs the due tasks, one after the other, and exits
+vanthor agents tasks                       # the queue
+vanthor agents task TASK_ID                # one task: its state, its answer, its runs
+vanthor agents history                     # every attempt, newest first
+vanthor agents metrics                     # per agent: runs, completed, duration, tokens, cost
+vanthor agents disable reporter            # its tasks stay queued and are not claimed
+
+# recurring work (asks first): an interval, or a daily time in UTC
+vanthor agents schedule add hourly reporter "every 1h" "Calculate 6 times 7"
+vanthor agents schedule add morning reporter "daily 06:30" "Calculate 25 multiplied by 17"
+vanthor agents schedule list               # what is scheduled, and when each fires next
+vanthor agents schedule disable hourly     # it queues nothing more
+vanthor agents work --poll 30              # run-due in a loop, until Ctrl-C or `vanthor stop`
+vanthor agents enqueue reporter "..." --dedupe-key report:2026-11-27   # queued once, however often it is run
+
+# what a run did, afterwards: its stored events (a log to read, not the audit record)
+vanthor agents log TASK_ID
+vanthor agents log TASK_ID --run 2 --json
+
+# a follow-up task (asks first): when a task of one agent ends, queue a fixed objective for another
+vanthor agents create checker --tool calculator
+vanthor agents trigger add checked reporter completed checker "Calculate 3 plus 4"
+vanthor agents trigger add alarm reporter failed checker "Calculate 1 plus 1"
+vanthor agents trigger list                # what follows what, and how often it fired
+vanthor agents trigger disable alarm       # it queues nothing more
+```
+
+- **Nobody is asked anything in a background run.** A tool that needs approval is declined,
+  unless you approved it for that agent beforehand (`agents create ... --approve TOOL`, which
+  approves every call of it). The workspace policy still decides every call, the audit log is
+  always on, the workspace budget admits each run, and `vanthor stop` holds everything.
+- **An agent gets only the tools you name**, and each of its runs has the limits stored with it
+  (model calls, tool calls, seconds, optionally tokens and cost).
+- **A task is not run twice by accident and not lost.** A worker claims a task under a lease and
+  keeps extending it. If the worker dies, the next `run-due` takes the task back. By default a
+  task has one attempt, so it is then shown as `failed (lease_expired)` and waits for
+  `vanthor agents retry TASK_ID`: nobody knows how far the dead run got. `--max-attempts N` on
+  an agent or a task says that running it again is safe.
+- **A run that never reached a model call is handed back**, not counted, when what stopped it
+  passes by itself (the workspace budget, the stop file, Ctrl-C): when the day's budget is used
+  up, the remaining tasks wait instead of failing. Each hand-back doubles the wait, and after
+  8 of them the task is `failed (handed_back_too_often)` until you retry it.
+
+- **A schedule is data, not a process.** Nothing wakes up at 06:30. The next `run-due` (or
+  the next look of `agents work`) queues the task the schedule owes and runs it. Each firing
+  becomes exactly one task, also when several workers start together. If the machine was off
+  for three days, a daily schedule runs **once**, not three times. A schedule queues nothing
+  while its last task is still waiting or running, for a disabled agent, or under the stop
+  file.
+- **Schedule times are UTC.** `every 15m` fires at :00, :15, :30 and :45, and `daily 06:30`
+  is 06:30 UTC, not your wall clock. There is no cron syntax and no local time yet
+  ([ADR-0020](docs/decisions/0020-v05-plan-persistent-autonomous-agents.md), section 10.1,
+  says why).
+- **`agents work` is a foreground loop, not a service.** It ends on Ctrl-C and when the stop
+  file appears, and nothing starts it again. For work that should survive a reboot, cron
+  starting `run-due` is still the way.
+- **Every background run leaves a log.** `agents log TASK_ID` shows its events in the
+  console's words: model calls, tool calls with their arguments and results, the end. Before
+  anything is stored, every secret the workspace maps and the harness's own keys are replaced
+  by `[secret removed]`, and only then are long values cut. The same goes for the stored
+  answer. It is a convenience, not evidence: it has no hash chain, it will be prunable, and
+  it stores what your tools returned. `vanthor audit list` is still the record of what was
+  allowed.
+- **A trigger is a rule, not a message.** `ON` is `completed`, `failed` or `any`. The
+  follow-up gets the fixed objective you typed and **nothing of the task that ended**: a
+  model's answer can't choose the next agent or write its request. It runs under the target
+  agent's own tools and limits. One task you queue leads to at most 10 more: a chain is at
+  most 3 follow-ups deep, and a loop (A sets off B, B sets off A) ends there, with an error
+  and exit code 1 so that you hear of it. An agent can't trigger itself.
+- **Retries wait longer each time** (5, 10, 20 minutes by default), and
+  `agents create --one-at-a-time` keeps two tasks of one agent from running at once.
+
+A crontab line for it could be `*/10 * * * * vanthor agents run-due --quiet`. Nothing has been
+tried yet with a real model or a real scheduler. The reasoning and the plan for the rest of v0.5
+(per-agent budgets and memory, retention) are in
+[ADR-0020](docs/decisions/0020-v05-plan-persistent-autonomous-agents.md).
 
 ### Quality checks (the same ones CI runs)
 
