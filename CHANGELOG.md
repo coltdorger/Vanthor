@@ -8,6 +8,29 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Fixed
 
+- **Review fixes for v0.7 slice 2** (ADR-0022, section 16.11). None of this was released,
+  and no run could reach any of it: the file tools are switched on for nobody.
+  - **A file below a directory whose name is on the unreadable list could be read by its
+    full path** (`.envs/.production/.postgres`, `config/.env.d/db`). A list that takes
+    away is now asked about every directory on the way to a path: a denied name closes
+    everything below it, for reading, searching, listing and writing.
+  - The same for protected paths: nothing is created below a protected name
+    (`pyproject.toml/setup.py`), and a protected directory's name is not created as a file.
+  - `forge export --sha256 ""` is refused: a hash that is given binds.
+  - `forge export` no longer says the patch is a diff against the approved commit. It is
+    a diff from each file as it was at the assignment's first write, and nothing has
+    checked the commit then.
+  - A passage edit counts occurrences that overlap, and refuses a passage that stands at
+    two places.
+  - The data directory is resolved before it is compared with a checkout, and must be
+    absolute.
+  - A refused replacement of a file makes no directory.
+  - `COM0`, `LPT0` and the superscript-digit device names are refused in a path.
+  - `forge export` looks for a symbolic link at its destination before it writes, on every
+    platform: Windows has no `O_NOFOLLOW` and would create a file through one.
+  - The forge tests on Windows: fixtures write `\n` as `\n`, and the cases that need
+    POSIX's `dir_fd` are skipped there by name while every test still runs the fallback.
+
 - **Review fixes for v0.6 slice 4** (ADR-0021, section 18.10). None of this was released.
   - **A proposal could spell a redacted secret plainly.** Secrets were removed from the raw
     answer, and the proposal was then put in a document's form, which folds fullwidth

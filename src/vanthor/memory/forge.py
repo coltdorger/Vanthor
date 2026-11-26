@@ -31,7 +31,7 @@ is stored is refused, not tidied.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
 from functools import cache
 from itertools import takewhile
@@ -142,11 +142,15 @@ _HASH_PATTERN = r"^[0-9a-f]{64}$"
 # One part of a pattern: plain characters, and ``*`` for "anything in this
 # part". ``**`` alone is "any number of directories".
 _PATTERN_PART = re.compile(r"[A-Za-z0-9._*-]+")
-# Names Windows gives to devices, whatever follows the first dot.
+# Names Windows gives to devices, whatever follows the first dot. All that
+# Microsoft lists as reserved: COM0 and LPT0 too, and the three superscript
+# digits Windows reads as 1, 2 and 3. A path and a pattern are ASCII, so
+# the superscripts can't be spelled today: they are here so that widening
+# the character set does not open them.
 _DEVICE_NAMES = frozenset(
     {"con", "prn", "aux", "nul"}
-    | {f"com{digit}" for digit in "123456789"}
-    | {f"lpt{digit}" for digit in "123456789"}
+    | {f"com{digit}" for digit in "0123456789\u00b9\u00b2\u00b3"}
+    | {f"lpt{digit}" for digit in "0123456789\u00b9\u00b2\u00b3"}
 )
 
 RepoStatus = Literal["registered", "removed"]
@@ -349,6 +353,30 @@ def path_matches(pattern: str, path: str, *, deny: bool = False) -> bool:
         return False
 
     return matches(0, 0)
+
+
+def taken_away(patterns: Iterable[str], path: str) -> bool:
+    """Whether a list that takes away (unreadable, protected) covers
+    ``path``: a pattern matches the path **or a directory on the way to
+    it**, in any case.
+
+    A denied name closes everything below it. ``**/.env*`` names a file,
+    and a directory called ``.env.d`` is as much a place for secrets: what
+    is in it is not read either. And ``pyproject.toml/setup.py`` would make
+    a directory where the protected file belongs. A pattern that ends in
+    ``/**`` covers the directory's own name as well: ``tests/security``
+    must not be created as a file (ADR-0022, section 16.11).
+    """
+    wanted = tuple(patterns)
+    parts = path.split("/")
+    for end in range(1, len(parts) + 1):
+        prefix = "/".join(parts[:end])
+        for pattern in wanted:
+            if path_matches(pattern, prefix, deny=True):
+                return True
+            if pattern.endswith("/**") and path_matches(pattern[:-3], prefix, deny=True):
+                return True
+    return False
 
 
 # One part of a path a tool is handed: plain characters, and nothing else.
@@ -557,14 +585,16 @@ def read_refusal(approval: Approval, path: str) -> tuple[ToolRefusal, str] | Non
     ``path``, as a word for the audit log and a sentence, or None.
 
     The order is the rule (section 15.10): the spelling, then ``.git``
-    before any pattern, then the list that takes away, in any case.
+    before any pattern, then the list that takes away, in any case, asked
+    about the path and about every directory on the way to it
+    (:func:`taken_away`).
     """
     problem = why_not_path(path)
     if problem is not None:
         return "path", f"the path {problem}"
     if names_git(path):
         return "git", "nothing under .git is read or written, at any depth"
-    if any(path_matches(pattern, path, deny=True) for pattern in approval.all_unreadable()):
+    if taken_away(approval.all_unreadable(), path):
         return "unreadable", "that path is on the list of what is never read (secrets, keys)"
     return None
 
@@ -582,7 +612,7 @@ def write_refusal(approval: Approval, path: str) -> tuple[ToolRefusal, str] | No
     refused = read_refusal(approval, path)
     if refused is not None:
         return refused
-    if any(path_matches(pattern, path, deny=True) for pattern in approval.all_protected()):
+    if taken_away(approval.all_protected(), path):
         return "protected", "that path is protected: no assignment writes it"
     if not any(path_matches(pattern, path) for pattern in approval.writable):
         return "not_writable", "that path is not under a pattern this repository lists as writable"

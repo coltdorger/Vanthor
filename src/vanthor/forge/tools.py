@@ -456,7 +456,7 @@ class _FileTools:
             after = arguments.content
         else:
             old, new = arguments.old_text or "", arguments.new_text or ""
-            times = 0 if before is None else before.count(old)
+            times = 0 if before is None else _occurrences(before, old)
             if before is None or times != 1:
                 raise self._refuse(
                     REPO_WRITE,
@@ -527,6 +527,18 @@ class _FileTools:
         }
 
 
+def _occurrences(text: str, passage: str) -> int:
+    """How many times ``passage`` starts in ``text``, counting a start
+    inside an earlier occurrence too. ``str.count`` skips those: it finds
+    three line ends once in four, and the passage would then be replaced
+    at one of two places it stands at."""
+    times, at = 0, text.find(passage)
+    while at != -1:
+        times += 1
+        at = text.find(passage, at + 1)
+    return times
+
+
 def file_tools(
     port: Changes,
     assignment: Assignment,
@@ -542,8 +554,8 @@ def file_tools(
     (:class:`~vanthor.memory.forge.Changes`). ``data_directory`` is where
     VANTHOR keeps its database, its audit key and its stop file: no tool is
     built for a checkout that holds it or is inside it, whatever a
-    registration says. Raises :class:`ValueError` for an assignment that
-    holds no checkout.
+    registration says. It is resolved here, and must be absolute. Raises
+    :class:`ValueError` for an assignment that holds no checkout.
 
     Building the tools authorizes nothing. A run calls one only through
     the registry it was handed, the policy of its workspace, and for
@@ -552,7 +564,17 @@ def file_tools(
     approval = assignment.approval
     if approval is None or assignment.status in FREE_OF_CHECKOUT:
         raise ValueError(f"assignment {assignment.id} is {assignment.status}: it has no checkout")
-    if paths_overlap(str(data_directory), approval.checkout):
+    # The directory as the file system has it, not as it was typed: a
+    # relative path, a ``..`` in it or a link to it is another spelling of
+    # one place, and comparing spellings would let the checkout hold it.
+    if not Path(data_directory).is_absolute():
+        raise ValueError("the data directory must be an absolute path")
+    try:
+        data = Path(data_directory).resolve()
+        root = Path(approval.checkout).resolve()
+    except (OSError, RuntimeError):
+        raise ValueError("the data directory or the checkout can't be resolved") from None
+    if paths_overlap(str(data), str(root)):
         raise ValueError(
             "the checkout holds, or is inside, the directory VANTHOR keeps its own data in"
         )

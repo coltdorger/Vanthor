@@ -279,7 +279,9 @@ A path a tool takes is refused, never repaired, in this order: its spelling
 `.git` part in any case before any pattern, the unreadable list, then for a write
 `Approval.all_protected()` and last the writable patterns (default-deny). Use
 `read_refusal` and `write_refusal` in `memory/forge.py` and never match a pattern
-yourself. Only `forge/files.py` opens a file of a checkout: from directory to directory
+yourself: a list that takes away is asked about a path and every directory on the way to
+it (`taken_away`), so a denied name closes what is below it. A rule about paths goes into
+those functions, never into one tool that showed the problem. Only `forge/files.py` opens a file of a checkout: from directory to directory
 with `O_NOFOLLOW`, then `fstat` (a regular file with one name), with the look-then-open
 fallback where a platform has no `dir_fd`. Never resolve a path first and open it
 afterwards, and never write by renaming: `forge/` has no call that removes, renames,
@@ -292,7 +294,10 @@ records hold a keyed digest of a path and never the path, and `UNREADABLE_PATHS`
 `MAX_WRITES` and the path's character set are constants: a change to one is an ADR.
 `forge show` and `forge export` both go through `assemble`, and neither prints or writes
 a patch for a change set with a problem: never print the patch hash without the patch,
-never let `export` overwrite a file or write into the checkout or the data directory, and
+never let `export` overwrite a file or write into the checkout or the data directory,
+never let it say the patch is against the approved commit before a run checks that the
+checkout is still at it (ADR-0022, section 16.11: slice 3 reads the commit again before
+the first write and refuses with `checkout_moved`), and
 print a diff only as a requirement is printed (`terminal_safe`, a gutter on every row, a
 fresh token).
 

@@ -294,5 +294,10 @@ it is, `repo_write` asking for approval with refusals in the audit log, and a qu
 slice 3 (reserve the four tool names against plugins). **Decision 7 is the one to answer
 when slice 2 is merged.**
 
+An independent review of slice 2 found no High issue. Its one Medium and six Low findings
+are fixed (ADR-0022, section 16.11): a denied name now closes everything below it, for
+the unreadable and the protected list. It also sets a rule for slice 3: read the
+checkout's commit again before the first write.
+
 **Agent:** Claude Code. The plan is on `feat/v07-plan`, slice 1 on `feat/v07-assign`,
 slice 2 on `feat/v07-changeset`.

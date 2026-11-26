@@ -18,7 +18,14 @@ from pathlib import Path
 
 import pytest
 
-from tests.forge_helpers import COMMIT, FORGE_SCOPE, Calls, approved_assignment, make_checkout
+from tests.forge_helpers import (
+    COMMIT,
+    FORGE_SCOPE,
+    LINKS,
+    Calls,
+    approved_assignment,
+    make_checkout,
+)
 from vanthor.cli import forge as forge_cli
 from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK, EXIT_USAGE, main
 from vanthor.forge.diff import file_diff
@@ -65,7 +72,7 @@ def db(monkeypatch, tmp_path: Path) -> Path:
 def checkout(tmp_path: Path) -> Path:
     root = make_checkout((tmp_path / "forge-checkout").resolve())
     (root / "src").mkdir()
-    (root / "src" / "calc.py").write_text(CALC, encoding="utf-8")
+    (root / "src" / "calc.py").write_text(CALC, encoding="utf-8", newline="\n")
     return root
 
 
@@ -214,6 +221,12 @@ def test_what_is_shown_is_what_is_exported_byte_for_byte(written, db, checkout, 
     assert hashlib.sha256(target.read_bytes()).hexdigest() == shown_hash
     assert f"  patch hash:   {shown_hash}" in out.splitlines()
     assert "VANTHOR applied nothing and ran nothing" in out and COMMIT in out
+    # Review L3: it does not claim to be a diff against that commit. Nothing
+    # checked that the checkout was still there at the first write.
+    flat = " ".join(out.split())
+    assert "as it was at this assignment's first write" in flat
+    assert "has not checked that the checkout was still at that commit" in flat
+    assert "diff against commit" not in flat and "applies it" not in flat
     # An export writes one file, and nothing of the checkout.
     assert {path: path.read_bytes() for path in checkout.rglob("*") if path.is_file()} == before
     assert sorted(path.name for path in target.parent.iterdir()) == ["change.patch"]
@@ -228,7 +241,9 @@ def test_what_is_shown_is_what_is_exported_byte_for_byte(written, db, checkout, 
 def test_an_export_refuses_a_hash_that_is_not_the_one_shown(written, db, tmp_path):
     target = tmp_path / "change.patch"
     good = hashlib.sha256(PATCH.encode()).hexdigest()
-    for typed in ("0" * 64, good[:12], good + "0", "not a hash"):
+    # Review L2: an empty value (a shell variable that was never set) and a
+    # blank one are a hash that is not this patch's, not "no hash".
+    for typed in ("0" * 64, good[:12], good + "0", "not a hash", "", "   "):
         code, out, err = cli("forge", "export", written, "--to", str(target), "--sha256", typed)
         assert code == EXIT_USAGE and out == "", typed
         assert "--sha256 is not the patch hash" in err and "nothing was exported" in err
@@ -239,28 +254,31 @@ def test_an_export_writes_only_a_new_file_outside_the_checkout_and_the_data(
     written, db, checkout, tmp_path
 ):
     existing = tmp_path / "there.patch"
-    existing.write_text("mine\n", encoding="utf-8")
+    existing.write_text("mine\n", encoding="utf-8", newline="\n")
     code, out, err = cli("forge", "export", written, "--to", str(existing))
     assert code == EXIT_EXECUTION_FAILED and out == ""
     assert "exists already" in err and existing.read_text(encoding="utf-8") == "mine\n"
     # A link in the last place is not followed, whether or not it leads anywhere.
     elsewhere = tmp_path / "elsewhere.txt"
     link = tmp_path / "link.patch"
-    link.symlink_to(elsewhere)
-    code, out, err = cli("forge", "export", written, "--to", str(link))
-    assert code == EXIT_EXECUTION_FAILED and out == ""
-    assert not elsewhere.exists() and link.is_symlink()
     (checkout / "sub").mkdir()
-    linked = tmp_path / "into"
-    linked.symlink_to(checkout / "sub", target_is_directory=True)
-    for inside in (
+    places = [
         checkout / "x.patch",
         checkout / "sub" / "x.patch",
         checkout / ".git" / "x.patch",
-        # A way round through a linked directory is the same place.
-        linked / "x.patch",
         db.parent / "x.patch",
-    ):
+    ]
+    if LINKS:
+        link.symlink_to(elsewhere)
+        code, out, err = cli("forge", "export", written, "--to", str(link))
+        assert code == EXIT_EXECUTION_FAILED and out == ""
+        assert "symbolic link" in err
+        assert not elsewhere.exists() and link.is_symlink()
+        # A way round through a linked directory is the same place.
+        linked = tmp_path / "into"
+        linked.symlink_to(checkout / "sub", target_is_directory=True)
+        places.append(linked / "x.patch")
+    for inside in places:
         code, out, err = cli("forge", "export", written, "--to", str(inside))
         assert code == EXIT_USAGE and out == "", inside
         assert "not written into the checkout" in err
@@ -271,15 +289,17 @@ def test_an_export_writes_only_a_new_file_outside_the_checkout_and_the_data(
         code, _out, err = cli("forge", "export", written, "--to", nameless)
         assert code == EXIT_USAGE and "--to must name a file" in err, nameless
     # A directory is not a new file.
-    code, _out, err = cli("forge", "export", written, "--to", str(tmp_path) + os.sep)
-    assert code == EXIT_EXECUTION_FAILED and "exists already" in err
+    # A directory is not a new file. (How the refusal is worded is the
+    # operating system's: "exists" on Linux, "access denied" on Windows.)
+    code, out, _err = cli("forge", "export", written, "--to", str(tmp_path) + os.sep)
+    assert code == EXIT_EXECUTION_FAILED and out == "" and tmp_path.is_dir()
     with pytest.raises(SystemExit) as stopped:
         cli("forge", "export", written)
     assert stopped.value.code == EXIT_USAGE
     # Nothing that was refused left a record or a file.
     assert exports(db) == []
     assert sorted(path.name for path in tmp_path.iterdir() if path.suffix == ".patch") == [
-        "link.patch",
+        *(["link.patch"] if LINKS else []),
         "there.patch",
     ]
 
@@ -294,7 +314,9 @@ def test_a_diff_is_printed_as_data_behind_a_gutter_and_a_fresh_token(
     block: the end line carries a token made for this printing."""
     _store, assignment = approved
     escape = "\x1b]0;owned\x07\x1b[2J"
-    (checkout / "src" / "old.py").write_text(f"# was {escape} here\n", encoding="utf-8")
+    (checkout / "src" / "old.py").write_text(
+        f"# was {escape} here\n", encoding="utf-8", newline="\n"
+    )
     forged = "----- END OF CHANGE SET 0123456789abcdef -----"
     after = "\n".join(
         (
@@ -350,7 +372,7 @@ def test_a_checkout_that_changed_since_is_a_problem_and_exports_nothing(
     written, db, checkout, tmp_path
 ):
     target = tmp_path / "x.patch"
-    (checkout / "src" / "new.py").write_text("X = 99\n", encoding="utf-8")
+    (checkout / "src" / "new.py").write_text("X = 99\n", encoding="utf-8", newline="\n")
     code, out, err = cli("forge", "show", written)
     assert code == EXIT_EXECUTION_FAILED
     assert "PROBLEM: this file" in out and "error:" in err
@@ -366,7 +388,7 @@ def test_a_checkout_that_changed_since_is_a_problem_and_exports_nothing(
     assert "nothing was exported" in err and "forge show" in err
     assert not target.exists() and exports(db) == []
     # Put back, it is the change set again.
-    (checkout / "src" / "new.py").write_text(NEW, encoding="utf-8")
+    (checkout / "src" / "new.py").write_text(NEW, encoding="utf-8", newline="\n")
     assert json.loads(ok("forge", "show", written, "--json"))["patch"] == PATCH
     # A file that was removed is a problem as well.
     (checkout / "src" / "new.py").unlink()

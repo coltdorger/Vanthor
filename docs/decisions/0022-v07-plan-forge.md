@@ -5,7 +5,7 @@
   requirement gate. **Slice 2 is built** (section 16, on `feat/v07-changeset`): the change
   set, the path confinement, the diff, the patch export, and the four file tools **built
   dark**: nothing calls them and no agent can be given one, until the founder confirms
-  decision 7. Nothing runs from an approval yet. Slices 3 and 4 can be built without a
+  decision 7. Its review found nothing High, and the seven findings are fixed (16.11). Nothing runs from an approval yet. Slices 3 and 4 can be built without a
   founder decision. Slices 5 to 7 are **blocked** on the decisions marked "FOUNDER
   DECISION REQUIRED BEFORE BUILDING" (decisions 1 to 6). Nothing under "Decisions for the
   founder" is decided. Slice 1 added decisions 23 to 35 (with its review), slice 2 added
@@ -1040,10 +1040,12 @@ the rule section 15.10 set:
 
 1. A part that is `.git` **in any case**, before any pattern is consulted. Reading too.
 2. The unreadable list: the built-in `UNREADABLE_PATHS` and the person's `--unreadable`,
-   in any case (decision 36).
+   in any case (decision 36). Asked about the path and every directory on the way to it:
+   a denied name closes everything below it (16.11, M1).
 3. For a write: the protected list from `Approval.all_protected()`, which is **today's**
    built-in list and the approval's copy, in any case. An approval stored before a path
-   was added to `PROTECTED_PATHS` is held to it anyway.
+   was added to `PROTECTED_PATHS` is held to it anyway. The same prefix rule: nothing is
+   made below a protected name, and a protected directory's name is not made as a file.
 4. For a write: default-deny. A path no `--writable` pattern lists is not written.
 
 What may not be read may not be written either. Otherwise a refused passage edit ("that
@@ -1239,11 +1241,71 @@ By hand, once, on Linux, and **not in any test**: the exported patch against a r
 final newline. No test may run git, so this stays a manual check until CI has a job for
 it.
 
-Not tested, and stated: Windows at all. macOS. A file system that ignores case (the
+Not tested, and stated: Windows by me (CI runs the suite there, in the look-then-open
+mode: 16.11). macOS. A file system that ignores case (the
 rules compare in any case where it matters, but two spellings of one *writable* path
 would be two rows for one file). A full disk, except by a handler that raises. Two
 processes writing one assignment at once, beyond what the write lock gives. And nothing
 here has met a model.
+
+#### 16.11 Review fixes (slice 2)
+
+An independent review of `bc58529` found nothing High, one Medium and six Low. All are
+fixed at the rule, each with a regression test (`test_m1_...` to `test_l6_...` in
+`tests/security/test_forge_paths.py`, and two assertions in
+`tests/integration/test_cli_forge_changes.py`).
+
+| Finding | What was wrong | The fix |
+|---|---|---|
+| **M1** | The unreadable list was asked about a path's own name only. `**/.env*` closed `.env.local` and left `.envs/.production/.postgres`, `.env/prod`, `config/.env.d/db` and `deploy/id_rsa.d/key` readable by their full path, though a listing hid them | `taken_away` in `memory/forge.py`: a list that takes away is asked about the path **and every directory on the way to it**. A denied name closes everything below it, for read, search, list and write |
+| **L1** | The same gap for protected paths. With `**/*.py` writable, `pyproject.toml/setup.py` made a directory where the protected file belongs, and `tests/security` could be created as a file | `write_refusal` uses the same rule with `all_protected()`, and a pattern that ends in `/**` also covers the directory's own name |
+| **L2** | `forge export --sha256 ""` exported with no binding (an unset shell variable) | A value that was given binds: anything but the 64 characters of the patch's hash is refused |
+| **L3** | `export` said "a diff against commit BASE: `git apply` in a checkout at that commit applies it". Nothing checks that the checkout was at that commit when the first file was written | The sentence now says what is true: a diff from each file as it was at the assignment's first write of it, approved at commit BASE, and VANTHOR has not checked that the checkout was still there. The rule for slice 3 is below |
+| **L4** | A passage edit counted with `str.count`, which skips overlapping occurrences: three line ends in a run of four were "once", and one of two places was replaced | Occurrences are counted where they start, overlapping ones too |
+| **L5** | `file_tools` compared the data directory with the checkout as text: a link to the checkout, a path with `..` and a relative path passed | Both are resolved in `file_tools`, and a relative data directory is refused |
+| **L6** | `write_file` made missing directories before it compared the expected bytes: a refused replacement left directories behind | Directories are made only for a file that is to be created |
+| Device names | `COM0`, `LPT0` and the superscript-digit names were missing | All that Microsoft lists as reserved are in `_DEVICE_NAMES` (a superscript can't be spelled in a path today: the constant is ahead of the character set) |
+
+*Why M1 was there, for the record.* I had seen half of it: `_closed` in `forge/tools.py`
+hides a directory whose whole content is unreadable from a listing. That was a fix at the
+place where I noticed the symptom. The rule itself, in `read_refusal`, still asked about
+one name. A tool that reads by full path never goes through a listing. The lesson is the
+one this ADR keeps repeating: a rule belongs in the pure function every caller asks, not
+in the caller that happened to show the problem.
+
+*What the prefix rule costs.* A list that takes away now takes away more: a directory
+named `server.key/` or `.env.example/` is closed with everything in it, and a person
+can't open it again (the lists only grow). That is the direction a deny list should fail
+in.
+
+**A rule slice 3 must build (from L3).** The approval stores the commit a person saw.
+Nothing reads the checkout's commit again before the first write, so "the diff is against
+BASE" is an assumption. **The slice that runs an assignment reads the commit again before
+the first write and refuses with `checkout_moved` if it is not the approved one.** Only
+then may `export` say "a diff against commit BASE" again.
+
+**Windows CI (the same commit).** The "Windows smoke test" job failed on `bc58529` with
+24 failed and 102 errors, while Linux passed. I can't run Windows here, so each cause was
+found by reading, and what follows is what the code says, not what I watched:
+
+| What failed | Why | The fix |
+|---|---|---|
+| 102 errors | The fixture that runs each confinement test "by descriptor" and "by look" **asserted** that the platform opens files from a directory. Windows does not (`BY_DESCRIPTOR` is False there), so every "by descriptor" case failed in its setup | That case is skipped where the platform has no `dir_fd`, with that reason. Every such test still runs "by look" on Windows, which is the only way Windows has: the fallback stays tested, on the platform it is for |
+| Hash mismatches, then `KeyError: 'written'` | The tests wrote their files with `Path.write_text`, which turns `\n` into `\r\n` on Windows. The tool then (rightly) refused a write whose expected hash was of the `\n` text | Every fixture writes with `newline="\n"` or as bytes. The production code never opens a file as text: `os.open` with `O_BINARY`, and `open(path, "rb")` for a requirement |
+| A file named with a line end | Windows can't hold the name | The test makes the names the file system takes, and counts those |
+| A POSIX mode | Windows keeps none | The two mode assertions run off Windows only. The inode assertion (written in place) runs everywhere |
+| `Path("/")` as "the root" | Not absolute on Windows | The checkout's own anchor |
+| Three directories, two of them `secrets` and `SECRETS` | One directory where case is ignored | The test counts what is on disk |
+| Links | Whether a link can be made is a privilege on Windows, not a platform fact | Asked once by making one (`LINKS` in `tests/forge_helpers.py`). The link tests run wherever one can be made |
+
+One fix is in the code, not the tests. `forge export` relied on `O_NOFOLLOW` and `O_EXCL`
+to refuse a link as its destination. Windows has no `O_NOFOLLOW`, and creating "a new
+file" at a link that leads nowhere creates the file it points at. `export` now looks first
+(`os.path.islink`) on every platform.
+
+The one test that is skipped on Windows for good is the swap between the look and the
+open: it shows the gap is *closed* where `dir_fd` exists, and on Windows the gap is open
+(SECURITY.md says so). No confinement test that should hold on Windows is skipped.
 
 ## Alternatives considered
 

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -84,6 +86,28 @@ def make_worktree(main: Path, root: Path, *, commit: str = COMMIT, branch: str =
 
 
 # ---------------------------------------------------------------- slice 2
+def _can_link() -> bool:
+    """Whether this platform and this account can make a symbolic link.
+    Asked once, by making one: on Windows it depends on a privilege, not on
+    whether ``os.symlink`` exists."""
+    if not hasattr(os, "symlink"):
+        return False
+    with tempfile.TemporaryDirectory() as directory:
+        target = Path(directory) / "target"
+        target.mkdir()
+        try:
+            os.symlink(target, Path(directory) / "link", target_is_directory=True)
+        except (OSError, NotImplementedError):
+            return False
+    return True
+
+
+# The tests of links run wherever a link can be made, and only there.
+LINKS = _can_link()
+# Windows keeps no POSIX mode, and translates "\n" in a file opened as text:
+# every fixture here writes its files with ``newline="\n"`` or as bytes.
+WINDOWS = os.name == "nt"
+
 FORGE_SCOPE = Scope(user_id="local", workspace_id="alpha")
 FORGE_START = datetime(2026, 11, 26, 12, 7, tzinfo=UTC)
 FORGE_KEY = b"k" * 32

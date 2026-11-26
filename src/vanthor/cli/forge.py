@@ -1341,6 +1341,13 @@ def _write_new(target: Path, data: bytes) -> None:
         | getattr(os, "O_CLOEXEC", 0)
         | getattr(os, "O_BINARY", 0)
     )
+    # ``O_NOFOLLOW`` and ``O_EXCL`` refuse a link in the last place where a
+    # platform has them. Windows has no ``O_NOFOLLOW`` and creates through a
+    # link that leads nowhere, so the look comes first, everywhere.
+    if os.path.islink(target):
+        raise FileRefused(
+            "write_failed", f"{target} is a symbolic link: name a new file. Nothing was written"
+        )
     try:
         descriptor = os.open(target, flags, 0o644)
     except FileExistsError:
@@ -1378,8 +1385,10 @@ def _export(args: argparse.Namespace, settings: Settings, out: TextIO, err: Text
         raise StorageError(
             f"nothing was exported: the change set of assignment {assignment.id} changes nothing"
         )
-    typed = (args.sha256 or "").strip().lower()
-    if typed and (_HASH.fullmatch(typed) is None or typed != view.sha256):
+    # Given at all, it binds: an empty value (a shell variable that was
+    # never set) is not "no hash", it is a hash that is not this patch's.
+    typed = None if args.sha256 is None else args.sha256.strip().lower()
+    if typed is not None and (_HASH.fullmatch(typed) is None or typed != view.sha256):
         raise _UsageError(
             f"--sha256 is not the patch hash of assignment {assignment.id} (all 64 "
             "characters, as `forge show` prints them): nothing was exported"
@@ -1402,9 +1411,11 @@ def _export(args: argparse.Namespace, settings: Settings, out: TextIO, err: Text
         f"Exported the change set of assignment {assignment.id}: {changed} file(s), "
         f"{len(data)} bytes, to {target}",
         f"  patch hash:   {view.sha256}",
-        f"  It is a diff against commit {approval.base_commit}: `git apply` in a checkout "
-        "at that commit applies it. VANTHOR applied nothing and ran nothing, and a model "
-        "wrote what it changes: read it before you apply it.",
+        "  It is a diff from each file as it was at this assignment's first write of it. "
+        f"The assignment was approved at commit {approval.base_commit}, and VANTHOR has "
+        "not checked that the checkout was still at that commit then: `git apply --check` "
+        "says whether it applies where you are. VANTHOR applied nothing and ran nothing, "
+        "and a model wrote what it changes: read it before you apply it.",
     ):
         print(terminal_safe(line), file=out)
     return EXIT_OK

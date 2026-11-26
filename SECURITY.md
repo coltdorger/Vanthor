@@ -79,12 +79,13 @@ message. Don't open a public issue. Include reproduction steps and the affected 
   enforced by the file tools of slice 2, which nothing calls yet.
 - **Forge, slice 2: what the confinement does not do** (ADR-0022, section 16). It keeps a
   *tool* inside a checkout. It says nothing about what a written file does when somebody
-  runs it, and a writable `src/**` is enough to write code that does anything. **It was
-  tested on Linux only.** On a platform that can't open a file relative to an open
+  runs it, and a writable `src/**` is enough to write code that does anything. **I ran
+  it on Linux only**: the Windows CI job runs the same confinement tests in the
+  look-then-open mode, and that is all that is known about Windows. On a platform that can't open a file relative to an open
   directory (Windows), each part of a path is looked at and then opened, and a directory
   swapped for a link in between is followed: the check that the resolved path is inside
-  the checkout runs before, not after. Do not point Forge at a checkout on Windows until
-  that path has been tested there. The built-in unreadable list is a list of *names*
+  the checkout runs before, not after. Do not point Forge at a checkout on Windows that
+  another process of the same account can write to. The built-in unreadable list is a list of *names*
   (`.env*`, key and certificate endings): a secret in a file with an ordinary name is
   read, and from slice 3 on sent to a model provider. A write is in place, not atomic: a
   write that fails halfway is put back as far as it can be, and a file that was being

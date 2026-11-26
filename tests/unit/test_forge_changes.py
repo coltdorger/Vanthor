@@ -24,6 +24,8 @@ from tests.forge_helpers import (
     COMMIT,
     FORGE_KEY,
     FORGE_SCOPE,
+    LINKS,
+    WINDOWS,
     Calls,
     approved_assignment,
     make_checkout,
@@ -63,7 +65,7 @@ def db(tmp_path: Path) -> Path:
 def checkout(tmp_path: Path) -> Path:
     root = make_checkout((tmp_path / "forge-checkout").resolve())
     (root / "src").mkdir()
-    (root / "src" / "calc.py").write_text(CALC, encoding="utf-8")
+    (root / "src" / "calc.py").write_text(CALC, encoding="utf-8", newline="\n")
     return root
 
 
@@ -121,10 +123,10 @@ def test_a_file_is_read_with_the_hash_of_all_of_it(calls, checkout):
     assert "there is no line 3" in refused(calls("repo_read", path="src/calc.py", start_line=3))
     for bad in ({"start_line": 0}, {"max_lines": 0}, {"max_lines": 2001}, {"lines": 3}):
         assert calls("repo_read", path="src/calc.py", **bad)["error"]["code"] == "invalid_arguments"
-    (checkout / "src" / "empty.py").write_text("", encoding="utf-8")
+    (checkout / "src" / "empty.py").write_text("", encoding="utf-8", newline="\n")
     empty = calls("repo_read", path="src/empty.py")
     assert (empty["lines"], empty["text"], empty["end_line"], empty["more"]) == (0, "", 0, False)
-    (checkout / "src" / "nonl.py").write_text("one\ntwo", encoding="utf-8")
+    (checkout / "src" / "nonl.py").write_text("one\ntwo", encoding="utf-8", newline="\n")
     assert calls("repo_read", path="src/nonl.py")["ends_with_newline"] is False
     (checkout / "src" / "binary.py").write_bytes(b"\xff\xfe\x00")
     assert refused(calls("repo_read", path="src/binary.py")) == "that file is not UTF-8 text"
@@ -133,7 +135,7 @@ def test_a_file_is_read_with_the_hash_of_all_of_it(calls, checkout):
 def test_a_long_file_is_read_in_parts_that_fit_a_result(calls, checkout):
     lines = [f"line {number} " + '\U0001f600 é "quoted" \\ ' * 3 for number in range(900)]
     text = "\n".join(lines) + "\n"
-    (checkout / "src" / "long.py").write_text(text, encoding="utf-8")
+    (checkout / "src" / "long.py").write_text(text, encoding="utf-8", newline="\n")
     got: list[str] = []
     start = 1
     for _turn in range(200):
@@ -147,7 +149,9 @@ def test_a_long_file_is_read_in_parts_that_fit_a_result(calls, checkout):
         start = part["end_line"] + 1
     assert got == lines
     # One line longer than a result: its start, and the result says so.
-    (checkout / "src" / "wide.py").write_text("x" * 50_000 + "\nnext\n", encoding="utf-8")
+    (checkout / "src" / "wide.py").write_text(
+        "x" * 50_000 + "\nnext\n", encoding="utf-8", newline="\n"
+    )
     wide = calls("repo_read", path="src/wide.py")
     assert wide["line_cut"] is True and wide["text"] == "x" * 1000
     assert (wide["end_line"], wide["more"]) == (1, True)
@@ -156,7 +160,9 @@ def test_a_long_file_is_read_in_parts_that_fit_a_result(calls, checkout):
 
 def test_a_search_finds_a_literal_text_in_a_file_or_under_a_directory(calls, checkout):
     (checkout / "src" / "deep").mkdir()
-    (checkout / "src" / "deep" / "more.py").write_text("x = sub(1, 2)\n# a.b\n", encoding="utf-8")
+    (checkout / "src" / "deep" / "more.py").write_text(
+        "x = sub(1, 2)\n# a.b\n", encoding="utf-8", newline="\n"
+    )
     (checkout / "src" / "blob.py").write_bytes(b"sub \xff")
     found = calls("repo_search", text="sub(")
     assert found["matches"] == [
@@ -175,7 +181,9 @@ def test_a_search_finds_a_literal_text_in_a_file_or_under_a_directory(calls, che
     assert (
         refused(calls("repo_search", text="x", path="src/nothing")) == "there is no such directory"
     )
-    (checkout / "src" / "wide.py").write_text("needle " + "y" * 900 + "\n", encoding="utf-8")
+    (checkout / "src" / "wide.py").write_text(
+        "needle " + "y" * 900 + "\n", encoding="utf-8", newline="\n"
+    )
     assert len(calls("repo_search", text="needle")["matches"][0]["text"]) == 200
 
 
@@ -352,7 +360,7 @@ def test_a_file_changed_outside_the_change_set_is_not_written_again(calls, appro
     what the file is, even when the model read the file as it is now."""
     store, assignment = approved
     assert write(calls, "src/calc.py", ADDED, CALC)["written"]
-    (checkout / "src" / "calc.py").write_text("# edited by hand\n", encoding="utf-8")
+    (checkout / "src" / "calc.py").write_text("# edited by hand\n", encoding="utf-8", newline="\n")
     result = calls(
         "repo_write",
         path="src/calc.py",
@@ -392,7 +400,8 @@ def test_a_file_that_changes_between_the_look_and_the_write_is_not_written(appro
     store, assignment = approved
     target = checkout / "src" / "calc.py"
     calls = Calls(
-        Meddling(store, lambda: target.write_text("# raced\n", encoding="utf-8")), assignment
+        Meddling(store, lambda: target.write_text("# raced\n", encoding="utf-8", newline="\n")),
+        assignment,
     )  # type: ignore[arg-type]
     result = write(calls, "src/calc.py", ADDED, CALC)
     assert "not what it was a moment ago" in refused(result)
@@ -400,7 +409,8 @@ def test_a_file_that_changes_between_the_look_and_the_write_is_not_written(appro
     # A file that appears where one is being created is not overwritten.
     new = checkout / "src" / "new.py"
     calls = Calls(
-        Meddling(store, lambda: new.write_text("# raced\n", encoding="utf-8")), assignment
+        Meddling(store, lambda: new.write_text("# raced\n", encoding="utf-8", newline="\n")),
+        assignment,
     )  # type: ignore[arg-type]
     assert "not what it was a moment ago" in refused(write(calls, "src/new.py", "x = 1\n"))
     assert new.read_text(encoding="utf-8") == "# raced\n"
@@ -520,12 +530,17 @@ def test_only_text_a_terminal_draws_is_written(calls, checkout, db):
 
 def test_a_write_keeps_the_files_mode_and_names_no_other_file(calls, checkout):
     target = checkout / "src" / "calc.py"
-    target.chmod(0o755)
+    if not WINDOWS:
+        target.chmod(0o755)
     inode = target.stat().st_ino
     assert write(calls, "src/calc.py", ADDED, CALC)["written"]
-    assert stat.S_IMODE(target.stat().st_mode) == 0o755 and target.stat().st_ino == inode
+    # The same file, written in place: not a new one under the old name.
+    assert target.stat().st_ino == inode
     assert write(calls, "src/new.py", "x = 1\n")["written"]
-    assert stat.S_IMODE((checkout / "src" / "new.py").stat().st_mode) & 0o133 == 0
+    if not WINDOWS:
+        # Windows keeps no POSIX mode: there is nothing to keep or to give.
+        assert stat.S_IMODE(target.stat().st_mode) == 0o755
+        assert stat.S_IMODE((checkout / "src" / "new.py").stat().st_mode) & 0o133 == 0
     assert sorted(path.name for path in (checkout / "src").iterdir()) == ["calc.py", "new.py"]
 
 
@@ -840,7 +855,7 @@ def test_a_change_set_is_the_first_text_of_each_file_against_what_is_there_now(
     assert write(calls, "src/calc.py", ADDED, "# first try\n")["written"]
     assert write(calls, "src/new.py", "X = 1\n")["written"]
     assert write(calls, "src/back.py", "tmp\n")["written"]
-    (checkout / "src" / "same.py").write_text("same\n", encoding="utf-8")
+    (checkout / "src" / "same.py").write_text("same\n", encoding="utf-8", newline="\n")
     assert write(calls, "src/same.py", "other\n", "same\n")["written"]
     assert write(calls, "src/same.py", "same\n", "other\n")["written"]
     view = assemble(store.list_changes(FORGE_SCOPE, assignment.id), assignment.approval)
@@ -871,11 +886,15 @@ def test_a_file_that_is_not_what_its_last_row_says_is_a_problem_and_in_no_patch(
     store, assignment = approved
     for name in ("edited", "removed", "linked", "kept", "grown"):
         assert write(calls, f"src/{name}.py", f"{name} = 1\n")["written"]
-    (checkout / "src" / "edited.py").write_text("edited = 2\n", encoding="utf-8")
+    (checkout / "src" / "edited.py").write_text("edited = 2\n", encoding="utf-8", newline="\n")
     (checkout / "src" / "removed.py").unlink()
     (checkout / "src" / "linked.py").unlink()
-    (tmp_path / "elsewhere.py").write_text("linked = 1\n", encoding="utf-8")
-    (checkout / "src" / "linked.py").symlink_to(tmp_path / "elsewhere.py")
+    (tmp_path / "elsewhere.py").write_text("linked = 1\n", encoding="utf-8", newline="\n")
+    if LINKS:
+        (checkout / "src" / "linked.py").symlink_to(tmp_path / "elsewhere.py")
+    else:
+        # Where no link can be made: something else that is not a file.
+        (checkout / "src" / "linked.py").mkdir()
     (checkout / "src" / "grown.py").write_bytes(b"x" * 200_001)
     view = assemble(store.list_changes(FORGE_SCOPE, assignment.id), assignment.approval)
     problems = {file.path: file.problem for file in view.files}
@@ -912,8 +931,8 @@ def test_rows_that_do_not_follow_from_each_other_are_a_problem(checkout):
         writable=("src/**", "*.toml"),
         protected=(),
     )
-    (checkout / "src" / "a.py").write_text("three\n", encoding="utf-8")
-    (checkout / "pyproject.toml").write_text("x\n", encoding="utf-8")
+    (checkout / "src" / "a.py").write_text("three\n", encoding="utf-8", newline="\n")
+    (checkout / "pyproject.toml").write_text("x\n", encoding="utf-8", newline="\n")
     good = [
         _row(1, "src/a.py", "one\n", "two\n"),
         _row(2, "src/a.py", "two\n", "three\n", original=None),

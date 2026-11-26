@@ -310,18 +310,22 @@ def write_file(root: Path, path: str, data: bytes, *, expected: bytes | None) ->
     must not exist. Either is checked on the descriptor the write goes
     through: an existing file is opened once, read, compared, and replaced
     in place. A new file is created exclusively, with the directories it
-    needs. Raises :class:`~vanthor.memory.forge.FileRefused`, and has then
-    changed nothing it could put back.
+    needs (and only a new file has directories made for it). Raises
+    :class:`~vanthor.memory.forge.FileRefused`, and has then changed
+    nothing it could put back.
     """
     if len(data) > MAX_FILE_BYTES:
         raise FileRefused("bound", f"a file is at most {MAX_FILE_BYTES} bytes")
     parts = _parts(path)
-    directory = _descend(root, parts[:-1], create=True)
-    if directory is None:  # pragma: no cover - create=True makes what is missing
-        raise FileRefused("write_failed", "the directory for the file is gone")
     changed = FileRefused(
         "hash_mismatch", "the file is not what it was a moment ago: nothing was written"
     )
+    # Directories are made only for a file that is to be created. A file
+    # that is expected to be there has its directory already: if it has
+    # not, the write is refused and has made nothing.
+    directory = _descend(root, parts[:-1], create=expected is None)
+    if directory is None:
+        raise changed
     try:
         kind = directory.kind(parts[-1])
         if kind not in {None, "file"}:
