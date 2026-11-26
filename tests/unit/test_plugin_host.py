@@ -11,14 +11,16 @@ import base64
 import io
 import json
 import os
+import signal
 import sys
+import time
 from typing import Any
 
 import pytest
 
 from tests.plugin_helpers import PluginFactory, manifest_for
 from vanthor.core.errors import PluginError
-from vanthor.plugins import inspect_module
+from vanthor.plugins import host_child, host_process, inspect_module
 from vanthor.plugins.host_child import (
     MAX_FRAME_FROM_CHILD,
     MAX_LOAD_FRAME,
@@ -30,6 +32,7 @@ from vanthor.plugins.host_child import (
     write_frame,
 )
 from vanthor.plugins.host_process import (
+    CHILD_ERROR_CODES,
     HostedToolError,
     PluginHost,
     _description_problem,
@@ -37,6 +40,8 @@ from vanthor.plugins.host_process import (
     _result,
     child_environment,
     import_path,
+    interpreter,
+    live_hosts,
     load_hosted,
 )
 from vanthor.plugins.loader import approved_snapshot, rebuild_snapshot, take_snapshot
@@ -389,9 +394,10 @@ def test_only_the_harnesss_own_sentences_become_an_errors_message():
 
 def test_a_result_frame_is_checked_field_by_field():
     assert _result({"type": "result", "id": 3, "ok": True, "content": '{"a": 1}'}, 3) == {"a": 1}
-    with pytest.raises(HostedToolError) as refused:
-        _result({"type": "result", "id": 3, "ok": False, "code": "no_such_note", "message": "m"}, 3)
-    assert (refused.value.code, refused.value.message) == ("no_such_note", "m")
+    for code in sorted(CHILD_ERROR_CODES - {"tool_crashed"}):
+        with pytest.raises(HostedToolError) as refused:
+            _result({"type": "result", "id": 3, "ok": False, "code": code, "message": "m"}, 3)
+        assert (refused.value.code, refused.value.message) == (code, "m")
     with pytest.raises(HostedToolError) as crashed:
         _result(
             {"type": "result", "id": 3, "ok": False, "code": "tool_crashed", "message": "TOKEN"}, 3
@@ -400,35 +406,145 @@ def test_a_result_frame_is_checked_field_by_field():
     for bad in (
         {"type": "ready"},
         {"type": "result", "id": 4, "ok": True, "content": "{}"},
+        # The ID is an integer, literally: True == 3 is false but True == 1
+        # is true in Python, and so is 3.0 == 3.
+        {"type": "result", "id": 3.0, "ok": True, "content": "{}"},
+        {"type": "result", "id": "3", "ok": True, "content": "{}"},
+        {"type": "result", "id": None, "ok": True, "content": "{}"},
         {"type": "result", "id": 3},
         {"type": "result", "id": 3, "ok": False, "code": 5, "message": "m"},
+        # Not shaped like a code: a broken reply, not a tool's error.
+        {"type": "result", "id": 3, "ok": False, "code": "", "message": "m"},
+        {"type": "result", "id": 3, "ok": False, "code": "Not A Code", "message": "m"},
+        {"type": "result", "id": 3, "ok": False, "code": "x" * 65, "message": "m"},
         {"type": "result", "id": 3, "ok": False, "code": "ok", "message": None},
     ):
         with pytest.raises(ProtocolError):
             _result(bad, 3)
 
 
-def test_the_childs_environment_is_an_allowlist(monkeypatch):
-    environ = {
-        "PATH": "/bin",
-        "TZ": "UTC",
-        "LANG": "C.UTF-8",
-        "HOME": "/home/me",
-        "ANTHROPIC_API_KEY": "k",
-        "VANTHOR_DB_PATH": "/db",
-        "HTTPS_PROXY": "http://proxy",
-        "SYSTEMROOT": "C:\\\\Windows",
-        "EMPTY": "",
-    }
-    plain = child_environment(environ, capabilities=(), workdir="/w")
-    temp = {"TMPDIR": "/w", "TEMP": "/w", "TMP": "/w"}
-    if sys.platform == "win32":
-        assert plain == {"PATH": "/bin", "TZ": "UTC", "SYSTEMROOT": "C:\\\\Windows", **temp}
-    else:
-        assert plain == {"PATH": "/bin", "TZ": "UTC", "LANG": "C.UTF-8", **temp}
-    networked = child_environment(environ, capabilities=["network"], workdir="/w")
+def test_a_reply_with_the_id_true_is_not_the_reply_to_call_one():
+    # bool is a subclass of int, and True == 1.
+    with pytest.raises(ProtocolError, match="not the result of this call"):
+        _result({"type": "result", "id": True, "ok": True, "content": "{}"}, 1)
+    assert _result({"type": "result", "id": 1, "ok": True, "content": "{}"}, 1) == {}
+
+
+@pytest.mark.parametrize(
+    "code", ["tool_timeout", "approval_declined", "policy_denied", "unrecorded", "no_such_note"]
+)
+def test_a_code_the_child_does_not_write_is_an_ordinary_tool_error(code):
+    """The harness's own codes mean something in events and to the model. A
+    child that has run plugin code can't say them: anything that is not one
+    of the child's own codes is recorded as ``tool_execution_error``."""
+    assert code not in CHILD_ERROR_CODES
+    with pytest.raises(HostedToolError) as refused:
+        _result({"type": "result", "id": 3, "ok": False, "code": code, "message": "m"}, 3)
+    assert (refused.value.code, refused.value.message) == ("tool_execution_error", "m")
+
+
+def test_the_codes_a_child_may_send_are_the_ones_the_child_writes():
+    # Kept true by hand on purpose: a new code in host_child.py is a
+    # decision about what a child may tell the audit log.
+    assert {
+        "tool_execution_error",
+        "invalid_arguments",
+        "unknown_tool",
+        "result_too_large",
+        "tool_crashed",
+    } == CHILD_ERROR_CODES
+
+
+def test_an_errors_message_is_not_cut_by_the_parent_either():
+    long = "x" * 50_000
+    with pytest.raises(HostedToolError) as refused:
+        _result(
+            {
+                "type": "result",
+                "id": 3,
+                "ok": False,
+                "code": "tool_execution_error",
+                "message": long,
+            },
+            3,
+        )
+    assert refused.value.message == long
+
+
+POSIX_ENVIRON = {
+    "PATH": "/bin",
+    "TZ": "UTC",
+    "LANG": "C.UTF-8",
+    "HOME": "/home/me",
+    "ANTHROPIC_API_KEY": "k",
+    "VANTHOR_DB_PATH": "/db",
+    "HTTPS_PROXY": "http://upper",
+    "https_proxy": "http://lower",
+    "SYSTEMROOT": "C:\\Windows",
+    "EMPTY": "",
+}
+# What Windows hands a process: names in whatever case they were set in.
+WINDOWS_ENVIRON = {
+    "Path": "C:\\bin",
+    "TZ": "UTC",
+    "LANG": "C.UTF-8",
+    "USERPROFILE": "C:\\Users\\me",
+    "ANTHROPIC_API_KEY": "k",
+    "VANTHOR_DB_PATH": "C:\\db",
+    "https_proxy": "http://proxy",
+    "SystemRoot": "C:\\Windows",
+    "EMPTY": "",
+}
+TEMP = {"TMPDIR": "/w", "TEMP": "/w", "TMP": "/w"}
+
+
+def test_the_childs_environment_is_an_allowlist_on_posix(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    plain = child_environment(POSIX_ENVIRON, capabilities=(), workdir="/w")
+    assert plain == {"PATH": "/bin", "TZ": "UTC", "LANG": "C.UTF-8", **TEMP}
+    networked = child_environment(POSIX_ENVIRON, capabilities=["network"], workdir="/w")
+    # Two spellings are two variables on POSIX, and each is passed as set.
+    assert networked == plain | {"HTTPS_PROXY": "http://upper", "https_proxy": "http://lower"}
+    assert child_environment({}, capabilities=(), workdir="/w") == TEMP
+
+
+def test_the_childs_environment_is_an_allowlist_on_windows(monkeypatch):
+    """On Windows a variable's name has no case. A name is found however it
+    is spelled, and is passed once: never ``HTTPS_PROXY`` and ``https_proxy``
+    side by side, which is one variable given twice."""
+    monkeypatch.setattr(sys, "platform", "win32")
+    plain = child_environment(WINDOWS_ENVIRON, capabilities=(), workdir="/w")
+    assert plain == {"PATH": "C:\\bin", "TZ": "UTC", "SYSTEMROOT": "C:\\Windows", **TEMP}
+    networked = child_environment(WINDOWS_ENVIRON, capabilities=["network"], workdir="/w")
     assert networked == plain | {"HTTPS_PROXY": "http://proxy"}
-    assert child_environment({}, capabilities=(), workdir="/w") == temp
+    assert len({name.upper() for name in networked}) == len(networked)
+    assert child_environment({}, capabilities=(), workdir="/w") == TEMP
+
+
+def test_the_childs_environment_on_this_platform(monkeypatch):
+    # The same, without pretending: whatever this machine is.
+    environ = {"PATH": "/bin", "HTTPS_PROXY": "http://proxy", "GITHUB_TOKEN": "t"}
+    networked = child_environment(environ, capabilities=["network"], workdir="/w")
+    assert networked == {"PATH": "/bin", "HTTPS_PROXY": "http://proxy", **TEMP}
+    assert child_environment(environ, capabilities=(), workdir="/w") == {"PATH": "/bin", **TEMP}
+
+
+def test_the_host_program_is_the_real_interpreter(monkeypatch, tmp_path):
+    """On Windows a virtual environment's ``python.exe`` is a launcher that
+    starts the interpreter as a second process. The host must be the
+    interpreter itself, or a kill would end the launcher."""
+    base = tmp_path / "python.exe"
+    base.write_bytes(b"")
+    monkeypatch.setattr(sys, "executable", "launcher")
+    monkeypatch.setattr(sys, "_base_executable", str(base), raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert interpreter() == "launcher"
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert interpreter() == str(base)
+    # A base interpreter that is not there (or not known) is not used.
+    for missing in (str(tmp_path / "gone.exe"), "", None):
+        monkeypatch.setattr(sys, "_base_executable", missing, raising=False)
+        assert interpreter() == "launcher"
 
 
 def test_the_import_path_sent_to_a_child_has_no_relative_entry(monkeypatch):
@@ -473,8 +589,172 @@ def test_a_host_that_can_not_be_started_is_a_plugin_error(plugin_factory, monkey
     candidate = inspect_module(module)
     digest = candidate.code_digest()
     monkeypatch.setattr(sys, "executable", "")
+    monkeypatch.setattr(sys, "_base_executable", "", raising=False)
     with pytest.raises(PluginError, match="no interpreter path"):
         load_hosted(candidate, {}, approved_code_digest=digest)
     monkeypatch.setattr(sys, "executable", os.path.join(os.sep, "no", "such", "python"))
     with pytest.raises(PluginError, match="could not be started"):
         load_hosted(candidate, {}, approved_code_digest=digest)
+
+
+def test_startup_is_bounded_even_when_the_child_never_reads(plugin_factory, monkeypatch, tmp_path):
+    """The load frame is far larger than a pipe holds. A child that does not
+    read it would block the write for ever, and at startup there is no
+    caller with a timeout. The startup clock covers the writes too."""
+    deaf = tmp_path / "host_child.py"
+    deaf.write_text("import time\ntime.sleep(600)\n", encoding="utf-8")
+    monkeypatch.setattr(host_process, "CHILD_SCRIPT", deaf)
+    monkeypatch.setattr(host_process, "STARTUP_TIMEOUT_SECONDS", 1.0)
+    body = BODY + "# " + "x" * (4 * 1024 * 1024) + "\n"
+    module = plugin_factory.make("probe", body=body, manifest=MANIFEST)
+    candidate = inspect_module(module)
+    began = time.monotonic()
+    with pytest.raises(PluginError, match="was not ready within 1 seconds"):
+        load_hosted(candidate, {}, approved_code_digest=candidate.code_digest(), environ=os.environ)
+    assert time.monotonic() - began < 30
+    assert live_hosts() == ()
+
+
+@pytest.mark.skipif(not hasattr(os, "waitid"), reason="needs waitid (POSIX)")
+def test_asking_whether_the_child_ended_does_not_collect_it(plugin_factory):
+    """The child's process ID is its group's ID, and the group is signalled
+    when the host stops. Until the child is collected nothing else can get
+    that ID, so nothing but ``stop`` may collect it."""
+    module = plugin_factory.make("probe", body=BODY, manifest=MANIFEST)
+    candidate = inspect_module(module)
+    load_hosted(candidate, {}, approved_code_digest=candidate.code_digest(), environ=os.environ)
+    (host,) = live_hosts()
+    process = host._process
+    assert process is not None and host.running and not process.exited()
+    os.kill(process.proc.pid, signal.SIGKILL)
+    deadline = time.monotonic() + 10
+    while not process.exited() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert process.exited() and not host.running
+    # Ended, known to have ended, and still not collected: the ID is held.
+    assert process.proc.returncode is None
+    os.kill(process.proc.pid, 0)
+    process.stop()
+    assert process.proc.returncode == -signal.SIGKILL
+    assert process.exited()
+
+
+# ================================================================ sizes, in bytes
+SIZES = """
+from pydantic import BaseModel
+from vanthor.core.errors import ToolExecutionError
+from vanthor.tools import Tool
+
+
+class Args(BaseModel):
+    text: str = ""
+    count: int = 0
+
+
+class Page(BaseModel):
+    text: str
+
+
+def page(args, ctx):
+    return Page(text=args.text * args.count)
+
+
+def refuse(args, ctx):
+    raise ToolExecutionError(args.text * args.count)
+
+
+def register(setup):
+    return [
+        Tool(name="probe_echo", description="Page.", args_model=Args, handler=page),
+        Tool(name="probe_later", description="Refuse.", args_model=Args, handler=refuse),
+    ]
+"""
+
+
+def test_a_frame_is_utf8_text_and_survives_what_utf8_can_not_carry():
+    # Text is written as itself: three bytes for this character, not the
+    # six of a \\uXXXX escape.
+    frame = encode_frame({"type": "x", "text": "\u4e2d"}, limit=100)
+    assert "\u4e2d".encode() in frame and b"\\u" not in frame
+    assert read_frame(io.BytesIO(frame), limit=100) == {"type": "x", "text": "\u4e2d"}
+    # Half a surrogate pair is not UTF-8. The message is still sent.
+    lone = {"type": "x", "text": "\u4e2d \ud83d"}
+    frame = encode_frame(lone, limit=100)
+    assert frame[4:].isascii()
+    assert read_frame(io.BytesIO(frame), limit=100) == lone
+
+
+def test_a_calls_error_message_is_sent_whole(plugin_factory):
+    """Review finding H1: the child used to cut an error's message at 2,000
+    characters, before the parent had removed the run's secrets from it."""
+    host = host_for(plugin_factory, body=SIZES)
+    code, replies = served(
+        load_message(host),
+        call("probe_later", 1, arguments={"text": "x", "count": 50_000}),
+        {"type": "exit"},
+    )
+    assert code == 0
+    assert replies[1] == {
+        "type": "result",
+        "id": 1,
+        "ok": False,
+        "code": "tool_execution_error",
+        "message": "x" * 50_000,
+    }
+
+
+def test_an_answer_is_measured_in_bytes_and_too_large_is_an_error_not_a_crash(plugin_factory):
+    """Review finding M1: a result was measured in characters, and a frame is
+    limited in bytes. A result under the character limit whose frame was
+    over the byte limit raised in the child's send and killed the child."""
+    host = host_for(plugin_factory, body=SIZES)
+    cjk, astral = "\u4e2d", "\U0001f600"
+    code, replies = served(
+        load_message(host),
+        # 200,000 characters, 600,000 bytes: fits, and arrives whole.
+        call("probe_echo", 1, arguments={"text": cjk, "count": 200_000}),
+        # Under the character limit (the JSON around the text is 11 more
+        # characters), over the frame's bytes: four bytes for each.
+        call("probe_echo", 2, arguments={"text": astral, "count": 262_133}),
+        # Over the character limit.
+        call("probe_echo", 3, arguments={"text": "x", "count": 300_000}),
+        # An error's message is not cut, so it can be too large as well.
+        call("probe_later", 4, arguments={"text": "x", "count": 2 * 1024 * 1024}),
+        # The child is still there.
+        call("probe_echo", 5, arguments={"text": "fine", "count": 1}),
+        {"type": "exit"},
+    )
+    assert code == 0
+    _, whole, in_bytes, in_characters, long_error, after = replies
+    assert whole["ok"] is True and json.loads(whole["content"]) == {"text": cjk * 200_000}
+    too_large = "the tool's answer does not fit in a frame of 1048576 bytes"
+    assert in_bytes == {
+        "type": "result",
+        "id": 2,
+        "ok": False,
+        "code": "result_too_large",
+        "message": too_large,
+    }
+    assert in_characters == in_bytes | {
+        "id": 3,
+        "message": "the tool's result is larger than 262144 characters",
+    }
+    assert long_error == in_bytes | {"id": 4}
+    assert after["ok"] is True and json.loads(after["content"]) == {"text": "fine"}
+
+
+def test_tools_that_can_not_be_described_in_a_frame_are_a_failure_that_is_said(
+    plugin_factory, monkeypatch
+):
+    host = host_for(plugin_factory)
+    message = load_message(host)
+    monkeypatch.setattr(host_child, "MAX_FRAME_FROM_CHILD", 300)
+    code, replies = served(message)
+    assert code == 1
+    assert replies == [
+        {
+            "type": "failed",
+            "message": "the plugin's tools can't be described in one frame",
+            "detail": "",
+        }
+    ]

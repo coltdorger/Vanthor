@@ -18,7 +18,9 @@ bytes of UTF-8 JSON, and the JSON is always one object with a string
 ``type``. Nothing else crosses the pipe: no pickle, no code, no file
 descriptors. JSON is parsed strictly (``NaN`` and a key that appears twice
 are refused), and every read has a size limit that is checked on the length
-*before* the bytes are read.
+*before* the bytes are read. Every limit is in **bytes of the encoded
+frame**, because that is what the pipe carries and what the other side
+compares: a count of characters says little about a text that is not ASCII.
 
 ::
 
@@ -65,15 +67,28 @@ PROTOCOL_VERSION = 1
 MAX_FRAME_FROM_CHILD = 1024 * 1024
 # A tool's result is sent whole, not cut: the parent removes the run's
 # secrets from the complete text and only then cuts it to size, and a result
-# cut here could end in half a secret that nothing would recognise. So a
-# result has to fit in a frame, with room for the frame's own fields and for
-# JSON escaping the text a second time. One that does not is an error.
+# cut here could end in half a secret that nothing would recognise. The same
+# goes for the message of an error: it is never cut here either. So an
+# answer has to fit in a frame, and one that does not is an error
+# (``result_too_large``), never a silent cut.
+#
+# This number of characters is a first, cheap refusal with a plain message.
+# It is not the guarantee: the guarantee is that the encoded frame is
+# measured in bytes before it is written (``_reply_frame``). A character of
+# the result costs between one and four bytes in the frame, and a quote or
+# a backslash costs two, so a result under this count can still be too
+# large, and is then refused by the measurement.
 MAX_RESULT_CHARS_IN_FRAME = MAX_FRAME_FROM_CHILD // 4
 # What a child will read from its parent for one call.
 MAX_CALL_FRAME = 1024 * 1024
 # The load frame carries the plugin's source, base64-encoded. A plugin
 # package is at most 64 MB (plugins/loader.py), which is 86 MB in base64.
 MAX_LOAD_FRAME = 96 * 1024 * 1024
+# For text that is shown to a person and that no secret can be in: a load
+# failure (no secret is handed out before a call) and the child's stderr.
+# It is NOT applied to the message of a failed call. That message can hold
+# a secret the call was handed, the runtime removes secrets from the whole
+# text, and a message cut first could end in half of one.
 MAX_ERROR_CHARS = 2000
 _HEADER = struct.Struct(">I")
 
@@ -108,10 +123,31 @@ def strict_loads(text: str | bytes) -> Any:
         raise ProtocolError(f"not JSON ({type(exc).__name__})") from exc
 
 
-def encode_frame(message: Mapping[str, Any], *, limit: int) -> bytes:
-    """One frame holding ``message``. Refuses what the other side would refuse."""
+def _json_bytes(message: Mapping[str, Any]) -> bytes:
+    """``message`` as UTF-8 JSON, in as few bytes as JSON allows.
+
+    Text is written as itself and not as ``\\uXXXX`` escapes: a Chinese
+    character is three bytes and not six, so a frame's byte limit is about
+    as generous to every language. The one text UTF-8 can't carry is half
+    of a surrogate pair on its own (a model's arguments can hold one, and so
+    can a file name the operating system could not decode). A message with
+    one is written the old way, all ASCII, which a reader takes just the same.
+    """
     try:
-        body = json.dumps(message, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        return json.dumps(
+            message, allow_nan=False, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(message, allow_nan=False, separators=(",", ":")).encode("ascii")
+
+
+def encode_frame(message: Mapping[str, Any], *, limit: int) -> bytes:
+    """One frame holding ``message``. Refuses what the other side would refuse.
+
+    ``limit`` is in bytes of the encoded body, measured here.
+    """
+    try:
+        body = _json_bytes(message)
     except (TypeError, ValueError, RecursionError) as exc:
         raise ProtocolError(f"the message can't be written as JSON ({type(exc).__name__})") from exc
     if len(body) > limit:
@@ -175,21 +211,34 @@ def serve(receive: Receive, outgoing: BinaryIO) -> int:
     def send(message: Message) -> None:
         write_frame(outgoing, message, limit=MAX_FRAME_FROM_CHILD)
 
+    def failed(message: str, detail: str = "") -> int:
+        # Cut, unlike a call's error: no secret has been handed out yet.
+        send(
+            {
+                "type": "failed",
+                "message": message[:MAX_ERROR_CHARS],
+                "detail": detail[:MAX_ERROR_CHARS],
+            }
+        )
+        return 1
+
     request = receive()
     if request is None or request.get("type") != "load":
         return 2
     try:
         tools = _load(request)
     except PluginError as exc:
-        send(
-            {
-                "type": "failed",
-                "message": exc.message[:MAX_ERROR_CHARS],
-                "detail": exc.detail[:MAX_ERROR_CHARS],
-            }
+        return failed(exc.message, exc.detail)
+    try:
+        ready = encode_frame(
+            {"type": "ready", "tools": [_describe(tool) for tool in tools]},
+            limit=MAX_FRAME_FROM_CHILD,
         )
-        return 1
-    send({"type": "ready", "tools": [_describe(tool) for tool in tools]})
+    except ProtocolError:
+        # Said, not died of: the parent would only see a child that ended.
+        return failed("the plugin's tools can't be described in one frame")
+    outgoing.write(ready)
+    outgoing.flush()
     by_name = {tool.name: tool for tool in tools}
     loops: list[asyncio.AbstractEventLoop] = []
     try:
@@ -199,7 +248,8 @@ def serve(receive: Receive, outgoing: BinaryIO) -> int:
                 return 0
             if message.get("type") != "call":
                 return 2
-            send(_answer(by_name, message, loops))
+            outgoing.write(_reply_frame(_answer(by_name, message, loops)))
+            outgoing.flush()
     finally:
         for loop in loops:
             loop.close()
@@ -266,13 +316,14 @@ def _answer(
     call_id = message.get("id")
 
     def failed(code: str, text: str) -> Message:
-        return {
-            "type": "result",
-            "id": call_id,
-            "ok": False,
-            "code": code,
-            "message": text[:MAX_ERROR_CHARS],
-        }
+        # The whole text, never a cut one. An error's message can hold a
+        # secret this call was handed (a tool that reports "the server
+        # refused token ..."), and only the runtime in the parent knows
+        # which texts are secrets. It removes them from the complete
+        # message and then cuts it. Cut here, a secret lying across the
+        # cut would arrive as its first half, which nothing recognises.
+        # What bounds the text is the frame: see ``_reply_frame``.
+        return {"type": "result", "id": call_id, "ok": False, "code": code, "message": text}
 
     try:
         name = str(message["tool"])
@@ -318,6 +369,32 @@ def _answer(
     except (Exception, SystemExit):
         return failed("tool_crashed", "the tool failed unexpectedly")
     return {"type": "result", "id": call_id, "ok": True, "content": content}
+
+
+def _reply_frame(answer: Message) -> bytes:
+    """The frame for one call's answer. Never raises.
+
+    This is where an answer's size is really checked: the frame is encoded
+    and its bytes are counted, which is exactly what the parent will do when
+    it reads it. An answer that does not fit (a long result in a script that
+    takes several bytes per character, or an error with a very long message)
+    is replaced by a short ``result_too_large`` error for the same call. The
+    child stays up: a tool that says too much has not crashed.
+    """
+    try:
+        return encode_frame(answer, limit=MAX_FRAME_FROM_CHILD)
+    except ProtocolError:
+        return encode_frame(
+            {
+                "type": "result",
+                "id": answer.get("id") if type(answer.get("id")) is int else 0,
+                "ok": False,
+                "code": "result_too_large",
+                "message": "the tool's answer does not fit in a frame of "
+                f"{MAX_FRAME_FROM_CHILD} bytes",
+            },
+            limit=MAX_FRAME_FROM_CHILD,
+        )
 
 
 # ================================================================ the script

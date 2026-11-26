@@ -37,10 +37,10 @@ What the one file may do with it is also fixed, and tested as text
 | Rule | Why |
 |---|---|
 | One `subprocess.Popen` call in the file, and the only names used from the module are `Popen`, `PIPE` and `TimeoutExpired` | No `run`, `call`, `check_output`, `getoutput`: each is another way to start something |
-| The command is a list that begins with `sys.executable`. No `shell=`, no `executable=` | A shell is where a string becomes a command. There is no string here |
-| Every element of the command is a constant | No plugin name, no configuration value and nothing a model wrote is on a command line |
-| `env=` and `cwd=` are always given | A child never inherits the environment or the directory by default |
-| No `asyncio` subprocess, `multiprocessing` or `os.startfile` anywhere in `src/` | The rule is about starting processes, not about one module's name |
+| The command is exactly `[interpreter(), *INTERPRETER_FLAGS, os.fspath(CHILD_SCRIPT)]`, compared as text, and each of those three names is bound once, to a pinned value. `interpreter()` is this Python: `sys.executable`, or on Windows the real interpreter behind a virtual environment's launcher (section 9, W1) | A shell is where a string becomes a command. There is no string here, and no plugin name, configuration value or model text on a command line |
+| The keywords are exactly `stdin`, `stdout`, `stderr` (three pipes), `cwd`, `env`, `close_fds=True`, `start_new_session` (POSIX) and `creationflags` (Windows), each with a pinned value. No `**`, and never `shell`, `executable`, `preexec_fn` or `pass_fds` | A child never inherits the environment, the directory or an open file by default, and nothing runs in it before the interpreter. A list of what is allowed can't be got around by a keyword nobody thought of forbidding |
+| No `asyncio` subprocess, `multiprocessing`, process pool, `os.startfile`, `os.posix_spawn` or `_posixsubprocess` anywhere in `src/`, by any spelling the scanner knows: an attribute, an import under another name, a bare call | The rule is about starting processes, not about one module's name |
+| Nothing but `plugins/loader.py` imports a module by a computed name (`importlib.import_module`, `__import__`, `sys.modules[...]`) | `import_module("sub" + "process")` is an import no scanner of import statements sees |
 | The child's own file (`host_child.py`) does not mention `subprocess` | The child executes handlers. It starts nothing |
 
 The allowance is a constant in the test, `PROCESS_EXCEPTION`, compared with a literal. Adding a
@@ -163,7 +163,8 @@ parent -> child   exit    {}
 | Limit | Value | Why |
 |---|---|---|
 | A frame read from a child | 1 MiB, checked on the 4-byte length before the body is read | The child is untrusted |
-| A tool's result | 262 144 characters, sent whole. A larger one fails the call as `result_too_large` | The parent removes the run's secrets from the complete text and only then cuts it to 16 000 characters. A result cut in the child could end in half a secret that nothing would recognise (ADR-0018 section 11, M1). So the child never cuts, and what cannot be sent whole is an error and not a silent cut |
+| A tool's answer (a result, or an error's message) | Sent whole, and its frame is at most 1 MiB **in bytes**, measured on the encoded frame before it is written. A result of more than 262 144 characters is refused before that. An answer that does not fit fails the call as `result_too_large`, and the child stays up | The parent removes the run's secrets from the complete text and only then cuts it to 16 000 characters. A result or an error message cut in the child could end in half a secret that nothing would recognise (ADR-0018 section 11, M1, and section 9 here, H1). So the child never cuts, and what cannot be sent whole is an error and not a silent cut |
+| The code of a failed call | One of `tool_execution_error`, `invalid_arguments`, `unknown_tool`, `result_too_large`, `tool_crashed`. Another well-formed code is recorded as `tool_execution_error`. Something that is not shaped like a code is a broken reply and ends the child | The harness's own codes (`tool_timeout`, `approval_declined`...) mean something in events and to the model. A child that has run plugin code does not get to say them |
 | A `call` frame | 1 MiB, checked in the parent before a thread or the child is involved | Arguments come from a model |
 | The `load` frame | 96 MiB | It carries the plugin's source, base64. A package is at most 64 MB |
 | Child stderr kept | 64 KiB. The rest is read and dropped | So a noisy child neither fills memory nor blocks on a full pipe |
@@ -240,7 +241,7 @@ reading the package again. It does not:
 - **One process per enabled plugin per command.** It is started when the registry is built,
   because a tool's description and schema are in its code. So `vanthor tools` starts a host,
   asks, and ends it. `plugins list | show | enable` still run no plugin code at all.
-- **Started** as `sys.executable -I -S -B -X utf8 host_child.py`: isolated mode (no `PYTHON*`
+- **Started** as `<this interpreter> -I -S -B -X utf8 host_child.py`: isolated mode (no `PYTHON*`
   variable, no user site, the script's directory not on the path), no site-packages and no
   `.pth` file, no bytecode written, UTF-8 text streams. The parent then sends its own absolute
   `sys.path` entries as data. So the child can import VANTHOR, pydantic and the plugin's
@@ -254,8 +255,10 @@ reading the package again. It does not:
 - **Ending a child**, in this order: on POSIX `SIGTERM` to the process group, a grace of one
   second, `SIGKILL` to the group, reap. The group is killed *before* the child is reaped: until
   then its process ID, which is the group's ID, cannot be given to another process, so the
-  signal cannot reach a stranger. On Windows the host process is terminated at once
-  (`TerminateProcess`): there is no polite request, and no group.
+  signal cannot reach a stranger. For that to be true nothing may reap the child earlier, so
+  "has it ended?" is asked with `waitid(..., WNOWAIT)`, which answers without reaping, and not
+  with `Popen.poll()`, which reaps (section 9, L1). On Windows the host process is terminated
+  at once (`TerminateProcess`): there is no polite request, and no group.
 - **Ending cleanly**, at the end of a command: an `exit` frame, two seconds for the plugin's own
   cleanup, then the same group kill, so a background process a tool left behind does not outlive
   the command.
@@ -277,6 +280,113 @@ It exists for debugging a plugin (a debugger, a traceback) and for the tests tha
 loader itself. It is the operator's setting, read from the environment like every other one, so
 nothing a model emits can select it. A run in that mode says so on its first lines. Everything
 in SECURITY.md under "process" does not apply to it.
+
+### 9. Review fixes
+
+The independent review of this slice (commit `85e7fbb`) found one high, two medium and several
+low problems, and the first Windows run found two more. This section says what each was, what
+changed, and what the change costs. The pattern in most of them is the same, and worth learning
+once: **a rule was stated in one unit and enforced in another**, or stated about one path and
+true only of its neighbour.
+
+**H1. An error's message was cut before secrets were removed from it.** Slice 2 established the
+order "remove secrets from the whole text, then cut" (ADR-0018 section 11, M1), and this slice
+kept it for a tool's *result*. But a failed call has text too. A tool that fails with "the
+server refused token tok-..." has put a secret in an error message, and the child cut that
+message to 2 000 characters before sending it. A secret lying across character 2 000 arrived as
+its first half. The parent's redaction looks for the whole secret, did not find it, and passed
+the half on to the model and the event log.
+
+*Fix:* the child and the parent no longer cut the message of a failed call. It crosses the pipe
+whole, the runtime redacts and then cuts it, exactly as for a result. What bounds it in between
+is the frame (1 MiB). *Tradeoff:* a hostile child can now make the parent hold a megabyte of
+error text for a moment instead of 2 000 characters. That is the same megabyte a result may
+already be, so the limit that protects the harness's memory did not move. The 2 000-character
+cut stays where no secret can be: a load failure (no secret is handed out before a call) and
+the tail of stderr.
+
+**M1. A result was measured in characters, and a frame is limited in bytes.** The child refused
+a result of more than 262 144 characters, reasoning that a quarter of the frame leaves room for
+escaping. But the frame was written as ASCII JSON, where one Chinese character is the six bytes
+`\uXXXX`. So 200 000 such characters passed the check and made a 1.2 MB frame. The size check
+in the frame encoder then raised inside the child's `send`, outside any `try`, and the child
+died. The model was told the tool had crashed, and the next call paid for a restart.
+
+*Fix, in three parts.* (1) The answer's frame is encoded and its **bytes** are counted before
+it is written, which is the same measurement the parent makes when it reads. (2) An answer that
+does not fit becomes a `result_too_large` error for that call, and the child stays up. (3)
+Frames are now written as UTF-8 text and not as ASCII escapes, so that character is three bytes
+and not six, and a byte limit is about as generous to every language. *Tradeoffs:* the
+character limit is now only a first, cheap refusal with a friendly message and no longer the
+guarantee. A result under it can still be too large (an emoji is four bytes), and the two
+refusals have different sentences. And UTF-8 cannot carry half of a surrogate pair, which a
+model's arguments can contain, so a message with one falls back to the old ASCII form. Two
+encodings behind one function is a little more to understand, and the reader takes both
+without knowing which it got.
+
+**M2. The invariant tests could be evaded.** They looked for `os.system(...)` written exactly
+so. `from os import system`, `import os as o; o.system(...)`, a bare `Popen(...)` after an
+import from elsewhere, `importlib.import_module("sub" + "process")`, `_posixsubprocess`,
+`ProcessPoolExecutor` and `import asyncio.subprocess` all passed. A comment claimed that
+`from os import system` was caught, and it was not. For the one allowed `Popen` call, only the
+first element of the argv and a few keywords were checked, so `preexec_fn=`, `pass_fds=`,
+`**options` or a fourth argv element would have passed too.
+
+*Fix:* the scanners now look for uses and not only calls, follow `os` under other names, refuse
+`os` handed on as a value, refuse importing by a computed name outside the loader, and know the
+other process-starting APIs. The `Popen` call is compared as text: the whole argv, the exact
+set of keywords and each one's value, and the value of every name the call is written with.
+And the scanners are tested themselves: about 180 small snippets, each one a way of writing the
+forbidden thing, and each must be objected to. *Tradeoffs, two of them, and both matter.* (1)
+An allowlist is stricter than a denylist: adding a harmless keyword to the `Popen` call now
+fails a security test until the test is edited in the same commit. That friction is the point
+of pinning, and it is also real friction. (2) **This is still not a proof.** Python can build
+any name at run time (`getattr(module, "sys" + "tem")`), and no reading of source finds every
+such construction. The scanners make an honest mistake impossible to miss and a dishonest one
+look like what it is. What stands against a determined author is review, not this file, and
+the test file now says so at the top instead of implying otherwise.
+
+**W1 (Windows). The process the host held was not the interpreter.** In a virtual environment
+on Windows, `python.exe` is a small launcher that starts the real interpreter as a second
+process and waits for it. The host started `sys.executable`, so the process it had a handle on,
+and terminated at a timeout, was the launcher. The first Windows run showed it: the process ID
+a plugin saw was not the one the parent had recorded. Whether the interpreter then dies with
+its launcher depends on the launcher (CPython's puts it in a kill-on-close job), which is not
+something a security property should rest on.
+
+*Fix:* on Windows the host starts the base interpreter (`sys._base_executable`) directly, which
+is what CPython's own `multiprocessing` does for the same reason (bpo-35797). *Why nothing is
+lost:* the child runs with `-I -S` and is sent its import path as data, so it never used the
+environment's `pyvenv.cfg` or site-packages. *Tradeoff:* `_base_executable` is a private
+attribute of `sys`. If it is missing or does not name a file, the host falls back to
+`sys.executable`, which is the old behaviour. The evaluation suite now asserts, on every
+platform, that the process ID the plugin sees is the one the parent holds.
+
+**W2 (Windows). One environment variable was passed twice.** The allowlist names `HTTPS_PROXY`
+and `https_proxy`, which on POSIX are two variables. On Windows names have no case, the lookup
+was already case-insensitive, and so one variable was passed under both spellings. Which value
+a child sees when it is given the same name twice is not defined. *Fix:* on Windows a name is
+passed once, in upper case.
+
+**Lows fixed.**
+
+- *L1.* The lifecycle said "the group is killed before the child is reaped", and `Popen.poll()`
+  was called first, which reaps. Liveness is now asked with `waitid(..., WNOWAIT)`. Where a
+  platform has process groups and no `waitid` (macOS before Python 3.13) the old window
+  remains, and the docstring says so instead of claiming otherwise.
+- *L2.* A comment said the reply timeout protected a caller without one. It starts after the
+  call was written, so it never covered a write blocked by a child that stopped reading. The
+  comment now says what is and is not covered. The startup writes, which have no caller with a
+  timeout and can be many megabytes, are now under the startup clock.
+- *L4.* A child's error code is checked against the codes the child writes (see the limits
+  table), and a reply's ID must be an integer: `True == 1` in Python.
+- *L6.* The test that a lying child is refused tried two lies at once and accepted either of
+  two messages. Each lie is now told alone and must be refused with its own sentence, and an
+  honest announcement sent the same way must be accepted.
+
+**Left for a follow-up issue:** L3 and L5 of the review, and the limits named above (a blocked
+write of a *call* when the caller has no timeout, the macOS reap window, names built at run
+time).
 
 ## Alternatives considered
 
@@ -339,6 +449,9 @@ Built the recommended way, each easy to change.
   `sys.path` (read by the host, set once by the child, in the child).
 - Not run on Windows or macOS here. The code paths that differ (no process group on Windows, no
   `/proc` on macOS) are guarded and their tests are skipped there with a reason.
+- After the review (section 9): a plugin's own error code (a subclass of `ToolExecutionError`
+  with another `code`) reaches the model as `tool_execution_error` when the plugin runs in a
+  host process, and unchanged when it runs `in_process`. The message is the same in both.
 
 ## Security implications
 

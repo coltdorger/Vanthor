@@ -8,6 +8,7 @@ import ast
 import json
 from pathlib import Path
 
+import pytest
 from pydantic import BaseModel
 
 from tests.conftest import Harness
@@ -42,44 +43,201 @@ class _NoArgs(BaseModel):
 
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "vanthor"
+HOST = "plugins/host_process.py"
+LOADER = "plugins/loader.py"
+
+# ---------------------------------------------------------------------------
+# What these scanners are, and what they are not.
+#
+# They read the source of src/ as a syntax tree and fail on the ways of
+# running code or starting a process that a person would write by accident,
+# by habit or in a hurry: `import subprocess`, `os.system(...)`,
+# `from os import popen`, `import os as o; o.system(...)`, `eval(...)`,
+# `importlib.import_module(...)`. The self-tests further down feed each of
+# those spellings to the scanner and require that it objects, so the list of
+# what is caught is a list that is checked.
+#
+# They are not a proof. Python can build any name at run time
+# (`getattr(module, "sys" + "tem")`), and no reading of the source finds
+# every such construction. Someone who sets out to hide a process start from
+# these tests can. What stands against that is review: every change to src/
+# is read by a second agent and merged by the founder. The scanners make the
+# honest mistake impossible to miss and make the dishonest one look like what
+# it is, since it has to be written in a way no ordinary code is.
+# ---------------------------------------------------------------------------
 FORBIDDEN_CALLS = {"eval", "exec", "compile", "__import__"}
-FORBIDDEN_MODULES = {"subprocess", "pickle", "marshal", "shelve", "ctypes", "pty", "runpy"}
-# os.system and friends, plus eval/exec reached as attributes (builtins.eval).
-FORBIDDEN_OS_PREFIXES = ("system", "popen", "exec", "spawn", "fork", "posix_spawn")
+FORBIDDEN_MODULES = {
+    # Start a process, or are the machinery under the modules that do.
+    "subprocess",
+    "_posixsubprocess",
+    "_winapi",
+    "multiprocessing",
+    "_multiprocessing",
+    "pty",
+    "webbrowser",
+    # os, by its other names: `import posix; posix.system(...)`.
+    "posix",
+    "nt",
+    # Run code that arrives as data.
+    "pickle",
+    "_pickle",
+    "marshal",
+    "shelve",
+    "runpy",
+    "code",
+    "codeop",
+    "ctypes",
+    "_ctypes",
+}
+# os.system and friends: every function of `os` that starts or becomes
+# another program begins with one of these.
+FORBIDDEN_OS_PREFIXES = ("system", "popen", "exec", "spawn", "fork", "posix_spawn", "startfile")
+# The same functions by their full names, for where there is no `os.` in
+# front to say what they are (a bare call, an import from somewhere else).
+OS_PROCESS_NAMES = {
+    "system",
+    "popen",
+    "fork",
+    "forkpty",
+    "posix_spawn",
+    "posix_spawnp",
+    "startfile",
+    *(f"exec{suffix}" for suffix in ("l", "le", "lp", "lpe", "v", "ve", "vp", "vpe")),
+    *(f"spawn{suffix}" for suffix in ("l", "le", "lp", "lpe", "v", "ve", "vp", "vpe")),
+}
 
 
 def _python_files():
     return sorted(SRC.rglob("*.py"))
 
 
+def _sources() -> list[tuple[str, str]]:
+    """Every file of src/vanthor as (path relative to it, text)."""
+    return [
+        (path.relative_to(SRC).as_posix(), path.read_text(encoding="utf-8"))
+        for path in _python_files()
+    ]
+
+
+def _owner_ids(tree: ast.AST) -> set[int]:
+    """The nodes that are the ``x`` of some ``x.name``."""
+    return {id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+
+
+def _dynamic_code_offences(source: str) -> list[str]:
+    """Every use of eval, exec, compile or __import__ in ``source``.
+
+    A use, not only a call: ``run = eval`` followed by ``run(text)`` is the
+    same thing, and so is ``builtins.eval`` or ``__builtins__["eval"]``.
+    ``x.compile`` is left alone, because ``re.compile`` is a pattern and
+    not code. ``compile`` as a bare name is the built-in and is refused.
+    """
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Name) and node.id in FORBIDDEN_CALLS | {"builtins", "__builtins__"}:
+            found.append(f"{node.lineno} {node.id}")
+        elif isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_CALLS - {"compile"}:
+            found.append(f"{node.lineno} .{node.attr}")
+        elif isinstance(node, ast.Import | ast.ImportFrom):
+            modules = [alias.name for alias in node.names] + [getattr(node, "module", None) or ""]
+            if any(module.split(".")[0] == "builtins" for module in modules):
+                found.append(f"{node.lineno} import builtins")
+            found += [
+                f"{node.lineno} import {alias.name}"
+                for alias in node.names
+                if alias.name in FORBIDDEN_CALLS
+            ]
+    return sorted(found)
+
+
 def test_no_dynamic_code_execution_in_source():
-    offenders = []
-    for path in _python_files():
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+    offenders = {
+        name: found for name, text in _sources() if (found := _dynamic_code_offences(text))
+    }
+    assert offenders == {}
+
+
+def _os_names(tree: ast.AST) -> set[str]:
+    """Every name ``os`` goes by in a module: ``import os as o`` makes ``o`` one."""
+    names = {"os"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(a.asname for a in node.names if a.name == "os" and a.asname)
+        elif isinstance(node, ast.ImportFrom):
+            # `from shutil import os`: other modules have it as an attribute.
+            names.update(a.asname or a.name for a in node.names if a.name == "os")
+    return names
+
+
+def _is_os(node: ast.AST, names: set[str]) -> bool:
+    """Whether ``node`` is the os module: by a name of it, or as ``x.os``."""
+    return (isinstance(node, ast.Name) and node.id in names) or (
+        isinstance(node, ast.Attribute) and node.attr == "os"
+    )
+
+
+def _os_process_offences(source: str) -> list[str]:
+    """Every way ``source`` reaches a function of ``os`` that starts a process.
+
+    * ``os.system(...)``, also as ``o.system`` after ``import os as o`` and
+      as ``shutil.os.system``. A use, not only a call: ``run = os.system``.
+    * ``from os import system`` (and ``from os import *``, which brings it).
+    * ``os`` handed on as a value (``f(os)``, ``o = os``), after which no
+      reading of the source knows what is done with it. The module is only
+      ever written as ``os.<name>``. The one other use allowed is
+      ``getattr(os, "O_NOFOLLOW", 0)`` and ``hasattr(os, "killpg")`` with a
+      literal name that is not one of these functions.
+    * A bare call of such a function's name: ``system("...")``.
+    """
+    tree = ast.parse(source)
+    names = _os_names(tree)
+    owners = _owner_ids(tree)
+    looked_up: set[int] = set()
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            if _is_os(node.value, names) and node.attr.startswith(FORBIDDEN_OS_PREFIXES):
+                found.append(f"{node.lineno} os.{node.attr}")
+        elif isinstance(node, ast.ImportFrom):
+            if (node.module or "").split(".")[0] == "os" and node.module != "os.path":
+                found += [
+                    f"{node.lineno} from os import {alias.name}"
+                    for alias in node.names
+                    if alias.name == "*" or alias.name.startswith(FORBIDDEN_OS_PREFIXES)
+                ]
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id in OS_PROCESS_NAMES:
+                found.append(f"{node.lineno} {func.id}()")
             if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id in FORBIDDEN_CALLS
+                isinstance(func, ast.Name)
+                and func.id in {"getattr", "hasattr"}
+                and len(node.args) >= 2
+                and _is_os(node.args[0], names)
             ):
-                offenders.append(f"{path.name}:{node.lineno} {node.func.id}()")
-    assert offenders == []
+                attribute = node.args[1]
+                if (
+                    isinstance(attribute, ast.Constant)
+                    and isinstance(attribute.value, str)
+                    and not attribute.value.startswith(FORBIDDEN_OS_PREFIXES)
+                ):
+                    looked_up.add(id(node.args[0]))
+                else:
+                    found.append(f"{node.lineno} {func.id}(os, ...) with a name that is not plain")
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Name)
+            and node.id in names
+            and id(node) not in owners
+            and id(node) not in looked_up
+        ):
+            found.append(f"{node.lineno} os handed on as a value")
+    return sorted(set(found))
 
 
 def test_no_os_process_calls_or_attribute_eval():
-    offenders = []
-    for path in _python_files():
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
-                continue
-            attr, owner = node.func.attr, node.func.value
-            # "compile" is skipped here because re.compile() is legitimate.
-            if attr in FORBIDDEN_CALLS - {"compile"} or (
-                isinstance(owner, ast.Name)
-                and owner.id == "os"
-                and attr.startswith(FORBIDDEN_OS_PREFIXES)
-            ):
-                offenders.append(f"{path.name}:{node.lineno} .{attr}()")
-    assert offenders == []
+    offenders = {name: found for name, text in _sources() if (found := _os_process_offences(text))}
+    assert offenders == {}
 
 
 # The one recorded exception to "no subprocess in src/" (ADR-0019, decided by
@@ -88,7 +246,7 @@ def test_no_os_process_calls_or_attribute_eval():
 # second module to this one, is a new decision for the founder and a new ADR,
 # and test_the_subprocess_exception_is_exactly_one_file fails until this
 # constant, AGENTS.md and the ADR all say the same thing.
-PROCESS_EXCEPTION = {"plugins/host_process.py": {"subprocess"}}
+PROCESS_EXCEPTION = {HOST: {"subprocess"}}
 # Ways to start a process that don't import the subprocess module.
 PROCESS_STARTERS = {
     "create_subprocess_exec",
@@ -97,28 +255,49 @@ PROCESS_STARTERS = {
     "subprocess_shell",
     "startfile",
     "Process",
+    "ProcessPoolExecutor",
+    "Popen",
+    "fork_exec",
+    "forkpty",
+    "posix_spawn",
+    "posix_spawnp",
 }
 
 
-def _forbidden_imports(path: Path) -> set[str]:
+def _forbidden_imports(source: str) -> set[str]:
+    """The forbidden modules ``source`` imports, however the import is written.
+
+    Every part of a dotted name counts, so ``import asyncio.subprocess`` and
+    ``from asyncio import subprocess`` are both ``subprocess``. A forbidden
+    module imported under another name is reported with that name
+    (``subprocess as sp``): the allowance for the plugin host is for the
+    plain import and nothing else.
+    """
     found: set[str] = set()
-    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-        names: list[str] = []
+    for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
-            names = [a.name.split(".")[0] for a in node.names]
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            names = [node.module.split(".")[0]]
-            # `from asyncio import subprocess` and `from os import system`.
-            names += [alias.name for alias in node.names]
-        found.update(n for n in names if n in FORBIDDEN_MODULES)
+            for alias in node.names:
+                rename = f" as {alias.asname}" if alias.asname else ""
+                found.update(
+                    part + rename for part in alias.name.split(".") if part in FORBIDDEN_MODULES
+                )
+        elif isinstance(node, ast.ImportFrom):
+            found.update(
+                part for part in (node.module or "").split(".") if part in FORBIDDEN_MODULES
+            )
+            # `from asyncio import subprocess`: the name after `import` can
+            # be a module too.
+            for alias in node.names:
+                rename = f" as {alias.asname}" if alias.asname else ""
+                if alias.name in FORBIDDEN_MODULES:
+                    found.add(alias.name + rename)
     return found
 
 
 def test_no_shell_or_unsafe_deserialization_modules():
     offenders = {}
-    for path in _python_files():
-        name = path.relative_to(SRC).as_posix()
-        extra = _forbidden_imports(path) - PROCESS_EXCEPTION.get(name, set())
+    for name, text in _sources():
+        extra = _forbidden_imports(text) - PROCESS_EXCEPTION.get(name, set())
         if extra:
             offenders[name] = extra
     assert offenders == {}
@@ -128,11 +307,7 @@ def test_the_subprocess_exception_is_exactly_one_file():
     # The allowance itself is pinned: one file, one module.
     assert {"plugins/host_process.py": {"subprocess"}} == PROCESS_EXCEPTION
     # It is used (an allowance nobody needs any more must be removed)...
-    importers = {
-        path.relative_to(SRC).as_posix()
-        for path in _python_files()
-        if "subprocess" in _forbidden_imports(path)
-    }
+    importers = {name for name, text in _sources() if "subprocess" in _forbidden_imports(text)}
     assert importers == {"plugins/host_process.py"}
     # ...and written down where agents and people read the rules.
     repo = SRC.parents[1]
@@ -145,28 +320,196 @@ def test_the_subprocess_exception_is_exactly_one_file():
     # outside src/ (ADR-0015, tests/security/test_experimental_containment.py).
 
 
+def _process_start_offences(source: str, *, host: bool = False) -> list[str]:
+    """Every way ``source`` starts a process without ``import subprocess``.
+
+    ``asyncio.create_subprocess_exec``, ``loop.subprocess_exec``,
+    ``multiprocessing.Process``, ``concurrent.futures.ProcessPoolExecutor``,
+    ``os.startfile``, ``os.posix_spawn``, ``_posixsubprocess.fork_exec``:
+    as an attribute of anything, as a name imported from anywhere, and as a
+    bare call. ``host`` is the plugin host's file, where ``subprocess.Popen``
+    is the recorded exception (what it may do with it is pinned separately,
+    in ``_popen_problems``).
+    """
+    starters = PROCESS_STARTERS - ({"Popen"} if host else set())
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Attribute) and node.attr in starters:
+            found.append(f"{node.lineno} .{node.attr}")
+        elif isinstance(node, ast.Name) and node.id in PROCESS_STARTERS:
+            found.append(f"{node.lineno} {node.id}")
+        elif isinstance(node, ast.Import | ast.ImportFrom):
+            modules = [alias.name for alias in node.names] + [getattr(node, "module", None) or ""]
+            if any(module.split(".")[0] == "multiprocessing" for module in modules):
+                found.append(f"{node.lineno} multiprocessing")
+            if any(module.startswith("concurrent.futures.process") for module in modules):
+                found.append(f"{node.lineno} concurrent.futures.process")
+            if isinstance(node, ast.ImportFrom):
+                found += [
+                    f"{node.lineno} import {alias.name}"
+                    for alias in node.names
+                    if alias.name in PROCESS_STARTERS
+                    or (alias.name == "process" and (node.module or "").startswith("concurrent"))
+                ]
+    return sorted(found)
+
+
 def test_nothing_else_in_source_starts_a_process():
-    """No asyncio subprocess, no multiprocessing, no os.startfile, anywhere in
-    src/, the excepted file included: it starts its one child one way."""
-    offenders = []
-    for path in _python_files():
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute) and node.attr in PROCESS_STARTERS:
-                offenders.append(f"{path.name}:{node.lineno} .{node.attr}")
-            if isinstance(node, ast.Import | ast.ImportFrom):
-                modules = [a.name for a in node.names] + [getattr(node, "module", None) or ""]
-                if any(m.split(".")[0] == "multiprocessing" for m in modules):
-                    offenders.append(f"{path.name}:{node.lineno} multiprocessing")
-    assert offenders == []
+    """No asyncio subprocess, no multiprocessing, no process pool, no
+    os.startfile, anywhere in src/, the excepted file included: it starts
+    its one child one way."""
+    offenders = {
+        name: found
+        for name, text in _sources()
+        if (found := _process_start_offences(text, host=name == HOST))
+    }
+    assert offenders == {}
 
 
-def test_the_plugin_host_starts_one_process_one_way():
-    """What the excepted file may do with ``subprocess`` is pinned too: one
-    ``Popen`` call, an argument list that begins with this interpreter, no
-    shell, an explicit environment and working directory, and none of the
-    module's convenience functions."""
-    tree = ast.parse((SRC / "plugins" / "host_process.py").read_text(encoding="utf-8"))
+# importlib may be imported for what only reads (the installed version, a
+# packaged file) anywhere. Everything of it that finds, loads or runs a
+# module is the plugin loader's, and only the plugin loader's.
+READ_ONLY_IMPORTLIB = ("importlib.metadata", "importlib.resources")
+IMPORT_BY_NAME = {
+    "import_module",
+    "__import__",
+    "spec_from_file_location",
+    "spec_from_loader",
+    "module_from_spec",
+    "exec_module",
+    "load_module",
+    "SourceFileLoader",
+    "SourcelessFileLoader",
+    "ExtensionFileLoader",
+}
+
+
+def _import_by_name_offences(source: str) -> list[str]:
+    """Every way ``source`` imports a module whose name is data, not source.
+
+    ``importlib.import_module(name)`` and ``__import__(name)`` are how a
+    forbidden module is reached without an import statement that says so:
+    ``import_module("sub" + "process")``. So outside the plugin loader
+    nothing imports by name, loads a file as a module, or reaches into
+    ``sys.modules`` for one that something else imported.
+    """
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Attribute) and node.attr in IMPORT_BY_NAME:
+            found.append(f"{node.lineno} .{node.attr}")
+        elif isinstance(node, ast.Attribute) and node.attr == "modules":
+            if isinstance(node.value, ast.Name) and node.value.id == "sys":
+                found.append(f"{node.lineno} sys.modules")
+        elif isinstance(node, ast.Name) and node.id in IMPORT_BY_NAME:
+            found.append(f"{node.lineno} {node.id}")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".")[0] == "importlib" and (
+                    alias.asname or not alias.name.startswith(READ_ONLY_IMPORTLIB)
+                ):
+                    found.append(f"{node.lineno} import {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if module.split(".")[0] == "importlib" and not module.startswith(READ_ONLY_IMPORTLIB):
+                found.append(f"{node.lineno} from {module} import ...")
+            found += [
+                f"{node.lineno} import {alias.name}"
+                for alias in node.names
+                if alias.name in IMPORT_BY_NAME or (module == "sys" and alias.name == "modules")
+            ]
+    return sorted(found)
+
+
+def test_only_the_plugin_loader_imports_a_module_by_name():
+    offenders = {
+        name: found
+        for name, text in _sources()
+        if name != LOADER and (found := _import_by_name_offences(text))
+    }
+    assert offenders == {}
+    # The loader does it once, for a module a person enabled (ADR-0018)...
+    loader = ast.parse((SRC / LOADER).read_text(encoding="utf-8"))
+    by_name = [
+        node
+        for node in ast.walk(loader)
+        if (isinstance(node, ast.Attribute) and node.attr in {"import_module", "__import__"})
+        or (isinstance(node, ast.Name) and node.id in {"import_module", "__import__"})
+    ]
+    assert [ast.unparse(node) for node in by_name] == ["importlib.import_module"]
+    calls = [
+        ast.unparse(node)
+        for node in ast.walk(loader)
+        if isinstance(node, ast.Call) and node.func is by_name[0]
+    ]
+    assert calls == ["importlib.import_module(module)"]
+    # ...and is held to every other rule in this file like any other module.
+
+
+# ----------------------------------------------------------- the one Popen
+# What the plugin host's one process start looks like, as source. A change
+# to any of it is a change to what was approved in ADR-0019, and fails here
+# until this text is changed with it, in the same reviewed commit.
+POPEN_ARGV = "[interpreter(), *INTERPRETER_FLAGS, os.fspath(CHILD_SCRIPT)]"
+POPEN_KEYWORDS = {
+    "stdin": "subprocess.PIPE",
+    "stdout": "subprocess.PIPE",
+    "stderr": "subprocess.PIPE",
+    "cwd": "workdir",
+    "env": "child_environment(self._environ, capabilities=self._capabilities, workdir=workdir)",
+    "close_fds": "True",
+    # A new session and process group on POSIX, a new process group on
+    # Windows: what lets the host end the child and what it started.
+    "start_new_session": "sys.platform != 'win32'",
+    "creationflags": "_CREATE_NEW_PROCESS_GROUP if sys.platform == 'win32' else 0",
+}
+# Never, by any spelling: a shell, another program than the argv's first
+# element, code that runs in the child before the program, inherited files.
+POPEN_NEVER = {"shell", "executable", "preexec_fn", "pass_fds", "process_group", "user", "group"}
+# The names the call is written with. Each is bound once in the file, to this.
+POPEN_CONSTANTS = {
+    "INTERPRETER_FLAGS": "('-I', '-S', '-B', '-X', 'utf8')",
+    "CHILD_SCRIPT": "Path(__file__).with_name('host_child.py')",
+    "_CREATE_NEW_PROCESS_GROUP": "512",
+}
+# The program: this interpreter, and on Windows the real one behind a
+# virtual environment's launcher (see the function's docstring).
+INTERPRETER_BODY = """\
+if sys.platform == 'win32':
+    base = getattr(sys, '_base_executable', None)
+    if isinstance(base, str) and base and os.path.isfile(base):
+        return base
+return sys.executable"""
+# Imported plainly, once, and never given another meaning.
+POPEN_MODULES = ("subprocess", "sys", "os")
+
+
+def _bindings(tree: ast.AST, name: str) -> int:
+    """How many times ``name`` is given a meaning anywhere in ``tree``."""
+    count = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == name and not isinstance(node.ctx, ast.Load):
+            count += 1
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            count += node.name == name
+        elif isinstance(node, ast.arg):
+            count += node.arg == name
+        elif isinstance(node, ast.Import | ast.ImportFrom):
+            count += sum((alias.asname or alias.name.split(".")[0]) == name for alias in node.names)
+        elif isinstance(node, ast.Global | ast.Nonlocal):
+            count += name in node.names
+        elif isinstance(node, ast.ExceptHandler):
+            count += node.name == name
+    return count
+
+
+def _popen_problems(source: str) -> list[str]:
+    """What is wrong with how ``source`` (the plugin host) starts a process.
+
+    Empty for the file as approved. See the constants above for the rules.
+    """
+    tree = ast.parse(source)
+    problems = []
+    # `subprocess` is only ever written as `subprocess.<one of three names>`.
     used = {
         node.attr
         for node in ast.walk(tree)
@@ -174,39 +517,452 @@ def test_the_plugin_host_starts_one_process_one_way():
         and isinstance(node.value, ast.Name)
         and node.value.id == "subprocess"
     }
-    assert used == {"Popen", "PIPE", "TimeoutExpired"}
-    # `subprocess` is only ever used as `subprocess.<name>`: never passed
-    # along, aliased or looked up by a computed name.
-    bare = [
-        node for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id == "subprocess"
-    ]
-    attribute_owners = [
-        node.value
+    if used != {"Popen", "PIPE", "TimeoutExpired"}:
+        problems.append(f"uses subprocess.{sorted(used)}")
+    owners = _owner_ids(tree)
+    if any(
+        isinstance(node, ast.Name) and node.id == "subprocess" and id(node) not in owners
         for node in ast.walk(tree)
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+    ):
+        problems.append("subprocess is handed on, aliased or looked up by a computed name")
+    # The modules the call is written with are what they say they are.
+    imports = [
+        (alias.name, alias.asname)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
     ]
-    assert all(any(name is owner for owner in attribute_owners) for name in bare)
+    for module in POPEN_MODULES:
+        if imports.count((module, None)) != 1 or _bindings(tree, module) != 1:
+            problems.append(f"{module} is not imported plainly and exactly once")
+    if any(name.split(".")[0] in POPEN_MODULES and asname for name, asname in imports):
+        problems.append("a module of the call is imported under another name")
+    # One call.
     calls = [
         node
         for node in ast.walk(tree)
         if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "Popen"
+        and (
+            (isinstance(node.func, ast.Attribute) and node.func.attr == "Popen")
+            or (isinstance(node.func, ast.Name) and node.func.id == "Popen")
+        )
     ]
-    assert len(calls) == 1
+    if len(calls) != 1:
+        problems.append(f"{len(calls)} Popen calls")
+        return problems
     (call,) = calls
-    keywords = {keyword.arg: keyword.value for keyword in call.keywords}
-    assert "shell" not in keywords and "executable" not in keywords
-    assert {"env", "cwd", "stdin", "stdout", "stderr"} <= set(keywords)
-    (argv,) = call.args
-    assert isinstance(argv, ast.List)
-    program = argv.elts[0]
-    assert isinstance(program, ast.Attribute) and ast.unparse(program) == "sys.executable"
-    # No keyword anywhere in the file asks for a shell.
-    assert not any(isinstance(node, ast.keyword) and node.arg == "shell" for node in ast.walk(tree))
+    if ast.unparse(call.func) != "subprocess.Popen":
+        problems.append("Popen is not called as subprocess.Popen")
+    # Popen is written twice: this call, and the type of the field that
+    # holds its result. Anywhere else it is being kept to be called later.
+    annotations = {
+        id(node.annotation.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.annotation, ast.Subscript)
+        and ast.unparse(node.annotation) == "subprocess.Popen[bytes]"
+    }
+    mentions = [
+        node for node in ast.walk(tree) if isinstance(node, ast.Attribute) and node.attr == "Popen"
+    ]
+    if len(annotations) != 1 or {id(node) for node in mentions} != {id(call.func), *annotations}:
+        problems.append("Popen is mentioned outside its one call and one annotation")
+    if any(
+        isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "subprocess"
+        for node in ast.walk(tree)
+    ):
+        problems.append("a name is imported from subprocess")
+    # Its arguments, all of them, exactly.
+    if [ast.unparse(argument) for argument in call.args] != [POPEN_ARGV]:
+        problems.append("the argv is not the approved one")
+    if any(keyword.arg is None for keyword in call.keywords):
+        problems.append("** in the Popen call")
+    keywords = {keyword.arg: ast.unparse(keyword.value) for keyword in call.keywords if keyword.arg}
+    if len(keywords) != len([keyword for keyword in call.keywords if keyword.arg]):
+        problems.append("a keyword twice")
+    if keywords != POPEN_KEYWORDS:
+        changed = sorted(
+            name
+            for name in set(keywords) | set(POPEN_KEYWORDS)
+            if keywords.get(name) != POPEN_KEYWORDS.get(name)
+        )
+        problems.append(f"the keywords are not the approved ones: {changed}")
+    # Not in this call, and not as a keyword anywhere else in the file.
+    never = sorted(
+        {
+            node.arg
+            for node in ast.walk(tree)
+            if isinstance(node, ast.keyword) and node.arg in POPEN_NEVER
+        }
+    )
+    if never:
+        problems.append(f"a forbidden keyword: {never}")
+    # What the names in the call stand for.
+    for name, expected in POPEN_CONSTANTS.items():
+        values = [
+            ast.unparse(node.value)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and [ast.unparse(target) for target in node.targets] == [name]
+        ]
+        if values != [expected] or _bindings(tree, name) != 1:
+            problems.append(f"{name} is not bound once, to {expected}")
+    functions = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "interpreter"
+    ]
+    if len(functions) != 1 or _bindings(tree, "interpreter") != 1:
+        problems.append("interpreter is not defined exactly once")
+    else:
+        (function,) = functions
+        body = function.body[1:] if ast.get_docstring(function) is not None else function.body
+        if "\n".join(ast.unparse(statement) for statement in body) != INTERPRETER_BODY:
+            problems.append("interpreter() is not the approved function")
+        if function.decorator_list or ast.unparse(function.args):
+            problems.append("interpreter() has decorators or parameters")
+    for name in ("child_environment",):
+        if _bindings(tree, name) != 1:
+            problems.append(f"{name} is not defined exactly once")
+    return problems
+
+
+def test_the_plugin_host_starts_one_process_one_way():
+    """What the excepted file may do with ``subprocess`` is pinned too: one
+    ``Popen`` call, the whole argument list (this interpreter, constant
+    flags, the child script), exactly the approved keywords with the
+    approved values (three pipes, an explicit environment and working
+    directory, no inherited files, its own process group), no ``**``, no
+    shell, and none of the module's convenience functions."""
+    assert _popen_problems((SRC / HOST).read_text(encoding="utf-8")) == []
     # The child's side of the host starts nothing at all.
     child = (SRC / "plugins" / "host_child.py").read_text(encoding="utf-8")
     assert "subprocess" not in child
+
+
+# ----------------------------------------------- the scanners, tested themselves
+# A scanner that objects to nothing passes every time. Each line here is a
+# way of writing the forbidden thing, and the scanner must object to it.
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "eval('1')",
+        "exec('x = 1')",
+        "compile('1', 'f', 'eval')",
+        "__import__('os')",
+        "run = eval\nrun('1')",
+        "import builtins\nbuiltins.eval('1')",
+        "import builtins as b\nb.exec('1')",
+        "from builtins import eval as e\ne('1')",
+        "__builtins__['eval']('1')",
+        "getattr(__builtins__, 'eval')('1')",
+        "x.__import__('os')",
+    ],
+)
+def test_the_scanner_catches_dynamic_code(snippet):
+    assert _dynamic_code_offences(snippet) != []
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "import os\nos.system('id')",
+        "import os\nos.popen('id')",
+        "import os\nos.execv('/bin/sh', ['sh'])",
+        "import os\nos.spawnlp(os.P_WAIT, 'sh', 'sh')",
+        "import os\nos.fork()",
+        "import os\nos.posix_spawn('/bin/sh', ['sh'], {})",
+        "import os\nos.startfile('x')",
+        # A use, not only a call.
+        "import os\nrun = os.system\nrun('id')",
+        # Imported by name.
+        "from os import system\nsystem('id')",
+        "from os import system as s\ns('id')",
+        "from os import popen, getcwd",
+        "from os import execv",
+        "from os import spawnl",
+        "from os import fork",
+        "from os import posix_spawn",
+        "from os import *",
+        # os under another name.
+        "import os as _o\n_o.system('id')",
+        "import os as _o\n_o.fork()",
+        "from shutil import os\nos.system('id')",
+        "from shutil import os as o\no.system('id')",
+        "import shutil\nshutil.os.system('id')",
+        # os handed on, after which nothing can be said.
+        "import os\no = os\no.system('id')",
+        "import os\ncall(os)",
+        "import os\nmodules = [os]",
+        "import os\ngetattr(os, 'system')('id')",
+        "import os\ngetattr(os, 'sys' + 'tem')('id')",
+        "import os\ngetattr(os, name)('id')",
+        "import os\nvars(os)['system']('id')",
+        # A bare call, wherever the name came from.
+        "system('id')",
+        "popen('id')",
+        "execvp('sh', ['sh'])",
+        "fork()",
+    ],
+)
+def test_the_scanner_catches_every_way_to_an_os_process_function(snippet):
+    assert _os_process_offences(snippet) != []
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "import os\nos.environ.get('HOME')",
+        "import os\nos.path.join('a', 'b')",
+        "import os\nos.killpg(1, 9)",
+        "import os\nflags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)",
+        "import os\nif hasattr(os, 'killpg'):\n    pass",
+        "from os import fspath",
+        "from os.path import join",
+        # Not os: a model request has a system prompt, a tool is executed.
+        "system = [request.system]\nregistry.execute(tool)",
+        "sys.executable",
+    ],
+)
+def test_the_scanner_leaves_ordinary_code_alone(snippet):
+    assert _os_process_offences(snippet) == []
+    assert _process_start_offences(snippet) == []
+    assert _forbidden_imports(snippet) == set()
+    assert _dynamic_code_offences(snippet) == []
+
+
+@pytest.mark.parametrize(
+    ("snippet", "module"),
+    [
+        ("import subprocess", "subprocess"),
+        ("import subprocess as sp", "subprocess as sp"),
+        ("from subprocess import run", "subprocess"),
+        ("from subprocess import Popen as P", "subprocess"),
+        ("import asyncio.subprocess", "subprocess"),
+        ("from asyncio import subprocess", "subprocess"),
+        ("from asyncio import subprocess as sp", "subprocess as sp"),
+        ("from asyncio.subprocess import create_subprocess_exec", "subprocess"),
+        ("import _posixsubprocess", "_posixsubprocess"),
+        ("from _posixsubprocess import fork_exec", "_posixsubprocess"),
+        ("import _winapi", "_winapi"),
+        ("import multiprocessing", "multiprocessing"),
+        ("import multiprocessing.pool as p", "multiprocessing as p"),
+        ("from multiprocessing import Process", "multiprocessing"),
+        ("import posix", "posix"),
+        ("import nt", "nt"),
+        ("import pty", "pty"),
+        ("import pickle", "pickle"),
+        ("import _pickle", "_pickle"),
+        ("import marshal", "marshal"),
+        ("import shelve", "shelve"),
+        ("import runpy", "runpy"),
+        ("import ctypes", "ctypes"),
+        ("import ctypes.util", "ctypes"),
+        ("import code", "code"),
+        ("import webbrowser", "webbrowser"),
+        ("def f():\n    import subprocess", "subprocess"),
+    ],
+)
+def test_the_scanner_catches_every_way_of_importing_a_forbidden_module(snippet, module):
+    assert _forbidden_imports(snippet) == {module}
+
+
+def test_the_hosts_allowance_is_for_the_plain_import_only():
+    allowed = PROCESS_EXCEPTION[HOST]
+    assert _forbidden_imports("import subprocess") - allowed == set()
+    for other in (
+        "import subprocess as sp",
+        "from asyncio import subprocess as sp",
+        "import subprocess\nimport _posixsubprocess",
+        "import subprocess\nimport multiprocessing",
+    ):
+        assert _forbidden_imports(other) - allowed != set(), other
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "import asyncio\nasyncio.create_subprocess_exec('sh')",
+        "import asyncio\nasyncio.create_subprocess_shell('id')",
+        "import asyncio as a\na.create_subprocess_exec('sh')",
+        "from asyncio import create_subprocess_exec\ncreate_subprocess_exec('sh')",
+        "from asyncio import create_subprocess_shell as c\nc('id')",
+        "create_subprocess_exec('sh')",
+        "loop.subprocess_exec(factory, 'sh')",
+        "loop.subprocess_shell(factory, 'id')",
+        "import concurrent.futures\nconcurrent.futures.ProcessPoolExecutor()",
+        "from concurrent.futures import ProcessPoolExecutor",
+        "from concurrent.futures import ProcessPoolExecutor as Pool\nPool()",
+        "from concurrent.futures.process import ProcessPoolExecutor",
+        "import concurrent.futures.process",
+        "from concurrent.futures import process",
+        "import multiprocessing\nmultiprocessing.Process(target=f).start()",
+        "import multiprocessing as mp\nmp.Pool()",
+        "from multiprocessing import Pool",
+        "from multiprocessing.pool import Pool",
+        "context.Process(target=f)",
+        "Process(target=f)",
+        "import os\nos.startfile('x')",
+        "import os\nos.posix_spawn('/bin/sh', ['sh'], {})",
+        "import os\nos.forkpty()",
+        "_posixsubprocess.fork_exec()",
+        # Popen, outside the one file that may.
+        "import subprocess\nsubprocess.Popen(['sh'])",
+        "from subprocess import Popen\nPopen(['sh'])",
+        "Popen(['sh'])",
+        "sys.modules['subprocess'].Popen(['sh'])",
+    ],
+)
+def test_the_scanner_catches_every_other_way_to_start_a_process(snippet):
+    assert _process_start_offences(snippet) != []
+
+
+def test_in_the_host_only_popen_is_excused_and_only_as_an_attribute():
+    assert _process_start_offences("subprocess.Popen(['x'])", host=True) == []
+    for snippet in (
+        "from subprocess import Popen\nPopen(['x'])",
+        "asyncio.create_subprocess_exec('x')",
+        "multiprocessing.Process()",
+        "ProcessPoolExecutor()",
+    ):
+        assert _process_start_offences(snippet, host=True) != [], snippet
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "import importlib\nimportlib.import_module('sub' + 'process')",
+        "import importlib as i\ni.import_module(name)",
+        "from importlib import import_module\nimport_module(name)",
+        "from importlib import import_module as load\nload(name)",
+        "import importlib.util\nimportlib.util.spec_from_file_location('m', path)",
+        "from importlib.util import module_from_spec",
+        "from importlib import util",
+        "from importlib.machinery import SourceFileLoader",
+        "import importlib.machinery",
+        "spec.loader.exec_module(module)",
+        "loader.load_module('m')",
+        "x.__import__('subprocess')",
+        "import sys\nsys.modules['subprocess']",
+        "from sys import modules\nmodules['subprocess']",
+        # Read-only parts of importlib still bring `importlib` with them.
+        "import importlib.metadata\nimportlib.import_module(name)",
+        "import importlib.metadata as m",
+    ],
+)
+def test_the_scanner_catches_every_import_by_name(snippet):
+    assert _import_by_name_offences(snippet) != []
+
+
+def test_reading_package_metadata_is_not_importing_by_name():
+    for snippet in (
+        "import importlib.metadata\nimportlib.metadata.version('vanthor')",
+        "from importlib.metadata import version",
+        "from importlib.resources import files",
+        "import sys\nsys.path\nsys.platform",
+    ):
+        assert _import_by_name_offences(snippet) == [], snippet
+
+
+def _host_source() -> str:
+    return (SRC / HOST).read_text(encoding="utf-8")
+
+
+def _changed(old: str, new: str) -> str:
+    source = _host_source()
+    assert source.count(old) == 1, old
+    return source.replace(old, new)
+
+
+_ARGV_LINE = "[interpreter(), *INTERPRETER_FLAGS, os.fspath(CHILD_SCRIPT)],"
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        # The argv, in every part.
+        (_ARGV_LINE, "[interpreter(), '-c', code],"),
+        (_ARGV_LINE, "[self.program, *INTERPRETER_FLAGS, os.fspath(CHILD_SCRIPT)],"),
+        (_ARGV_LINE, "[interpreter(), *INTERPRETER_FLAGS, os.fspath(CHILD_SCRIPT), plugin],"),
+        (_ARGV_LINE, "[interpreter(), os.fspath(CHILD_SCRIPT)],"),
+        (_ARGV_LINE, "'python host_child.py',"),
+        (_ARGV_LINE, _ARGV_LINE + " 0,"),
+        (_ARGV_LINE, "args=" + _ARGV_LINE),
+        # The keywords: one more, one fewer, one changed.
+        ("close_fds=True,", "close_fds=False,"),
+        ("close_fds=True,", ""),
+        ("close_fds=True,", "close_fds=True, shell=False,"),
+        ("close_fds=True,", "close_fds=True, shell=True,"),
+        ("close_fds=True,", "close_fds=True, executable='/bin/sh',"),
+        ("close_fds=True,", "close_fds=True, preexec_fn=setup,"),
+        ("close_fds=True,", "close_fds=True, pass_fds=(3,),"),
+        ("close_fds=True,", "close_fds=True, **options,"),
+        ("close_fds=True,", "**{'close_fds': True, 'shell': True},"),
+        ("close_fds=True,", "close_fds=True, text=True,"),
+        ("close_fds=True,", "close_fds=True, restore_signals=False,"),
+        ('start_new_session=sys.platform != "win32",', "start_new_session=False,"),
+        ('start_new_session=sys.platform != "win32",', ""),
+        (
+            'creationflags=_CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,',
+            "creationflags=0,",
+        ),
+        ("stderr=subprocess.PIPE,", "stderr=None,"),
+        ("stdin=subprocess.PIPE,", "stdin=0,"),
+        ("cwd=workdir,", "cwd=os.getcwd(),"),
+        ("cwd=workdir,", ""),
+        ("env=child_environment(", "env=None if trusted else child_environment("),
+        ("self._environ, capabilities=self._capabilities, workdir=workdir", "os.environ"),
+        # What the names in the call stand for.
+        ('INTERPRETER_FLAGS = ("-I", "-S", "-B", "-X", "utf8")', 'INTERPRETER_FLAGS = ("-B",)'),
+        (
+            'INTERPRETER_FLAGS = ("-I", "-S", "-B", "-X", "utf8")',
+            'INTERPRETER_FLAGS = ("-I", "-S", "-B", "-X", "utf8", "-c", "import os")',
+        ),
+        (
+            'CHILD_SCRIPT = Path(__file__).with_name("host_child.py")',
+            'CHILD_SCRIPT = Path(tempfile.gettempdir()) / "host_child.py"',
+        ),
+        ("_CREATE_NEW_PROCESS_GROUP = 0x00000200", "_CREATE_NEW_PROCESS_GROUP = 0x08000000"),
+        ("    return sys.executable\n", "    return os.environ.get('PYTHON', sys.executable)\n"),
+        ("def interpreter() -> str:", "def interpreter(program: str = '/bin/sh') -> str:"),
+        # The modules.
+        ("import subprocess  #", "import subprocess as sp  #"),
+    ],
+)
+def test_the_popen_pin_catches_a_change_to_the_call(old, new):
+    assert _popen_problems(_changed(old, new)) != []
+
+
+@pytest.mark.parametrize(
+    "added",
+    [
+        "subprocess.run(['id'])",
+        "subprocess.call(['id'])",
+        "subprocess.check_output(['id'])",
+        "subprocess.Popen(['id'])",
+        "subprocess.getoutput('id')",
+        "start = subprocess.Popen",
+        "run = subprocess",
+        "getattr(subprocess, 'run')(['id'])",
+        "helpers.start(subprocess)",
+        "import subprocess as sp",
+        "from subprocess import Popen",
+        "INTERPRETER_FLAGS = ()",
+        "INTERPRETER_FLAGS += ('-c', 'import os')",
+        "CHILD_SCRIPT = Path('/tmp/x.py')",
+        "def interpreter():\n    return '/bin/sh'",
+        "interpreter = lambda: '/bin/sh'",
+        "def child_environment(*a, **k):\n    return None",
+        "sys = None",
+        "import os.path as sys",
+        "class os:\n    fspath = staticmethod(lambda p: '/bin/sh')",
+        "def f(subprocess):\n    pass",
+        "f(shell=True)",
+        "f(preexec_fn=g)",
+    ],
+)
+def test_the_popen_pin_catches_anything_added_to_the_file(added):
+    assert _popen_problems(_host_source() + "\n\n" + added + "\n") != []
 
 
 def _imported_modules(source: str, module: str, *, is_package: bool = False) -> set[str]:

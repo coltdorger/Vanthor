@@ -7,7 +7,7 @@ holds both halves: this file may, nothing else does. The rules this file
 follows are in the test too, so that the exception can't grow quietly:
 
 * **One call site, an argv list, never a shell.** The program is this
-  interpreter (``sys.executable``) and the arguments are constants: no
+  interpreter (:func:`interpreter`) and the arguments are constants: no
   plugin name, no configured value and nothing a model wrote is on the
   command line.
 * **An isolated interpreter.** ``-I`` (no ``PYTHON*`` variable, no user
@@ -105,9 +105,17 @@ STARTUP_TIMEOUT_SECONDS = 60.0
 TERMINATE_GRACE_SECONDS = 1.0
 # How long a child that was asked to exit gets to do so.
 EXIT_GRACE_SECONDS = 2.0
-# Beyond a tool's own timeout, how long a reply is waited for before this
+# Beyond a tool's own timeout, how long a *reply* is waited for before this
 # module ends the child by itself. The registry's timeout comes first: this
 # is for a caller that has none.
+#
+# This clock starts after the call was written, so it does not cover the
+# write. A child that stops reading its pipe can block the write of a call.
+# What ends that is the caller's timeout: the registry cancels the call,
+# ``PluginHost.call`` kills the child, and the blocked write then fails. A
+# caller with no timeout of its own is not protected from a blocked write
+# of a call. The writes at startup have no such caller, so they are bounded
+# here, by STARTUP_TIMEOUT_SECONDS (``PluginHost._start``).
 REPLY_SLACK_SECONDS = 5.0
 MAX_STDERR_BYTES = 64 * 1024
 _REAP_SECONDS = 10.0
@@ -147,6 +155,23 @@ _TEMP_ENV = ("TMPDIR", "TEMP", "TMP")
 # and anything that is named like a credential.
 _NEVER_PASSED = re.compile(r"^(VANTHOR_.*|PYTHON.*|.*(API_?KEY|TOKEN|SECRET|PASSWORD).*)$", re.I)
 _ERROR_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+# The codes a child may give for a failed call: the ones host_child.py
+# writes. A code is recorded in events and shown to the model, and the
+# harness has codes of its own that mean something there (``tool_timeout``,
+# ``approval_declined``, ``policy_denied``...). A child that has run plugin
+# code does not get to say those. Something that is not shaped like a code
+# at all is a broken reply, and ends the child. A well-formed code that is
+# not on this list (a plugin's own subclass of ToolExecutionError has one)
+# is recorded as an ordinary ``tool_execution_error``, with its message.
+CHILD_ERROR_CODES = frozenset(
+    {
+        "tool_execution_error",
+        "invalid_arguments",
+        "unknown_tool",
+        "result_too_large",
+        "tool_crashed",
+    }
+)
 
 
 class _Gone:
@@ -159,8 +184,11 @@ class _Gone:
 class HostedToolError(ToolExecutionError):
     """A call to a hosted tool failed in a way the model is told about.
 
-    The code is the one an in-process tool would have produced
-    (``invalid_arguments``, ``tool_execution_error``, ``tool_crashed``).
+    The code is one an in-process tool could have produced
+    (``invalid_arguments``, ``tool_execution_error``, ``tool_crashed``...),
+    or ``result_too_large``. From a child it is one of
+    :data:`CHILD_ERROR_CODES`. The message is whole, not cut: the runtime
+    removes the run's secrets from it and then cuts it.
     """
 
     def __init__(self, code: str, message: str) -> None:
@@ -202,22 +230,58 @@ def child_environment(
     ``environ`` is the environment to copy the allowlisted names from. The
     command line hands it in: this module does not read ``os.environ``.
     """
-    names = [*_COMMON_ENV, *(_WINDOWS_ENV if sys.platform == "win32" else _POSIX_ENV)]
+    windows = sys.platform == "win32"
+    names = [*_COMMON_ENV, *(_WINDOWS_ENV if windows else _POSIX_ENV)]
     if "network" in set(capabilities):
         names += _NETWORK_ENV
-    # Windows variable names are case-insensitive, and SYSTEMROOT is usually
-    # spelled SystemRoot.
-    lookup = {name.upper(): value for name, value in environ.items()} if os.name == "nt" else {}
+    # On Windows a variable's name is case-insensitive: SYSTEMROOT is usually
+    # spelled SystemRoot, and HTTPS_PROXY and https_proxy are one variable,
+    # not two. So there a name is looked up without regard to case and is
+    # passed once, in upper case. Passing both spellings would hand
+    # CreateProcess the same variable twice, and which value the child then
+    # sees is not defined. On POSIX the two spellings are two variables, and
+    # each is passed as it is set.
+    lookup: Mapping[str, str] = (
+        {name.upper(): value for name, value in environ.items()} if windows else environ
+    )
     passed: dict[str, str] = {}
     for name in names:
-        if _NEVER_PASSED.fullmatch(name):
+        key = name.upper() if windows else name
+        if key in passed or _NEVER_PASSED.fullmatch(key):
             continue
-        value = environ.get(name) or lookup.get(name.upper())
+        value = lookup.get(key)
         if value:
-            passed[name] = value
+            passed[key] = value
     # Temporary files of the plugin land in its own directory and go with it.
     passed.update(dict.fromkeys(_TEMP_ENV, workdir))
     return passed
+
+
+def interpreter() -> str:
+    """The program a host process is: this Python, and really this Python.
+
+    In a virtual environment on Windows ``sys.executable`` is not Python. It
+    is a small launcher (``venvlauncher.exe``, copied to
+    ``Scripts\\python.exe``) that starts the real interpreter as a second
+    process and waits for it. Started that way, the process this module
+    holds, times out and kills would be the launcher, and the plugin would
+    run in a process this module has no handle on. So on Windows the child
+    is the base interpreter itself (``sys._base_executable``), which is what
+    CPython's own ``multiprocessing`` does for the same reason (bpo-35797).
+
+    Nothing is lost by going around the environment: the child is started
+    with ``-I -S`` and is sent its import path as data, so it never looked
+    at the environment's ``pyvenv.cfg`` or site-packages anyway.
+
+    On POSIX an environment's ``python`` is a symbolic link to (or a copy
+    of) the interpreter, with no second process, and ``sys.executable`` is
+    used as it is.
+    """
+    if sys.platform == "win32":
+        base = getattr(sys, "_base_executable", None)
+        if isinstance(base, str) and base and os.path.isfile(base):
+            return base
+    return sys.executable
 
 
 def import_path() -> list[str]:
@@ -326,6 +390,31 @@ class _Process:
             return None
 
     # ------------------------------------------------------------- ending
+    def exited(self) -> bool:
+        """Whether the child has ended, asked without collecting it.
+
+        ``Popen.poll`` collects ("reaps") a child that has ended, and from
+        that moment the operating system may give its process ID to a new
+        process. The ID is also the ID of the child's process group, which
+        :meth:`stop` signals. So this asks with ``waitid(..., WNOWAIT)``,
+        which answers and leaves the child where it is, and the only place
+        that collects the child is :meth:`stop`, after the group was killed.
+
+        Where there is no ``waitid`` (Windows, and macOS before Python
+        3.13) this is ``poll``. On Windows that is right: there is no group
+        to signal, and a process handle does not go stale.
+        """
+        proc = self.proc
+        if proc.returncode is not None:
+            return True
+        if hasattr(os, "waitid"):
+            try:
+                state = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except ChildProcessError:  # pragma: no cover - collected behind this class's back
+                return True
+            return state is not None
+        return proc.poll() is not None  # pragma: no cover - no waitid on this platform
+
     def stop(self, *, polite: bool = False) -> None:
         """End the child and everything in its process group, and clean up.
 
@@ -337,16 +426,25 @@ class _Process:
         whether or not it complied: a tool that ignores the request, and
         anything the plugin started and left behind, ends here.
 
-        The group is killed *before* the child is reaped. While the child is
-        not reaped its process ID, which is also the group's ID, can't be
-        given to another process, so the signal can't reach a stranger.
+        The group is killed *before* the child is collected. A child that
+        has ended but has not been collected still owns its process ID,
+        which is also the group's ID, so the signal can't reach a stranger.
+        That holds because nothing in this module collects the child before
+        this point: whether it is still running is asked with
+        :meth:`exited`, which does not collect. The exception is a platform
+        with process groups and no ``waitid`` (macOS before Python 3.13):
+        there ``exited`` has to collect a child that ended by itself, and
+        for the moment between that and the kill below the ID could in
+        principle have been given to a new process that made itself a group
+        leader. The kill is still sent there, because not sending it would
+        leave whatever a crashed plugin started running.
         """
         with self._stop:
             if self.stopped:
                 return
             self.stopping.set()
             proc = self.proc
-            if proc.poll() is None:
+            if not self.exited():
                 if polite:
                     with contextlib.suppress(ProtocolError, OSError, ValueError):
                         self._send_if_free(encode_frame({"type": "exit"}, limit=MAX_CALL_FRAME))
@@ -466,6 +564,21 @@ class PluginHost:
         if self._closed:
             raise PluginError(f"plugin {name}: its host was closed")
         process = self._spawn()
+        # One clock for the whole of startup, the two writes included. A
+        # pipe holds a few tens of kilobytes and the load frame can be many
+        # megabytes, so a child that does not read would block the write
+        # for ever, and nobody above this call has a timeout. When the
+        # clock runs out the child is ended, which fails a blocked write
+        # and wakes a blocked wait.
+        late = threading.Event()
+
+        def out_of_time() -> None:
+            late.set()
+            process.stop()
+
+        clock = threading.Timer(STARTUP_TIMEOUT_SECONDS, out_of_time)
+        clock.daemon = True
+        clock.start()
         try:
             process.send(
                 encode_frame(
@@ -474,9 +587,13 @@ class PluginHost:
                 )
             )
             process.send(self._load_frame)
-            reply = process.receive(STARTUP_TIMEOUT_SECONDS)
+            reply = process.receive(STARTUP_TIMEOUT_SECONDS + _REAP_SECONDS)
         except (OSError, ValueError, ProtocolError):
             reply = _Gone("the plugin's host process ended before it was ready")
+        finally:
+            clock.cancel()
+        if late.is_set():
+            reply = None
         try:
             if reply is None:
                 raise PluginError(
@@ -510,14 +627,14 @@ class PluginHost:
         return process
 
     def _spawn(self) -> _Process:
-        if not sys.executable:
+        if not interpreter():
             raise PluginError(
                 f"plugin {self.plugin}: this Python has no interpreter path to start a host with"
             )
         workdir = tempfile.mkdtemp(prefix="vanthor-plugin-")
         try:
             proc = subprocess.Popen(  # noqa: S603 - argv of constants, no shell (ADR-0019)
-                [sys.executable, *INTERPRETER_FLAGS, os.fspath(CHILD_SCRIPT)],
+                [interpreter(), *INTERPRETER_FLAGS, os.fspath(CHILD_SCRIPT)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -549,7 +666,7 @@ class PluginHost:
     @property
     def running(self) -> bool:
         process = self._process
-        return process is not None and not process.stopped and process.proc.poll() is None
+        return process is not None and not process.stopped and not process.exited()
 
     def kill(self) -> None:
         """End the child now. The next call starts a new one from the same bytes."""
@@ -672,7 +789,7 @@ class PluginHost:
             if abandoned.is_set():
                 raise HostedToolError("tool_crashed", "the call was abandoned")
             process = self._process
-            if process is None or process.stopped or process.proc.poll() is not None:
+            if process is None or process.stopped or process.exited():
                 if process is not None:
                     process.stop()
                 try:
@@ -787,7 +904,10 @@ def _description_problem(item: dict[str, Any]) -> str | None:
 
 def _result(reply: Message, call_id: int) -> dict[str, Any]:
     """The tool's output from a ``result`` frame, or the error it reports."""
-    if reply.get("type") != "result" or reply.get("id") != call_id:
+    # The ID is compared as an integer and nothing else: in Python ``True ==
+    # 1`` and ``1.0 == 1``, and a reply is taken literally or not at all.
+    answered = reply.get("id")
+    if reply.get("type") != "result" or type(answered) is not int or answered != call_id:
         raise ProtocolError("not the result of this call")
     ok = reply.get("ok")
     if ok is True:
@@ -803,10 +923,15 @@ def _result(reply: Message, call_id: int) -> dict[str, Any]:
     code, message = reply.get("code"), reply.get("message")
     if not isinstance(code, str) or not _ERROR_CODE.fullmatch(code) or not isinstance(message, str):
         raise ProtocolError("an error without a code and a message")
+    if code not in CHILD_ERROR_CODES:
+        code = "tool_execution_error"
     if code == "tool_crashed":
         # The harness's sentence, as for a tool that crashed in-process.
         message = "the tool failed unexpectedly"
-    raise HostedToolError(code, message[:MAX_ERROR_CHARS])
+    # The whole message: it is not cut here. The runtime removes the run's
+    # secrets from the complete text and then cuts it (the same order as for
+    # a result). The frame's size limit is what bounds it until then.
+    raise HostedToolError(code, message)
 
 
 # ================================================================ the module

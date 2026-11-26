@@ -8,6 +8,37 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Fixed
 
+- Review fixes for v0.4 slice 3, the plugin host (ADR-0019, section 9, which explains each
+  tradeoff):
+  - Secrets are removed from the whole message of a failed plugin call before it is cut. The
+    host's child used to cut an error's message at 2,000 characters first, so a secret across
+    that cut kept its first half. The child and the parent no longer cut it: the frame's size
+    bounds it, and the runtime redacts and then cuts, as for a result.
+  - A plugin result is measured in bytes of its encoded frame, not in characters. A long
+    non-ASCII result (200,000 Chinese characters) used to pass the character check, overflow
+    the 1 MiB frame, and end the host process, which was reported as `tool_crashed`. One that
+    does not fit now fails that call as `result_too_large` and the process stays up. Frames
+    are written as UTF-8 text instead of ASCII escapes, so such a result costs half the bytes
+    and usually fits.
+  - On Windows the host process is the real interpreter (`sys._base_executable`), not a
+    virtual environment's `python.exe` launcher. The process the harness timed out and
+    terminated was the launcher, not the process running the plugin.
+  - On Windows the host's environment has each variable once. `HTTPS_PROXY` and `https_proxy`
+    are one variable there and were passed as two.
+  - A host process is no longer reaped before its process group is killed (`waitid` with
+    `WNOWAIT` instead of `Popen.poll()`), so the kill can't reach a process that was given the
+    same ID. Startup is under one clock including the writes to the child, so a child that
+    never reads can't block `vanthor` at startup.
+  - A child's error code must be one the child writes (`tool_execution_error`,
+    `invalid_arguments`, `unknown_tool`, `result_too_large`, `tool_crashed`). Any other
+    well-formed code is recorded as `tool_execution_error`, so a plugin can't answer
+    `tool_timeout` or `approval_declined`. A reply's ID must be an integer (`True` is not 1).
+  - The security invariant tests for "nothing in `src/` starts a process" catch
+    `from os import system`, `import os as o`, bare calls, `import asyncio.subprocess`,
+    `_posixsubprocess`, `ProcessPoolExecutor` and importing by a computed name outside the
+    plugin loader. The host's one `Popen` call is pinned as text: the whole argv and the exact
+    keywords. The scanners have their own tests, one per way of writing the forbidden thing.
+    They are a tripwire and not a proof, and the test file says so.
 - Review fixes for v0.4 slice 2 (ADR-0018, section 11):
   - Secrets are removed from a tool's whole result before it is cut to 16,000 characters. A
     secret across the cut used to keep its first half, and one with a quote, a backslash or a
@@ -31,6 +62,9 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Changed
 
+- A hosted plugin tool that raises a `ToolExecutionError` subclass with its own `code` is
+  reported as `tool_execution_error` (the message is unchanged). `host_process.interpreter()`
+  and `CHILD_ERROR_CODES` are new, and the plugin host's frames may contain non-ASCII UTF-8.
 - `BudgetStore.set_budget()` and `clear_budget()` need `expected=`, `SpendingLedger.reserve()`
   takes `spends_nothing=`, `RunUsage` has `cost_ceiling`, `ExecutionOutcome` has `complete`,
   the `secrets.provided` event has `too_short`, and `budget show --json` lists

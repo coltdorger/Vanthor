@@ -21,11 +21,13 @@ COVERAGE: dict[str, dict[str, str]] = {
         "test_the_environment_allowlist_refuses_credential_shaped_names": GUARANTEED,
         "test_secrets_arrive_per_call_and_not_through_the_environment": GUARANTEED,
         "test_a_secret_across_the_cut_of_a_long_result_is_still_removed": GUARANTEED,
+        "test_a_secret_across_the_cut_of_a_long_error_is_still_removed": GUARANTEED,
         "test_not_prevented_reading_the_parents_environment_through_proc": NOT_PREVENTED,
     },
     "The harness's policy, registry and memory": {
         "test_a_plugin_that_patches_vanthor_patches_only_its_own_process": GUARANTEED,
         "test_a_child_that_lies_about_its_tools_is_refused": GUARANTEED,
+        "test_the_honest_description_of_that_tool_is_accepted": GUARANTEED,
         "test_what_a_handler_is_handed_in_the_child_is_plain_data": GUARANTEED,
         "test_no_plugin_code_sees_a_models_arguments_before_the_policy_allows": GUARANTEED,
         "test_invalid_arguments_never_reach_the_handler": GUARANTEED,
@@ -51,6 +53,7 @@ COVERAGE: dict[str, dict[str, str]] = {
     },
     "Output: too much, malformed, not JSON": {
         "test_output_beyond_the_caps_is_dropped_not_stored": GUARANTEED,
+        "test_a_result_too_large_in_bytes_fails_the_call_and_not_the_child": GUARANTEED,
         "test_anything_but_a_valid_reply_fails_the_call_and_ends_the_child": GUARANTEED,
         "test_results_that_are_not_json_never_leave_the_child": GUARANTEED,
     },
