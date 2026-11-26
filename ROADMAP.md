@@ -13,7 +13,7 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 | v0.4 | Extensibility & security | Feb 2027 | Controlled plugins, enforceable permissions across isolated workspaces | 🟡 |
 | v0.5 | Persistent agents | Mar 2027 | A background agent completes bounded tasks without an interactive session | 🟡 |
 | v0.6 | Multi-agent orchestration | Apr 2027 | Specialized agents collaborate with observable histories | 🟡 |
-| v0.7 | Forge | May 2027 | Approved engineering assignment, from requirements to tested PR | 🟡 slice 1 of 7 built ([ADR-0022](docs/decisions/0022-v07-plan-forge.md)) |
+| v0.7 | Forge | May 2027 | Approved engineering assignment, from requirements to tested PR | 🟡 slices 1 and 2 of 7 built ([ADR-0022](docs/decisions/0022-v07-plan-forge.md)) |
 | v0.8 | Enterprise & Mission Control | Jun – Jul 2027 | Simulated end-to-end enterprise workflow | ⬜ |
 | v0.9 | Ambient intelligence | Aug – Sep 2027 | Personalized voice interaction and authorized device automation | ⬜ |
 | v1.0 | Operational platform | Oct – Nov 2027 | Stable, documented, independently evaluated platform | ⬜ |
@@ -240,9 +240,9 @@ review fixes (section 16). Slice 3 is on `feat/v06-verify`, merged with its revi
 
 ## v0.7 Forge: plan
 
-Planned in [ADR-0022](docs/decisions/0022-v07-plan-forge.md). **Slice 1 is built: the
-requirement gate, with nothing behind it.** An approval is stored and nothing runs from
-it. The release gate needs slices 5 to 7 and the founder's decisions. A person
+Planned in [ADR-0022](docs/decisions/0022-v07-plan-forge.md). **Slices 1 and 2 are built: the
+requirement gate, and behind it the change set and the file tools, which nothing calls.**
+An approval is stored and nothing runs from it. The release gate needs slices 5 to 7 and the founder's decisions. A person
 approves a requirement, VANTHOR agents plan, write code and have it reviewed, a person
 pushes it as a draft pull request, CI tests it, and a person reviews and merges. Agents
 never merge: VANTHOR has no code that can.
@@ -250,7 +250,7 @@ never merge: VANTHOR has no code that can.
 | Slice | Contents | Status |
 |---|---|---|
 | 1. Assignments and the requirement gate | Registered repositories, assignments, their states, `vanthor forge repo` and `forge assign`, audit records. Migration 15. The commit a checkout is at is read from `.git` without git | ✅ built on `feat/v07-assign` (ADR-0022, section 15). Not merged, not reviewed |
-| 2. The change set and the file tools | Path confinement, three read tools and one write tool limited to an approved checkout and to paths a person listed, a change set with hashes, a diff, a patch file | ⬜ can be built now, switched on for nobody. Changes one sentence of AGENTS.md §5 (decision 7) |
+| 2. The change set and the file tools | Path confinement, three read tools and one write tool limited to an approved checkout and to paths a person listed, a change set with hashes (migration 16), a diff built by the harness, `forge changes`, `forge show`, `forge export` | ✅ built on `feat/v07-changeset` (ADR-0022, section 16), **dark**: nothing calls the tools and no agent can be given one. Not merged, not reviewed. **Waiting on decision 7** (a model gets file tools at all), which rewrites one sentence of AGENTS.md §5 |
 | 3. The dry run | Planner, coder and the plan gate through the worker, with the mock provider, on a fixture repository | ⬜ can be built now |
 | 4. Review as verification | The reviewer is a v0.6 verifier that is shown the diff, built by the harness | ⬜ can be built now |
 | 5. Branch and draft pull request | A commit on `vanthor/<assignment>` and a draft pull request through GitHub's API, with a pinned list of calls and no merge | ⛔ blocked: decisions 2, 3 and 4 |
@@ -284,4 +284,15 @@ for the founder, built as recommended), an approval bound to each agent's revisi
 the command breaking a requirement's lines at 72 columns. Section 15.10 also states four
 rules the file tools of slice 2 must enforce.
 
-**Agent:** Claude Code. The plan is on `feat/v07-plan`, slice 1 on `feat/v07-assign`.
+Slice 2 added decisions 36 to 47, none blocking: a built-in list of paths that are never
+read, 400 writes per assignment and how the 1 MB is counted, no hard-linked files, missing
+directories are created, a path in ASCII letters, digits, `.`, `_` and `-` only, written
+text with Unix line endings and nothing a terminal does not draw, the change set keeping
+the text before and not after, writes in the state `approved` until slice 3 adds
+`working`, the three commands and where `export` may write, a version 15 database read as
+it is, `repo_write` asking for approval with refusals in the audit log, and a question for
+slice 3 (reserve the four tool names against plugins). **Decision 7 is the one to answer
+when slice 2 is merged.**
+
+**Agent:** Claude Code. The plan is on `feat/v07-plan`, slice 1 on `feat/v07-assign`,
+slice 2 on `feat/v07-changeset`.

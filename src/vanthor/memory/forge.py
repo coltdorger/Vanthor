@@ -31,15 +31,16 @@ is stored is refused, not tidied.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from functools import cache
 from itertools import takewhile
 from pathlib import PurePath
-from typing import Annotated, Final, Literal
+from typing import Annotated, Final, Literal, Protocol
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
+from vanthor.core.errors import VanthorError
 from vanthor.memory.agents import Amount
 from vanthor.memory.knowledge import content_hash, normalize_text
 from vanthor.memory.proposals import shown_as_stored
@@ -68,6 +69,47 @@ MAX_FILE_BYTES = 200_000
 MAX_FILES = 40
 MAX_ASSIGNMENT_BYTES = 1_000_000
 MAX_FIX_ROUNDS = 3
+# Slice 2 (ADR-0022, section 16). How a path a model names may be spelled:
+# short enough to print on a row or two, and not deeper than a real tree is.
+MAX_PATH_CHARS = 240
+MAX_PATH_PARTS = 16
+MAX_NAME_CHARS = 100
+# How many rows one assignment's change set may hold (decision 37). The
+# bounds above are about what is written: without this one, a run that
+# writes one byte and takes it back again adds rows for ever.
+MAX_WRITES = 400
+# What a row of the change set says of a file that was not there.
+ABSENT: Final = "absent"
+# The names of the file tools. They are in no registry: ``forge/tools.py``
+# builds them for one assignment, and nothing calls that yet.
+WRITE_TOOL: Final = "repo_write"
+FILE_TOOLS: Final[tuple[str, ...]] = ("repo_list", "repo_read", "repo_search", WRITE_TOOL)
+# Never read by a tool, whatever a registration says (section 5, and
+# decision 36): what is read goes to a model provider, and may be written
+# into a file that is pushed. Matched in any case, at any depth, like every
+# list that takes away. A person adds to it with ``--unreadable``.
+UNREADABLE_PATHS: Final[tuple[str, ...]] = (
+    "**/.env*",
+    "**/.netrc",
+    "**/.npmrc",
+    "**/.pypirc",
+    "**/.ssh/**",
+    "**/.aws/**",
+    "**/.gnupg/**",
+    "**/id_rsa*",
+    "**/id_dsa*",
+    "**/id_ecdsa*",
+    "**/id_ed25519*",
+    "**/*.pem",
+    "**/*.key",
+    "**/*.p12",
+    "**/*.pfx",
+    "**/*.jks",
+    "**/*.keystore",
+    "**/*.crt",
+    "**/*.cer",
+    "**/*.der",
+)
 # Never writable, even inside a pattern a person listed (decision 10): the
 # files that decide what CI runs, what gets installed, what the security
 # tests hold and what agents are told. A person can add to this list for a
@@ -124,6 +166,10 @@ TRANSITIONS: Final[Mapping[AssignmentStatus, frozenset[AssignmentStatus]]] = {
 # (decision 20). Written this way round so that a state a later slice adds
 # holds the checkout unless someone decides otherwise.
 FREE_OF_CHECKOUT: Final[frozenset[str]] = frozenset({"draft", "cancelled"})
+# The states in which a file of the checkout may be written through the
+# change set. Slice 2 has one state that holds a checkout. The slice that
+# adds ``working`` (section 3) names it here, and takes ``approved`` away.
+WRITABLE_STATES: Final[frozenset[str]] = frozenset({"approved"})
 # Why the store refused to approve an assignment. Each is a word an audit
 # record holds (``forge.refused``).
 RefusalReason = Literal[
@@ -153,6 +199,46 @@ RefusalReason = Literal[
     "failed",
 ]
 ROLES: Final[tuple[str, ...]] = ("planner", "coder", "reviewer")
+# Why a file tool, or the store behind the write tool, refused. Each is a
+# word an audit record holds (``forge.refused``): never the path.
+ToolRefusal = Literal[
+    # The path is not spelled as one inside a checkout is (.., a leading /,
+    # a backslash, a character outside the fixed set, a device name).
+    "path",
+    # A part of the path is ``.git``, in any case.
+    "git",
+    # The path is on the list that is never read.
+    "unreadable",
+    # The path is on the list that is never written.
+    "protected",
+    # No writable pattern of the approval matches the path.
+    "not_writable",
+    # A symbolic link on the way or in the last place, a file with a second
+    # name (a hard link), or something that is not a file or a directory.
+    "link",
+    # The path leads out of the checkout once it is resolved.
+    "outside",
+    # A bound: a file's size, the number of files, of bytes or of writes.
+    "bound",
+    # The file is not what the caller, or the change set, says it was.
+    "hash_mismatch",
+    # The content is not text a terminal draws, in UTF-8.
+    "not_text",
+    # The assignment is not in a state that writes (any more).
+    "state",
+    # A stored row could not be used.
+    "invalid",
+    # The file could not be written.
+    "write_failed",
+    # The step could not be recorded.
+    "failed",
+]
+TOOL_REFUSALS: Final[frozenset[str]] = frozenset(
+    {
+        *("path", "git", "unreadable", "protected", "not_writable", "link", "outside"),
+        *("bound", "hash_mismatch", "not_text", "state", "invalid", "write_failed", "failed"),
+    }
+)
 
 
 def may_move(current: str, to: AssignmentStatus) -> bool:
@@ -263,6 +349,54 @@ def path_matches(pattern: str, path: str, *, deny: bool = False) -> bool:
         return False
 
     return matches(0, 0)
+
+
+# One part of a path a tool is handed: plain characters, and nothing else.
+# No ``*`` (that is a pattern's), no space, no ``~`` (Windows' short names:
+# ``GIT~1`` is ``.git`` there), nothing outside ASCII (a letter that only
+# looks like another one, a full-width slash, an invisible character).
+_PATH_PART = re.compile(r"[A-Za-z0-9._-]+")
+
+
+def why_not_path(path: object) -> str | None:
+    """Why ``path`` is not spelled as a file inside a checkout is, in
+    words, or None.
+
+    A path is a text a model wrote. Every rule is a refusal and none is a
+    repair: a path that was tidied is one nobody asked for (ADR-0022,
+    section 5). These are the spellings by which a relative path leaves its
+    root on any platform, and the fixed character set is what makes the
+    rest of the confinement small enough to be right about.
+    """
+    if not isinstance(path, str) or not path:
+        return "is empty"
+    if len(path) > MAX_PATH_CHARS:
+        return f"is longer than {MAX_PATH_CHARS} characters"
+    if path.startswith("/") or "\\" in path or ":" in path:
+        return "must be relative to the checkout, with / between its parts"
+    parts = path.split("/")
+    if len(parts) > MAX_PATH_PARTS:
+        return f"has more than {MAX_PATH_PARTS} parts"
+    for part in parts:
+        if not part:
+            return "has an empty part (a doubled or trailing /)"
+        if part in {".", ".."}:
+            return "must not hold . or .. as a part"
+        if _PATH_PART.fullmatch(part) is None:
+            return "may hold ASCII letters, digits, dots, dashes and underscores only"
+        if len(part) > MAX_NAME_CHARS:
+            return f"has a part longer than {MAX_NAME_CHARS} characters"
+        if part.endswith("."):
+            return "must not have a part that ends with a dot"
+        if part.split(".", 1)[0].lower() in _DEVICE_NAMES:
+            return "must not name a Windows device"
+    return None
+
+
+def names_git(path: str) -> bool:
+    """Whether a part of ``path`` is ``.git``, in any case. Asked before
+    any pattern, for reading and for writing (section 15.10, rule 1)."""
+    return any(part.casefold() == ".git" for part in path.split("/"))
 
 
 def is_within(inner: PurePath, outer: PurePath) -> bool:
@@ -402,6 +536,58 @@ class Approval(_Frozen):
         for an assignment approved by an older one."""
         return (*PROTECTED_PATHS, *(p for p in self.protected if p not in PROTECTED_PATHS))
 
+    def all_unreadable(self) -> tuple[str, ...]:
+        """What is never read **now**: today's built-in list, then what the
+        person listed."""
+        return (*UNREADABLE_PATHS, *(p for p in self.unreadable if p not in UNREADABLE_PATHS))
+
+    def narrowed(self) -> Bounds:
+        """The bounds that hold now: what the approval copied, and never
+        more than today's constants."""
+        return Bounds(
+            max_file_bytes=min(self.bounds.max_file_bytes, MAX_FILE_BYTES),
+            max_files=min(self.bounds.max_files, MAX_FILES),
+            max_total_bytes=min(self.bounds.max_total_bytes, MAX_ASSIGNMENT_BYTES),
+            max_fix_rounds=min(self.bounds.max_fix_rounds, MAX_FIX_ROUNDS),
+        )
+
+
+def read_refusal(approval: Approval, path: str) -> tuple[ToolRefusal, str] | None:
+    """Why a tool of an assignment with ``approval`` must not read
+    ``path``, as a word for the audit log and a sentence, or None.
+
+    The order is the rule (section 15.10): the spelling, then ``.git``
+    before any pattern, then the list that takes away, in any case.
+    """
+    problem = why_not_path(path)
+    if problem is not None:
+        return "path", f"the path {problem}"
+    if names_git(path):
+        return "git", "nothing under .git is read or written, at any depth"
+    if any(path_matches(pattern, path, deny=True) for pattern in approval.all_unreadable()):
+        return "unreadable", "that path is on the list of what is never read (secrets, keys)"
+    return None
+
+
+def write_refusal(approval: Approval, path: str) -> tuple[ToolRefusal, str] | None:
+    """Why a tool of an assignment with ``approval`` must not write
+    ``path``, or None. Default-deny: a path no pattern lists is not
+    writable.
+
+    What may not be read may not be written either (a refused passage
+    would say what the file holds, and the diff would show it). Protected
+    paths are asked before the writable list, in any case, and from
+    ``all_protected()``: today's built-in list and the approval's copy.
+    """
+    refused = read_refusal(approval, path)
+    if refused is not None:
+        return refused
+    if any(path_matches(pattern, path, deny=True) for pattern in approval.all_protected()):
+        return "protected", "that path is protected: no assignment writes it"
+    if not any(path_matches(pattern, path) for pattern in approval.writable):
+        return "not_writable", "that path is not under a pattern this repository lists as writable"
+    return None
+
 
 class AssignmentConfig(_Frozen):
     """What a person decided about one assignment besides its text. Stored
@@ -493,3 +679,132 @@ def why_not_title(title: str) -> str | None:
     if not shown_as_stored(title) or "\t" in title or "\n" in title:
         return "must hold only characters a terminal draws"
     return None
+
+
+# ---------------------------------------------------------------- the change set
+_SHA256_OR_ABSENT = rf"^({ABSENT}|[0-9a-f]{{64}})$"
+
+
+def _checked_path(path: str) -> str:
+    problem = why_not_path(path)
+    if problem is not None:
+        raise ValueError(f"a path {problem}")
+    if names_git(path):
+        raise ValueError("a path must not name .git")
+    return path
+
+
+FilePath = Annotated[str, AfterValidator(_checked_path)]
+
+
+class FileRefused(VanthorError):
+    """A file of a checkout was not read or written, and why, as one of
+    the words of :data:`ToolRefusal` (or ``""`` for a reason that is no
+    refusal of the confinement: there is no such file). The message is the
+    harness's words and never quotes what a file held."""
+
+    code = "forge_file_refused"
+
+    def __init__(self, reason: ToolRefusal | Literal[""], message: str) -> None:
+        super().__init__(message)
+        self.reason: ToolRefusal | Literal[""] = reason
+
+
+class PendingWrite(_Frozen):
+    """One write a tool is about to make, as it hands it to the store.
+    Hashes are SHA-256 of the file's bytes."""
+
+    # The directory the tool writes in. The store compares it with the
+    # approval's: a tool built for another checkout records nothing.
+    checkout: str = Field(min_length=1, max_length=MAX_CHECKOUT_PATH_CHARS)
+    path: FilePath
+    before_sha256: str = Field(pattern=_SHA256_OR_ABSENT)
+    # The text the file held, or None for a file that was not there. Kept
+    # only with the first row of a path: it is what the diff starts from.
+    before_text: str | None = None
+    after_sha256: str = Field(pattern=_HASH_PATTERN)
+    after_bytes: int = Field(ge=0, le=MAX_FILE_BYTES)
+    task_id: str = Field(default="", max_length=64)
+    execution_id: str = Field(default="", max_length=64)
+
+    @model_validator(mode="after")
+    def _consistent(self) -> PendingWrite:
+        if (self.before_text is None) != (self.before_sha256 == ABSENT):
+            raise ValueError("a file that was there has a text, and one that was not has none")
+        if self.before_text is not None and content_hash(self.before_text) != self.before_sha256:
+            raise ValueError("the text before is not the text with the hash before")
+        if self.before_sha256 == self.after_sha256:
+            raise ValueError("a write changes the file")
+        return self
+
+
+class WriteAnswer(_Frozen):
+    """What the store answered to a write. ``accepted``: the row, its audit
+    record and the file are written. Otherwise nothing is, and ``reason``
+    is in a ``forge.refused`` record."""
+
+    accepted: bool
+    reason: ToolRefusal | None = None
+    message: str = ""
+    seq: int = 0
+    # After this write: how many files the change set names, and their
+    # bytes together.
+    files: int = 0
+    total_bytes: int = 0
+
+
+class Change(_Frozen):
+    """One row of the change set: one successful write of one file.
+    Inserted once and never changed. ``path`` is a text a model wrote."""
+
+    assignment_id: str = Field(pattern=_ASSIGNMENT_ID_PATTERN)
+    seq: int = Field(ge=1, le=MAX_WRITES)
+    path: FilePath
+    before_sha256: str = Field(pattern=_SHA256_OR_ABSENT)
+    after_sha256: str = Field(pattern=_HASH_PATTERN)
+    after_bytes: int = Field(ge=0, le=MAX_FILE_BYTES)
+    # The file's text before the assignment's first write of it. None on
+    # every later row of the path, and for a file that was not there.
+    original: str | None = None
+    task_id: str = ""
+    execution_id: str = ""
+    created_at: datetime
+
+    @property
+    def created(self) -> bool:
+        return self.before_sha256 == ABSENT
+
+
+class Changes(Protocol):
+    """What the write tool needs of the store, and all it gets: a way to
+    record one write of one assignment, and a way to say that a call was
+    refused. It can't read a row, approve, cancel or name a state."""
+
+    def record_write(
+        self,
+        scope: Scope,
+        assignment_id: str,
+        write: PendingWrite,
+        *,
+        apply: Callable[[], None],
+    ) -> WriteAnswer:
+        """Check ``write`` under the write lock against the assignment as
+        it is then, insert the row with its audit record, and call
+        ``apply``, which writes the file. One transaction: if ``apply``
+        raises :class:`FileRefused`, the row and the record are undone and
+        a ``forge.refused`` record is written in their place."""
+        ...
+
+    def record_tool_refusal(
+        self,
+        scope: Scope,
+        assignment_id: str,
+        *,
+        tool: str,
+        reason: ToolRefusal,
+        task_id: str = "",
+        execution_id: str = "",
+    ) -> None:
+        """Leave a ``forge.refused`` record for a call a tool refused
+        before it reached the store. Changes no row."""
+        ...

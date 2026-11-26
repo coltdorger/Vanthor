@@ -1,9 +1,12 @@
-"""The SQLite side of Forge (ADR-0022, slice 1): migration 15 in
-:mod:`vanthor.memory.sqlite`, in the file the agents and the audit log are
-in.
+"""The SQLite side of Forge (ADR-0022, slices 1 and 2): migrations 15 and
+16 in :mod:`vanthor.memory.sqlite`, in the file the agents and the audit
+log are in.
 
-Everything here is called by a person's command (``cli/forge.py``) and by
-nothing else. There is no tool for any of it, and no run reads these rows.
+Everything here is reached through a person's command (``cli/forge.py``)
+and by nothing else: it is the only module that opens this store. No tool
+approves, cancels, creates or reads anything here. The one thing a tool is
+ever handed is :class:`~vanthor.memory.forge.Changes`: a way to record one
+write of one assignment (slice 2), which this store implements.
 
 * **Every change is one write with its audit record.** A registration, a
   new assignment, an approval, a cancellation: the row and the record are
@@ -30,6 +33,13 @@ nothing else. There is no tool for any of it, and no run reads these rows.
 * **Reading is separate from changing.** ``read_only=True`` is the store of
   a command that only looks: it creates and migrates nothing, and a
   database from before migration 15 has no repository and no assignment.
+* **The change set is written once per write.** A row of
+  ``forge_changes``, its audit record and the file itself are one step:
+  the store checks the write under its lock against the assignment as it
+  is then (its state, its paths, its bounds, what the last row of the path
+  left), inserts, and only then lets the file be written. A write that is
+  refused, or a file that could not be written, undoes the step and leaves
+  ``forge.refused``. No statement updates or deletes a row.
 * **One bad row stops nothing.** A list names a row that can't be read as
   not valid and goes on, and ``remove`` and ``cancel`` work by the name
   alone. That includes a cell whose bytes are not text: every column of
@@ -43,7 +53,7 @@ from __future__ import annotations
 import re
 import secrets
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 
@@ -54,32 +64,48 @@ from vanthor.memory.audit import (
     FORGE_ASSIGNMENT_APPROVED,
     FORGE_ASSIGNMENT_CANCELLED,
     FORGE_ASSIGNMENT_CREATED,
+    FORGE_FILE_WRITTEN,
+    FORGE_PATCH_EXPORTED,
     FORGE_REFUSED,
     FORGE_REPO_REGISTERED,
     FORGE_REPO_REMOVED,
+    NO_EXECUTION,
     AuditEntry,
     arguments_digest,
     canonical_json,
 )
 from vanthor.memory.forge import (
+    FILE_TOOLS,
     MAX_DRAFT_ASSIGNMENTS,
+    MAX_FILE_BYTES,
+    MAX_WRITES,
+    TOOL_REFUSALS,
+    WRITABLE_STATES,
+    WRITE_TOOL,
     Approval,
     Assignment,
     AssignmentConfig,
     AssignmentStatus,
+    Change,
+    FileRefused,
     ForgeRepo,
     InvalidRow,
+    PendingWrite,
     RefusalReason,
     RepoConfig,
+    ToolRefusal,
+    WriteAnswer,
     may_move,
     paths_overlap,
     requirement_hash,
     requirement_text,
     why_not_requirement,
     why_not_title,
+    write_refusal,
 )
 from vanthor.memory.sqlite import DEFAULT_BUSY_TIMEOUT_SECONDS, Connection, SQLiteDatabase
 from vanthor.memory.sqlite_agents import (
+    CHANGES_VERSION,
     FORGE_VERSION,
     _get_agent,
     _moment,
@@ -95,6 +121,8 @@ MAX_LIST_LIMIT = 1000
 _HASH = re.compile(r"[0-9a-f]{64}")
 _NAME = re.compile(IDENTIFIER_PATTERN)
 _ASSIGNMENT_ID = re.compile(r"fa_[0-9a-f]{12}")
+# What a record names as a task: something with the shape of a name.
+_TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _SQL_TABLE_EXISTS = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?"
 
 # Text is selected as bytes and decoded by ``_cells``: see the module's
@@ -203,6 +231,35 @@ _SQL_CANCEL = (
     "WHERE user_id = ? AND workspace_id = ? AND id = ? AND status != 'cancelled'"
 )
 
+# ---------------------------------------------------------------- the change set
+_SQL_CHANGE_COLUMNS = (
+    "CAST(seq AS BLOB), CAST(path AS BLOB), CAST(before_sha256 AS BLOB), "
+    "CAST(after_sha256 AS BLOB), CAST(after_bytes AS BLOB), CAST(original AS BLOB), "
+    "CAST(task_id AS BLOB), CAST(execution_id AS BLOB), CAST(created_at AS BLOB)"
+)
+# The rows of one assignment, in the order they were written.
+_SQL_LIST_CHANGES = (
+    f"SELECT {_SQL_CHANGE_COLUMNS} FROM forge_changes "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? ORDER BY seq LIMIT ?"
+)
+# What the bounds are worked out from, under the write lock: no file's text.
+_SQL_CHANGE_SIZES = (
+    "SELECT CAST(seq AS BLOB), CAST(path AS BLOB), CAST(after_sha256 AS BLOB), "
+    "CAST(after_bytes AS BLOB) FROM forge_changes "
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? ORDER BY seq"
+)
+# The one statement that writes a row of the change set. No statement
+# updates or deletes one.
+_SQL_INSERT_CHANGE = (
+    "INSERT INTO forge_changes "
+    "(user_id, workspace_id, assignment_id, seq, path, before_sha256, after_sha256, "
+    "after_bytes, original, task_id, execution_id, created_at) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+# Who the audit log names for what a file tool did or was refused. The run
+# is in the record's execution.
+FORGE_ACTOR = "forge"
+
 
 class ForgeRefused(StorageError):
     """The store would not approve an assignment. Nothing of the approval
@@ -220,6 +277,13 @@ def requirement_hmac(key: bytes, text: str) -> str:
     reasoning of :func:`vanthor.memory.audit.arguments_digest`, which this
     is, with a name in front that keeps it apart from other digests)."""
     return arguments_digest(key, {"forge_requirement": text})
+
+
+def path_hmac(key: bytes, path: str) -> str:
+    """What an audit record holds of a path a model wrote: an HMAC under
+    the audit key, with a name in front that keeps it apart from other
+    digests. Whoever has the key can ask "was it this path?"."""
+    return arguments_digest(key, {"forge_path": path})
 
 
 def registration_hmac(key: bytes, path: str, config: RepoConfig) -> str:
@@ -253,6 +317,7 @@ class SQLiteForgeStore:
         clock: Callable[[], datetime] = _now,
         id_factory: Callable[[], str] = new_assignment_id,
         read_only: bool = False,
+        digest_key: bytes | None = None,
     ) -> None:
         self._database = SQLiteDatabase(
             path,
@@ -262,6 +327,9 @@ class SQLiteForgeStore:
         )
         self._clock = clock
         self._new_id = id_factory
+        # For the digest of a path in the record of a write: a tool that
+        # is handed this store as its ``Changes`` hands over no key.
+        self._digest_key = digest_key
         if not read_only:
             self._database.prepare()
 
@@ -810,6 +878,307 @@ class SQLiteForgeStore:
             )
             return True
 
+    # ================================================================ the change set
+    def list_changes(self, scope: Scope, assignment_id: str) -> tuple[Change | InvalidRow, ...]:
+        """The rows of one assignment's change set, in the order they were
+        written. A row that can't be read is listed as not valid, and does
+        not hide the others. A database from before migration 16 has none."""
+        key = (scope.user_id, scope.workspace_id, assignment_id)
+        with self._database.transaction(write=False) as connection:
+            if readable_version(self._database, connection) < CHANGES_VERSION:
+                return ()
+            rows = connection.execute(_SQL_LIST_CHANGES, (*key, MAX_LIST_LIMIT)).fetchall()
+        return tuple(_stored_change(assignment_id, row) for row in rows)
+
+    def record_write(
+        self,
+        scope: Scope,
+        assignment_id: str,
+        write: PendingWrite,
+        *,
+        apply: Callable[[], None],
+    ) -> WriteAnswer:
+        """Record one write of one file, and let it happen
+        (:class:`~vanthor.memory.forge.Changes`).
+
+        Under the write lock: the assignment is read again and must be in a
+        state that writes, the path is asked against the approval as it is
+        stored (``.git``, the lists that take away, then the writable
+        patterns), the bounds are worked out from the rows, and the file
+        must be what the path's last row left. Then the row and its audit
+        record are inserted and ``apply`` writes the file, all in one step.
+        If any of it fails the step is undone and a ``forge.refused``
+        record is written in its place: no row without its file's write
+        having been tried, and no row for a write that did not happen.
+
+        Raises :class:`StorageError` only for an assignment that does not
+        exist. Every refusal is an answer.
+        """
+        answer: WriteAnswer | None = None
+        refusal: FileRefused | None = None
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            state = connection.execute(
+                _SQL_ASSIGNMENT_STATE, (scope.user_id, scope.workspace_id, assignment_id)
+            ).fetchone()
+            if state is None or _ASSIGNMENT_ID.fullmatch(assignment_id) is None:
+                raise StorageError(f"there is no assignment {assignment_id} for {scope}")
+            try:
+                with self._database.step(connection):
+                    answer = self._write(connection, scope, assignment_id, write, apply, now)
+            except FileRefused as exc:
+                refusal = exc
+            except OSError:
+                refusal = FileRefused("write_failed", "the file could not be written")
+            except StorageError:
+                refusal = FileRefused("failed", "the write could not be recorded")
+            if refusal is not None:
+                _record_refusal(
+                    self._database,
+                    connection,
+                    scope,
+                    assignment_id,
+                    refusal.reason or "write_failed",
+                    FORGE_ACTOR,
+                    now,
+                    what=WRITE_TOOL,
+                    task_id=write.task_id,
+                    execution_id=write.execution_id,
+                )
+        if refusal is not None or answer is None:
+            failed = refusal or FileRefused("failed", "the write could not be recorded")
+            return WriteAnswer(
+                accepted=False, reason=failed.reason or "write_failed", message=failed.message
+            )
+        return answer
+
+    def _write(
+        self,
+        connection: Connection,
+        scope: Scope,
+        assignment_id: str,
+        write: PendingWrite,
+        apply: Callable[[], None],
+        now: datetime,
+    ) -> WriteAnswer:
+        what = f"assignment {assignment_id}"
+        try:
+            assignment = _existing(connection, scope, assignment_id)
+        except StorageError as exc:
+            raise FileRefused("invalid", f"the stored {what} can't be read") from exc
+        approval = assignment.approval
+        if assignment.status not in WRITABLE_STATES or approval is None:
+            raise FileRefused(
+                "state", f"{what} is {assignment.status}: nothing is written for it (any more)"
+            )
+        if write.checkout != approval.checkout:
+            raise FileRefused("state", f"{what} was approved for another checkout")
+        # Asked again here, from the stored approval and today's built-in
+        # lists: whatever the tool checked, no row names a path that is
+        # not writable.
+        refused = write_refusal(approval, write.path)
+        if refused is not None:
+            raise FileRefused(*refused)
+        bounds = approval.narrowed()
+        if write.after_bytes > bounds.max_file_bytes:
+            raise FileRefused(
+                "bound", f"a file is at most {bounds.max_file_bytes} bytes ({write.after_bytes})"
+            )
+        if (
+            write.before_text is not None
+            and len(write.before_text.encode("utf-8")) > MAX_FILE_BYTES
+        ):
+            raise FileRefused("bound", f"a file of more than {MAX_FILE_BYTES} bytes is not changed")
+        key = (scope.user_id, scope.workspace_id, assignment_id)
+        rows = connection.execute(_SQL_CHANGE_SIZES, key).fetchall()
+        # Each path's last row: the hash it left, and its size.
+        latest: dict[str, tuple[str, int]] = {}
+        highest = 0
+        try:
+            for row in rows:
+                number, path, after, size = _cells(row)
+                highest = max(highest, int(number or ""))
+                latest[path or ""] = (after or "", int(size or ""))
+        except ValueError as exc:
+            # The bounds can't be worked out from rows that can't be read.
+            # This stops this assignment's writes and nothing else.
+            raise FileRefused(
+                "invalid",
+                f"the change set of {what} has a row that can't be read: nothing more is "
+                "written for it",
+            ) from exc
+        if len(rows) >= MAX_WRITES or highest >= MAX_WRITES:
+            raise FileRefused("bound", f"{what} has made its {MAX_WRITES} writes")
+        last = latest.get(write.path)
+        if last is None and len(latest) >= bounds.max_files:
+            raise FileRefused(
+                "bound", f"{what} already changes {bounds.max_files} files: that is the most"
+            )
+        if last is not None and last[0] != write.before_sha256:
+            raise FileRefused(
+                "hash_mismatch",
+                "the file is not as this assignment's last write left it: it was changed "
+                "outside the change set. Nothing was written",
+            )
+        latest[write.path] = (write.after_sha256, write.after_bytes)
+        total = sum(size for _hash, size in latest.values())
+        if total > bounds.max_total_bytes:
+            raise FileRefused(
+                "bound",
+                f"the files {what} changes would be {total} bytes together: the most is "
+                f"{bounds.max_total_bytes}",
+            )
+        seq = highest + 1
+        connection.execute(
+            _SQL_INSERT_CHANGE,
+            (
+                *key,
+                seq,
+                write.path,
+                write.before_sha256,
+                write.after_sha256,
+                write.after_bytes,
+                # What the diff starts from: kept with the path's first row.
+                write.before_text if last is None else None,
+                write.task_id,
+                write.execution_id,
+                _stamp(now),
+            ),
+        )
+        append_record(
+            connection,
+            scope,
+            AuditEntry(
+                type=FORGE_FILE_WRITTEN,
+                actor=FORGE_ACTOR,
+                execution_id=write.execution_id or NO_EXECUTION,
+                data={
+                    "assignment": assignment_id,
+                    "repo": assignment.repo,
+                    "seq": seq,
+                    "created": write.before_text is None,
+                    "bytes": write.after_bytes,
+                    "files": len(latest),
+                    "total_bytes": total,
+                    "before_sha256": write.before_sha256,
+                    "after_sha256": write.after_sha256,
+                    **({"task": write.task_id} if write.task_id else {}),
+                    **(
+                        {}
+                        if self._digest_key is None
+                        else {"path_hmac_sha256": path_hmac(self._digest_key, write.path)}
+                    ),
+                },
+            ),
+            now,
+        )
+        # Last, inside the step: a file that can't be written undoes the
+        # row and the record above.
+        apply()
+        return WriteAnswer(accepted=True, seq=seq, files=len(latest), total_bytes=total)
+
+    def record_tool_refusal(
+        self,
+        scope: Scope,
+        assignment_id: str,
+        *,
+        tool: str,
+        reason: ToolRefusal,
+        task_id: str = "",
+        execution_id: str = "",
+    ) -> None:
+        """Leave ``forge.refused`` for a call a file tool refused before it
+        reached :meth:`record_write` (:class:`~vanthor.memory.forge.Changes`).
+        Only a tool's name and a reason from the fixed sets go in, and only
+        for an assignment that exists. Changes no row."""
+        if (
+            tool not in FILE_TOOLS
+            or reason not in TOOL_REFUSALS
+            or _ASSIGNMENT_ID.fullmatch(assignment_id) is None
+        ):
+            return
+        with self._database.transaction(write=True) as connection:
+            state = connection.execute(
+                _SQL_ASSIGNMENT_STATE, (scope.user_id, scope.workspace_id, assignment_id)
+            ).fetchone()
+            if state is None:
+                return
+            _record_refusal(
+                self._database,
+                connection,
+                scope,
+                assignment_id,
+                reason,
+                FORGE_ACTOR,
+                self._clock(),
+                what=tool,
+                task_id=task_id,
+                execution_id=execution_id,
+            )
+
+    def record_export(
+        self,
+        scope: Scope,
+        assignment_id: str,
+        *,
+        patch_sha256: str,
+        files: int,
+        patch_bytes: int,
+        actor: str,
+        apply: Callable[[], None],
+    ) -> None:
+        """Record that a person exported the change set as a patch file,
+        and let ``apply`` write that file, in one step: no record of an
+        export that wrote nothing. The record holds the SHA-256 of the
+        patch and counts, never where the file is. Raises
+        :class:`StorageError` when the file could not be written (a
+        ``forge.refused`` record says so) or there is no such assignment."""
+        if _HASH.fullmatch(patch_sha256) is None:
+            raise StorageError("a patch is named by the 64 characters of its sha256")
+        failure: FileRefused | None = None
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            state = connection.execute(
+                _SQL_ASSIGNMENT_STATE, (scope.user_id, scope.workspace_id, assignment_id)
+            ).fetchone()
+            if state is None or _ASSIGNMENT_ID.fullmatch(assignment_id) is None:
+                raise StorageError(f"there is no assignment {assignment_id} for {scope}")
+            try:
+                with self._database.step(connection):
+                    append_record(
+                        connection,
+                        scope,
+                        AuditEntry(
+                            type=FORGE_PATCH_EXPORTED,
+                            actor=actor,
+                            data={
+                                "assignment": assignment_id,
+                                "files": files,
+                                "bytes": patch_bytes,
+                                "patch_sha256": patch_sha256,
+                            },
+                        ),
+                        now,
+                    )
+                    apply()
+            except FileRefused as exc:
+                failure = exc
+            except OSError:
+                failure = FileRefused("write_failed", "the patch file could not be written")
+            if failure is not None:
+                _record_refusal(
+                    self._database,
+                    connection,
+                    scope,
+                    assignment_id,
+                    "write_failed",
+                    actor,
+                    now,
+                    what="export",
+                )
+        if failure is not None:
+            raise StorageError(failure.message)
+
 
 def has_forge_tables(path: Path) -> bool:
     """Whether the database at ``path`` exists and has the forge tables.
@@ -855,13 +1224,18 @@ def _record_refusal(
     connection: Connection,
     scope: Scope,
     assignment_id: str,
-    reason: RefusalReason,
+    reason: RefusalReason | ToolRefusal,
     actor: str,
     now: datetime,
+    *,
+    what: str = "approve",
+    task_id: str = "",
+    execution_id: str = "",
 ) -> None:
     """Append ``forge.refused`` in a step of its own, after the step it is
     about was undone. If even that can't be written, the refusal still
-    reaches the person: the caller raises it."""
+    reaches whoever asked: the caller raises or answers it. ``what`` is
+    ``approve``, ``export`` or a file tool's name."""
     try:
         with database.step(connection):
             append_record(
@@ -870,7 +1244,13 @@ def _record_refusal(
                 AuditEntry(
                     type=FORGE_REFUSED,
                     actor=actor,
-                    data={"assignment": assignment_id, "what": "approve", "reason": reason},
+                    execution_id=execution_id or NO_EXECUTION,
+                    data={
+                        "assignment": assignment_id,
+                        "what": what,
+                        "reason": reason,
+                        **({"task": task_id} if _TASK_ID.fullmatch(task_id) else {}),
+                    },
                 ),
                 now,
             )
@@ -971,3 +1351,30 @@ def _stored_assignment(scope: Scope, row: tuple[object, ...]) -> Assignment | In
         return _assignment(scope, row)
     except StorageError:
         return InvalidRow(id=_shown(row[0]), status=_shown(row[5]))
+
+
+def _change(assignment_id: str, row: Sequence[object]) -> Change:
+    what = f"row {_shown(row[0])} of the change set of {assignment_id}"
+    try:
+        cells = _cells(tuple(row))
+        return Change(
+            assignment_id=assignment_id,
+            seq=int(cells[0] or ""),
+            path=cells[1],  # type: ignore[arg-type]  # validated by the model
+            before_sha256=cells[2],  # type: ignore[arg-type]
+            after_sha256=cells[3],  # type: ignore[arg-type]
+            after_bytes=int(cells[4] or ""),
+            original=cells[5],
+            task_id=cells[6] or "",
+            execution_id=cells[7] or "",
+            created_at=_moment(cells[8], what),
+        )
+    except ValueError as exc:
+        raise StorageError(f"{what} is not valid and can't be used") from exc
+
+
+def _stored_change(assignment_id: str, row: Sequence[object]) -> Change | InvalidRow:
+    try:
+        return _change(assignment_id, row)
+    except StorageError:
+        return InvalidRow(id=_shown(row[0]), status="change")

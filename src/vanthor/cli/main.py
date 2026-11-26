@@ -28,6 +28,8 @@ Examples::
     vanthor forge repo add sandbox --path ../forge-checkout --writable 'src/**'
     vanthor forge assign create sandbox --title "Add add()" --requirement-file req.md
     vanthor forge assign approve ID
+    vanthor forge show ID
+    vanthor forge export ID --to change.patch
 
 Progress lines go to stderr and the final answer goes to stdout, so
 ``vanthor run ... > answer.txt`` captures only the answer. The exit code is 0
@@ -71,7 +73,10 @@ log and stop file all apply (ADR-0020).
 
 An engineering assignment (``vanthor forge``) is a requirement for one
 registered checkout, approved by a person. In this version the approval is
-stored and nothing runs from it (ADR-0022, slice 1).
+stored and nothing runs from it (ADR-0022, slice 1). ``forge show`` and
+``forge export`` print and write the diff of what was written for an
+assignment (slice 2: the file tools that would write are built, and no
+agent has them).
 """
 
 from __future__ import annotations

@@ -1,7 +1,7 @@
 """``vanthor forge``: repositories a person registered, and engineering
-assignments on them (ADR-0022, slice 1).
+assignments on them (ADR-0022, slices 1 and 2).
 
-Two gates are here, and nothing behind them yet:
+Two gates are here, and no run behind them yet:
 
 * ``forge repo add`` registers a dedicated checkout: which directory, which
   paths under it may ever be written, which agents work on it. It shows
@@ -15,6 +15,25 @@ Two gates are here, and nothing behind them yet:
 queued, no agent is run, no file of the checkout is read except the few
 under ``.git`` that say which commit it is at, and nothing leaves the
 machine. The slices that plan, write and push come later (ADR-0022).
+
+Slice 2 adds what a person looks at once files were written for an
+assignment (which no command and no run of this version does: the file
+tools are built and wired to nothing):
+
+* ``forge changes`` lists the rows of an assignment's change set.
+* ``forge show`` prints the files it names and one unified diff, built by
+  the harness from the text each file had before the assignment and the
+  text it has now. A file that is not what its last row recorded is named
+  as a problem and is in no patch.
+* ``forge export`` writes that diff as a patch file, only to a path the
+  person names, never over a file that exists, never into the checkout or
+  VANTHOR's own directory. It applies nothing and runs nothing.
+
+**A diff is model-written text.** It is printed like a requirement: every
+row through ``terminal_safe`` and behind a gutter, broken by this command
+at :data:`TEXT_COLUMNS`, between two lines that carry a token chosen for
+that printing. The patch's hash is printed with the diff, and is the hash
+of the bytes ``export`` writes.
 
 What holds for every command here:
 
@@ -47,6 +66,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import secrets
 import unicodedata
@@ -62,6 +82,7 @@ from vanthor.cli.approval import confirm
 from vanthor.cli.worker import read_store as read_agents
 from vanthor.config.settings import Settings
 from vanthor.core.errors import StorageError
+from vanthor.forge.changeset import ChangeSet, assemble
 from vanthor.forge.checkout import (
     CheckedOut,
     CheckoutError,
@@ -76,15 +97,19 @@ from vanthor.memory.forge import (
     MAX_FILES,
     MAX_FIX_ROUNDS,
     MAX_REQUIREMENT_CHARS,
+    MAX_WRITES,
     PROTECTED_PATHS,
     ROLES,
     Assignment,
     AssignmentConfig,
     AssignmentStatus,
+    Change,
+    FileRefused,
     ForgeRepo,
     InvalidRow,
     RepoConfig,
     Roles,
+    is_within,
     paths_overlap,
     requirement_hash,
     requirement_text,
@@ -143,6 +168,7 @@ def add_parser(actions: argparse._SubParsersAction[argparse.ArgumentParser]) -> 
     groups = forge.add_subparsers(dest="forge_group", required=True)
     _add_repo_parser(groups)
     _add_assign_parser(groups)
+    _add_change_parsers(groups)
 
 
 def _add_roles(parser: argparse.ArgumentParser, *, default: str) -> None:
@@ -271,10 +297,49 @@ def _add_assign_parser(groups: argparse._SubParsersAction[argparse.ArgumentParse
     cancel.add_argument("assignment", metavar="ID")
 
 
+def _add_change_parsers(groups: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    changes = groups.add_parser(
+        "changes",
+        help="the rows of an assignment's change set: each write of a file, in order",
+    )
+    show = groups.add_parser(
+        "show",
+        help="an assignment's change set: the files, and one diff of them as data, with "
+        "the hash of the patch `export` writes",
+    )
+    for parser in (changes, show):
+        parser.add_argument("assignment", metavar="ID")
+        parser.add_argument("--json", action="store_true", help="print JSON")
+    export = groups.add_parser(
+        "export",
+        help="write an assignment's change set as a patch file (`git apply` reads it). "
+        "Applies nothing and runs nothing",
+    )
+    export.add_argument("assignment", metavar="ID")
+    export.add_argument(
+        "--to",
+        required=True,
+        metavar="FILE",
+        help="the file to write. It must not exist, and it is never inside the checkout",
+    )
+    export.add_argument(
+        "--sha256",
+        metavar="HASH",
+        help="the patch hash `forge show` printed, all 64 characters: nothing is written "
+        "unless the patch is the one that was shown",
+    )
+
+
 def run(
     args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
 ) -> int:
     try:
+        if args.forge_group == "changes":
+            return _changes(args, settings, out, err)
+        if args.forge_group == "show":
+            return _show_changes(args, settings, out, err)
+        if args.forge_group == "export":
+            return _export(args, settings, out, err)
         if args.forge_group == "repo":
             if args.forge_action == "add":
                 return _repo_add(args, settings, out, err, stdin)
@@ -1070,4 +1135,276 @@ def _cancel(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
         ),
         file=out,
     )
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------- the change set
+def _change_set(
+    settings: Settings, assignment_id: str
+) -> tuple[Assignment, tuple[Change | InvalidRow, ...], ChangeSet]:
+    """An assignment, the rows of its change set, and what they come to
+    beside the checkout as it is now. Only looks."""
+    assignment = _found(settings, assignment_id)
+    if assignment.approval is None:
+        raise StorageError(
+            f"assignment {assignment.id} is {assignment.status} and was never approved: "
+            "nothing was written for it"
+        )
+    store = read_store(settings.database_path())
+    rows = () if store is None else store.list_changes(settings.scope(), assignment.id)
+    return assignment, rows, assemble(rows, assignment.approval)
+
+
+def _change_json(row: Change | InvalidRow) -> dict[str, object]:
+    if isinstance(row, InvalidRow):
+        return {"seq": row.id, "valid": False}
+    return {
+        "seq": row.seq,
+        "valid": True,
+        "path": row.path,
+        "created": row.created,
+        "before_sha256": row.before_sha256,
+        "after_sha256": row.after_sha256,
+        "bytes": row.after_bytes,
+        "task": row.task_id or None,
+        "execution": row.execution_id or None,
+        "at": row.created_at.isoformat(),
+    }
+
+
+def _changes(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
+    assignment, rows, view = _change_set(settings, args.assignment)
+    if args.json:
+        document = {
+            "assignment": assignment.id,
+            "status": assignment.status,
+            # A path is text a model wrote: data, never instructions.
+            "untrusted": True,
+            "unreadable": view.invalid_rows,
+            "changes": [_change_json(row) for row in rows],
+        }
+        print(json.dumps(document, indent=2), file=out)
+        return EXIT_FAILED if view.invalid_rows else EXIT_OK
+    print(
+        terminal_safe(
+            f"Change set of assignment {assignment.id} ({assignment.status}): {view.writes} "
+            f"write(s) to {len(view.files)} file(s)"
+        ),
+        file=out,
+    )
+    if not rows:
+        print("  (nothing was written for it)", file=out)
+    for row in rows:
+        if isinstance(row, InvalidRow):
+            line = f"  #{_clipped(row.id, 8):<4} NOT VALID (the row can't be read)"
+        else:
+            line = (
+                f"  #{row.seq:<4} {row.created_at:%Y-%m-%d %H:%M}  "
+                f"{'created' if row.created else 'changed':<8} {row.after_bytes:>7} bytes  "
+            )
+            line += _clipped(row.path, 79 - len(line))
+        print(terminal_safe(line), file=out)
+    if view.invalid_rows:
+        print(
+            f"error: {view.invalid_rows} row(s) of the change set can't be read. Nothing of "
+            "this assignment can be exported",
+            file=err,
+        )
+        return EXIT_FAILED
+    return EXIT_OK
+
+
+def _file_word(created: bool, unchanged: bool) -> str:
+    if unchanged:
+        return "as before"
+    return "created" if created else "changed"
+
+
+def _show_changes(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
+    assignment, _, view = _change_set(settings, args.assignment)
+    approval = assignment.approval
+    problems = view.problems
+    exportable = not problems and bool(view.patch)
+    if args.json:
+        document = {
+            "assignment": assignment.id,
+            "status": assignment.status,
+            "repo": assignment.repo,
+            "base_commit": None if approval is None else approval.base_commit,
+            "writes": view.writes,
+            "total_bytes": view.total_bytes,
+            "files": [
+                {
+                    "path": file.path,
+                    "state": _file_word(file.created, file.unchanged),
+                    "writes": file.writes,
+                    "bytes": file.size,
+                    "sha256": file.sha256,
+                    "problem": file.problem or None,
+                }
+                for file in view.files
+            ],
+            "problems": list(problems),
+            "exportable": exportable,
+            # Files a model wrote, as a diff: data, never instructions.
+            "untrusted": True,
+            # The hash only together with the patch it is the hash of, and
+            # only of a patch that can be exported.
+            # A change set with a problem has neither: the diff of the files
+            # that have none is not a patch of this assignment, and a script
+            # that reads "patch" must not be handed part of one.
+            **({"patch_sha256": view.sha256} if exportable else {}),
+            "patch": view.patch if exportable else "",
+        }
+        print(json.dumps(document, indent=2), file=out)
+        return EXIT_FAILED if problems else EXIT_OK
+    lines = [
+        f"Change set of assignment {assignment.id}: {assignment.status}",
+        f"  repository:   {assignment.repo}",
+    ]
+    if approval is not None:
+        bounds = approval.narrowed()
+        lines += [
+            f"  base commit:  {approval.base_commit}",
+            f"  checkout:     {approval.checkout}",
+            f"  files:        {len(view.files)} of at most {bounds.max_files}",
+            f"  bytes:        {view.total_bytes} of at most {bounds.max_total_bytes}",
+            f"  writes:       {view.writes} of at most {MAX_WRITES}",
+        ]
+    for line in lines:
+        print(terminal_safe(line), file=out)
+    for file in view.files:
+        line = f"  {_file_word(file.created, file.unchanged):<9} {file.size:>7} bytes  "
+        line += _clipped(file.path, 79 - len(line))
+        print(terminal_safe(line), file=out)
+        if file.problem:
+            print(terminal_safe(f"      PROBLEM: this file {file.problem}"), file=out)
+    if not view.files and not view.invalid_rows:
+        print("  (nothing was written for it)", file=out)
+        return EXIT_OK
+    if exportable:
+        print(f"  patch hash:   {view.sha256}", file=out)
+    else:
+        print("  patch hash:   (none: this change set can't be exported as it is)", file=out)
+    text_lines = view.patch.split("\n")[:-1] if view.patch else []
+    mark = secrets.token_hex(_TEXT_TOKEN_BYTES)
+    print(
+        f"----- CHANGE SET {mark}: {len(text_lines)} line(s) of a diff of files a model "
+        "wrote, data -----",
+        file=out,
+    )
+    for line in text_lines:
+        for index, row in enumerate(_rows(line)):
+            print((MORE_GUTTER if index else TEXT_GUTTER) + row, file=out)
+    print(f"----- END OF CHANGE SET {mark} -----", file=out)
+    for problem in problems:
+        print(terminal_safe(f"error: {problem}"), file=err)
+    return EXIT_FAILED if problems else EXIT_OK
+
+
+def _destination(settings: Settings, typed: str, checkout: str) -> Path:
+    """Where a patch is written: the file a person named, in a directory
+    that exists, and never inside the checkout the patch describes or the
+    directory VANTHOR keeps its own data in."""
+    named = Path(typed).expanduser()
+    if not named.name or named.name in {".", ".."}:
+        raise _UsageError("--to must name a file")
+    try:
+        parent = named.parent.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise _UsageError(f"--to: there is no directory {named.parent}") from None
+    target = parent / named.name
+    try:
+        data = settings.database_path().parent.resolve()
+    except (OSError, RuntimeError):
+        data = settings.database_path().parent
+    try:
+        root = Path(checkout).resolve()
+    except (OSError, RuntimeError):
+        root = Path(checkout)
+    if is_within(target, root) or is_within(target, data):
+        raise _UsageError(
+            "--to: a patch is not written into the checkout it describes, and not into the "
+            "directory VANTHOR keeps its own data in. Name a file somewhere else"
+        )
+    return target
+
+
+def _write_new(target: Path, data: bytes) -> None:
+    """Write ``data`` to a file that must not exist. Never follows a link
+    in the last place, and never overwrites."""
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        descriptor = os.open(target, flags, 0o644)
+    except FileExistsError:
+        raise FileRefused(
+            "write_failed", f"{target} exists already: name a new file. Nothing was written"
+        ) from None
+    except OSError as exc:
+        raise FileRefused(
+            "write_failed", f"{target} can't be written: {exc.strerror or exc}"
+        ) from None
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(descriptor, view) :]
+    except OSError as exc:
+        raise FileRefused(
+            "write_failed", f"{target} could not be written completely: {exc.strerror or exc}"
+        ) from None
+    finally:
+        os.close(descriptor)
+
+
+def _export(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
+    path, scope = settings.database_path(), settings.scope()
+    assignment, _, view = _change_set(settings, args.assignment)
+    approval = assignment.approval
+    if view.problems or approval is None:
+        for problem in view.problems:
+            print(terminal_safe(f"error: {problem}"), file=err)
+        raise StorageError(
+            f"nothing was exported: the change set of assignment {assignment.id} is not what "
+            f"is in the checkout. `vanthor forge show {assignment.id}` says what differs"
+        )
+    if not view.patch:
+        raise StorageError(
+            f"nothing was exported: the change set of assignment {assignment.id} changes nothing"
+        )
+    typed = (args.sha256 or "").strip().lower()
+    if typed and (_HASH.fullmatch(typed) is None or typed != view.sha256):
+        raise _UsageError(
+            f"--sha256 is not the patch hash of assignment {assignment.id} (all 64 "
+            "characters, as `forge show` prints them): nothing was exported"
+        )
+    target = _destination(settings, args.to, approval.checkout)
+    data = view.patch.encode("utf-8")
+    changed = sum(not file.unchanged for file in view.files)
+    # The record and the file are one step of the store: no record of an
+    # export that wrote nothing.
+    open_store(path).record_export(
+        scope,
+        assignment.id,
+        patch_sha256=view.sha256,
+        files=changed,
+        patch_bytes=len(data),
+        actor=security.actor(),
+        apply=lambda: _write_new(target, data),
+    )
+    for line in (
+        f"Exported the change set of assignment {assignment.id}: {changed} file(s), "
+        f"{len(data)} bytes, to {target}",
+        f"  patch hash:   {view.sha256}",
+        f"  It is a diff against commit {approval.base_commit}: `git apply` in a checkout "
+        "at that commit applies it. VANTHOR applied nothing and ran nothing, and a model "
+        "wrote what it changes: read it before you apply it.",
+    ):
+        print(terminal_safe(line), file=out)
     return EXIT_OK

@@ -143,6 +143,15 @@ FORGE_ASSIGNMENT_CREATED = "forge.assignment.created"
 FORGE_ASSIGNMENT_APPROVED = "forge.assignment.approved"
 FORGE_ASSIGNMENT_CANCELLED = "forge.assignment.cancelled"
 FORGE_REFUSED = "forge.refused"
+# v0.7 slice 2: the change set. Every write of a file through the write
+# tool is a record in the write that inserts its row: the assignment, the
+# row's number, the hashes before and after, a size, and a keyed digest of
+# the path (a path is a model's text). A patch file a person exported is a
+# record too: how many files, and the SHA-256 of the patch. A call a file
+# tool refused is a ``forge.refused`` record that names the tool and the
+# reason, never the path.
+FORGE_FILE_WRITTEN = "forge.file.written"
+FORGE_PATCH_EXPORTED = "forge.patch.exported"
 
 
 class _Frozen(BaseModel):

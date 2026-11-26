@@ -859,7 +859,7 @@ def test_a_store_that_only_looks_writes_nothing_and_creates_nothing(store, db, t
 def test_a_look_at_a_version_14_database_finds_no_forge_and_changes_nothing(db, monkeypatch, clock):
     """The decision migration 15 owed (ADR-0022, section 15.6): a version
     14 database is read as it is."""
-    assert LATEST_VERSION == 15 and FORGE_VERSION == 15
+    assert LATEST_VERSION == 16 and FORGE_VERSION == 15
     assert {14, 15} <= READABLE_VERSIONS
     with monkeypatch.context() as patch:
         patch.setattr("vanthor.memory.sqlite.MIGRATIONS", MIGRATIONS[:14])
@@ -879,7 +879,7 @@ def test_a_look_at_a_version_14_database_finds_no_forge_and_changes_nothing(db, 
     assert raw(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name") == schema
     # The first store that writes brings it up to date, and nothing existing changed.
     writing = SQLiteForgeStore(db, clock=clock)
-    assert raw(db, "PRAGMA user_version") == [(15,)]
+    assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)]
     assert has_forge_tables(db) is True
     after = raw(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name")
     assert [row for row in after if "forge" not in row[1]] == schema
@@ -887,7 +887,7 @@ def test_a_look_at_a_version_14_database_finds_no_forge_and_changes_nothing(db, 
 
 
 def test_migration_15_adds_two_tables_and_changes_none():
-    migration = MIGRATIONS[-1]
+    migration = MIGRATIONS[14]
     assert migration.version == 15
     statements = [" ".join(statement.split()) for statement in migration.statements]
     assert [s.split("(")[0].strip() for s in statements[:2]] == [

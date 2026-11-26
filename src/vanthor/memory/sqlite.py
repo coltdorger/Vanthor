@@ -813,6 +813,45 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 15",
         ),
     ),
+    Migration(
+        # v0.7 slice 2 (ADR-0022, section 16): the change set of an
+        # assignment. One row per successful write of one file through the
+        # write tool.
+        # * ``seq`` counts the writes of one assignment, from 1.
+        # * ``path`` is relative to the checkout. A model wrote it, and the
+        #   store holds it to the fixed spelling before it is inserted.
+        # * ``before_sha256`` is the SHA-256 of the file before the write,
+        #   or the word ``absent``. ``after_sha256`` is the file after it.
+        # * ``original`` is the file's text before the assignment's first
+        #   write of it: what a diff starts from. NULL on every later row of
+        #   the path and for a file that was not there.
+        # A row is inserted and never changed: no statement updates or
+        # deletes one. Nothing existing changes. A store that only looks
+        # reads a version 15 database with the statements of before and
+        # finds no change set (sqlite_agents.READABLE_VERSIONS).
+        version=16,
+        name="forge: the change set of an assignment",
+        statements=(
+            """
+            CREATE TABLE forge_changes (
+                user_id       TEXT    NOT NULL,
+                workspace_id  TEXT    NOT NULL,
+                assignment_id TEXT    NOT NULL,
+                seq           INTEGER NOT NULL CHECK (seq >= 1),
+                path          TEXT    NOT NULL,
+                before_sha256 TEXT    NOT NULL,
+                after_sha256  TEXT    NOT NULL,
+                after_bytes   INTEGER NOT NULL CHECK (after_bytes >= 0),
+                original      TEXT,
+                task_id       TEXT    NOT NULL DEFAULT '',
+                execution_id  TEXT    NOT NULL DEFAULT '',
+                created_at    TEXT    NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, assignment_id, seq)
+            )
+            """,
+            "PRAGMA user_version = 16",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

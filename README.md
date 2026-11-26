@@ -67,6 +67,7 @@ demonstrated too:
 | `vanthor agents create lead --tool delegate --tool calculator --delegate-to math`, `vanthor agents enqueue lead "Ask math to calculate 17 times 25"`, `vanthor agents run-due`, then `vanthor agents tree TASK_ID` | One agent asks another, waits in the queue, and answers with what came back. The tree shows which run asked whom (needs `delegate` in `VANTHOR_ALLOWED_TOOLS`, or a rule for it in the workspace's stored policy if it has one, see below) |
 | `vanthor agents update lead --propose-knowledge`, a delegated task, then `vanthor knowledge proposals list \| show ID \| accept ID` | A delegated answer waits as a proposal that no run is shown. It becomes project knowledge only when you accept it, one at a time |
 | `vanthor forge repo add sandbox --path ../forge-checkout --writable 'src/**'`, `vanthor forge assign create sandbox --title "..." --requirement-file req.md`, then `vanthor forge assign approve ID` | An engineering assignment is stored and approved by you, with the commit it starts from. **Nothing runs from it yet** (v0.7, slice 1: see below) |
+| `vanthor forge show ID`, then `vanthor forge export ID --to FILE --sha256 HASH` | The files written for an assignment, as a diff VANTHOR built, and that diff as a patch file for `git apply`. **Nothing writes for an assignment yet** (v0.7, slice 2: the file tools are built and switched on for nobody) |
 | `vanthor audit list` and `vanthor audit verify` | Every policy decision, approval and policy change of this workspace, in a hash-chained log |
 
 ## Quick start
@@ -485,12 +486,15 @@ tried yet with a real model or a real scheduler. The reasoning and the plan for 
 (per-agent budgets and memory, retention) are in
 [ADR-0020](docs/decisions/0020-v05-plan-persistent-autonomous-agents.md).
 
-### Engineering assignments (v0.7 "Forge", slice 1)
+### Engineering assignments (v0.7 "Forge", slices 1 and 2)
 
-The first piece of v0.7: you register a checkout, store a requirement, and approve it.
-**That is all it does today.** An approval is stored with the commit it is for, and
-nothing acts on it: no task is queued, no agent runs, nothing is written. The agents that
-plan and write code, the pull request and the tests come in later slices
+The first pieces of v0.7: you register a checkout, store a requirement, and approve it,
+and you can look at what was written for an assignment and export it as a patch.
+**Nothing is written for one yet.** An approval is stored with the commit it is for, and
+nothing acts on it: no task is queued and no agent runs. The file tools an agent will
+write with are built and switched on for nobody, so `forge show` says "nothing was
+written" for every assignment today. The agents that plan and write code, the pull
+request and the tests come in later slices
 ([ADR-0022](docs/decisions/0022-v07-plan-forge.md)).
 
 ```bash
@@ -515,6 +519,11 @@ vanthor forge assign show ID               # the text, as data, and its sha256
 vanthor forge assign approve ID            # shows everything, asks, stores the approval
 vanthor forge assign cancel ID             # any state. Final
 vanthor forge repo remove sandbox          # no draft on it can be approved
+
+# what was written for an assignment (slice 2: nothing, until a later slice runs one)
+vanthor forge changes ID                   # each write: which file, when, how many bytes
+vanthor forge show ID                      # the files, the diff as data, and the patch hash
+vanthor forge export ID --to ../add.patch --sha256 HASH   # that diff, for `git apply`
 ```
 
 - **Only you approve.** No tool and no model can create, approve, cancel or change an
@@ -524,6 +533,13 @@ vanthor forge repo remove sandbox          # no draft on it can be approved
   registration and each agent again under its write lock, and the commit is read once
   more after your answer. If anything changed, nothing is approved and the audit log says why
   (`forge.refused`).
+- **What you export is what you were shown.** `forge show` prints the diff with the
+  SHA-256 of the patch, and `forge export --sha256` writes that patch or nothing. The
+  diff is built by VANTHOR from the files, never written by a model, and it is printed
+  as data: a file's text can't pass for a line of the command. `export` writes only a
+  new file, never inside the checkout, and applies nothing: you run `git apply`
+  yourself, after reading it. If a file changed outside VANTHOR since it was written,
+  `show` names it and nothing is exported.
 - **A requirement is written once.** To change it, cancel the assignment and create
   another. It is at most 8,000 characters and may hold only what a terminal draws: a file
   with control or invisible characters is refused, not tidied. A title is at most 60

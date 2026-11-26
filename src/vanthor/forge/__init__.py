@@ -1,17 +1,29 @@
 """Forge (ADR-0022): engineering assignments on a repository a person
 registered.
 
-Slice 1 holds one thing here: reading which commit a dedicated checkout is
-at, from the plain files under its ``.git`` (:mod:`vanthor.forge.checkout`).
-VANTHOR never runs git and never writes there. What an assignment *is* and
-where it is stored are in :mod:`vanthor.memory.forge` and
-:mod:`vanthor.memory.sqlite_forge`, and every command a person types is in
-``cli/forge.py``.
+What is here:
 
-This package is at the level of ``agents/``: it imports ``memory`` and
-``core`` (and, from the slice that adds file tools, ``tools``), never the
-runtime, the settings or the command line, and only ``cli`` imports it. It
-holds no tool yet, and nothing in it is reachable from a run.
+* :mod:`vanthor.forge.checkout` (slice 1): which commit a dedicated
+  checkout is at, read from the plain files under its ``.git``. VANTHOR
+  never runs git and never writes there.
+* :mod:`vanthor.forge.files` (slice 2): reading and writing one file of a
+  checkout without following a link anywhere on the way.
+* :mod:`vanthor.forge.tools` (slice 2): the file tools of one assignment,
+  ``repo_list``, ``repo_read``, ``repo_search`` and ``repo_write``. **Built
+  and not wired**: nothing calls the function that makes them, no
+  registry holds a file tool and no agent can be given one, until the
+  founder decides that a model gets file tools at all (decision 7).
+* :mod:`vanthor.forge.diff` and :mod:`vanthor.forge.changeset` (slice 2):
+  the unified diff of an assignment's change set, built by the harness,
+  for a person to read and to export as a patch file.
+
+What an assignment *is* and where it is stored are in
+:mod:`vanthor.memory.forge` and :mod:`vanthor.memory.sqlite_forge`, and
+every command a person types is in ``cli/forge.py``.
+
+This package is at the level of ``agents/``: it imports ``memory``,
+``tools`` and ``core``, never the runtime, the settings or the command
+line, and only ``cli`` imports it.
 """
 
 from vanthor.forge.checkout import CheckedOut, CheckoutError, checkout_root, read_checked_out

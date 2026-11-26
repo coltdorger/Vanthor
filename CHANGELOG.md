@@ -101,6 +101,39 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Added
 
+- **v0.7 slice 2: the change set and the file tools, built dark** (ADR-0022, section 16,
+  with twelve more decisions, 36 to 47). **No model can write a file yet**: nothing calls
+  the function that builds the tools, they are in no registry, and no agent can be given
+  one. Whether a model gets file tools at all is the founder's decision 7.
+  - Four tools for one approved assignment, in `forge/tools.py`: `repo_list`, `repo_read`,
+    `repo_search` (a literal text, never a pattern) and `repo_write` (a whole file, or one
+    exact passage, with the SHA-256 the model last read). No delete, rename or move.
+  - **Path confinement**, every rule a refusal and none a repair. A path is relative and
+    spelled in ASCII letters, digits, `.`, `_` and `-`. A part that is `.git`, in any
+    case, is refused before any pattern, for reading too. A built-in list of paths that
+    are never read (`.env*`, keys, certificates), plus `--unreadable`. Protected paths
+    from today's built-in list and the approval's, in any case. Writing is default-deny.
+  - **No symbolic link is followed, anywhere on the way** (`forge/files.py`): each part is
+    opened from the directory before it with `O_NOFOLLOW`, and what was opened must be a
+    regular file with one name. Where a platform can't do that, each part is looked at
+    and then opened. Not run on Windows.
+  - **The change set**: every write is a `forge_changes` row with the hash before and
+    after, in one step with its `forge.file.written` record and the file. A file that is
+    not what the model read, or not what the change set last recorded, refuses the write.
+    Bounds: 200,000 bytes per file, 40 files, 1,000,000 bytes and 400 writes per
+    assignment. A refusal leaves `forge.refused` with a word and never the path.
+  - `vanthor forge changes ID`, `forge show ID` and `forge export ID --to FILE
+    [--sha256 HASH]`. The diff is built by the harness with `difflib`, in the format `git
+    apply` reads, and printed as untrusted text: made safe, a gutter on every row, a fresh
+    token in the delimiter lines. `show` prints the patch's SHA-256 with it and `export
+    --sha256` writes that patch or nothing: only to a new file, never inside the checkout
+    or the data directory, recorded as `forge.patch.exported`. A file that changed outside
+    VANTHOR is named and nothing is exported.
+  - Migration 16: `forge_changes`. Nothing existing changes, and a version 15 database is
+    read as it is by a command that only looks.
+  - `vanthor audit list` shows `what` and `seq` when a record has them.
+  - AGENTS.md §5: the replacement for "The model gets no file or knowledge tool" is
+    written beside it and marked pending. The sentence itself is unchanged and still true.
 - **v0.7 slice 1: assignments and the requirement gate** (ADR-0022, section 15, with ten
   more decisions for the founder, 23 to 32). The first slice of "Forge". **Rows and a
   person's commands only: an approval is stored and nothing runs from it.** No tool, no
