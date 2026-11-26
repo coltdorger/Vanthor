@@ -95,3 +95,10 @@ class PluginFactory:
 
     def directory(self, module: str) -> Path:
         return self.root / module
+
+
+def load_approved(candidate: Any, config: dict[str, Any] | None = None) -> Any:
+    """Load ``candidate`` as if a person had just approved the files on disk."""
+    from vanthor.plugins import load
+
+    return load(candidate, config or {}, approved_code_digest=candidate.code_digest())

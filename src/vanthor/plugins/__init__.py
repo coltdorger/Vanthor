@@ -13,6 +13,7 @@ from vanthor.plugins.loader import (
     discover,
     inspect_module,
     load,
+    prefix_conflict,
 )
 from vanthor.plugins.manifest import (
     CAPABILITIES,
@@ -39,5 +40,6 @@ __all__ = [
     "inspect_module",
     "load",
     "parse_manifest",
+    "prefix_conflict",
     "tool_prefix",
 ]

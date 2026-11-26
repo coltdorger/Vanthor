@@ -12,7 +12,9 @@ Three rules hold for every adapter:
   own sequence and its own chain, and no call reads across scopes.
 * **No content.** A record names tools, decisions and digests. It never holds
   tool arguments, tool results or conversation text: what can't be deleted
-  must not collect what a person may one day want deleted.
+  must not collect what a person may one day want deleted. The digest of a
+  call's arguments is keyed (:func:`arguments_digest`), because an unkeyed
+  hash of a small value can simply be guessed.
 
 **The hash chain.** Every record stores the hash of the record before it in
 its scope, and its own hash over all of its fields. Changing, removing or
@@ -27,6 +29,7 @@ unless the head hash was noted somewhere else.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 from collections.abc import Sequence
 from datetime import datetime
@@ -43,6 +46,7 @@ HASH_PATTERN = r"^[0-9a-f]{64}$"
 EVENT_TYPE_PATTERN = r"^[a-z][a-z_]*(\.[a-z][a-z_]*)+$"
 MAX_ACTOR_CHARS = 80
 MAX_DATA_CHARS = 4000
+ARGUMENT_KEY_BYTES = 32
 # An audit record is not tied to an execution when a person made the change
 # from the command line.
 NO_EXECUTION = ""
@@ -66,8 +70,31 @@ class _Frozen(BaseModel):
 
 
 def canonical_json(value: object) -> str:
-    """One spelling for one value: sorted keys, no spaces, ASCII only."""
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    """One spelling for one value: sorted keys, no spaces, ASCII only.
+
+    NaN and the infinities are refused (``ValueError``). Python would write
+    them as ``NaN`` and ``Infinity``, which are not JSON: another JSON reader
+    could not parse what was hashed, let alone hash it the same way.
+    """
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    )
+
+
+def arguments_digest(key: bytes, arguments: object) -> str:
+    """HMAC-SHA256 of the canonical JSON of ``arguments``, as hexadecimal.
+
+    What an audit record holds instead of a tool call's arguments. A plain
+    SHA-256 would not keep the arguments out of the log when they are small:
+    ``{"confirm": true}`` or a four-digit number can be found by hashing
+    every candidate. With a random key, the digest says nothing to anyone
+    who has the log and not the key. The key is not stored by this package:
+    the caller is handed one (the CLI keeps it in a file beside the
+    database, see ``vanthor.cli.audit_key``).
+
+    Raises ``ValueError`` for a value with no canonical JSON (a NaN).
+    """
+    return hmac.new(key, canonical_json(arguments).encode("ascii"), hashlib.sha256).hexdigest()
 
 
 class AuditEntry(_Frozen):

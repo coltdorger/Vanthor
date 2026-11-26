@@ -210,6 +210,29 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 4",
         ),
     ),
+    Migration(
+        # Append-only, third trigger (ADR-0018, review fixes). ``INSERT OR
+        # REPLACE`` resolves a primary-key conflict by removing the old row,
+        # and SQLite does not run DELETE triggers for that removal (unless
+        # recursive triggers are on). So a record could be replaced in place
+        # by an insert. A BEFORE INSERT trigger runs before the conflict is
+        # resolved and sees the row that is about to be replaced.
+        version=5,
+        name="the audit log refuses an insert over an existing record",
+        statements=(
+            """
+            CREATE TRIGGER audit_log_no_replace BEFORE INSERT ON audit_log
+            WHEN EXISTS (
+                SELECT 1 FROM audit_log
+                WHERE user_id = NEW.user_id
+                  AND workspace_id = NEW.workspace_id
+                  AND sequence = NEW.sequence
+            )
+            BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END
+            """,
+            "PRAGMA user_version = 5",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

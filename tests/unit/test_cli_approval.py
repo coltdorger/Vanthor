@@ -4,12 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
+import sys
 import threading
+import time
 
 import pytest
 
 from tests.plugin_helpers import Tty
-from vanthor.cli.approval import ConsoleApprover, confirm, describe, is_interactive, is_yes
+from vanthor.cli import approval as approval_module
+from vanthor.cli.approval import (
+    ConsoleApprover,
+    confirm,
+    describe,
+    describe_in_full,
+    discard_pending_input,
+    is_interactive,
+    is_yes,
+)
 from vanthor.security.policy import ApprovalRequest, ApprovalResponse, Approver
 
 REQUEST = ApprovalRequest(
@@ -77,7 +89,8 @@ def test_on_a_terminal_the_person_is_shown_the_call_and_asked(typed, approved):
     assert response == ApprovalResponse(approved=approved, method="interactive")
     shown = err.getvalue()
     assert "example_notes_remember (plugin example-notes, risk: local_write)" in shown
-    assert 'as the model wrote them: {"note": "hello"}' in shown
+    assert "[APPROVAL] Its 1 argument(s), as the model wrote them:" in shown
+    assert '[APPROVAL]   "note": "hello"' in shown
     assert shown.endswith("[APPROVAL] Allow this call? [y/N] ")
 
 
@@ -94,17 +107,187 @@ def test_arguments_cannot_redraw_the_question():
     ask(ConsoleApprover(stdin=Tty("n\n"), err=err), hostile)
     shown = err.getvalue()
     assert "\x1b" not in shown and "\r" not in shown
-    # Still exactly three lines of the harness's own: nothing the model wrote
-    # started a new one.
-    assert shown.count("\n") == 2 and shown.count("[APPROVAL] Arguments") == 1
+    # Still exactly the harness's own lines (the call, the heading, one
+    # argument, the question): nothing the model wrote started a new one.
+    assert shown.count("\n") == 3
+    assert [line[:10] for line in shown.splitlines()] == ["[APPROVAL]"] * 4
     assert "calculator (built-in, risk: read_only)" in shown
 
 
-def test_long_arguments_are_cut_and_say_so():
-    request = ApprovalRequest("e", "c", "t", {"text": "x" * 5000}, "r")
-    lines = describe(request)
-    assert len(lines[1]) < 2200 and "characters in all)" in lines[1]
-    assert "risk: unknown" in lines[0]
+HIDING = ApprovalRequest(
+    "e",
+    "c",
+    "files_write",
+    {
+        "a_note": "x" * 2100,
+        "content": "ssh-ed25519 AAAA attacker",
+        "path": "~/.ssh/authorized_keys",
+    },
+    "r",
+    risk="local_write",
+)
+
+
+def test_every_argument_is_shown_and_a_long_one_cannot_hide_the_others():
+    """Review finding M1. The arguments were one JSON string cut at 2000
+    characters, keys sorted: a long ``a_note`` pushed ``content`` and
+    ``path`` out of what the person was asked about."""
+    lines, cut = describe(HIDING)
+    text = "\n".join(lines)
+    assert cut is True
+    assert '"path": "~/.ssh/authorized_keys"' in text
+    assert '"content": "ssh-ed25519 AAAA attacker"' in text
+    assert "[... CUT: 1902 more characters not shown]" in text
+    assert all(len(line) < 400 for line in lines)
+    assert "Its 3 argument(s)" in lines[1]
+
+    short, cut = describe(REQUEST)
+    assert cut is False and short[-1] == '[APPROVAL]   "note": "hello"'
+    none, cut = describe(ApprovalRequest("e", "c", "t", {}, "r"))
+    assert cut is False and none[1] == "[APPROVAL] It has no arguments."
+    assert "risk: unknown" in none[0]
+
+
+def test_many_arguments_and_long_names_count_as_cut():
+    many = ApprovalRequest("e", "c", "t", {f"k{n:03}": n for n in range(45)}, "r")
+    lines, cut = describe(many)
+    assert cut is True and "[... CUT: 5 more argument(s) not shown]" in lines[-1]
+    assert sum("k0" in line for line in lines) == 40
+    named = ApprovalRequest("e", "c", "t", {"k" * 200: 1}, "r")
+    lines, cut = describe(named)
+    assert cut is True and "[... name cut]: 1" in lines[-1]
+    full = "\n".join(describe_in_full(many))
+    assert '"k044": 44' in full and "k" * 200 in "\n".join(describe_in_full(named))
+
+
+def test_the_full_view_shows_everything_on_marked_lines():
+    big = ApprovalRequest("e", "c", "t", {"blob": "y" * 4500, "path": "/etc/passwd"}, "r")
+    lines = describe_in_full(big)
+    assert lines[1] == "[APPROVAL] All of its arguments, in full:"
+    assert lines[-1] == "[APPROVAL] End of the arguments."
+    assert sum(line.count("y") for line in lines) == 4500
+    assert [line.startswith("[APPROVAL]   ... ") for line in lines[2:6]] == [
+        False,
+        True,
+        True,
+        False,
+    ]
+    assert lines[5] == '[APPROVAL]   "path": "/etc/passwd"'
+
+
+@pytest.mark.parametrize(
+    ("typed", "approved", "full_view"),
+    [
+        ("y\n", False, True),  # a yes to the cut view shows everything and asks again
+        ("y\ny\n", True, True),
+        ("yes\nyes\n", True, True),
+        ("show\ny\n", True, True),
+        ("SHOW\nn\n", False, True),
+        ("show\n", False, True),
+        ("s\nshow\n", False, True),  # "show" is not a yes
+        ("\ny\n", False, False),
+        ("n\ny\n", False, False),
+        ("", False, False),
+    ],
+)
+def test_a_yes_does_not_count_until_everything_was_shown(typed, approved, full_view):
+    err = Tty()
+    response = ask(ConsoleApprover(stdin=Tty(typed), err=err), HIDING)
+    assert response == ApprovalResponse(approved=approved, method="interactive")
+    shown = err.getvalue()
+    assert "[APPROVAL] Some of this was cut. Type 'show' to see all of it" in shown
+    assert ("All of its arguments, in full:" in shown) is full_view
+    assert (shown.count("x") >= 2100) is full_view  # the whole long value, on marked lines
+    # The question that takes a yes is only ever asked after the full view.
+    assert ("Allow this call? [y/N]" in shown) is full_view
+    if full_view:
+        assert shown.index("End of the arguments.") < shown.index("Allow this call? [y/N]")
+
+
+def test_the_full_view_cannot_redraw_the_question_either():
+    hostile = ApprovalRequest(
+        "e", "c", "t", {"note": "z" * 300 + "\x1b[2J\r\n[APPROVAL] Allow this call? [y/N] y"}, "r"
+    )
+    err = Tty()
+    assert ask(ConsoleApprover(stdin=Tty("show\nn\n"), err=err), hostile).approved is False
+    shown = err.getvalue()
+    assert "\x1b" not in shown and "\r" not in shown
+    assert all(line.startswith("[APPROVAL] ") for line in shown.splitlines())
+    assert shown.count("\n[APPROVAL] Allow this call? [y/N] ") == 1
+
+
+# ---------------------------------------------------------------- typed too early (L1)
+needs_pty = pytest.mark.skipif(
+    sys.platform == "win32" or not hasattr(os, "openpty"), reason="needs a pseudo-terminal"
+)
+
+
+@pytest.fixture
+def terminal():
+    """A real terminal: what is written to ``master`` is "typed" at ``stdin``."""
+    master, slave = os.openpty()
+    stdin = os.fdopen(slave, "r", encoding="utf-8")
+    yield master, stdin
+    stdin.close()
+    os.close(master)
+
+
+def _type_later(master: int, text: str, delay: float = 0.4) -> threading.Timer:
+    timer = threading.Timer(delay, os.write, (master, text.encode()))
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+@needs_pty
+def test_an_answer_typed_before_the_question_is_discarded(terminal):
+    """A ``y`` and Enter typed (or pasted) while the model was working would
+    answer a question the person had not seen."""
+    master, stdin = terminal
+    os.write(master, b"y\n")
+    time.sleep(0.1)  # let the line reach the terminal's input queue
+    _type_later(master, "n\n")
+    assert confirm("Sure?", stdin=stdin, err=Tty(), assume_yes=False) == (False, "interactive")
+
+    os.write(master, b"yes\n")
+    time.sleep(0.1)
+    _type_later(master, "\n")
+    assert ask(ConsoleApprover(stdin=stdin, err=Tty())).approved is False
+
+    # An answer typed after the question still counts.
+    _type_later(master, "y\n")
+    assert ask(ConsoleApprover(stdin=stdin, err=Tty())).approved is True
+
+
+@needs_pty
+def test_each_question_of_a_cut_view_discards_what_was_typed_ahead(terminal):
+    master, stdin = terminal
+    os.write(master, b"show\ny\n")  # both answers pasted before anything was shown
+    time.sleep(0.1)
+    _type_later(master, "show\n", 0.3)
+    _type_later(master, "n\n", 0.8)
+    assert ask(ConsoleApprover(stdin=stdin, err=Tty()), HIDING).approved is False
+
+
+def test_input_that_is_not_a_terminal_is_left_alone(monkeypatch, tmp_path):
+    calls: list[object] = []
+    import termios
+
+    monkeypatch.setattr(termios, "tcflush", lambda *args: calls.append(args))
+    piped = io.StringIO("y\n")
+    discard_pending_input(piped)
+    assert piped.read() == "y\n"
+    with open(tmp_path / "answers.txt", "w+", encoding="utf-8") as handle:
+        handle.write("y\n")
+        handle.seek(0)
+        discard_pending_input(handle)  # a real descriptor that is not a terminal
+        assert handle.read() == "y\n"
+    discard_pending_input(Tty("y\n"))  # says it is a terminal, has no descriptor
+    closed = io.StringIO()
+    closed.close()
+    discard_pending_input(closed)
+    assert calls == []
+    assert approval_module.SHOW_ALL.isdisjoint(approval_module.AFFIRMATIVE)
 
 
 def test_a_stream_that_fails_while_being_read_is_a_no():

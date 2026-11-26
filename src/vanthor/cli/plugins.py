@@ -23,7 +23,7 @@ from vanthor.config.settings import Settings
 from vanthor.core.errors import PluginError, StorageError
 from vanthor.memory.audit import PLUGIN_DISABLED, PLUGIN_ENABLED
 from vanthor.observability.events import terminal_safe
-from vanthor.plugins import CAPABILITIES, PluginCandidate, discover
+from vanthor.plugins import CAPABILITIES, PluginCandidate, discover, prefix_conflict
 from vanthor.security.workspace import PluginGrant, ToolRule, WorkspacePolicy
 from vanthor.tools.base import PLUGIN_NAME_PATTERN, RiskLevel
 
@@ -232,6 +232,13 @@ def _enable(
     manifest = candidate.manifest
     config = manifest.parse_config(raw)
     scope = settings.scope()
+    # A tool's name says whose it is. Checked against every plugin that is
+    # available or already enabled here, before anything is asked.
+    others = set(discover(settings.plugin_modules).plugins)
+    others |= set(security.load_policy(settings).document.plugins)
+    conflict = prefix_conflict(manifest, others)
+    if conflict is not None:
+        raise PluginError(f"{conflict}: it can't be enabled while both are known here")
 
     for line in _describe(candidate):
         print(terminal_safe(line), file=err)

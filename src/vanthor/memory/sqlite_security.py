@@ -71,12 +71,21 @@ _SQL_AUDIT_NEWEST = (
     "WHERE user_id = ? AND workspace_id = ? AND type LIKE ? ESCAPE '\\' "
     "ORDER BY sequence DESC LIMIT ?"
 )
+# The newest record whose data has a given top-level field. ``instr`` over the
+# stored JSON text is a first filter only (the text could hold the field's
+# name somewhere deeper): the caller parses the record and looks.
+_SQL_AUDIT_NEWEST_MENTIONING = (
+    f"SELECT {_SQL_AUDIT_COLUMNS} FROM audit_log "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND instr(data, ?) > 0 "
+    "ORDER BY sequence DESC LIMIT ?"
+)
 _SQL_AUDIT_ALL = (
     f"SELECT {_SQL_AUDIT_COLUMNS} FROM audit_log "  # noqa: S608 - constants only
     "WHERE user_id = ? AND workspace_id = ? ORDER BY sequence"
 )
 
 MAX_LIST_LIMIT = 10_000
+_MENTION_SCAN_LIMIT = 100
 
 
 def _now() -> datetime:
@@ -154,6 +163,20 @@ class SQLiteSecurityStore:
                 _SQL_AUDIT_NEWEST, (scope.user_id, scope.workspace_id, prefix + "%", limit)
             ).fetchall()
         return tuple(_audit_record(scope, row) for row in reversed(rows))
+
+    def newest_with_field(self, scope: Scope, field: str) -> AuditRecord | None:
+        """The scope's newest record whose data has the top-level key ``field``."""
+        needle = json.dumps(field) + ":"
+        with self._database.transaction(write=False) as connection:
+            rows = connection.execute(
+                _SQL_AUDIT_NEWEST_MENTIONING,
+                (scope.user_id, scope.workspace_id, needle, _MENTION_SCAN_LIMIT),
+            ).fetchall()
+        for row in rows:
+            record = _audit_record(scope, row)
+            if field in record.data:
+                return record
+        return None
 
     def verify(self, scope: Scope) -> ChainStatus:
         with self._database.transaction(write=False) as connection:

@@ -25,7 +25,14 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from vanthor.core.errors import PluginError
 from vanthor.tools.base import PLUGIN_NAME_PATTERN, TOOL_NAME_PATTERN, RiskLevel
@@ -89,6 +96,14 @@ class PluginManifest(_Frozen):
     tools: tuple[ManifestTool, ...] = Field(min_length=1, max_length=MAX_TOOLS)
     capabilities: tuple[str, ...] = ()
     config: dict[str, ConfigField] = Field(default_factory=dict)
+
+    @field_validator("manifest_version", mode="before")
+    @classmethod
+    def _version_is_an_integer(cls, value: object) -> object:
+        # Literal[1] compares by equality, and True == 1 == 1.0 in Python.
+        if type(value) is not int:
+            raise ValueError("manifest_version must be the number 1")
+        return value
 
     @model_validator(mode="after")
     def _consistent(self) -> Self:
@@ -184,15 +199,49 @@ def tool_prefix(plugin_name: str) -> str:
 
 
 def parse_manifest(text: str, *, where: str) -> PluginManifest:
-    """Validate manifest JSON. ``where`` names the file in error messages."""
+    """Validate manifest JSON. ``where`` names the file in error messages.
+
+    Strictly, because a person approves what the manifest says:
+
+    * **A value has the type it is written as.** ``"requires_approval":
+      "no"`` is not quietly read as ``false``, and ``"false"`` in quotes is
+      not a boolean either. A flag that is not the JSON ``true`` or ``false``
+      is an error.
+    * **A key appears once.** JSON parsers keep the last of two equal keys,
+      so a file could show ``"requires_approval": true`` near the top and
+      take it back further down, where a reader has stopped looking.
+    """
     try:
-        return PluginManifest.model_validate_json(text, strict=False)
+        json.loads(text, object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constant)
+    except _ManifestProblem as exc:
+        raise PluginError(f"the plugin manifest {where} is not valid: {exc}") from exc
+    except (ValueError, RecursionError) as exc:
+        raise PluginError(f"the plugin manifest {where} is not valid: it is not JSON") from exc
+    try:
+        return PluginManifest.model_validate_json(text, strict=True)
     except ValidationError as exc:
         problems = "; ".join(
             f"{'.'.join(str(part) for part in error['loc']) or 'manifest'}: {error['msg']}"
             for error in exc.errors()[:5]
         )
         raise PluginError(f"the plugin manifest {where} is not valid: {problems}") from exc
+
+
+class _ManifestProblem(ValueError):
+    pass
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    seen: dict[str, object] = {}
+    for key, value in pairs:
+        if key in seen:
+            raise _ManifestProblem(f"the key {key[:60]!r} appears twice in one object")
+        seen[key] = value
+    return seen
+
+
+def _no_constant(name: str) -> object:
+    raise _ManifestProblem(f"{name} is not a JSON value")
 
 
 def _has_type(value: object, kind: ConfigType) -> bool:

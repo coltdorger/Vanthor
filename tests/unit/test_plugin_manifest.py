@@ -152,3 +152,68 @@ def test_stored_configuration_is_checked_again():
     assert parse().parse_config({}) == {}
     with pytest.raises(PluginError, match="it has: none"):
         parse().parse_config({"k": "v"})
+
+
+# ---------------------------------------------------------------- strict parsing (L10)
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"tools": [{"name": "my_notes_a", "requires_approval": "no"}]},
+        {"tools": [{"name": "my_notes_a", "requires_approval": "false"}]},
+        {"tools": [{"name": "my_notes_a", "requires_approval": "true"}]},
+        {"tools": [{"name": "my_notes_a", "requires_approval": 0}]},
+        {"tools": [{"name": "my_notes_a", "requires_approval": 1}]},
+        {"tools": [{"name": "my_notes_a", "requires_approval": None}]},
+        {"config": {"k": {"type": "string", "required": "false"}}},
+        {"config": {"k": {"type": "string", "required": 1}}},
+        {"manifest_version": True},
+        {"manifest_version": 1.0},
+        {"manifest_version": "1"},
+        {"version": 1},
+        {"description": 5},
+    ],
+)
+def test_a_value_must_have_the_type_it_is_written_as(overrides):
+    """Lax parsing read ``"requires_approval": "no"`` as false and ``1`` as
+    true. A person reading the file sees something else than the loader."""
+    with pytest.raises(PluginError, match="is not valid"):
+        parse(**overrides)
+
+
+def test_real_json_booleans_and_numbers_are_accepted():
+    manifest = parse(
+        tools=[{"name": "my_notes_a", "risk": "local_write", "requires_approval": True}],
+        config={
+            "flag": {"type": "boolean", "default": False},
+            "count": {"type": "integer", "default": 3},
+            "ratio": {"type": "number", "default": 0.5},
+            "label": {"type": "string", "required": True},
+        },
+    )
+    assert manifest.tools[0].requires_approval is True
+    assert manifest.config["flag"].default is False and manifest.config["count"].default == 3
+    assert manifest.config["ratio"].default == 0.5 and manifest.config["label"].required is True
+
+
+def test_a_key_written_twice_is_refused():
+    """JSON parsers keep the last of two equal keys: the approval flag a
+    reader sees near the top could be taken back further down."""
+    text = (
+        '{"manifest_version": 1, "name": "my-notes", "version": "1.0.0", "tools": ['
+        '{"name": "my_notes_a", "risk": "local_write", "requires_approval": true, '
+        '"description": "d", "requires_approval": false}]}'
+    )
+    with pytest.raises(PluginError, match="the key 'requires_approval' appears twice"):
+        parse_manifest(text, where="test")
+    top = '{"manifest_version": 1, "name": "my-notes", "name": "other", "version": "1"}'
+    with pytest.raises(PluginError, match="the key 'name' appears twice"):
+        parse_manifest(top, where="test")
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_a_number_that_is_not_json_is_refused(constant):
+    text = json.dumps(
+        manifest_for("my-notes", config={"k": {"type": "number", "default": 1.5}})
+    ).replace("1.5", constant)
+    with pytest.raises(PluginError, match="is not a JSON value"):
+        parse_manifest(text, where="test")

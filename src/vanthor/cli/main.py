@@ -107,9 +107,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="NAME",
-        help="approve, before the run, every call of a tool that needs a person's approval "
-        "(repeatable). Without it such a tool asks on the terminal, and is declined when "
-        "there is none",
+        help="pre-approve EVERY call of this tool in this run, whatever its arguments, "
+        "without a question (repeatable). The name must be a tool of this workspace. "
+        "Without it a tool that needs approval asks on the terminal, and is declined "
+        "when there is none",
     )
     run.add_argument("--max-iterations", type=int, help="override VANTHOR_MAX_ITERATIONS")
     run.add_argument("--timeout", type=float, help="override VANTHOR_TIMEOUT_SECONDS")
@@ -229,7 +230,7 @@ def _cmd_tools(settings: Settings, out: TextIO, err: TextIO) -> int:
         document = security.load_policy(settings).document
         registry, _plugins = security.build_registry(settings, document)
     except (StorageError, PluginError) as exc:
-        print(terminal_safe(f"error: {exc.message}"), file=err)
+        print(terminal_safe(f"error: {security.error_text(exc)}", keep="\n"), file=err)
         return EXIT_EXECUTION_FAILED
     policy = security.workspace_policy(settings, document)
     for name in registry.names():
@@ -280,9 +281,9 @@ def _cmd_run(
     try:
         store, session_id = _open_session(args, settings, err, announce=verbose)
         retriever = _open_knowledge(args, settings, err, announce=verbose)
-        registry, policy, audit = _open_security(args, settings, err, announce=verbose)
+        registry, policy, audit, audit_key = _open_security(args, settings, err, announce=verbose)
     except _SessionUnavailable as exc:
-        print(terminal_safe(f"error: {exc}"), file=err)
+        print(terminal_safe(f"error: {exc}", keep="\n"), file=err)
         return EXIT_USAGE
 
     events = EventBus()
@@ -303,6 +304,7 @@ def _cmd_run(
         policy=policy,
         approver=ConsoleApprover(stdin=stdin, err=err, preapproved=args.approve),
         audit=audit,
+        audit_key=audit_key,
         model=model,
         limits=settings.limits(),
         events=events,
@@ -408,7 +410,7 @@ def _open_session(
 
 def _open_security(
     args: argparse.Namespace, settings: Settings, err: TextIO, *, announce: bool
-) -> tuple[ToolRegistry, WorkspacePermissionPolicy, AuditLog | None]:
+) -> tuple[ToolRegistry, WorkspacePermissionPolicy, AuditLog | None, bytes | None]:
     """The tools, the policy and the audit log of this run's workspace (ADR-0018).
 
     All three are decided here, before the model is called, from what a
@@ -424,9 +426,20 @@ def _open_security(
     try:
         loaded = security.load_policy(settings)
         registry, plugins = security.build_registry(settings, loaded.document)
-        audit = security.open_store(path) if loaded.stored is not None or settings.audit else None
+        audited = loaded.stored is not None or settings.audit
+        audit = security.open_store(path) if audited else None
+        audit_key = security.open_argument_key(path) if audited else None
     except (StorageError, PluginError) as exc:
-        raise _SessionUnavailable(exc.message) from exc
+        raise _SessionUnavailable(security.error_text(exc)) from exc
+    unknown = sorted(set(args.approve) - set(registry.names()))
+    if unknown:
+        # A pre-approval for a tool that doesn't exist here is a typo, or a
+        # script written for another workspace. Saying nothing would leave
+        # the person believing something was approved.
+        raise _SessionUnavailable(
+            f"--approve names {', '.join(unknown)}, which is not a tool in {scope} "
+            "(see `vanthor tools`)"
+        )
     if announce:
         for plugin in plugins:
             print(
@@ -442,7 +455,7 @@ def _open_security(
                 file=err,
             )
     policy = security.workspace_policy(settings, loaded.document, denied=args.deny_tool)
-    return registry, policy, audit
+    return registry, policy, audit, audit_key
 
 
 def _open_knowledge(

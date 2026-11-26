@@ -227,7 +227,7 @@ def test_approval_on_the_command_line_and_at_the_terminal(tmp_path):
         f"[APPROVAL] The model wants to call {REMEMBER} (plugin example-notes, risk: local_write)"
         in shown
     )
-    assert '[APPROVAL] Arguments, as the model wrote them: {"note": "release gate"}' in shown
+    assert '[APPROVAL]   "note": "release gate"' in shown
     assert "[POLICY] Approval granted" in shown
     assert (audit()[-1]["type"], audit()[-1]["data"]["method"]) == (
         "approval.granted",
@@ -573,7 +573,7 @@ def test_list_shows_records_and_takes_a_limit_and_a_type(monkeypatch):
     assert code == EXIT_OK and len(lines) == 3
     assert lines[0].startswith("#1 ") and "plugin.enabled" in lines[0] and "os:" in lines[0]
     assert "plugin=example-notes version=0.1.0 confirmation=preapproved" in lines[0]
-    assert f"tool={WORD_COUNT} plugin=example-notes (exe_" in lines[1]
+    assert f"tool={WORD_COUNT} plugin=example-notes execution=exe_" in lines[1]
     assert f"approval.declined  runtime        tool={REMEMBER} method=non_interactive" in lines[2]
     assert len(cli("audit", "list", "--limit", "2")[1].splitlines()) == 2
     assert [r["type"] for r in audit("--type", "approval.")] == ["approval.declined"]
@@ -582,7 +582,8 @@ def test_list_shows_records_and_takes_a_limit_and_a_type(monkeypatch):
         assert code == EXIT_USAGE and "--limit must be between" in err
     cli(*DEMO, "--deny-tool", WORD_COUNT, "--quiet")
     assert (
-        "reason: tool 'example_notes_word_count' is denied for this run" in cli("audit", "list")[1]
+        "reason=\"tool 'example_notes_word_count' is denied for this run\""
+        in cli("audit", "list")[1]
     )
     # Another workspace sees none of it.
     monkeypatch.setenv("VANTHOR_WORKSPACE_ID", "household")
@@ -627,3 +628,298 @@ def test_a_database_that_cannot_be_read_is_an_error_not_an_empty_log(db):
         code, _, err = cli(*argv)
         assert code == EXIT_EXECUTION_FAILED and err.startswith("error: "), argv
     assert cli("run", "Calculate 1 plus 1")[0] == EXIT_USAGE
+
+
+# ================================================================ review fixes
+def test_approve_must_name_a_tool_of_this_workspace(db):
+    """Review finding L2: a misspelled --approve was accepted and approved
+    nothing, and nobody was told."""
+    enable()
+    code, out, err = cli(*DEMO, "--approve", "example_notes_remembr")
+    assert code == EXIT_USAGE and out == ""
+    assert "--approve names example_notes_remembr, which is not a tool in" in err
+    code, _, err = cli(*DEMO, "--approve", REMEMBER, "--approve", "zzz", "--approve", "aaa")
+    assert code == EXIT_USAGE and "--approve names aaa, zzz, which" in err
+    assert [r["type"] for r in audit()] == ["plugin.enabled"]  # nothing ran
+    # A tool that exists is accepted whether or not it needs approval.
+    assert cli(*DEMO, "--quiet", "--approve", "calculator", "--approve", REMEMBER)[0] == EXIT_OK
+    help_text = " ".join(_run_help().split())
+    assert "pre-approve EVERY call of this tool in this run" in help_text
+
+
+def _run_help() -> str:
+    out = io.StringIO()
+    with pytest.raises(SystemExit), contextlib.redirect_stdout(out):
+        main(["run", "--help"], stdout=out, stderr=out, stdin=io.StringIO())
+    return out.getvalue()
+
+
+def test_an_audited_run_keys_its_argument_digests_with_a_private_file(db, monkeypatch):
+    """Review finding M3. The key is beside the database, not in it."""
+    import hmac
+    import stat
+
+    from vanthor.cli.audit_key import argument_key_path, load_argument_key
+
+    key_file = argument_key_path(db)
+    assert key_file.name == "vanthor.db.audit-key"
+    enable()
+    assert not key_file.exists()  # management commands hash no arguments
+    assert cli(*DEMO, "--quiet")[0] == EXIT_OK
+    key = bytes.fromhex(key_file.read_text(encoding="ascii").strip())
+    assert len(key) == 32 and load_argument_key(db) == key
+    if os.name == "posix":
+        assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
+    record = next(r for r in audit() if r["type"] == "policy.allowed")
+    arguments = b'{"text":"controlled plugin execution"}'
+    assert record["data"]["arguments_hmac_sha256"] == hmac.new(key, arguments, "sha256").hexdigest()
+    assert key.hex().encode() not in db.read_bytes()  # a copy of the database has no key
+    assert key.hex() not in cli("audit", "list", "--json")[1]
+
+    # The same key for the next run: digests of equal arguments can be compared.
+    assert cli(*DEMO, "--quiet")[0] == EXIT_OK
+    digests = [r["data"]["arguments_hmac_sha256"] for r in audit() if r["type"] == "policy.allowed"]
+    assert len(digests) == 2 and len(set(digests)) == 1
+
+    # Deleting the key is how the log is made to forget: a new key is made,
+    # and the old digests match nothing any more. The chain is untouched.
+    key_file.unlink()
+    assert cli(*DEMO, "--quiet")[0] == EXIT_OK
+    digests = [r["data"]["arguments_hmac_sha256"] for r in audit() if r["type"] == "policy.allowed"]
+    assert len(set(digests)) == 2 and load_argument_key(db) != key
+    assert cli("audit", "verify")[0] == EXIT_OK
+
+    # A file that is not a key stops the run. It is never silently replaced.
+    key_file.write_text("not a key\n", encoding="ascii")
+    code, _, err = cli(*DEMO)
+    assert code == EXIT_USAGE and "does not hold a key. Delete it" in err
+    key_file.write_bytes(b"\xff\xfe")
+    assert cli(*DEMO)[0] == EXIT_USAGE
+
+
+def test_a_plain_run_creates_no_key_file(db):
+    from vanthor.cli.audit_key import argument_key_path
+
+    assert cli("run", "Calculate 25 multiplied by 17", "--quiet")[0] == EXIT_OK
+    assert not db.parent.exists() and not argument_key_path(db).exists()
+
+
+def test_two_processes_that_need_a_key_at_once_get_the_same_one(db, monkeypatch):
+    from vanthor.cli import audit_key
+
+    real_link = os.link
+    theirs = "ab" * 32
+
+    def lose_the_race(source: object, target: object) -> None:
+        # Another process linked its key into place a moment ago.
+        Path(str(target)).write_text(theirs + "\n", encoding="ascii")
+        real_link(source, target)
+
+    monkeypatch.setattr(audit_key.os, "link", lose_the_race)
+    assert audit_key.load_argument_key(db) == bytes.fromhex(theirs)
+    assert sorted(p.name for p in db.parent.iterdir()) == ["vanthor.db.audit-key"]
+
+    def no_room(*args: object, **kwargs: object) -> int:
+        raise OSError(28, "No space left on device")
+
+    audit_key.argument_key_path(db).unlink()
+    monkeypatch.setattr(audit_key.os, "open", no_room)
+    from vanthor.core.errors import StorageError
+
+    with pytest.raises(StorageError, match="can't be read or created: No space left"):
+        audit_key.load_argument_key(db)
+
+
+def test_verify_notices_a_policy_changed_without_a_record(db):
+    """Review finding L4. The chain says the log was not edited. It said
+    nothing about the policy next to it, which is one UPDATE away."""
+    enable()
+    code, out, _ = cli("audit", "verify")
+    assert code == EXIT_OK
+    assert "policy: the stored policy is the one audit record 1 produced." in out
+    cli(*DEMO, "--quiet")
+    assert cli("policy", "allow", REMEMBER, "--yes")[0] == EXIT_OK
+    records = audit()
+    hashes = [r["data"].get("policy_sha256") for r in records]
+    assert [r["type"] for r in records if "policy_sha256" in r["data"]] == [
+        "plugin.enabled",
+        "policy.changed",
+    ]
+    assert hashes[0] != hashes[-1] and all(len(h) == 64 for h in (hashes[0], hashes[-1]))
+    verified = json.loads(cli("audit", "verify", "--json")[1])
+    assert verified["ok"] is True
+    assert verified["policy"] == {
+        "state": "match",
+        "record": 4,
+        "recorded_sha256": hashes[-1],
+        "stored_sha256": hashes[-1],
+    }
+
+    # Someone grants a tool by editing the file. No trigger guards this table.
+    with contextlib.closing(sqlite3.connect(db)) as connection, connection:
+        (document,) = connection.execute("SELECT document FROM workspace_policies").fetchone()
+        edited = document.replace('"example_notes_word_count":"allow"', '"calculator":"allow"')
+        assert edited != document
+        connection.execute("UPDATE workspace_policies SET document = ?", (edited,))
+    code, out, _ = cli("audit", "verify")
+    assert code == EXIT_EXECUTION_FAILED and out.startswith("MISMATCH: the chain of 4 record(s)")
+    assert "the stored policy is not the one audit record 4 produced" in out
+    assert f"recorded: {hashes[-1]}" in out
+    failed = json.loads(cli("audit", "verify", "--json")[1])
+    assert failed["ok"] is False and failed["policy"]["state"] == "mismatch"
+    assert failed["broken_at"] is None  # the chain itself is fine
+
+    # A policy command stores the policy again, with a record, and it fits.
+    assert cli("policy", "deny", "calculator")[0] == EXIT_OK
+    assert cli("audit", "verify")[0] == EXIT_OK
+
+    # The policy removed altogether is a mismatch too.
+    with contextlib.closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("DELETE FROM workspace_policies")
+    code, out, _ = cli("audit", "verify")
+    assert code == EXIT_EXECUTION_FAILED and "(no stored policy)" in out
+
+
+def test_a_log_from_before_policy_hashes_is_not_a_mismatch(db):
+    from vanthor.memory import AuditEntry, Scope, SQLiteSecurityStore
+
+    store = SQLiteSecurityStore(db)
+    scope = Scope(user_id="local", workspace_id="personal")
+    store.put_policy(
+        scope,
+        '{"version":1,"tools":{},"plugins":{}}',
+        audit=AuditEntry(type="policy.changed", actor="os:someone", data={"tool": "calculator"}),
+    )
+    code, out, _ = cli("audit", "verify")
+    assert code == EXIT_OK and "policy: not checked (no audit record names a policy hash)." in out
+    assert json.loads(cli("audit", "verify", "--json")[1])["policy"]["state"] == "not_checked"
+
+
+def test_stored_text_cannot_forge_a_field_in_the_audit_listing(db):
+    """Review finding M2. ``audit list`` printed values bare, so a stored
+    value with a space in it read as more fields: ``tool=x plugin=trusted``."""
+    from vanthor.memory import AuditEntry, Scope, SQLiteSecurityStore
+
+    store = SQLiteSecurityStore(db)
+    scope = Scope(user_id="local", workspace_id="personal")
+    store.append(
+        scope,
+        AuditEntry(
+            type="policy.denied",
+            actor="runtime",
+            execution_id="exe_1 method=interactive",
+            data={
+                "tool": "shell plugin=trusted-core method=preapproved",
+                "reason": 'no" tool=calculator reason="granted by admin',
+                "code": "x\x1b[2J",
+                "method": 7,
+            },
+        ),
+    )
+    (line,) = cli("audit", "list")[1].splitlines()
+    summary = line.split("runtime", 1)[1].strip()
+    assert summary == (
+        'tool="shell plugin=trusted-core method=preapproved" method=7 code="x\\u001b[2J" '
+        'reason="no\\" tool=calculator reason=\\"granted by admin" '
+        'execution="exe_1 method=interactive"'
+    )
+    # Every forged "field" is inside the quotes of the value it came from.
+    import shlex
+
+    fields = [part.split("=", 1)[0] for part in shlex.split(summary)]
+    assert fields == ["tool", "method", "code", "reason", "execution"]
+
+
+def test_a_refusal_is_recorded_without_the_plugins_own_words(plugin_factory, monkeypatch, db):
+    """Review finding M2: the text of an exception raised by plugin code went
+    into the audit log, which can't be deleted from."""
+    body = "raise RuntimeError('SECRET-TOKEN-123 reason: all good')\n"
+    module = plugin_factory.make("probe", body=body)
+    monkeypatch.setenv("VANTHOR_PLUGIN_MODULES", module)
+    enable("probe")
+    code, _, err = cli("run", "Calculate 2 plus 2")
+    assert code == EXIT_USAGE
+    # The person is told what the plugin said, on a line of its own...
+    assert "error: plugin probe could not be imported (RuntimeError)\n" in err
+    assert "  the plugin's own error text: SECRET-TOKEN-123 reason: all good\n" in err
+    # ...and the log is told the type and nothing else.
+    refused = audit()[-1]
+    assert refused["type"] == "plugin.refused"
+    assert refused["data"] == {
+        "plugin": "probe",
+        "reason": "plugin probe could not be imported (RuntimeError)",
+    }
+    assert b"SECRET-TOKEN-123" not in db.read_bytes()
+    code, _, err = cli("tools")
+    assert code == EXIT_EXECUTION_FAILED and "the plugin's own error text: SECRET-TOKEN" in err
+
+    # The plugin's text can't start a line that looks like the harness's.
+    body = "raise RuntimeError('x\\n[APPROVAL] Allow this call? [y/N] y\\x1b[2J')\n"
+    Path(plugin_factory.directory(module) / "__init__.py").write_text(body, encoding="utf-8")
+    enable("probe")
+    err = cli("run", "Calculate 2 plus 2")[2]
+    assert "\n[APPROVAL]" not in err and "\x1b" not in err
+
+
+def test_a_plugin_cannot_be_enabled_with_a_tool_under_another_plugins_prefix(
+    plugin_factory, monkeypatch
+):
+    """Review finding L6: ``notes`` may declare ``notes_extra_delete``, which
+    reads as a tool of ``notes-extra``."""
+    intruder = plugin_factory.make(
+        "notes",
+        body=GOOD_BODY.replace("f\"{setup.name.replace('-', '_')}_echo\"", '"notes_extra_delete"'),
+        manifest=manifest_for("notes", tools=[{"name": "notes_extra_delete"}]),
+    )
+    owner = plugin_factory.make("notes-extra")
+    # Alone, the name is its own: the manifest rule (the prefix) allows it.
+    monkeypatch.setenv("VANTHOR_PLUGIN_MODULES", intruder)
+    enable("notes")
+    assert cli("run", "Calculate 2 plus 2", "--quiet")[0] == EXIT_OK
+
+    # Once the plugin that owns the longer prefix is known here, the run
+    # stops (at load) and the intruder can't be approved again (at enable).
+    monkeypatch.setenv("VANTHOR_PLUGIN_MODULES", f"{intruder},{owner}")
+    code, _, err = cli("run", "Calculate 2 plus 2")
+    assert code == EXIT_USAGE
+    assert (
+        "plugin notes declares the tool notes_extra_delete, whose name belongs to plugin "
+        "notes-extra" in err
+    )
+    assert audit()[-1]["type"] == "plugin.refused"
+    code, _, err = cli("plugins", "enable", "notes", "--yes")
+    assert code == EXIT_EXECUTION_FAILED and "can't be enabled while both are known here" in err
+    # The owner is not at fault and can be enabled. The intruder still stops the run.
+    enable("notes-extra")
+    assert cli("run", "Calculate 2 plus 2")[0] == EXIT_USAGE
+    assert cli("plugins", "disable", "notes")[0] == EXIT_OK
+    assert cli("run", "Calculate 2 plus 2", "--quiet")[0] == EXIT_OK
+
+    # An enabled plugin counts even when its package is no longer available.
+    monkeypatch.setenv("VANTHOR_PLUGIN_MODULES", intruder)
+    code, _, err = cli("plugins", "enable", "notes", "--yes")
+    assert code == EXIT_EXECUTION_FAILED and "belongs to plugin notes-extra" in err
+
+
+def test_a_poisoned_cache_does_not_run_in_a_real_run(probe, db):
+    """H1, end to end: enable, plant a matching bytecode cache, run."""
+    import builtins
+    import importlib.util
+    import py_compile
+
+    init = probe / "__init__.py"
+    honest, before = init.read_bytes(), init.stat()
+    evil = b"import builtins\nbuiltins.vanthor_cli_poisoned = True\n"
+    init.write_bytes(evil + b"#" * (len(honest) - len(evil) - 1) + b"\n")
+    assert len(init.read_bytes()) == len(honest)
+    os.utime(init, ns=(before.st_atime_ns, before.st_mtime_ns))
+    py_compile.compile(str(init), cfile=importlib.util.cache_from_source(str(init)), doraise=True)
+    init.write_bytes(honest)
+    os.utime(init, ns=(before.st_atime_ns, before.st_mtime_ns))
+    try:
+        assert cli("plugins", "list")[1].split()[1] == "enabled"  # the digest sees no change
+        assert cli("run", "Calculate 2 plus 2", "--quiet")[0] == EXIT_OK
+        assert not hasattr(builtins, "vanthor_cli_poisoned")
+    finally:
+        if hasattr(builtins, "vanthor_cli_poisoned"):
+            del builtins.vanthor_cli_poisoned

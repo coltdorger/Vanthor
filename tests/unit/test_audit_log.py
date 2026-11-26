@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
@@ -86,6 +87,37 @@ def test_records_are_numbered_and_chained_per_scope(store):
     assert first.timestamp.tzinfo is not None
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_a_number_that_is_not_json_is_refused(value):
+    """Review finding L8. Python writes these as ``NaN`` and ``Infinity``,
+    which no JSON parser has to accept: a record another tool can't read."""
+    from vanthor.memory.audit import arguments_digest, canonical_json
+
+    with pytest.raises(ValueError, match="not JSON compliant"):
+        canonical_json({"a": [value]})
+    with pytest.raises(ValidationError, match="plain JSON"):
+        entry(ratio=value)
+    with pytest.raises(ValueError, match="not JSON compliant"):
+        arguments_digest(b"k" * 32, {"a": value})
+    assert canonical_json({"b": 1.5, "a": None}) == '{"a":null,"b":1.5}'
+
+
+def test_the_argument_digest_is_keyed():
+    """Review finding M3. A plain SHA-256 of ``{"confirm": true}`` is the
+    same in every log and can be looked up. An HMAC is not, without the key."""
+    import hashlib
+    import hmac
+
+    from vanthor.memory.audit import arguments_digest, canonical_json
+
+    arguments = {"confirm": True, "pin": 1234}
+    one, two = arguments_digest(b"a" * 32, arguments), arguments_digest(b"b" * 32, arguments)
+    plain = hashlib.sha256(canonical_json(arguments).encode()).hexdigest()
+    assert len({one, two, plain}) == 3
+    assert one == arguments_digest(b"a" * 32, {"pin": 1234, "confirm": True})  # canonical
+    assert one == hmac.new(b"a" * 32, b'{"confirm":true,"pin":1234}', "sha256").hexdigest()
+
+
 def test_a_record_is_what_was_written(store):
     written = store.append(A, entry(tool="calculator", note="é ✓"))
     (read,) = store.list_records(A)
@@ -137,7 +169,15 @@ def test_the_clock_is_recorded_and_hashed(db):
 # ---------------------------------------------------------------- append-only
 def test_the_store_has_no_way_to_change_or_remove_a_record():
     public = {name for name in dir(SQLiteSecurityStore) if not name.startswith("_")}
-    assert public == {"append", "list_records", "verify", "get_policy", "put_policy", "path"}
+    assert public == {
+        "append",
+        "list_records",
+        "newest_with_field",
+        "verify",
+        "get_policy",
+        "put_policy",
+        "path",
+    }
 
 
 def test_sql_cannot_update_or_delete_an_audit_record(store, db):
@@ -146,6 +186,57 @@ def test_sql_cannot_update_or_delete_an_audit_record(store, db):
         with pytest.raises(sqlite3.DatabaseError, match="append-only"):
             raw(db, statement)
     assert store.verify(A).ok and len(store.list_records(A)) == 1
+
+
+def test_an_insert_cannot_replace_an_audit_record(store, db):
+    """Review finding L3. ``INSERT OR REPLACE`` removes the old row to make
+    room, and SQLite runs no DELETE trigger for that removal: a record could
+    be overwritten by an insert, with both append-only triggers in place."""
+    first = store.append(A, entry(tool="calculator"))
+    store.append(B, entry(tool="calculator"))
+    forged = ("colt", "personal", 1, "t", "policy.allowed", "os:nobody", "", "{}", "0" * 64, "f")
+    for verb in ("INSERT OR REPLACE", "REPLACE", "INSERT OR IGNORE", "INSERT"):
+        with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+            raw(db, f"{verb} INTO audit_log VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", *forged)
+    with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+        raw(
+            db,
+            "INSERT INTO audit_log VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT DO UPDATE SET actor = 'os:nobody'",
+            *forged,
+        )
+    assert store.list_records(A) == (first,) and store.verify(A).ok
+    # Appending is still an insert, and still works, in both scopes.
+    assert store.append(A, entry(tool="calculator")).sequence == 2
+    assert store.append(B, entry(tool="calculator")).sequence == 2
+
+
+def test_a_database_from_before_the_third_trigger_gets_it(db, monkeypatch):
+    from vanthor.memory.sqlite import MIGRATIONS
+
+    with monkeypatch.context() as patch:
+        patch.setattr("vanthor.memory.sqlite.MIGRATIONS", MIGRATIONS[:4])
+        patch.setattr("vanthor.memory.sqlite.LATEST_VERSION", 4)
+        old = SQLiteSecurityStore(db)
+        old.append(A, entry(n=1))
+        raw(db, "INSERT OR REPLACE INTO audit_log SELECT * FROM audit_log")  # it was possible
+    upgraded = SQLiteSecurityStore(db)
+    assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)] and LATEST_VERSION >= 5
+    with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+        raw(db, "INSERT OR REPLACE INTO audit_log SELECT * FROM audit_log")
+    assert upgraded.verify(A).ok and upgraded.append(A, entry(n=2)).sequence == 2
+
+
+def test_the_newest_record_with_a_field_is_found_by_its_top_level_key(store):
+    assert store.newest_with_field(A, "policy_sha256") is None
+    store.append(A, entry("policy.changed", policy_sha256="a" * 64))
+    wanted = store.append(A, entry("plugin.enabled", policy_sha256="b" * 64))
+    # Later records that only mention the name deeper down, or in a value.
+    store.append(A, entry("policy.denied", reason='"policy_sha256":'))
+    store.append(A, entry("policy.denied", nested={"policy_sha256": "c" * 64}))
+    store.append(B, entry("policy.changed", policy_sha256="d" * 64))
+    assert store.newest_with_field(A, "policy_sha256") == wanted
+    assert store.newest_with_field(A, "no_such_field") is None
 
 
 # ---------------------------------------------------------------- the chain
@@ -335,3 +426,85 @@ def test_a_file_that_is_not_a_database_is_a_storage_error(tmp_path):
     path.write_bytes(b"this is not a database, " * 100)
     with pytest.raises(StorageError):
         read_stored_policy(path, A)
+
+
+# ---------------------------------------------------------------- several processes
+_WRITER = """
+import sys
+from pathlib import Path
+from vanthor.memory import AuditEntry, Scope, SQLiteSecurityStore
+
+path, name, count, workspace = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4]
+store = SQLiteSecurityStore(path, busy_timeout_seconds=60)
+scope = Scope(user_id="colt", workspace_id=workspace)
+print("ready", flush=True)
+sys.stdin.readline()  # all writers start together
+for number in range(count):
+    store.append(
+        scope,
+        AuditEntry(type="policy.allowed", actor="runtime", data={"writer": name, "n": number}),
+    )
+"""
+
+
+def test_processes_appending_at_once_build_one_unbroken_chain(db):
+    """The chain is extended under the write lock, so writers in different
+    processes can't both be record 5 or both follow the same hash. Run with
+    real processes: threads in one process would share one SQLite library
+    lock and prove less. (``subprocess`` is banned in ``src/``, not here.)"""
+    import os
+    import subprocess
+    import sys
+
+    writers, each = 4, 25
+    source = Path(__file__).resolve().parents[2] / "src"
+    environment = os.environ | {"PYTHONPATH": str(source)}
+    SQLiteSecurityStore(db)  # the schema exists before the race, as in a real workspace
+    processes = [
+        subprocess.Popen(  # noqa: S603 - a fixed interpreter and test-chosen arguments
+            [
+                sys.executable,
+                "-c",
+                _WRITER,
+                str(db),
+                f"w{number}",
+                str(each),
+                "personal" if number < 3 else "household",
+            ],
+            env=environment,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for number in range(writers)
+    ]
+    try:
+        for process in processes:
+            assert process.stdout is not None and process.stdout.readline().strip() == "ready"
+        for process in processes:
+            assert process.stdin is not None
+            process.stdin.write("go\n")
+            process.stdin.flush()
+        for process in processes:
+            _out, errors = process.communicate(timeout=120)
+            assert process.returncode == 0, errors
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+
+    store = SQLiteSecurityStore(db)
+    status = store.verify(A)
+    assert status.ok and status.records == 3 * each, status
+    records = store.list_records(A, limit=1000)
+    assert [record.sequence for record in records] == list(range(1, 3 * each + 1))
+    assert all(
+        later.previous_hash == earlier.hash for earlier, later in itertools.pairwise(records)
+    )
+    # Nothing was lost, and each writer's own records are in its own order.
+    for name in ("w0", "w1", "w2"):
+        own = [record.data["n"] for record in records if record.data["writer"] == name]
+        assert own == list(range(each))
+    other = store.verify(B)
+    assert other.ok and other.records == each

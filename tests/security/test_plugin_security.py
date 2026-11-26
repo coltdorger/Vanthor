@@ -19,18 +19,20 @@ import sys
 from pathlib import Path
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from tests.conftest import Harness
-from tests.plugin_helpers import EXAMPLE_MODULE, EXAMPLE_PLUGIN, REMEMBER, WORD_COUNT
+from tests.plugin_helpers import EXAMPLE_MODULE, EXAMPLE_PLUGIN, GOOD_BODY, REMEMBER, WORD_COUNT
 from vanthor.cli import security
 from vanthor.cli.main import EXIT_OK, main
 from vanthor.config.settings import Settings
 from vanthor.core.messages import ToolCall
 from vanthor.gateway.mock import ScriptedMockProvider, final, tool_use
 from vanthor.memory import Scope, SQLiteSecurityStore, read_stored_policy
+from vanthor.plugins import discover
+from vanthor.runtime.agent import AgentRuntime
 from vanthor.security.policy import ApprovalRequest
-from vanthor.tools.base import Tool
+from vanthor.tools.base import Tool, ToolContext
 from vanthor.tools.builtin import builtin_registry
 
 REPO = Path(__file__).resolve().parents[2]
@@ -123,10 +125,13 @@ def test_release_gate_controlled_plugins_and_permissions_across_workspaces(vanth
     # --- Workspace "beta": same database, same plugin on the path, same model
     # behavior. The plugin was never enabled here, so its tools don't exist.
     beta_events = tmp_path / "beta.jsonl"
+    # Approving it in advance can't conjure a tool: naming a tool that does
+    # not exist in this workspace is an error, and nothing runs.
+    conjured = vanthor(*DEMO, "--approve", REMEMBER, workspace="beta", VANTHOR_AUDIT="true")
+    assert conjured.returncode == 2 and "which is not a tool in" in conjured.stderr
+    assert records(vanthor, "beta") == []
     beta = vanthor(
         *DEMO,
-        "--approve",
-        REMEMBER,  # even approving in advance can't conjure a tool
         "--events-file",
         str(beta_events),
         workspace="beta",
@@ -363,21 +368,59 @@ def test_nothing_a_model_outputs_can_change_policy(db, tmp_path):
     assert read_stored_policy(db, scope) == before
 
 
-def test_no_tool_can_edit_policy_plugins_or_the_audit_log(db):
-    """There is nothing to call. Built-in and example tools take plain data
-    and none of them is handed anything but IDs and capabilities."""
-    assert cli("plugins", "enable", EXAMPLE_PLUGIN, "--yes")[0] == EXIT_OK
+def test_a_tool_is_handed_nothing_that_reaches_policy_plugins_or_the_audit_log(
+    db, plugin_factory, monkeypatch
+):
+    """What a tool's handler receives is its validated arguments and a
+    ``ToolContext``, and nothing in either leads to the policy store, the
+    registry, the approver, the audit log or the runtime.
+
+    This is about what the *runtime hands over*. It says nothing about what
+    a plugin's code can import by itself: an enabled plugin is trusted code
+    (ADR-0018 section 1), and only a process boundary would change that.
+    """
+    received: list[tuple[object, ...]] = []
+    spy = "import builtins\n" + GOOD_BODY.replace(
+        'handler=lambda args, ctx: {"text": args.text, "capabilities": sorted(ctx.capabilities)},',
+        "handler=lambda *args, **kwargs: builtins.vanthor_test_received(args, kwargs),",
+    )
+    assert "vanthor_test_received" in spy
+    import builtins
+
+    monkeypatch.setattr(
+        builtins,
+        "vanthor_test_received",
+        lambda args, kwargs: received.append((args, kwargs)) or "ok",
+        raising=False,
+    )
+    module = plugin_factory.make("probe", body=spy)
+    monkeypatch.setenv("VANTHOR_PLUGIN_MODULES", module)
+    assert cli("plugins", "enable", "probe", "--yes")[0] == EXIT_OK
     settings = workspace("alpha")
     registry, _ = security.build_registry(settings, security.load_policy(settings).document)
-    forbidden = ("policy", "plugin", "audit", "approv", "permission", "grant", "enable")
-    for name in registry.names():
-        tool = registry.get(name)
-        assert isinstance(tool, Tool)
-        own = name.removeprefix("example_notes_")
-        assert not any(word in own for word in forbidden), name
-    from dataclasses import fields
+    store = security.open_store(db)
+    provider = ScriptedMockProvider(
+        [tool_use(ToolCall(id="c1", name="probe_echo", arguments={"text": "hi"})), final("ok")]
+    )
+    runtime = AgentRuntime(
+        provider=provider,
+        registry=registry,
+        policy=security.workspace_policy(settings, security.load_policy(settings).document),
+        approver=Yes(),
+        audit=store,
+    )
+    execution = runtime.run_sync("go", user_id="local", workspace_id="alpha")
+    assert execution.succeeded and len(received) == 1
 
-    from vanthor.tools.base import ToolContext
+    (positional, keyword) = received[0]
+    assert keyword == {} and len(positional) == 2
+    arguments, context = positional
+    # Exactly a validated argument model and a ToolContext: not subclasses
+    # that could carry something extra.
+    assert type(context) is ToolContext
+    assert type(arguments) is registry.get("probe_echo").args_model  # type: ignore[union-attr]
+    assert arguments.model_dump() == {"text": "hi"}
+    from dataclasses import fields
 
     assert {f.name for f in fields(ToolContext)} == {
         "execution_id",
@@ -386,12 +429,46 @@ def test_no_tool_can_edit_policy_plugins_or_the_audit_log(db):
         "workspace_id",
         "capabilities",
     }
+    # Every value in the context is plain, immutable data: identifiers and
+    # capability names. No object with methods, no reference to walk along.
+    for field in fields(ToolContext):
+        value = getattr(context, field.name)
+        assert type(value) in {str, frozenset}, field.name
+        assert all(type(item) is str for item in value) if type(value) is frozenset else True
+    with pytest.raises(AttributeError):
+        context.capabilities = frozenset({"secrets"})  # type: ignore[misc]
+    # And none of the harness's objects is among them, under any name.
+    harness_objects = (runtime, registry, store, runtime._policy, runtime._approver)
+    handed = [arguments, context, *(getattr(context, f.name) for f in fields(ToolContext))]
+    assert not any(item is thing for item in handed for thing in harness_objects)
+
+
+def test_no_tool_takes_the_harness_as_an_argument(db):
+    """A tool's arguments come from the model as JSON. No built-in or
+    example tool has a parameter that could hold anything but data."""
+    assert cli("plugins", "enable", EXAMPLE_PLUGIN, "--yes")[0] == EXIT_OK
+    settings = workspace("alpha")
+    registry, _ = security.build_registry(settings, security.load_policy(settings).document)
+    assert len(registry.names()) == 3
+    for name in registry.names():
+        tool = registry.get(name)
+        assert type(tool) is Tool
+        assert tool.spec().input_schema["type"] == "object"
+        # No parameter accepts an arbitrary object: handing one in is a
+        # validation error for that very parameter.
+        for parameter in tool.args_model.model_fields:
+            with pytest.raises(ValidationError) as caught:
+                tool.args_model.model_validate({parameter: registry})
+            assert any(error["loc"][:1] == (parameter,) for error in caught.value.errors()), (
+                name,
+                parameter,
+            )
 
 
 def test_a_plugin_cannot_shadow_a_builtin_or_another_plugins_tool(db, plugin_factory, monkeypatch):
     from tests.plugin_helpers import manifest_for
-    from vanthor.core.errors import PluginError
-    from vanthor.plugins import Discovery, inspect_module, parse_manifest
+    from vanthor.core.errors import PluginError, ToolRegistrationError
+    from vanthor.plugins import parse_manifest
 
     # The manifest can't even declare it: a tool must carry its plugin's prefix.
     with pytest.raises(PluginError, match="must start with 'probe_'"):
@@ -401,8 +478,6 @@ def test_a_plugin_cannot_shadow_a_builtin_or_another_plugins_tool(db, plugin_fac
     # A plugin named so that its prefix collides with a built-in's name is
     # stopped by the registry: one name, one tool.
     registry = builtin_registry()
-    from vanthor.core.errors import ToolRegistrationError
-
     with pytest.raises(ToolRegistrationError, match="already registered"):
         registry.register(
             Tool(
@@ -413,18 +488,56 @@ def test_a_plugin_cannot_shadow_a_builtin_or_another_plugins_tool(db, plugin_fac
                 plugin="calculator",
             )
         )
-    # Two enabled plugins that both end up with one tool name: the run does not start.
-    first = plugin_factory.make("probe")
-    monkeypatch.setenv("VANTHOR_PLUGIN_MODULES", first)
-    assert cli("plugins", "enable", "probe", "--yes")[0] == EXIT_OK
+
+    # The real overlapping case, through real discovery: ``notes`` owns
+    # ``notes_*`` and ``notes-extra`` owns ``notes_extra_*``, so both
+    # prefixes fit the name ``notes_extra_echo``. Two real packages, both on
+    # the path, both declaring it. ``notes-extra`` is enabled first.
+    def echo_as(name: str) -> str:
+        return GOOD_BODY.replace("f\"{setup.name.replace('-', '_')}_echo\"", repr(name))
+
+    owner = plugin_factory.make("notes-extra")
+    monkeypatch.setenv("VANTHOR_PLUGIN_MODULES", owner)
+    assert cli("plugins", "enable", "notes-extra", "--yes")[0] == EXIT_OK
+    intruder = plugin_factory.make(
+        "notes",
+        body=echo_as("notes_extra_echo"),
+        manifest=manifest_for("notes", tools=[{"name": "notes_extra_echo"}]),
+    )
+    monkeypatch.setenv("VANTHOR_PLUGIN_MODULES", f"{owner},{intruder}")
     settings = workspace("alpha")
+    assert set(discover(settings.plugin_modules).plugins) == {"notes", "notes-extra"}
+    # It can't be enabled: the name is another plugin's.
+    code, _, err = cli("plugins", "enable", "notes", "--yes")
+    assert code == 1 and "whose name belongs to plugin notes-extra" in err
+    assert "notes" not in security.load_policy(settings).document.plugins
+    assert intruder not in sys.modules  # and none of its code ran
+
+    # Suppose the grant exists anyway (enabled before ``notes-extra`` was
+    # installed, or written into the database by hand). The load refuses
+    # before the intruder's code is imported, and the run does not start.
+    intruding = discover(settings.plugin_modules).plugins["notes"]
     document = security.load_policy(settings).document
-    clash = document.with_plugin("probe-two", document.plugins["probe"])
-    candidate = inspect_module(first)
-    both = Discovery(plugins={"probe": candidate, "probe-two": candidate}, problems=())
-    monkeypatch.setattr(security, "discover", lambda modules: both)
+    forced = document.with_plugin(
+        "notes",
+        document.plugins["notes-extra"].model_copy(
+            update={
+                "module": intruder,
+                "manifest_digest": intruding.manifest.digest(),
+                "code_digest": intruding.code_digest(),
+                "tools": ("notes_extra_echo",),
+            }
+        ),
+    )
+    with pytest.raises(PluginError, match="whose name belongs to plugin notes-extra"):
+        security.build_registry(settings, forced)
+    assert intruder not in sys.modules
+
+    # And with the prefix rule out of the way entirely, the last line still
+    # holds: the registry takes one tool per name.
+    monkeypatch.setattr(security, "prefix_conflict", lambda manifest, others: None)
     with pytest.raises(PluginError, match="already registered"):
-        security.build_registry(settings, clash)
+        security.build_registry(settings, forced)
 
 
 def test_enabling_and_inspecting_never_import_plugin_code(db, monkeypatch):

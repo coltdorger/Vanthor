@@ -21,10 +21,12 @@ from __future__ import annotations
 
 import contextlib
 import getpass
+import hashlib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+from vanthor.cli.audit_key import load_argument_key
 from vanthor.config.settings import Settings
 from vanthor.core.errors import PluginError, StorageError, ToolRegistrationError
 from vanthor.memory import (
@@ -36,7 +38,8 @@ from vanthor.memory import (
     read_stored_policy,
 )
 from vanthor.memory.audit import PLUGIN_REFUSED
-from vanthor.plugins import PluginCandidate, discover, load
+from vanthor.observability.events import terminal_safe
+from vanthor.plugins import PluginCandidate, discover, load, prefix_conflict
 from vanthor.security.policy import Decision
 from vanthor.security.workspace import (
     PluginGrant,
@@ -48,6 +51,10 @@ from vanthor.tools.builtin import builtin_registry
 from vanthor.tools.registry import ToolRegistry
 
 MAX_ACTOR_NAME_CHARS = 60
+MAX_DETAIL_CHARS = 500
+# The field of a policy-changing audit record that holds the hash of the
+# policy document the change produced.
+POLICY_HASH_FIELD = "policy_sha256"
 
 
 def actor() -> str:
@@ -64,6 +71,11 @@ def actor() -> str:
         name = ""
     cleaned = "".join(ch for ch in name if ch.isprintable() and not ch.isspace())
     return f"os:{cleaned[:MAX_ACTOR_NAME_CHARS] or 'unknown'}"
+
+
+def open_argument_key(path: Path) -> bytes:
+    """The key this database's argument digests are made with, created if needed."""
+    return load_argument_key(path)
 
 
 def open_store(path: Path) -> SQLiteSecurityStore:
@@ -114,16 +126,27 @@ def change_policy(
     """
     loaded = load_policy(settings)
     updated = change(loaded.document)
+    document = updated.to_json()
     try:
-        entry = AuditEntry(type=event, actor=actor(), data=data)
+        # The record names the document it produced. `audit verify` compares
+        # the newest such hash with the stored policy, so a policy edited in
+        # the file, with no command and no record, is noticed.
+        entry = AuditEntry(
+            type=event, actor=actor(), data={**data, POLICY_HASH_FIELD: policy_hash(document)}
+        )
     except ValueError as exc:
         # No record, no change: a policy is never stored without one.
         raise StorageError("this change can't be described in one audit record") from exc
     store = open_store(settings.database_path())
     _stored, record = store.put_policy(
-        settings.scope(), updated.to_json(), expected_revision=loaded.revision, audit=entry
+        settings.scope(), document, expected_revision=loaded.revision, audit=entry
     )
     return updated, record
+
+
+def policy_hash(document: str) -> str:
+    """SHA-256 of a policy document, as the text that is stored."""
+    return hashlib.sha256(document.encode("utf-8")).hexdigest()
 
 
 # ---------------------------------------------------------------- plugins
@@ -155,6 +178,18 @@ def grant_problem(name: str, grant: PluginGrant, candidate: PluginCandidate | No
     return None
 
 
+def error_text(error: StorageError | PluginError) -> str:
+    """What a person is told about ``error``: its message, and for a plugin
+    that failed in its own code, what the plugin's exception said."""
+    detail = getattr(error, "detail", "")
+    if not detail:
+        return error.message
+    # One line, whatever the plugin put in it: its text must not be able to
+    # start a line that looks like one of the harness's own.
+    shown = terminal_safe(detail[:MAX_DETAIL_CHARS])
+    return f"{error.message}\n  the plugin's own error text: {shown}"
+
+
 @dataclass(frozen=True)
 class LoadedPlugin:
     name: str
@@ -174,12 +209,19 @@ def build_registry(
     since it was approved, or misbehaves while loading. The run then does not
     start: a workspace quietly running without a plugin its owner enabled, or
     with one they never saw, are both worse than a clear error. The refusal
-    is written to the audit log.
+    is written to the audit log, in the harness's words only: what a
+    plugin's exception said is shown to the person and not recorded.
+
+    ``grant_problem`` gives the readable reason for a plugin that changed.
+    ``load`` then reads the package once more, compares that reading with the
+    grant and imports from it, so the check that decides is the one made on
+    the bytes that run.
     """
     registry = builtin_registry()
     if not document.plugins:
         return registry, ()
     discovery = discover(settings.plugin_modules)
+    known = set(discovery.plugins) | set(document.plugins)
     loaded: list[LoadedPlugin] = []
     for name, grant in sorted(document.plugins.items()):
         candidate = discovery.plugins.get(name)
@@ -187,7 +229,12 @@ def build_registry(
             problem = grant_problem(name, grant, candidate)
             if problem is not None or candidate is None:
                 raise PluginError(problem or f"plugin {name} is not available")
-            tools = load(candidate, grant.config)
+            conflict = prefix_conflict(candidate.manifest, known)
+            if conflict is not None:
+                raise PluginError(
+                    f"{conflict}. Disable one of the two plugins, or make the other unavailable."
+                )
+            tools = load(candidate, grant.config, approved_code_digest=grant.code_digest)
             for tool in tools:
                 try:
                     registry.register(tool)
@@ -203,6 +250,8 @@ def build_registry(
 def _record_refusal(settings: Settings, name: str, reason: str) -> None:
     # Best effort: the refusal itself is already the safe outcome, and its
     # error is what the person needs to see, not a second one about the log.
+    # ``reason`` is a PluginError's message: the harness's sentence, with at
+    # most the *type* of an exception the plugin raised, never its text.
     with contextlib.suppress(StorageError, ValueError):
         open_store(settings.database_path()).append(
             settings.scope(),
