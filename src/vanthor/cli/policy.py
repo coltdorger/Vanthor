@@ -21,6 +21,7 @@ from vanthor.cli import security
 from vanthor.cli.approval import confirm
 from vanthor.config.settings import Settings
 from vanthor.core.errors import PluginError, StorageError
+from vanthor.memory.agents import BUILTIN_ORIGIN
 from vanthor.memory.audit import POLICY_CHANGED
 from vanthor.observability.events import terminal_safe
 from vanthor.plugins import discover
@@ -139,6 +140,16 @@ def known_tools(settings: Settings, document: WorkspacePolicy) -> dict[str, bool
             )
             known.update({tool: declared.get(tool, False) for tool in grant.tools})
     return known
+
+
+def tool_origins(document: WorkspacePolicy) -> dict[str, str]:
+    """Where each tool of the workspace comes from: the name of the plugin
+    it was enabled with, or ``BUILTIN_ORIGIN``. From the policy alone, like
+    :func:`known_tools`, and in the same order of precedence."""
+    origins = dict.fromkeys(builtin_registry().names(), BUILTIN_ORIGIN)
+    for name, grant in document.plugins.items():
+        origins.update(dict.fromkeys(grant.tools, name))
+    return origins
 
 
 def _change(

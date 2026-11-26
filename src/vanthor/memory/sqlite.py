@@ -335,6 +335,7 @@ MIGRATIONS: tuple[Migration, ...] = (
                 attempts         INTEGER NOT NULL CHECK (attempts >= 0),
                 max_attempts     INTEGER NOT NULL CHECK (max_attempts >= 1),
                 runs             INTEGER NOT NULL CHECK (runs >= 0),
+                hand_backs       INTEGER NOT NULL DEFAULT 0 CHECK (hand_backs >= 0),
                 available_at     TEXT    NOT NULL,
                 created_at       TEXT    NOT NULL,
                 updated_at       TEXT    NOT NULL,

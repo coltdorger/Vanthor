@@ -34,7 +34,7 @@ import hmac
 import re
 import secrets
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -47,9 +47,12 @@ from vanthor.memory.agents import (
     COMPLETED,
     DEFAULT_LEASE_SECONDS,
     DEFAULT_RETRY_DELAY_SECONDS,
+    HAND_BACK_CODES,
+    HANDED_BACK_TOO_OFTEN,
     LEASE_EXPIRED,
     LEASE_GRACE_SECONDS,
     MAX_ATTEMPTS,
+    MAX_HAND_BACKS,
     MAX_LEASE_SECONDS,
     MAX_OBJECTIVE_CHARS,
     MIN_LEASE_SECONDS,
@@ -112,7 +115,7 @@ _SQL_UPDATE_AGENT = (
 _SQL_TASK_COLUMNS = (
     "id, agent_id, objective, status, attempts, max_attempts, runs, available_at, created_at, "
     "updated_at, started_at, finished_at, lease_owner, lease_expires_at, execution_id, result, "
-    "error_code, error_message"
+    "error_code, error_message, hand_backs"
 )
 _SQL_GET_TASK = (
     f"SELECT {_SQL_TASK_COLUMNS} FROM agent_tasks "  # noqa: S608 - constants only
@@ -131,12 +134,14 @@ _SQL_LIST_TASKS = (
 )
 # First in, first out, among the tasks whose time has come and whose agent a
 # person has not disabled.
+# No LIMIT: the reader takes rows until one is of an agent it does not skip,
+# and stops there. The rows come off the index in order, one at a time.
 _SQL_NEXT_DUE = (
-    "SELECT id FROM agent_tasks "
+    "SELECT id, agent_id FROM agent_tasks "
     "WHERE user_id = ? AND workspace_id = ? AND status = 'queued' AND available_at <= ? "
     "AND (? IS NULL OR agent_id = ?) AND agent_id IN ("
     "SELECT id FROM agents WHERE user_id = ? AND workspace_id = ? AND status = 'enabled') "
-    "ORDER BY queue_seq LIMIT 1"
+    "ORDER BY queue_seq"
 )
 _SQL_EXPIRED_TASKS = (
     "SELECT id FROM agent_tasks "
@@ -165,8 +170,9 @@ _SQL_EXTEND_LEASE = (
 # How a claim ends, whoever ends it: the lease is cleared with the same write
 # that says what became of the task.
 _SQL_END_CLAIM = (
-    "UPDATE agent_tasks SET status = ?, attempts = ?, available_at = ?, finished_at = ?, "
-    "execution_id = ?, result = ?, error_code = ?, error_message = ?, updated_at = ?, "
+    "UPDATE agent_tasks SET status = ?, attempts = ?, hand_backs = ?, available_at = ?, "
+    "finished_at = ?, execution_id = ?, result = ?, error_code = ?, error_message = ?, "
+    "updated_at = ?, "
     "lease_token = '', lease_owner = '', lease_expires_at = NULL, lease_deadline = NULL "
     "WHERE user_id = ? AND workspace_id = ? AND id = ? AND status = 'running'"
 )
@@ -175,8 +181,8 @@ _SQL_CANCEL_TASK = (
     "WHERE user_id = ? AND workspace_id = ? AND id = ? AND status = 'queued'"
 )
 _SQL_REQUEUE_TASK = (
-    "UPDATE agent_tasks SET status = 'queued', max_attempts = ?, available_at = ?, "
-    "finished_at = NULL, updated_at = ? "
+    "UPDATE agent_tasks SET status = 'queued', max_attempts = ?, hand_backs = 0, "
+    "available_at = ?, finished_at = NULL, updated_at = ? "
     "WHERE user_id = ? AND workspace_id = ? AND id = ? AND status IN ('failed', 'cancelled')"
 )
 _SQL_COUNT_TASKS = (
@@ -218,7 +224,12 @@ def _now() -> datetime:
 
 def _stamp(moment: datetime) -> str:
     """UTC, always with microseconds: text that sorts the way time does."""
-    return moment.astimezone(UTC).isoformat(timespec="microseconds")
+    try:
+        return moment.astimezone(UTC).isoformat(timespec="microseconds")
+    except (OverflowError, ValueError):
+        # 9999-12-31T23:59:59-12:00 is a valid moment that has no UTC form
+        # in a four-digit year.
+        raise StorageError("a date and time must be expressible in UTC") from None
 
 
 def _moment(value: object, what: str) -> datetime:
@@ -445,13 +456,21 @@ class SQLiteAgentStore:
             ).fetchall()
         return tuple(_task_record(scope, row) for row in rows)
 
-    def next_due(self, scope: Scope, *, agent_id: str | None = None) -> TaskRecord | None:
+    def next_due(
+        self,
+        scope: Scope,
+        *,
+        agent_id: str | None = None,
+        skip_agents: Collection[str] = (),
+    ) -> TaskRecord | None:
         key = (scope.user_id, scope.workspace_id)
         with self._database.transaction(write=False) as connection:
-            row = connection.execute(
+            cursor = connection.execute(
                 _SQL_NEXT_DUE, (*key, _stamp(self._clock()), agent_id, agent_id, *key)
-            ).fetchone()
-            return None if row is None else _get_task(connection, scope, str(row[0]))
+            )
+            found = next((str(row[0]) for row in cursor if row[1] not in skip_agents), None)
+            cursor.close()
+            return None if found is None else _get_task(connection, scope, found)
 
     def claim(
         self,
@@ -558,31 +577,49 @@ class SQLiteAgentStore:
                 # story has gone on without it, and is not rewritten.
                 return Finished(accepted=False, task=task)
             completed = outcome.state == COMPLETED
-            counted = completed or outcome.attempted
+            # Handed back: the run made no model call, and for a reason that
+            # passes by itself. Anything else that ended early would end the
+            # same way next time, so it is an attempt like any other.
+            handed_back = (
+                not completed and not outcome.attempted and outcome.error_code in HAND_BACK_CODES
+            )
+            counted = not handed_back
             attempts = task.attempts if counted else task.attempts - 1
+            hand_backs = task.hand_backs + (1 if handed_back else 0)
+            error_code, error_message = outcome.error_code, outcome.error_message
+            delay = retry_delay_seconds
             status: TaskStatus
             if completed:
-                status = "completed"
+                status, error_code, error_message = "completed", "", ""
+            elif handed_back and hand_backs >= MAX_HAND_BACKS:
+                # Bounded: a task nobody can start is not claimed forever.
+                status = "failed"
+                error_message = (
+                    f"the task was handed back {hand_backs} times before a first model call "
+                    f"(the last time: {outcome.error_code}) and is not tried again by itself"
+                )
+                error_code = HANDED_BACK_TOO_OFTEN
             elif attempts < task.max_attempts:
                 status = "queued"
+                if handed_back:
+                    # Twice as long after every hand-back: whatever kept the
+                    # run from starting is given more time each time.
+                    delay = min(delay * 2 ** (hand_backs - 1), MAX_RETRY_DELAY_SECONDS)
             else:
                 status = "failed"
-            available = (
-                now + timedelta(seconds=retry_delay_seconds)
-                if status == "queued"
-                else task.available_at
-            )
+            available = now + timedelta(seconds=delay) if status == "queued" else task.available_at
             connection.execute(
                 _SQL_END_CLAIM,
                 (
                     status,
                     attempts,
+                    hand_backs,
                     _stamp(available),
                     None if status == "queued" else _stamp(now),
                     outcome.execution_id,
                     outcome.result if completed else None,
-                    "" if completed else outcome.error_code,
-                    "" if completed else outcome.error_message,
+                    error_code,
+                    error_message,
                     _stamp(now),
                     *key,
                     task_id,
@@ -626,7 +663,11 @@ class SQLiteAgentStore:
                 ),
                 now,
             )
-            return Finished(accepted=True, task=_get_task(connection, scope, task_id))
+            return Finished(
+                accepted=True,
+                task=_get_task(connection, scope, task_id),
+                handed_back=handed_back,
+            )
 
     def recover_expired(self, scope: Scope) -> tuple[Recovered, ...]:
         key = (scope.user_id, scope.workspace_id)
@@ -646,6 +687,7 @@ class SQLiteAgentStore:
                         status,
                         # Counted: nobody can say how far the run got.
                         task.attempts,
+                        task.hand_backs,
                         _stamp(now) if requeue else _stamp(task.available_at),
                         None if requeue else _stamp(now),
                         "",
@@ -918,6 +960,7 @@ def _task_record(scope: Scope, row: tuple[object, ...]) -> TaskRecord:
             result=None if row[15] is None else str(row[15]),
             error_code=str(row[16]),
             error_message=str(row[17]),
+            hand_backs=row[18],  # type: ignore[arg-type]
         )
     except ValidationError as exc:
         raise StorageError(f"{what} is not valid and can't be used") from exc

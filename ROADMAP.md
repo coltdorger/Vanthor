@@ -119,7 +119,7 @@ with cron or with Task Scheduler.
 | Persistent agent identities | 🟡 slice 1: the ID is in every task, run, event and audit record. An agent's own memory across tasks is slice 4 |
 | Task queues (`agents enqueue \| tasks \| task \| cancel \| retry`) | ✅ slice 1. Durable, first in first out, per workspace |
 | Background execution (`agents run-due`) | ✅ slice 1. A command that runs what is due and exits, for cron or Task Scheduler. No daemon, no listener. A polling loop is slice 2 |
-| Execution recovery | ✅ slice 1. Leases with heartbeats and fencing tokens. One attempt by default: a task whose worker died is `failed` until a person retries it. A run that made no model call is handed back |
+| Execution recovery | ✅ slice 1. Leases with heartbeats and fencing tokens. One attempt by default: a task whose worker died is `failed` until a person retries it. A run that made no model call because of the budget, the stop file or a cancellation is handed back, at most 8 times |
 | Agent performance tracking (`agents history`, `agents metrics`) | ✅ slice 1. Per run and per agent. Trends over time are slice 4 |
 | Task scheduler | 🟡 slice 1: `--not-before` on one task. Recurring schedules are slice 2 |
 | Internal event system | 🟡 the event bus carries the agent on every event. Stored events and triggers are slice 3 |

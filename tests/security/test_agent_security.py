@@ -199,7 +199,11 @@ def test_a_task_whose_worker_died_is_neither_lost_nor_run_twice(vanthor):
     recovered: list[dict] = []
     deadline = time.monotonic() + 120
     while not recovered and time.monotonic() < deadline:
-        summary = shown(vanthor, "agents", "run-due")
+        start = vanthor("agents", "run-due", "--json")
+        summary = json.loads(start.stdout)
+        # The start that takes back a task with no attempts left says so with
+        # its exit code: a task failed in it. Every other start exits 0.
+        assert start.returncode == (1 if summary["recovered"] else 0), start.stderr
         ran += summary["tasks"]
         recovered += summary["recovered"]
         if not recovered:

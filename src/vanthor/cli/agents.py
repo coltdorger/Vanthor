@@ -20,7 +20,10 @@ changes an agent or the queue, and model output is never an argument here.
 * **Nothing here creates a database except** ``create``.
 
 An answer shown by ``task`` is model output and is printed as untrusted
-text. ``--json`` is the way to get it exactly as it was stored.
+text: control characters are removed, and a line break in it (or in the
+objective) continues behind an indent, so stored text can't draw a line that
+looks like one of this command's own. ``--json`` is the way to get it exactly
+as it was stored.
 """
 
 from __future__ import annotations
@@ -35,14 +38,16 @@ from pydantic import ValidationError
 
 from vanthor.cli import security, worker
 from vanthor.cli.approval import confirm
-from vanthor.cli.policy import known_tools
-from vanthor.cli.worker import OpenRun, open_store
+from vanthor.cli.policy import known_tools, tool_origins
+from vanthor.cli.worker import OpenRun, indented, open_store
 from vanthor.config.settings import Settings
 from vanthor.core.errors import ConfigurationError, PluginError, StorageError
 from vanthor.gateway.accounting import format_money
 from vanthor.gateway.factory import PROVIDER_NAMES
 from vanthor.memory.agents import (
+    BUILTIN_ORIGIN,
     MAX_ATTEMPTS,
+    MAX_HAND_BACKS,
     TASK_STATUSES,
     AgentConfig,
     AgentMetrics,
@@ -57,6 +62,9 @@ from vanthor.observability.events import terminal_safe
 EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
 NOT_REQUIRED = "not_required"
 MAX_OBJECTIVE_SHOWN = 60
+# Where a multi-line value continues: under its first line, right of every
+# label and of the lines of the run list.
+_CONTINUATION = " " * 14
 
 
 class _UsageError(Exception):
@@ -357,10 +365,13 @@ def _config(args: argparse.Namespace, base: AgentConfig) -> AgentConfig:
         changes["tools"] = ()
     elif args.tool:
         changes["tools"] = tuple(dict.fromkeys(args.tool))
+    # Approvals named now are approvals of the tools as they are now: their
+    # origins are filled in by the caller, which knows the workspace's tools.
     if getattr(args, "no_approve", False):
-        changes["preapproved"] = ()
+        changes["preapproved"], changes["preapproved_from"] = (), {}
     elif args.approve:
         changes["preapproved"] = tuple(dict.fromkeys(args.approve))
+        changes["preapproved_from"] = {}
     try:
         return AgentConfig.model_validate({**base.model_dump(), **changes})
     except ValidationError as exc:
@@ -410,12 +421,23 @@ def _create_or_update(
         _found, existing = _agent(settings, args.agent)
         base = existing.config
     config = _config(args, base)
+    document = security.load_policy(settings).document
+    if args.approve and not getattr(args, "no_approve", False):
+        # Stored with the approval: which tool was meant, not only its name.
+        origins = tool_origins(document)
+        config = config.model_copy(
+            update={
+                "preapproved_from": {
+                    tool: origins[tool] for tool in config.preapproved if tool in origins
+                }
+            }
+        )
     if existing is not None and config == existing.config:
         print(
             terminal_safe(f"Nothing to change: agent {args.agent} is already like that."), file=out
         )
         return EXIT_OK
-    known = known_tools(settings, security.load_policy(settings).document)
+    known = known_tools(settings, document)
     unknown = sorted(set(config.tools) - set(known))
     if unknown:
         raise _UsageError(
@@ -507,7 +529,11 @@ def _enqueue(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
     if args.not_before is not None:
         try:
             available = datetime.fromisoformat(args.not_before)
-        except ValueError:
+            if available.tzinfo is not None:
+                # A moment at the edge of the calendar can be written with
+                # an offset and still have no UTC form (year 10000).
+                available = available.astimezone(UTC)
+        except (ValueError, OverflowError):
             available = None
         if available is None or available.tzinfo is None:
             raise _UsageError(
@@ -591,13 +617,24 @@ def _agent_lines(agent_id: str, config: AgentConfig, status: str = "") -> list[s
         f"  model:         {config.model or "the worker's (VANTHOR_MODEL)"}",
         f"  tools:         {', '.join(config.tools) or 'none'}",
         "  approved beforehand, every call: "
-        + (", ".join(config.preapproved) or "none (a tool that needs approval is declined)"),
+        + (
+            ", ".join(_approved(tool, config) for tool in config.preapproved)
+            or "none (a tool that needs approval is declined)"
+        ),
         f"  each run:      at most {_limits_text(config)}",
         f"  each task:     at most {config.max_attempts} attempt(s)",
     ]
     if config.instructions:
         lines.append(f"  instructions:  {config.instructions}")
     return lines
+
+
+def _approved(tool: str, config: AgentConfig) -> str:
+    """An approved tool with where it came from when it was approved."""
+    origin = config.preapproved_from.get(tool)
+    if origin is None:
+        return f"{tool} (origin not stored: declined until it is approved again)"
+    return f"{tool} (built-in)" if origin == BUILTIN_ORIGIN else f"{tool} (plugin {origin})"
 
 
 def _agent_json(agent: AgentRecord) -> dict[str, object]:
@@ -629,6 +666,7 @@ def _task_json(task: TaskRecord, *, full: bool = False) -> dict[str, object]:
         "attempts": task.attempts,
         "max_attempts": task.max_attempts,
         "run_count": task.runs,
+        "hand_backs": task.hand_backs,
         "objective": task.objective,
         "available_at": _iso(task.available_at),
         "created_at": _iso(task.created_at),
@@ -651,6 +689,8 @@ def _print_task(task: TaskRecord, runs: tuple[RunRecord, ...], out: TextIO) -> N
         f"  attempts:   {task.attempts} of {task.max_attempts}",
         f"  queued:     {_stamp(task.created_at)} UTC",
     ]
+    if task.hand_backs:
+        lines.append(f"  handed back: {task.hand_backs} of at most {MAX_HAND_BACKS} times")
     if task.status == "queued":
         lines.append(f"  not before: {_stamp(task.available_at)} UTC")
     if task.status == "running":
@@ -663,10 +703,13 @@ def _print_task(task: TaskRecord, runs: tuple[RunRecord, ...], out: TextIO) -> N
         lines.append(f"  last error: {task.error_code}: {task.error_message}")
     for line in lines:
         print(terminal_safe(line), file=out)
-    print(f"  objective:  {terminal_safe(task.objective, keep='\n\t')}", file=out)
+    # The two values that may span lines. Their further lines are indented
+    # past every label of this command, so text a person or a model stored
+    # can't continue as "  ended: ..." or as a run of its own.
+    print(f"  objective:  {indented(task.objective, _CONTINUATION)}", file=out)
     if task.result is not None:
         # Model output: untrusted text on its way to a terminal.
-        print(f"  answer:     {terminal_safe(task.result, keep='\n\t')}", file=out)
+        print(f"  answer:     {indented(task.result, _CONTINUATION)}", file=out)
     if runs:
         print("  runs, newest first:", file=out)
     for run in runs:

@@ -589,7 +589,9 @@ vanthor agents run-due         (cli/worker.py: started by cron, Task Scheduler o
   time limit plus a minute, so a hung worker loses the task too.
 - **One attempt unless a person said more.** Nobody knows how far a dead run got, so a task
   whose attempts are used up is `failed`, visibly, until `agents retry`. A run that ended
-  before its first model call did nothing and is handed back without using an attempt.
+  before its first model call because of the budget, the stop file or a cancellation did
+  nothing and is handed back without using an attempt, at most 8 times, waiting twice as long
+  each time. Any other early end is a counted attempt.
 - **The runtime is unchanged.** It already took `agent_id`, `tools`, `limits` and an approver.
   A background run is built by `cli/main.py` from the functions `vanthor run` uses, so there is
   one wiring of policy, plugins, budget and stop check, not two.

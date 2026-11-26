@@ -34,14 +34,22 @@ person asked for more. A task that has used its attempts and did not complete
 is ``failed``, visibly, until a person retries it. It is never run a second
 time by accident and never silently dropped.
 
-**An attempt that did nothing is handed back.** A run that ended before it
-made its first model call (the workspace's budget had nothing left, the stop
-file appeared) did no work and had no effect. It does not use up one of the
-task's attempts: the task goes back to the queue, to be tried again later.
+**An attempt that did nothing, for a reason that passes, is handed back.** A
+run that ended before it made its first model call *because the workspace's
+budget had nothing left, the stop file appeared or the run was cancelled*
+did no work and had no effect. It does not use up one of the task's attempts:
+the task goes back to the queue, to be tried again later. Those three causes
+are a list (:data:`HAND_BACK_CODES`), not "anything that happened early": a
+run that fails before its first model call for any other reason (a session
+that can't be loaded, a retrieval that fails) would fail the same way next
+time, so it is a counted attempt. And a hand-back is bounded too: a task
+that was handed back :data:`MAX_HAND_BACKS` times is ``failed``, visibly,
+instead of being claimed forever.
 """
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Literal, Protocol, Self, runtime_checkable
@@ -83,6 +91,27 @@ DEFAULT_LEASE_SECONDS = 120.0
 LEASE_GRACE_SECONDS = 60.0
 # How long a task that was handed back, or is to be tried again, waits.
 DEFAULT_RETRY_DELAY_SECONDS = 300.0
+# Why a run that ended before its first model call may be handed back
+# without using an attempt: the error codes of the three causes that pass by
+# themselves. ``workspace_budget``: the budget did not admit the run.
+# ``stopped``: the stop file. ``cancelled``: Ctrl-C, or the caller's
+# cancellation. They are the runtime's codes, written out because memory/
+# imports nothing but core/ (a test holds them against the runtime's own).
+BUDGET_CODE = "workspace_budget"
+STOPPED_CODE = "stopped"
+CANCELLED_CODE = "cancelled"
+HAND_BACK_CODES: frozenset[str] = frozenset({BUDGET_CODE, STOPPED_CODE, CANCELLED_CODE})
+# How often one task may be handed back before it is failed instead. Every
+# hand-back is a claim: two audit records and a run row. Without a bound, a
+# task whose run can never start would write those forever. Each hand-back
+# also doubles the wait, so eight of them span about ten hours at the default
+# delay: long enough for a daily budget to matter, short enough to end.
+MAX_HAND_BACKS = 8
+HANDED_BACK_TOO_OFTEN = "handed_back_too_often"
+# Where a tool that was approved beforehand came from, when it is not a
+# plugin's. Parentheses can't be part of a plugin's name, so this can never
+# be mistaken for one.
+BUILTIN_ORIGIN = "(built-in)"
 
 # The shape of a tool name (``vanthor.tools.base``), written out because
 # memory/ imports nothing but core/.
@@ -120,6 +149,12 @@ class AgentConfig(_Frozen):
     # Tools the operator approved beforehand. In a background run nobody can
     # be asked, so a tool that needs approval runs only if it is named here.
     preapproved: tuple[ToolName, ...] = Field(default=(), max_length=MAX_AGENT_TOOLS)
+    # Where each of those tools came from when it was approved: a plugin's
+    # name, or BUILTIN_ORIGIN. An approval is for a tool *of that origin*.
+    # If the name later belongs to something else (a plugin was enabled that
+    # brings a tool of the same name), the approval does not carry over. A
+    # tool with no origin stored is not approved.
+    preapproved_from: dict[ToolName, str] = Field(default_factory=dict, max_length=MAX_AGENT_TOOLS)
     max_iterations: int = Field(default=8, ge=1, le=100)
     max_tool_calls: int = Field(default=16, ge=0, le=500)
     timeout_seconds: float = Field(default=60.0, gt=0, le=3600)
@@ -141,6 +176,11 @@ class AgentConfig(_Frozen):
             )
         if len(set(self.preapproved)) != len(self.preapproved):
             raise ValueError("a tool is approved twice")
+        stray = sorted(set(self.preapproved_from) - set(self.preapproved))
+        if stray:
+            raise ValueError(f"{', '.join(stray)} has an origin but is not approved beforehand")
+        if any(not 1 <= len(origin) <= 64 for origin in self.preapproved_from.values()):
+            raise ValueError("the origin of an approved tool must be 1 to 64 characters")
         return self
 
 
@@ -172,6 +212,8 @@ class TaskRecord(_Frozen):
     max_attempts: int = Field(ge=1)
     # Every claim, counted or handed back. Numbers the task's runs.
     runs: int = Field(ge=0)
+    # How often it was handed back since it was queued or last retried.
+    hand_backs: int = Field(default=0, ge=0)
     # Not claimed before this moment.
     available_at: datetime
     created_at: datetime
@@ -215,8 +257,9 @@ class TaskOutcome(_Frozen):
     # The execution's terminal state (``completed``, ``failed``, ...).
     state: str = Field(pattern=r"^[a-z_]{1,32}$")
     execution_id: str = Field(default="", max_length=64)
-    # False when the run ended before its first model call: nothing was
-    # done, and the attempt is handed back instead of counted.
+    # False when the run ended before its first model call. Nothing was
+    # done, and the attempt is handed back instead of counted if
+    # ``error_code`` is one of HAND_BACK_CODES.
     attempted: bool = True
     result: str | None = Field(default=None, max_length=MAX_RESULT_CHARS)
     error_code: str = Field(default="", max_length=64)
@@ -239,6 +282,8 @@ class Finished(_Frozen):
     # written, and the task is whatever it has become since.
     accepted: bool
     task: TaskRecord | None = None
+    # True: the run did nothing and did not use up an attempt.
+    handed_back: bool = False
 
 
 class RunRecord(_Frozen):
@@ -387,9 +432,17 @@ class TaskQueue(Protocol):
         """The scope's newest tasks, newest first."""
         ...
 
-    def next_due(self, scope: Scope, *, agent_id: str | None = None) -> TaskRecord | None:
+    def next_due(
+        self,
+        scope: Scope,
+        *,
+        agent_id: str | None = None,
+        skip_agents: Collection[str] = (),
+    ) -> TaskRecord | None:
         """The task a worker would claim next, changing nothing: the oldest
-        queued task of an enabled agent whose time has come."""
+        queued task of an enabled agent whose time has come. ``skip_agents``
+        names agents whose tasks are passed over (a worker that could not
+        set up one agent's runs goes on with the others)."""
         ...
 
     def claim(
@@ -432,7 +485,14 @@ class TaskQueue(Protocol):
         retry_delay_seconds: float = DEFAULT_RETRY_DELAY_SECONDS,
     ) -> Finished:
         """Report how a claimed task's run ended. Written only if the claim
-        is still this worker's."""
+        is still this worker's.
+
+        A run that completed completes the task. One that did not is a
+        counted attempt, unless it ended before its first model call for one
+        of HAND_BACK_CODES: then the task is handed back, waits twice as
+        long as after its previous hand-back, and is failed as
+        ``handed_back_too_often`` at the MAX_HAND_BACKS-th.
+        """
         ...
 
     def recover_expired(self, scope: Scope) -> tuple[Recovered, ...]:
@@ -450,7 +510,8 @@ class TaskQueue(Protocol):
 
     def retry_task(self, scope: Scope, task_id: str, *, actor: str) -> TaskRecord:
         """Put a failed or cancelled task back in the queue with one more
-        attempt. A person's decision that running it again is safe."""
+        attempt, and its hand-backs counted from zero again. A person's
+        decision that running it again is safe."""
         ...
 
     def list_runs(

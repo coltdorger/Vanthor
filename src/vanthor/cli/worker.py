@@ -30,6 +30,11 @@ How a task is kept from running twice or vanishing is in
 :mod:`vanthor.memory.agents`: the claim, its lease and its token. This module
 is the worker's side of it. :class:`LeaseKeeper` extends the claim while the
 run goes on, and ends the run when the claim turns out to be lost.
+
+The moment between the end of a run and the write that records it is the
+one where a finished run can still be lost. So the claim is kept alive until
+that write is done, the write is tried again when the database is busy, and
+a Ctrl-C that arrives in between waits for it (:func:`_record_outcome`).
 """
 
 from __future__ import annotations
@@ -38,7 +43,8 @@ import argparse
 import json
 import secrets
 import threading
-from collections.abc import Callable, Iterable
+import time
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol, TextIO
@@ -55,16 +61,21 @@ from vanthor.gateway.accounting import PriceTable
 from vanthor.gateway.provider import ModelProvider
 from vanthor.memory import AuditLog, Retriever
 from vanthor.memory.agents import (
+    BUDGET_CODE,
+    BUILTIN_ORIGIN,
     COMPLETED,
     DEFAULT_LEASE_SECONDS,
     DEFAULT_RETRY_DELAY_SECONDS,
+    HANDED_BACK_TOO_OFTEN,
     MAX_ERROR_CHARS,
     MAX_LEASE_SECONDS,
     MAX_RESULT_CHARS,
     MIN_LEASE_SECONDS,
+    STOPPED_CODE,
     AgentConfig,
     AgentRecord,
     Claim,
+    Finished,
     TaskOutcome,
     TaskQueue,
     TaskRecord,
@@ -88,6 +99,20 @@ LEASE_LOST_SOURCE = "lease_lost"
 # room for two missed beats (a busy database, a slow disk) before the lease
 # runs out under a worker that is alive.
 HEARTBEATS_PER_LEASE = 3
+# How many beats in a row may fail before the claim counts as lost. As many
+# as a lease has: after that long without one extension the lease has run
+# out, whatever the reason the database gave.
+MAX_FAILED_BEATS = HEARTBEATS_PER_LEASE
+# How long to wait before each further try to record a run's outcome when
+# the database refuses the write. Each try also waits the database's own
+# busy timeout, so this is about 45 seconds in all, well inside a lease that
+# is still being extended.
+FINISH_RETRY_SECONDS: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0, 8.0)
+# What a task is reported as when its run ended and the outcome could not be
+# written. Not a task status: the task is still ``running`` in the database.
+UNREPORTED = "unreported"
+# A hand-back for one of these would meet every other task of this start too.
+_HALTING_CODES = frozenset({BUDGET_CODE, STOPPED_CODE})
 
 
 class RunUnavailable(Exception):
@@ -129,13 +154,26 @@ class BackgroundApprover:
     approved, and recorded as ``preapproved``. Everything else is declined
     and recorded as ``non_interactive``: the tool call fails, the model is
     told so, and the run goes on within its limits.
+
+    An approval is for a tool *from where it came from when it was given*:
+    a plugin, or the built-in tools. ``origins`` is what was stored with the
+    approval. A tool of the approved name that now comes from somewhere else
+    (a plugin enabled since then brings one) is a different tool, and is
+    declined. So is a tool with no origin stored.
     """
 
-    def __init__(self, preapproved: Iterable[str] = ()) -> None:
+    def __init__(
+        self, preapproved: Iterable[str] = (), origins: Mapping[str, str] | None = None
+    ) -> None:
         self._preapproved = frozenset(preapproved)
+        self._origins = dict(origins or {})
 
     async def request(self, request: ApprovalRequest) -> ApprovalResponse:
-        if request.tool_name in self._preapproved:
+        origin = request.plugin or BUILTIN_ORIGIN
+        if (
+            request.tool_name in self._preapproved
+            and self._origins.get(request.tool_name) == origin
+        ):
             return ApprovalResponse(approved=True, method=PREAPPROVED)
         return ApprovalResponse(approved=False, method=NON_INTERACTIVE)
 
@@ -152,7 +190,13 @@ class LeaseKeeper:
     When the store says the claim is no longer this worker's, the run is
     interrupted at once: whatever it would still do, it would do to a task
     that belongs to someone else now. A beat that fails (the database was
-    busy) is tried again at the next one.
+    busy) is tried again at the next one. ``MAX_FAILED_BEATS`` failures in a
+    row are a lost claim too: by then a whole lease has gone by without an
+    extension, so the task may already be someone else's.
+
+    The keeper goes on until :meth:`stop`, which the worker calls once the
+    run's outcome is recorded, not when the run ends: the claim has to live
+    as long as the write that ends it may take.
     """
 
     def __init__(
@@ -182,11 +226,16 @@ class LeaseKeeper:
         return self
 
     def __exit__(self, *_: object) -> None:
-        self._done.set()
+        self.stop()
         # A beat in flight is over within the database's busy timeout.
         self._thread.join(timeout=30)
 
+    def stop(self) -> None:
+        """No further beats. A beat in flight still ends by itself."""
+        self._done.set()
+
     def _beat(self) -> None:
+        failed = 0
         while not self._done.wait(self._interval):
             try:
                 held = self._queue.heartbeat(
@@ -196,13 +245,23 @@ class LeaseKeeper:
                     lease_seconds=self._lease,
                 )
             except StorageError:
+                failed += 1
+                if failed < MAX_FAILED_BEATS:
+                    continue
+                held = False
+            else:
+                failed = 0
+            if held:
                 continue
-            if not held:
-                self.lost = True
-                self._token.interrupt(
-                    "this worker no longer holds the task's lease", source=LEASE_LOST_SOURCE
-                )
+            if self._done.is_set():
+                # The worker ended the claim itself while this beat was on
+                # its way: that is not a claim lost.
                 return
+            self.lost = True
+            self._token.interrupt(
+                "this worker no longer holds the task's lease", source=LEASE_LOST_SOURCE
+            )
+            return
 
 
 def open_store(path: Path) -> SQLiteAgentStore:
@@ -252,10 +311,18 @@ class _Report:
     recovered: list[dict[str, object]] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     interrupted: bool = False
+    # True: nothing more is claimed in this start (``problems`` says why).
+    halted: bool = False
 
     @property
     def failed(self) -> bool:
-        return bool(self.problems) or any(task["status"] != COMPLETED for task in self.tasks)
+        return (
+            bool(self.problems)
+            or any(task["status"] != COMPLETED for task in self.tasks)
+            # A task that was taken back and has no attempts left has failed,
+            # in this start, even though this worker never ran it.
+            or any(task["status"] == "failed" for task in self.recovered)
+        )
 
 
 def run_due(
@@ -288,10 +355,20 @@ def run_due(
             print(terminal_safe(f"[WORKER] {text}"), file=err)
 
     path, scope = settings.database_path(), settings.scope()
-    if has_agent_tables(path):
-        # Looking for work must not create a database: with none there is
-        # no agent, so there is nothing to do.
-        queue = open_store(path)
+    # Looking for work must not create a database: with none there is no
+    # agent, so there is nothing to do.
+    queue = open_store(path) if has_agent_tables(path) else None
+    if args.agent is not None and (queue is None or queue.get_agent(scope, args.agent) is None):
+        # A name that is not an agent is a mistake in the command (a typo in
+        # a crontab), not an empty queue: "nothing is due" would hide it.
+        print(terminal_safe(f"error: there is no agent {args.agent} for {scope}"), file=err)
+        return EXIT_USAGE
+    if queue is None:
+        # The stop file is reported whether or not there is work it stops.
+        stopped = stop_reason()
+        if stopped is not None:
+            report.problems.append(f"nothing was claimed: {stopped}")
+    else:
         try:
             _work(args, settings, scope, queue, report, say, err, open_run, stop_reason)
         except StorageError as exc:
@@ -314,11 +391,14 @@ def _work(
     stop_reason: Callable[[], str | None],
 ) -> None:
     verbose = not args.quiet and not args.json
+    # Agents whose runs could not be set up in this start. Their tasks stay
+    # queued and are passed over: one agent that is misconfigured must not
+    # keep the others' tasks from running.
+    skipped: set[str] = set()
     # A claim that is lost to another worker is not a task run, so the loop
     # is bounded on its own, not only by the tasks it runs.
-    for _ in range(args.max_tasks * 3 + 10):
-        if len(report.tasks) >= args.max_tasks or report.interrupted:
-            return
+    lost_claims, most_lost_claims = 0, args.max_tasks * 3 + 10
+    while len(report.tasks) < args.max_tasks and not report.interrupted and not report.halted:
         stopped = stop_reason()
         if stopped is not None:
             # Before anything is claimed: what is queued stays queued.
@@ -333,42 +413,53 @@ def _work(
             report.recovered.append(
                 {"task": lost.task.id, "agent": lost.task.agent_id, "status": lost.task.status}
             )
-        due = queue.next_due(scope, agent_id=args.agent)
+        due = queue.next_due(scope, agent_id=args.agent, skip_agents=skipped)
         if due is None:
             return
         agent = queue.get_agent(scope, due.agent_id)
-        if agent is None or agent.status != "enabled":
-            continue  # changed since it was looked up: look again
-        try:
-            parts = open_run(_agent_settings(settings, agent), err, announce=verbose)
-        except RunUnavailable as exc:
-            # Nothing was claimed, so the task is still queued, untouched.
-            # The same problem would meet the next task, so this worker
-            # stops and says why, and its exit code says it too.
-            security.close_plugin_hosts()
-            report.problems.append(
-                f"task {due.id} of agent {agent.id} was not started and is still queued: {exc}"
-            )
-            return
-        try:
-            claim = queue.claim(
-                scope,
-                due.id,
-                worker=report.worker,
-                agent_revision=agent.revision,
-                lease_seconds=args.lease_seconds,
-            )
-            if claim is None:
-                continue  # another worker took it, or its agent changed
-            say(
-                f"Claimed task {claim.task.id} for agent {agent.id} "
-                f"(attempt {claim.task.attempts} of {claim.task.max_attempts})"
-            )
-            _run_claim(args, settings, scope, queue, claim, parts, report, say, err, stop_reason)
-        finally:
-            # A task's plugin host processes end with the task (ADR-0019).
-            security.close_plugin_hosts()
-    report.problems.append("stopped: too many claims were lost to other workers")
+        claim: Claim | None = None
+        if agent is not None and agent.status == "enabled":
+            try:
+                parts = open_run(_agent_settings(settings, agent), err, announce=verbose)
+            except RunUnavailable as exc:
+                # Nothing was claimed, so the agent's tasks are still queued,
+                # untouched. The same problem would meet its next task, so
+                # the agent is passed over for the rest of this start. The
+                # other agents go on, and the exit code still says that
+                # something was not started.
+                security.close_plugin_hosts()
+                skipped.add(agent.id)
+                report.problems.append(
+                    f"task {due.id} of agent {agent.id} was not started and is still queued, "
+                    f"and so are the agent's other tasks: {exc}"
+                )
+                continue
+            try:
+                claim = queue.claim(
+                    scope,
+                    due.id,
+                    worker=report.worker,
+                    agent_revision=agent.revision,
+                    lease_seconds=args.lease_seconds,
+                )
+                if claim is not None:
+                    say(
+                        f"Claimed task {claim.task.id} for agent {agent.id} "
+                        f"(attempt {claim.task.attempts} of {claim.task.max_attempts})"
+                    )
+                    _run_claim(
+                        args, settings, scope, queue, claim, parts, report, say, err, stop_reason
+                    )
+            finally:
+                # A task's plugin host processes end with the task (ADR-0019).
+                security.close_plugin_hosts()
+        if claim is None:
+            # Another worker took it, or its agent changed since it was
+            # looked up: look again, but not forever.
+            lost_claims += 1
+            if lost_claims > most_lost_claims:
+                report.problems.append("stopped: too many claims were lost to other workers")
+                return
 
 
 def _agent_settings(settings: Settings, agent: AgentRecord) -> Settings:
@@ -437,27 +528,33 @@ def _run_claim(
         events.add(JsonlSink(args.events_file))
     token = CancellationToken()
     keeper = LeaseKeeper(queue, scope, claim, token, lease_seconds=args.lease_seconds)
-    try:
-        runtime = AgentRuntime(
-            provider=parts.provider,
-            registry=parts.registry,
-            policy=parts.policy,
-            approver=BackgroundApprover(config.preapproved),
-            audit=parts.audit,
-            audit_key=parts.audit_key,
-            model=parts.model,
-            limits=limits_of(config),
-            events=events,
-            prices=parts.prices,
-            context=ContextBuilder(
-                system_prompt=system_prompt(config), budget=settings.context_budget()
-            ),
-            knowledge=parts.knowledge,
-            spending=parts.spending,
-            stop_check=stop_reason,
-            secrets=parts.broker,
-        )
-        with keeper, handling_interrupts(InterruptHandler(token, err, announce=verbose)):
+    handler = InterruptHandler(token, err, announce=verbose)
+    # One block from before the run to after the write that records it. The
+    # keeper extends the claim for all of it, and a Ctrl-C in any part of it
+    # goes to the handler: during the run it ends the run, after the run it
+    # only marks the token, and the worker stops once the outcome is stored.
+    # (The second Ctrl-C still ends the process at once: see cli/interrupt.)
+    with keeper, handling_interrupts(handler):
+        try:
+            runtime = AgentRuntime(
+                provider=parts.provider,
+                registry=parts.registry,
+                policy=parts.policy,
+                approver=BackgroundApprover(config.preapproved, config.preapproved_from),
+                audit=parts.audit,
+                audit_key=parts.audit_key,
+                model=parts.model,
+                limits=limits_of(config),
+                events=events,
+                prices=parts.prices,
+                context=ContextBuilder(
+                    system_prompt=system_prompt(config), budget=settings.context_budget()
+                ),
+                knowledge=parts.knowledge,
+                spending=parts.spending,
+                stop_check=stop_reason,
+                secrets=parts.broker,
+            )
             execution = runtime.run_sync(
                 task.objective,
                 agent_id=claim.agent.id,
@@ -466,20 +563,21 @@ def _run_claim(
                 tools=frozenset(config.tools) & known,
                 cancel=token,
             )
-        outcome = _outcome(execution)
-    except Exception as exc:
-        # The runtime does not raise for a run that failed. Whatever this
-        # is, the task must not be left to wait for its lease: it is
-        # reported as a failed attempt, in the harness's words only.
-        outcome = TaskOutcome(
-            state="failed",
-            error_code="worker_error",
-            error_message=f"the worker failed while running the task ({type(exc).__name__})",
+            outcome = _outcome(execution)
+        except Exception as exc:
+            # The runtime does not raise for a run that failed. Whatever this
+            # is, the task must not be left to wait for its lease: it is
+            # reported as a failed attempt, in the harness's words only.
+            outcome = TaskOutcome(
+                state="failed",
+                error_code="worker_error",
+                error_message=f"the worker failed while running the task ({type(exc).__name__})",
+            )
+        finished, problem, late_interrupt = _record_outcome(
+            queue, scope, claim, outcome, keeper, args.retry_delay, say
         )
-    report.interrupted = token.source == "interrupt"
-    finished = queue.finish(
-        scope, task.id, claim.lease_token, outcome, retry_delay_seconds=args.retry_delay
-    )
+        keeper.stop()
+    report.interrupted = token.source == "interrupt" or handler.count > 0 or late_interrupt
     entry: dict[str, object] = {
         "task": task.id,
         "agent": claim.agent.id,
@@ -487,8 +585,21 @@ def _run_claim(
         "execution_id": outcome.execution_id or None,
         "state": outcome.state,
         "error_code": outcome.error_code or None,
-        "recorded": finished.accepted,
+        "recorded": finished is not None and finished.accepted,
     }
+    if finished is None:
+        # The run ended and nothing could be written about it. The task is
+        # still claimed. Nothing else is started: the database that refused
+        # this write would refuse the next one.
+        entry["status"] = UNREPORTED
+        report.tasks.append(entry)
+        report.halted = True
+        report.problems.append(
+            f"task {task.id} ended ({outcome.state}) and its outcome could not be recorded: "
+            f"{problem}. It is still claimed. When its lease runs out it is taken back as "
+            "lease_expired, and is run again only if it has attempts left"
+        )
+        return
     if not finished.accepted or finished.task is None:
         # The lease ran out and the task was taken back, or the keeper saw
         # that it was. The run's result is not the task's result.
@@ -501,7 +612,73 @@ def _run_claim(
         return
     entry["status"] = finished.task.status
     report.tasks.append(entry)
-    say(_ending(finished.task, outcome))
+    say(_ending(finished.task, outcome, handed_back=finished.handed_back))
+    if finished.handed_back and outcome.error_code in _HALTING_CODES:
+        # The budget has no room, or the stop file is there. The next task
+        # would be claimed only to be handed back as well.
+        report.halted = True
+        report.problems.append(
+            f"stopped after task {task.id} was handed back ({outcome.error_code}): "
+            "nothing else was claimed"
+        )
+
+
+def _record_outcome(
+    queue: TaskQueue,
+    scope: Scope,
+    claim: Claim,
+    outcome: TaskOutcome,
+    keeper: LeaseKeeper,
+    retry_delay: float,
+    say: Callable[[str], None],
+) -> tuple[Finished | None, str, bool]:
+    """Write how a claimed task's run ended, and do not give up early.
+
+    Returns the queue's answer (None if the write never succeeded), what the
+    last failure was, and whether a Ctrl-C arrived meanwhile.
+
+    A run that has ended exists only in this process until this write is
+    done. If the worker stopped at the first "database is locked", the task
+    would sit in ``running`` until its lease ran out and then be recovered
+    as ``lease_expired``: a completed run recorded as abandoned, and run a
+    second time if the task has attempts left. So:
+
+    * The write is tried again, with a growing pause, for as long as the
+      claim is still this worker's (the keeper goes on extending it).
+    * A ``KeyboardInterrupt`` here is put off, once: the write is tried
+      again and the caller is told, so the worker stops *after* the outcome
+      is stored. Normally the signal handler is in place and no
+      ``KeyboardInterrupt`` is raised at all. This is for where it could
+      not be installed. A second one is not caught.
+    """
+    interrupted = False
+    pauses = iter(FINISH_RETRY_SECONDS)
+    pause = 0.0
+    while True:
+        try:
+            if pause:
+                time.sleep(pause)
+            finished = queue.finish(
+                scope,
+                claim.task.id,
+                claim.lease_token,
+                outcome,
+                retry_delay_seconds=retry_delay,
+            )
+            return finished, "", interrupted
+        except KeyboardInterrupt:
+            if interrupted:
+                raise
+            interrupted, pause = True, 0.0
+        except StorageError as exc:
+            following = next(pauses, None)
+            if following is None or keeper.lost:
+                return None, exc.message, interrupted
+            pause = following
+            say(
+                f"The outcome of task {claim.task.id} could not be recorded ({exc.message}): "
+                f"trying again in {pause:g} s"
+            )
 
 
 def _outcome(execution: Execution) -> TaskOutcome:
@@ -510,7 +687,9 @@ def _outcome(execution: Execution) -> TaskOutcome:
         state=execution.state.value,
         execution_id=execution.id,
         # A run that never reached a model call did nothing that could have
-        # had an effect: tools only run in answer to a model.
+        # had an effect: tools only run in answer to a model. Whether that
+        # hands the task back is the queue's decision, by the error code:
+        # only a cause that passes by itself does (HAND_BACK_CODES).
         attempted=execution.iterations > 0,
         result=None if execution.result is None else execution.result[:MAX_RESULT_CHARS],
         error_code=(execution.error_code or "")[:64],
@@ -525,11 +704,17 @@ def _outcome(execution: Execution) -> TaskOutcome:
     )
 
 
-def _ending(task: TaskRecord, outcome: TaskOutcome) -> str:
+def _ending(task: TaskRecord, outcome: TaskOutcome, *, handed_back: bool = False) -> str:
     if task.status == COMPLETED:
         return f"Task {task.id} completed"
     why = f"{outcome.state}: {outcome.error_code or 'no error code'}"
-    if task.status == "queued" and not outcome.attempted:
+    if task.error_code == HANDED_BACK_TOO_OFTEN:
+        return (
+            f"Task {task.id} failed: it was handed back {task.hand_backs} times before a first "
+            f"model call ({why}) and is not tried again by itself. "
+            f"`vanthor agents retry {task.id}` puts it back in the queue"
+        )
+    if task.status == "queued" and handed_back:
         return (
             f"Task {task.id} was handed back before its first model call ({why}). It is "
             f"queued again and will be tried after {task.available_at:%Y-%m-%d %H:%M:%S} UTC"
@@ -561,11 +746,28 @@ def _summarize(
         }
         print(json.dumps(shown, indent=2), file=out)
     else:
-        if not report.tasks and not report.problems:
+        if not report.tasks and not report.problems and not report.recovered:
             print(terminal_safe(f"Nothing is due for {scope}."), file=out)
+        # Part of the summary, so shown under --quiet as well: a task that
+        # failed while nobody was looking is what the summary is for.
+        for lost in report.recovered:
+            line = f"{lost['task']}  {lost['agent']}  abandoned (lease_expired) -> {lost['status']}"
+            print(terminal_safe(line), file=out)
         for task in report.tasks:
             code = f" ({task['error_code']})" if task["error_code"] else ""
             line = f"{task['task']}  {task['agent']}  {task['state']}{code} -> {task['status']}"
             print(terminal_safe(line), file=out)
     for problem in report.problems:
-        print(terminal_safe(f"error: {problem}", keep="\n"), file=err)
+        print(indented(f"error: {problem}", "       "), file=err)
+
+
+def indented(text: str, indent: str) -> str:
+    """``text`` made safe for a terminal, with every line after the first
+    behind ``indent``.
+
+    For a value that may span lines and is shown among the harness's own
+    lines. A line break inside it can then never start a line that looks
+    like one of those: the harness's lines start further left.
+    """
+    first, *rest = terminal_safe(text, keep="\n\t").split("\n")
+    return "\n".join([first, *(f"{indent}{line}" for line in rest)])

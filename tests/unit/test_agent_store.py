@@ -15,8 +15,14 @@ from vanthor.core.errors import StorageError
 from vanthor.memory import Scope, SQLiteSecurityStore, SQLiteSessionStore
 from vanthor.memory.agents import (
     ABANDONED,
+    BUDGET_CODE,
+    CANCELLED_CODE,
+    HAND_BACK_CODES,
+    HANDED_BACK_TOO_OFTEN,
     LEASE_EXPIRED,
     LEASE_GRACE_SECONDS,
+    MAX_HAND_BACKS,
+    STOPPED_CODE,
     AgentConfig,
     AgentRegistry,
     Claim,
@@ -30,6 +36,11 @@ SCOPE = Scope(user_id="local", workspace_id="alpha")
 OTHER = Scope(user_id="local", workspace_id="beta")
 START = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
 ACTOR = "os:test"
+# Text that can't be part of an ID, a digest or a number, so "it is not in
+# the log" can be checked by looking for it. A task ID is random hex: any
+# short run of digits turns up in one sooner or later.
+OBJECTIVE = "ZQX-objective-sentinel"
+ANSWER = "ZQX-answer-sentinel"
 
 
 class Clock:
@@ -82,7 +93,7 @@ def claim_next(store: SQLiteAgentStore, worker: str = "wrk_a", **options: float)
 
 def done(**fields: object) -> TaskOutcome:
     return TaskOutcome.model_validate(
-        {"state": "completed", "execution_id": "exe_1", "result": "425", **fields}
+        {"state": "completed", "execution_id": "exe_1", "result": ANSWER, **fields}
     )
 
 
@@ -167,6 +178,12 @@ def test_a_configuration_cannot_approve_a_tool_the_agent_does_not_have():
         AgentConfig(tools=("calculator",), preapproved=("shell",))
     with pytest.raises(ValidationError, match="named twice"):
         AgentConfig(tools=("calculator", "calculator"))
+    with pytest.raises(ValidationError, match="has an origin but is not approved"):
+        AgentConfig(tools=("calculator",), preapproved_from={"calculator": "(built-in)"})
+    with pytest.raises(ValidationError, match="1 to 64 characters"):
+        AgentConfig(
+            tools=("calculator",), preapproved=("calculator",), preapproved_from={"calculator": ""}
+        )
     with pytest.raises(ValidationError):
         AgentConfig(max_iterations=1000)
     with pytest.raises(ValidationError):
@@ -188,6 +205,34 @@ def test_agents_and_tasks_of_another_workspace_do_not_exist_here(store):
     register(store, scope=OTHER)
     assert store.next_due(OTHER) is None
     assert store.get_task(SCOPE, task.id) is not None
+
+
+def test_agents_and_tasks_of_another_user_do_not_exist_here(store, db):
+    """The scope is the user *and* the workspace: the same workspace name
+    under another user is a different place."""
+    someone_else = Scope(user_id="someone-else", workspace_id=SCOPE.workspace_id)
+    register(store)
+    task = store.enqueue(SCOPE, "reporter", OBJECTIVE, actor=ACTOR)
+    assert store.get_agent(someone_else, "reporter") is None
+    assert store.list_agents(someone_else) == () and store.list_tasks(someone_else) == ()
+    assert store.get_task(someone_else, task.id) is None
+    assert store.next_due(someone_else) is None and store.metrics(someone_else) == ()
+    assert store.claim(someone_else, task.id, worker="wrk_b", agent_revision="x") is None
+    assert store.recover_expired(someone_else) == ()
+    with pytest.raises(StorageError, match="no task"):
+        store.retry_task(someone_else, task.id, actor=ACTOR)
+    # What the other user does with the same names stays theirs.
+    register(store, scope=someone_else)
+    theirs = store.enqueue(someone_else, "reporter", "theirs", actor=ACTOR)
+    claim = claim_next(store)
+    assert claim.task.id == task.id
+    assert store.finish(someone_else, task.id, claim.lease_token, done()).accepted is False
+    assert store.heartbeat(someone_else, task.id, claim.lease_token) is False
+    assert store.finish(SCOPE, task.id, claim.lease_token, done()).accepted is True
+    assert store.get_task(someone_else, theirs.id).status == "queued"
+    assert [run.task_id for run in store.list_runs(SCOPE)] == [task.id]
+    assert store.list_runs(someone_else) == ()
+    assert audit_types(db, someone_else) == ["agent.created", "task.enqueued"]
 
 
 def test_a_stored_agent_that_is_not_valid_is_an_error_not_a_default(store, db):
@@ -216,6 +261,45 @@ def test_tasks_are_claimed_first_in_first_out_when_their_time_has_come(store, cl
     assert store.next_due(SCOPE) is None
     clock.advance(3600)
     assert claim_next(store).task.id == later.id
+
+
+def test_a_worker_can_pass_over_agents_it_could_not_set_up(store, clock):
+    register(store, "first")
+    register(store, "second")
+    one = store.enqueue(SCOPE, "first", "one", actor=ACTOR)
+    two = store.enqueue(SCOPE, "second", "two", actor=ACTOR)
+    three = store.enqueue(SCOPE, "first", "three", actor=ACTOR)
+    assert store.next_due(SCOPE).id == one.id
+    assert store.next_due(SCOPE, skip_agents={"first"}).id == two.id
+    assert store.next_due(SCOPE, skip_agents={"second"}).id == one.id
+    assert store.next_due(SCOPE, skip_agents={"first", "second"}) is None
+    assert store.next_due(SCOPE, agent_id="first", skip_agents={"first"}) is None
+    # Passing over changes nothing: the tasks are where they were.
+    assert [task.id for task in store.list_tasks(SCOPE, status="queued")] == [
+        three.id,
+        two.id,
+        one.id,
+    ]
+
+
+def test_a_start_time_that_has_no_utc_form_is_refused(store):
+    """Year 9999 at UTC-12 is year 10000 in UTC. It used to escape as an
+    OverflowError from the timestamp conversion."""
+    from datetime import timezone
+
+    register(store)
+    for moment in (
+        datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone(timedelta(hours=-12))),
+        datetime(1, 1, 1, 0, 0, 0, tzinfo=timezone(timedelta(hours=14))),
+    ):
+        with pytest.raises(StorageError, match="expressible in UTC"):
+            store.enqueue(SCOPE, "reporter", "x", actor=ACTOR, available_at=moment)
+    assert store.list_tasks(SCOPE) == ()
+    # The last moment that does have one is accepted.
+    edge = datetime(9999, 12, 31, 23, 59, 59, tzinfo=UTC)
+    assert (
+        store.enqueue(SCOPE, "reporter", "x", actor=ACTOR, available_at=edge).available_at == edge
+    )
 
 
 def test_enqueue_refuses_what_could_not_be_run(store):
@@ -372,7 +456,7 @@ def test_a_short_time_limit_shortens_the_first_lease_too(store):
 # ================================================================ finishing
 def test_a_completed_run_completes_the_task_and_keeps_its_answer(store, db, clock):
     register(store)
-    store.enqueue(SCOPE, "reporter", "one", actor=ACTOR)
+    store.enqueue(SCOPE, "reporter", OBJECTIVE, actor=ACTOR)
     claim = claim_next(store)
     clock.advance(2)
     finished = store.finish(
@@ -383,7 +467,7 @@ def test_a_completed_run_completes_the_task_and_keeps_its_answer(store, db, cloc
     )
     task = finished.task
     assert finished.accepted and task is not None and task.status == "completed"
-    assert task.result == "425" and task.execution_id == "exe_1" and task.error_code == ""
+    assert task.result == ANSWER and task.execution_id == "exe_1" and task.error_code == ""
     assert task.finished_at == START + timedelta(seconds=2)
     assert task.lease_owner == "" and task.lease_expires_at is None
     (run,) = store.list_runs(SCOPE)
@@ -399,8 +483,12 @@ def test_a_completed_run_completes_the_task_and_keeps_its_answer(store, db, cloc
         "counted": True,
         "status": "completed",
     }
-    # The answer and the objective are not in the log.
-    assert "425" not in str(record.data)
+    # The answer and the objective are not in the log: in no record, in no field.
+    assert task.objective == OBJECTIVE
+    everything = "".join(
+        record.model_dump_json() for record in SQLiteSecurityStore(db).list_records(SCOPE)
+    )
+    assert task.id in everything and "ZQX" not in everything
     assert store.next_due(SCOPE) is None
 
 
@@ -443,7 +531,10 @@ def test_a_run_that_never_called_a_model_is_handed_back_and_not_counted(store, c
     store.enqueue(SCOPE, "reporter", "one", actor=ACTOR)
     claim = claim_next(store)
     outcome = TaskOutcome(
-        state="budget_exhausted", execution_id="exe_1", attempted=False, error_code="x"
+        state="budget_exhausted",
+        execution_id="exe_1",
+        attempted=False,
+        error_code="workspace_budget",
     )
     task = store.finish(
         SCOPE, claim.task.id, claim.lease_token, outcome, retry_delay_seconds=60
@@ -459,6 +550,151 @@ def test_a_run_that_never_called_a_model_is_handed_back_and_not_counted(store, c
     assert store.finish(SCOPE, again.task.id, again.lease_token, done()).accepted
     (metrics,) = store.metrics(SCOPE)
     assert (metrics.runs, metrics.completed, metrics.handed_back) == (1, 1, 1)
+
+
+@pytest.mark.parametrize(
+    ("state", "code"),
+    [
+        ("failed", "storage_error"),
+        ("failed", "embedding_error"),
+        ("failed", "session_conflict"),
+        ("timed_out", "timeout"),
+        ("failed", ""),
+    ],
+)
+def test_ending_early_for_a_reason_that_does_not_pass_is_a_counted_attempt(store, state, code):
+    """Only the budget, the stop file and a cancellation hand a task back.
+    Anything else that ended before the first model call would end the same
+    way next time: it uses the attempt, and a task with one attempt fails."""
+    register(store)
+    store.enqueue(SCOPE, "reporter", "one", actor=ACTOR)
+    claim = claim_next(store)
+    outcome = TaskOutcome(state=state, execution_id="exe_1", attempted=False, error_code=code)
+    finished = store.finish(SCOPE, claim.task.id, claim.lease_token, outcome)
+    task = finished.task
+    assert finished.accepted and finished.handed_back is False and task is not None
+    assert (task.status, task.attempts, task.hand_backs) == ("failed", 1, 0)
+    (run,) = store.list_runs(SCOPE)
+    assert run.counted is True and run.error_code == code
+    assert store.next_due(SCOPE) is None
+
+
+@pytest.mark.parametrize("code", sorted(HAND_BACK_CODES))
+def test_each_passing_cause_hands_a_task_back(store, code):
+    register(store)
+    store.enqueue(SCOPE, "reporter", "one", actor=ACTOR)
+    claim = claim_next(store)
+    outcome = TaskOutcome(state="cancelled", execution_id="exe_1", attempted=False, error_code=code)
+    finished = store.finish(SCOPE, claim.task.id, claim.lease_token, outcome)
+    assert finished.handed_back is True and finished.task is not None
+    assert (finished.task.status, finished.task.attempts, finished.task.hand_backs) == (
+        "queued",
+        0,
+        1,
+    )
+    # The same cause after a model call is an attempt: something was done.
+    claim = store.claim(SCOPE, claim.task.id, worker="wrk_a", agent_revision=claim.agent.revision)
+    assert claim is None  # it waits first
+
+
+def test_the_hand_back_codes_are_the_runtimes_own():
+    """memory/ can't import the runtime, so the codes are written out there.
+    This is what keeps the two from drifting apart."""
+    from vanthor.core.errors import BudgetExceeded
+    from vanthor.runtime import agent as runtime
+
+    assert BudgetExceeded.code == BUDGET_CODE
+    assert STOPPED_CODE == runtime.STOPPED
+    assert {BudgetExceeded.code, runtime.STOPPED, "cancelled"} == HAND_BACK_CODES
+
+
+def test_a_task_is_handed_back_a_bounded_number_of_times_and_waits_longer_each_time(
+    store, db, clock
+):
+    """A run that can never start must not be claimed forever: every claim
+    is two audit records and a run row."""
+    register(store)
+    task_id = store.enqueue(SCOPE, "reporter", "one", actor=ACTOR).id
+    refused = TaskOutcome(
+        state="budget_exhausted", execution_id="", attempted=False, error_code=BUDGET_CODE
+    )
+    waits: list[float] = []
+    for number in range(1, MAX_HAND_BACKS + 1):
+        claim = claim_next(store)
+        finished = store.finish(SCOPE, task_id, claim.lease_token, refused, retry_delay_seconds=60)
+        task = finished.task
+        assert finished.handed_back is True and task is not None
+        assert (task.attempts, task.hand_backs, task.runs) == (0, number, number)
+        if number < MAX_HAND_BACKS:
+            assert task.status == "queued" and store.next_due(SCOPE) is None
+            waits.append((task.available_at - clock.now).total_seconds())
+            clock.now = task.available_at
+    assert waits == [60 * 2**n for n in range(MAX_HAND_BACKS - 1)]
+    assert task.status == "failed" and task.error_code == HANDED_BACK_TOO_OFTEN
+    assert f"handed back {MAX_HAND_BACKS} times" in task.error_message
+    assert BUDGET_CODE in task.error_message and task.finished_at == clock.now
+    clock.advance(10 * 24 * 3600)
+    assert store.next_due(SCOPE) is None  # it stays failed
+    runs = store.list_runs(SCOPE)
+    assert len(runs) == MAX_HAND_BACKS and not any(run.counted for run in runs)
+    # The run row keeps the cause, the task says what became of it.
+    assert {run.error_code for run in runs} == {BUDGET_CODE}
+    types = audit_types(db)
+    assert types.count("task.claimed") == types.count("task.finished") == MAX_HAND_BACKS
+    last = SQLiteSecurityStore(db).list_records(SCOPE)[-1]
+    assert last.data["status"] == "failed" and last.data["counted"] is False
+
+    # A person's retry starts the count again.
+    retried = store.retry_task(SCOPE, task_id, actor=ACTOR)
+    assert (retried.status, retried.hand_backs, retried.attempts) == ("queued", 0, 0)
+    claim = claim_next(store)
+    assert store.finish(SCOPE, task_id, claim.lease_token, done()).accepted
+    assert SQLiteSecurityStore(db).verify(SCOPE).ok
+
+
+def test_the_wait_after_a_hand_back_never_exceeds_a_week(store, clock):
+    register(store)
+    task_id = store.enqueue(SCOPE, "reporter", "one", actor=ACTOR).id
+    refused = TaskOutcome(state="cancelled", attempted=False, error_code=STOPPED_CODE)
+    week = 7 * 24 * 3600
+    for _ in range(3):
+        claim = claim_next(store)
+        task = store.finish(
+            SCOPE, task_id, claim.lease_token, refused, retry_delay_seconds=week / 2
+        ).task
+        assert task is not None
+        assert (task.available_at - clock.now).total_seconds() <= week
+        clock.now = task.available_at
+    assert (task.available_at - (clock.now - timedelta(seconds=week))).total_seconds() == week
+
+
+def test_a_counted_attempt_does_not_reset_or_use_the_hand_backs(store, clock):
+    register(store, max_attempts=2)
+    task_id = store.enqueue(SCOPE, "reporter", "one", actor=ACTOR).id
+    claim = claim_next(store)
+    refused = TaskOutcome(state="cancelled", attempted=False, error_code=CANCELLED_CODE)
+    store.finish(SCOPE, task_id, claim.lease_token, refused, retry_delay_seconds=0)
+    claim = claim_next(store)
+    task = store.finish(SCOPE, task_id, claim.lease_token, failed(), retry_delay_seconds=0).task
+    assert task is not None and (task.status, task.attempts, task.hand_backs) == ("queued", 1, 1)
+    # A cancellation after a model call is an attempt, not a hand-back.
+    claim = claim_next(store)
+    late = TaskOutcome(state="cancelled", attempted=True, error_code=CANCELLED_CODE)
+    finished = store.finish(SCOPE, task_id, claim.lease_token, late)
+    assert finished.handed_back is False and finished.task is not None
+    assert (finished.task.status, finished.task.attempts) == ("failed", 2)
+
+
+def test_recovery_keeps_the_count_of_hand_backs(store, clock):
+    register(store, max_attempts=2)
+    task_id = store.enqueue(SCOPE, "reporter", "one", actor=ACTOR).id
+    claim = claim_next(store)
+    refused = TaskOutcome(state="cancelled", attempted=False, error_code=STOPPED_CODE)
+    store.finish(SCOPE, task_id, claim.lease_token, refused, retry_delay_seconds=0)
+    claim_next(store)
+    clock.advance(3600)
+    (recovered,) = store.recover_expired(SCOPE)
+    assert recovered.requeued and recovered.task.hand_backs == 1 and recovered.task.attempts == 1
 
 
 def test_a_report_with_the_wrong_token_changes_nothing(store):

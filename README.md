@@ -347,8 +347,10 @@ vanthor agents disable reporter            # its tasks stay queued and are not c
   task has one attempt, so it is then shown as `failed (lease_expired)` and waits for
   `vanthor agents retry TASK_ID`: nobody knows how far the dead run got. `--max-attempts N` on
   an agent or a task says that running it again is safe.
-- **A run that never reached a model call is handed back**, not counted: when the day's budget
-  is used up, the remaining tasks wait instead of failing.
+- **A run that never reached a model call is handed back**, not counted, when what stopped it
+  passes by itself (the workspace budget, the stop file, Ctrl-C): when the day's budget is used
+  up, the remaining tasks wait instead of failing. Each hand-back doubles the wait, and after
+  8 of them the task is `failed (handed_back_too_often)` until you retry it.
 
 A crontab line for it could be `*/10 * * * * vanthor agents run-due --quiet`. Nothing has been
 tried yet with a real model or a real scheduler. The reasoning and the plan for the rest of v0.5

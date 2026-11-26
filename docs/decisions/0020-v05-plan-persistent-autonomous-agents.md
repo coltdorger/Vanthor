@@ -155,6 +155,7 @@ An agent is a row keyed by (user, workspace, ID) holding a status and one JSON d
 |---|---|
 | `tools` | The tools a run is shown. **Empty by default.** It only narrows: the workspace policy still decides every call |
 | `preapproved` | Tools approved beforehand, every call. Must be a subset of `tools` |
+| `preapproved_from` | Where each approved tool came from when it was approved: a plugin's name, or `(built-in)`. The approval holds only for a tool of that origin (section 9, L2) |
 | `provider`, `model` | Who answers. Unset means the worker's environment decides |
 | `instructions` | Text added *after* the harness's own system prompt, never instead of it |
 | `max_iterations`, `max_tool_calls`, `timeout_seconds`, `max_total_tokens`, `max_cost` | The limits of each run. Copied from the settings when the agent is created, then stored |
@@ -222,7 +223,8 @@ taken back.
 **Peek, prepare, then claim.** The worker first looks at the next due task without changing it,
 then builds the run (provider, policy, plugins, budget, audit), and only then claims. If the run
 can't be built (a plugin changed since it was approved, the budget has no price for the model)
-nothing was claimed: the task is untouched, the worker stops and exits 1 with the reason. The
+nothing was claimed: the task is untouched, the worker passes that agent over for the rest of
+this start, goes on with the other agents, and exits 1 with the reason (section 9, M3). The
 claim names the agent revision the run was prepared for and is refused if the agent changed in
 between, so a pre-approval withdrawn a moment ago is not used.
 
@@ -244,12 +246,16 @@ that task, that it may be. That is "never twice by accident". And a task never l
 or goes quiet: after a crash it is `failed` with `lease_expired` and its run is `abandoned` in
 the history, which is "never silently lost".
 
-One rule softens this where it is safe to: **an attempt that did nothing is handed back.** A run
-that ended before its first model call (the budget admitted nothing, the stop file appeared)
-executed no tool and cost nothing, because tools only run in answer to a model. It does not use
-up an attempt. The task returns to the queue and waits (`--retry-delay`, 5 minutes by default)
-so that a worker does not spin on it. Without this rule a day's budget running out would fail
-every queued task, and a person would have to retry each by hand the next morning.
+One rule softens this where it is safe to: **an attempt that did nothing, for a reason that
+passes by itself, is handed back.** A run that ended before its first model call because the
+workspace budget admitted nothing (`workspace_budget`), the stop file appeared (`stopped`) or
+it was cancelled (`cancelled`: Ctrl-C, SIGTERM) executed no tool, because tools only run in
+answer to a model. It does not use up an attempt. The task returns to the queue and waits
+(`--retry-delay`, 5 minutes by default, doubled after every hand-back) so that a worker does
+not spin on it. Without this rule a day's budget running out would fail every queued task, and
+a person would have to retry each by hand the next morning. The rule has two bounds, both added
+after the review (section 9, M2): any *other* early end is a counted attempt, and a task that
+was handed back 8 times is `failed` as `handed_back_too_often`.
 
 What is still possible, and should be known: worker A sleeps past its lease, B takes the task
 back, and A wakes and runs for up to one heartbeat interval before its next beat is refused.
@@ -296,6 +302,176 @@ metrics` adds them up per agent in Python, not SQL, for the reason the usage led
 are decimals stored as text, and two currencies are never added. A run whose cost is unknown is
 counted as unknown, not as zero. Abandoned runs are counted but not timed: they have no end of
 their own, only the moment someone noticed.
+
+### 9. Review fixes
+
+The independent review of this slice (commit `1599a97`) found one high, four medium and nine
+low problems. This section says what each one was, what changed, and what the change costs.
+Most of them have the same shape, and it is worth learning once: **the careful part of the
+design ended one step too early.** The claim was atomic and the run was bounded, but the write
+*after* the run was tried once. Handing a task back was safe, but nothing counted how often.
+The first task was prepared carefully, and its failure stopped everyone else's.
+
+**H1. A test looked for "425" in random hexadecimal.** The test that says "no objective and no
+answer is in the audit log" searched the whole log for the answer, `425`. The log is full of
+IDs and digests, and every so often one of them had those three digits in it. A
+first patch left the digests out of the search. That was still wrong: task, execution and
+worker IDs are random hex too.
+
+*Fix:* the test no longer looks for something that can occur by chance. The objective and the
+model's answer carry sentinels (`ZQX-objective-sentinel`, `ZQX-answer-sentinel`: no hex digit
+run, no number), and the whole log is searched for them, with no field left out. The unit test
+of the store had the same pattern and got the same fix. *Tradeoff:* the integration test now
+replaces one method of the mock provider, the one that phrases the answer, so that the answer
+can carry the sentinel. The answer still goes through the real runtime, worker and store.
+*What to learn:* a test that asserts an absence must look for something that can only be there
+if the bug is. "Flaky" is often the test telling you that it is checking the wrong thing.
+
+**M1. A completed run was lost when the database was busy for a moment.** A run ended, the
+worker called `finish`, and SQLite answered "database is locked" (another process was writing
+for longer than the 5-second busy timeout). The worker stopped. The task stayed `running` until
+its lease ran out, and was then recovered as `lease_expired`: a run that had *completed*,
+recorded as abandoned, its answer gone. With more than one attempt it was run a second time.
+That is exactly the "twice by accident" section 6 promises can't happen. A Ctrl-C between the
+end of the run and the write did the same.
+
+*Fix, in three parts:*
+
+1. The write is tried again, after 0.5, 1, 2, 4 and 8 seconds (about 45 seconds with the busy
+   timeouts), for as long as the claim is still the worker's.
+2. The lease keeper used to stop when the run ended. It now beats until the outcome is
+   recorded, so the claim does not run out underneath the retries.
+3. The signal handler that turns Ctrl-C into a clean cancellation used to be removed when the
+   run ended. It now stays until the outcome is written. A Ctrl-C in that window marks the
+   worker as interrupted, the write is finished, and then the worker stops with exit code 130.
+   Where the handler could not be installed, a `KeyboardInterrupt` in that window is caught
+   once and the write is tried again. A second Ctrl-C still ends the process at once, as
+   everywhere else: a person must always be able to get the terminal back.
+
+If the write never succeeds, the task is reported as `unreported` (in the summary, in the JSON
+with `"recorded": false`, and as an error with the database's message), the worker claims
+nothing more, and exits 1.
+
+*Tradeoffs:* a worker can now take about 45 seconds longer to exit when the database is locked
+for good. And `unreported` is honest but not a repair: the task is still taken back as
+`lease_expired` later, and the answer of that run is gone. Nothing short of a second place to
+write (a spool file next to the database) would fix that, and a second place to write is a
+second thing to keep consistent. It is left as a follow-up. `unreported` is a word in the
+worker's summary, not a task status: the database could not be written, so it can't hold it.
+
+**M2. A task could be handed back forever.** "A run that made no model call did nothing" was
+decided by one number (`iterations == 0`), and `max_attempts` does not count hand-backs. So a
+run that failed before its first model call for a reason that will never pass (the spending
+ledger can't be written, a stored session can't be read) was handed back, waited five minutes,
+was claimed again, and so on without end. Every round wrote a run row and two audit records to
+a log that can't be shortened.
+
+*Fix, in four parts:*
+
+1. **An allow-list.** A task is handed back only if its run made no model call *and* ended with
+   `workspace_budget`, `stopped` or `cancelled`. Those are the three causes that pass by
+   themselves: the budget's period ends, a person removes the stop file, a person who pressed
+   Ctrl-C starts the worker again. Anything else that ended early is a counted attempt. The
+   list lives in `memory/agents.py` and is applied by the store, inside the transaction, so a
+   worker can't hand back what the list does not name. `memory/` can't import the runtime, so
+   the codes are written out there, and a test holds them against the runtime's own.
+2. **A bound.** A new column, `hand_backs`, counts them per task. The 8th fails the task as
+   `handed_back_too_often`. `vanthor agents retry` sets the count back to zero.
+3. **A growing wait.** After each hand-back the task waits twice as long as after the one
+   before: 5, 10, 20 minutes and so on with the default delay, about ten and a half hours
+   before the 8th. Without that, the bound would make a budget hand-back pointless: 8 times 5
+   minutes is 40 minutes, and a daily budget that ran out at noon would fail every task by
+   one o'clock.
+4. **The worker stops after a hand-back for the budget or the stop file**, as it already did
+   when a run could not be set up. The next task would be claimed only to be handed back too.
+
+*Tradeoffs:* a task whose budget stays exhausted for longer than about ten hours now fails and
+needs a person. That is the price of a bound, and 8 and the doubling are judgment calls that
+are yours to change (`MAX_HAND_BACKS`). A person who cancels the same task with Ctrl-C eight
+times also fails it. And a hand-back still costs a claim: the cleaner design is to ask the
+budget *before* claiming, the way the stop file is asked. The spending ledger has no "would
+this be admitted" question yet, so that is a follow-up.
+
+*The column is in migration 7 itself, not in a migration 8.* A migration that has shipped must
+never be edited: databases that already ran it would not get the change. Migration 7 exists
+only on this branch (checked against `main` and `milestone/v0.5`), so no database in the world
+has run it, and editing it keeps the history one step shorter. A database created by an earlier
+commit of this branch has to be deleted and created again.
+
+*A nuance worth knowing:* "before its first model call" does not mean "before anything left
+the machine". The order inside a run is: stop check, budget reservation, knowledge retrieval,
+then the first model call. With knowledge retrieval on, the run embeds the objective, and with
+a hosted embedding model that is a network call that costs a little. So a run that is handed
+back because the stop file appeared or it was cancelled *after* retrieval has made one
+embedding request (a run the budget refused has not: the budget is asked first). It executed
+no tool, which is what the rule is about. A retrieval that can't read the knowledge store ends
+the run as `storage_error`, which is not on the list, so it is a counted attempt. An embedding
+call that fails does not end the run at all: retrieval falls back to keyword search.
+
+**M3. One agent that could not be set up blocked every other agent.** The worker looks at the
+oldest due task and prepares its run. If that failed (the agent names a provider that is not
+installed, there is no price for its model), the worker stopped. The task stayed first in the
+queue, so every later start stopped at the same place, and no other agent's task ran until
+someone noticed.
+
+*Fix:* the worker remembers that agent for the rest of the start and asks the queue for the
+oldest due task of any *other* agent (`next_due(..., skip_agents=...)`). The problem is
+reported once per agent, and the exit code is still 1. *Tradeoffs:* strict first-in-first-out
+across agents is given up for this one case, on purpose: a task of agent B can now run before
+an older task of agent A. Within an agent the order holds. And a problem that is really the
+workspace's (the policy can't be read) is now reported once for each agent that has a due task
+instead of once. The alternative, guessing which failures are the agent's own, would be wrong
+some of the time, and a repeated message costs less than a blocked queue.
+
+**M4. A start in which a task failed exited 0 and said "Nothing is due".** A worker died, the
+next start took its task back, the task had no attempts left and became `failed`. That start
+printed "Nothing is due" and exited 0, so cron's failure mail, the only thing watching, never
+fired. The reasoning had been "a recovered crash is not a new failure" (decision 14).
+
+*Fix:* a recovery that *fails* a task makes the start exit 1. Every recovered task is a line of
+the summary (`TASK  AGENT  abandoned (lease_expired) -> failed`), also under `--quiet`, which
+prints only the summary. "Nothing is due" is printed only when nothing was run and nothing was
+recovered. A task that was recovered and put back in the queue still does not change the exit
+code: it has not failed. *Tradeoff:* the failure is reported by the start that *notices* it,
+not the one that caused it, and only once: the next start is quiet again. An integration test
+asserted the old behaviour and was changed with it. That is a deliberate change of behaviour,
+not a weakened test: the new assertions are stricter (exit code, exact summary lines).
+
+**The lows that were fixed.**
+
+- **L1. A lease that can't be extended is a lost lease.** A heartbeat that failed with a
+  storage error was simply tried again at the next beat, forever. Three failures in a row (as
+  many beats as a lease has) now count as a lost lease and interrupt the run: by then a whole
+  lease has gone by without an extension, and another worker may hold the task. *Tradeoff:* a
+  database that is locked for two minutes now ends a healthy run, where before it might have
+  got through. It ends as cancelled, and usually can't be recorded either (M1), so it is
+  recovered as `lease_expired`. That is the cautious side of the choice in section 6.
+- **L2. An approval names the tool's origin.** `preapproved` was a list of names. If a plugin
+  enabled later brought a tool of an approved name, it inherited the approval. Each approval
+  now stores where the tool came from (`preapproved_from`: the plugin's name, or `(built-in)`,
+  which can't be a plugin's name because of the parentheses), and the background approver
+  declines when the tool that asks comes from somewhere else, or when no origin is stored.
+  `agents show` prints it. *Tradeoff:* an agent whose plugin is disabled and enabled again
+  keeps its approval (same origin), which is what a person would expect. The origin is a name,
+  not the plugin's digest: a plugin that changed must be approved again by `plugins enable`
+  anyway, and that is the check for the bytes.
+- **L3. Stored text could draw lines of `agents task`.** The objective and the answer were
+  printed with their line breaks, so a stored answer could continue as `  ended: ...` or as a
+  forged run. Lines after the first are now indented by 14 spaces, to the right of every label
+  the command prints. The same is done for an error in the worker's summary. *Tradeoff:* text
+  copied from the terminal has the indent in it. `--json` is the way to get it exactly.
+- **L5. `--not-before 9999-12-31T23:59:59-12:00` ended in a traceback.** That is a valid date
+  with no UTC form in a four-digit year. It is a usage error now (exit 2), and the store
+  refuses it too.
+- **L6. Two wrong exit codes of `run-due`.** With the stop file present and no database it
+  exited 0, where this ADR says a held start exits 1. And `--agent nosuch` said "Nothing is
+  due" and exited 0, which hides a typo in a crontab forever. It is a usage error now.
+
+**Left for a follow-up issue:** L4, L7 and L8, the rest of L9 (three of its missing tests were
+cheap and are in: the stop file appearing during a background run, the budget on a recovered
+run, and isolation by `user_id`), and what the fixes above opened: asking the budget before a
+claim, a place for the answer of an `unreported` run, and the same continuation indent for
+`vanthor run`'s own output.
 
 ## Alternatives considered
 
@@ -368,8 +544,10 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
 13. **Lease defaults.** Built: 120 seconds, a beat every third of it, and a hard end at the
     agent's time limit plus 60 seconds. **Recommendation:** keep them until real use says
     otherwise. `--lease-seconds` changes it per start.
-14. **`run-due` exits 1 when any task it ran did not complete.** A task that was only *taken
-    back* from a dead worker does not change the exit code. **Recommendation:** keep it. It
+14. **`run-due` exits 1 when any task it ran did not complete.** A task that was *taken back*
+    from a dead worker and returned to the queue does not change the exit code. One that was
+    taken back with no attempts left is a task that failed, and does (section 9, M4).
+    **Recommendation:** keep it. It
     makes cron's own failure mail useful without making a recovered crash look like a new one.
 
 ## Consequences
@@ -383,12 +561,14 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
 - Every task rebuilds its run from scratch: policy, plugins and provider. That is slower than
   keeping them (a plugin host process starts per task) and it is why a task always meets the
   current policy. It can be optimized later without changing what a task means.
-- A workspace's queue is strictly first in, first out. A problem that stops one task from being
-  *prepared* stops the worker, so the tasks behind it wait until it is fixed. `--agent` runs
-  another agent's tasks meanwhile. A task that fails while *running* does not block anything.
-- Tasks whose attempt did nothing are retried every `--retry-delay` for as long as the cause
-  lasts, each leaving a run row and two audit records. That is bounded and visible, and it is
-  noise on a day the budget is used up.
+- A workspace's queue is first in, first out, with one exception since the review: a problem
+  that stops one agent's task from being *prepared* makes the worker pass over that agent for
+  the rest of the start, so the other agents' tasks behind it still run. A task that fails
+  while *running* does not block anything.
+- A task whose attempt did nothing is tried again after `--retry-delay`, then after twice that,
+  and so on, at most 8 times, each leaving a run row and two audit records. Then it is
+  `failed`. A hand-back for the budget or the stop file also ends the start, so one start
+  leaves at most one such pair behind.
 - `cli/policy.py`'s `known_tools` lost its underscore: `agents create` uses it too.
 - Nothing has been tried with a real model, with cron or with Task Scheduler. The gate test
   starts the worker as cron would (a new process, no terminal), but no schedule was installed.

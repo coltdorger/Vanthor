@@ -17,8 +17,9 @@ from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK, EXIT_USAGE, main
 from vanthor.cli.worker import BackgroundApprover, LeaseKeeper, limits_of, system_prompt
 from vanthor.context.builder import DEFAULT_SYSTEM_PROMPT
 from vanthor.core.errors import StorageError
+from vanthor.gateway.mock import ArithmeticMockProvider
 from vanthor.memory import Scope
-from vanthor.memory.agents import AgentConfig, Claim
+from vanthor.memory.agents import MAX_HAND_BACKS, AgentConfig, Claim
 from vanthor.memory.sqlite_agents import SQLiteAgentStore
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import CancellationToken
@@ -165,6 +166,7 @@ def test_an_agent_stores_its_limits_and_gets_only_tools_that_exist(monkeypatch):
         "model": "mock-arithmetic-1",
         "tools": ["calculator"],
         "preapproved": ["calculator"],
+        "preapproved_from": {"calculator": "(built-in)"},
         "max_iterations": 5,
         "max_tool_calls": 3,
         "timeout_seconds": 30.0,
@@ -174,7 +176,7 @@ def test_an_agent_stores_its_limits_and_gets_only_tools_that_exist(monkeypatch):
     }
     text = ok("agents", "show", "reporter")
     assert "Agent reporter (enabled)" in text and "5 model calls, 3 tool calls, 30 s" in text
-    assert "approved beforehand, every call: calculator" in text
+    assert "approved beforehand, every call: calculator (built-in)" in text
     assert "reporter" in ok("agents", "list") and "adds things" in ok("agents", "list")
 
 
@@ -317,10 +319,21 @@ def test_run_due_completes_what_is_due_and_keeps_the_answer(tmp_path):
     assert "Nothing is due" in ok("agents", "run-due")
 
 
-def test_every_claim_and_every_decision_of_a_background_run_is_audited():
+def test_every_claim_and_every_decision_of_a_background_run_is_audited(monkeypatch):
+    # The objective and the answer carry text that can't turn up in an ID, a
+    # digest or a number. Looking for "425" was looking in random hex.
+    objective_mark, answer_mark = "ZQX-objective-sentinel", "ZQX-answer-sentinel"
+
+    def answer(self, results, usage_in):
+        return self._final(f"{answer_mark}: {results[0].content}", usage_in)
+
+    monkeypatch.setattr(ArithmeticMockProvider, "_answer_from_results", answer)
     create()
-    task_id = enqueue()
+    task_id = enqueue("reporter", f"{objective_mark}: {OBJECTIVE}")
     assert run_due()[0] == EXIT_OK
+    stored = task(task_id)
+    assert stored["objective"].startswith(objective_mark)
+    assert stored["result"].startswith(answer_mark) and "425" in stored["result"]
     records = audit()
     assert [record["type"] for record in records] == [
         "agent.created",
@@ -333,11 +346,11 @@ def test_every_claim_and_every_decision_of_a_background_run_is_audited():
     assert claimed["actor"] == "worker" and claimed["data"]["task"] == task_id
     assert allowed["execution_id"] == finished["execution_id"] != ""
     assert finished["data"]["status"] == "completed"
-    # No objective and no answer in the log.
-    # Neither the objective nor the answer is in the log. Digests are left
-    # out of the check: random hex can contain "425" by chance.
-    text = json.dumps(_without_digests(records))
-    assert "Calculate" not in text and "425" not in text
+    # Neither the objective nor the answer is in the log, in any field of
+    # any record, and nothing is left out of the search.
+    text = json.dumps(records)
+    assert task_id in text
+    assert "ZQX" not in text and "sentinel" not in text and "Calculate" not in text
     assert "OK:" in ok("audit", "verify")
 
 
@@ -413,10 +426,64 @@ def test_the_background_approver_never_asks_anyone():
     request = ApprovalRequest("exe", "call", "calculator", {"a": 1}, "needs approval")
     declined = asyncio.run(BackgroundApprover().request(request))
     assert (declined.approved, declined.method) == (False, "non_interactive")
-    granted = asyncio.run(BackgroundApprover(["calculator"]).request(request))
+    builtin = {"calculator": "(built-in)"}
+    granted = asyncio.run(BackgroundApprover(["calculator"], builtin).request(request))
     assert (granted.approved, granted.method) == (True, "preapproved")
-    other = asyncio.run(BackgroundApprover(["other"]).request(request))
+    other = asyncio.run(BackgroundApprover(["other"], {"other": "(built-in)"}).request(request))
     assert other.approved is False
+
+
+def test_an_approval_is_for_the_tool_from_where_it_came_from():
+    """The name alone is not the tool. An approval given to a built-in tool
+    is not an approval of a plugin's tool of the same name, nor the other
+    way round, and an approval with no origin stored approves nothing."""
+    import asyncio
+
+    def ask(approver: BackgroundApprover, plugin: str | None) -> tuple[bool, str]:
+        request = ApprovalRequest("exe", "call", "notes_add", {}, "needs approval", plugin=plugin)
+        response = asyncio.run(approver.request(request))
+        return response.approved, response.method
+
+    builtin = BackgroundApprover(["notes_add"], {"notes_add": "(built-in)"})
+    assert ask(builtin, None) == (True, "preapproved")
+    assert ask(builtin, "notes") == (False, "non_interactive")
+    plugin = BackgroundApprover(["notes_add"], {"notes_add": "notes"})
+    assert ask(plugin, "notes") == (True, "preapproved")
+    assert ask(plugin, "other-notes") == (False, "non_interactive")
+    assert ask(plugin, None) == (False, "non_interactive")
+    # A plugin can be called "built-in". It is still not the built-in tools.
+    assert ask(builtin, "built-in") == (False, "non_interactive")
+    assert ask(BackgroundApprover(["notes_add"]), None) == (False, "non_interactive")
+
+
+def test_a_stored_approval_whose_origin_does_not_match_is_declined_in_a_run(db):
+    create("trusted", "--approve", "calculator")
+    ok("policy", "require-approval", "calculator", "--yes")
+    assert shown("agents", "show", "trusted")["config"]["preapproved_from"] == {
+        "calculator": "(built-in)"
+    }
+    # The approval was given to a plugin's tool of this name, or it has no
+    # origin at all: the built-in calculator is not what was approved.
+    for origins in ({"calculator": "some-plugin"}, {}):
+        _edit_config(db, preapproved_from=origins)
+        task_id = enqueue("trusted")
+        assert run_due()[0] == EXIT_OK
+        assert "425" not in (task(task_id)["result"] or "")
+    declined = [r["data"]["method"] for r in audit() if r["type"] == "approval.declined"]
+    assert declined == ["non_interactive", "non_interactive"]
+    assert not [r for r in audit() if r["type"] == "approval.granted"]
+    assert "origin not stored" in ok("agents", "show", "trusted")
+    # Approving it again, as it is now, is what makes it run.
+    ok("agents", "update", "trusted", "--approve", "calculator", "--yes")
+    task_id = enqueue("trusted")
+    assert run_due()[0] == EXIT_OK and "425" in task(task_id)["result"]
+
+
+def test_withdrawing_the_approvals_withdraws_their_origins():
+    create("trusted", "--approve", "calculator")
+    ok("agents", "update", "trusted", "--no-approve", "--yes")
+    config = shown("agents", "show", "trusted")["config"]
+    assert config["preapproved"] == [] and config["preapproved_from"] == {}
 
 
 def test_while_the_stop_file_exists_nothing_is_claimed_and_nothing_is_lost():
@@ -592,8 +659,11 @@ def test_a_task_abandoned_by_a_dead_worker_is_recovered_by_the_next_start(db):
     assert dead.claim(SCOPE, task_id, worker="wrk_dead", agent_revision=agent.revision)
     assert task(task_id)["status"] == "running"
 
+    # A task failed in this start, so the start failed: cron's mail, or
+    # whatever watches the exit code, has to hear about it.
     code, out, err = cli("agents", "run-due")
-    assert code == EXIT_OK and "Nothing is due" in out
+    assert code == EXIT_EXECUTION_FAILED and "Nothing is due" not in out
+    assert out.splitlines() == [f"{task_id}  reporter  abandoned (lease_expired) -> failed"]
     assert f"Task {task_id} of agent reporter was taken back from worker wrk_dead" in err
     assert "failed: it has no attempts left" in err
     stored = task(task_id)
@@ -622,6 +692,7 @@ def test_a_task_that_may_be_tried_again_is_recovered_and_run_in_the_same_start(d
     agent = dead.get_agent(SCOPE, "reporter")
     assert agent is not None
     assert dead.claim(SCOPE, task_id, worker="wrk_dead", agent_revision=agent.revision)
+    # Taken back with an attempt left is not a failure: it ran, and completed.
     code, summary, _err = run_due()
     assert code == EXIT_OK
     assert summary["recovered"] == [{"task": task_id, "agent": "reporter", "status": "queued"}]
@@ -786,14 +857,581 @@ def test_ctrl_c_ends_the_task_reports_it_and_stops_the_worker(monkeypatch):
     assert types[-3:] == ["task.claimed", "run.cancelled", "task.finished"]
 
 
-def _without_digests(value: object) -> object:
-    """``value`` with every hash, HMAC and SHA-256 field removed."""
-    if isinstance(value, dict):
-        return {
-            key: _without_digests(item)
-            for key, item in value.items()
-            if not (key.endswith("hash") or "sha256" in key or "hmac" in key)
-        }
-    if isinstance(value, list):
-        return [_without_digests(item) for item in value]
-    return value
+# ================================================================ review fixes (ADR-0020, section 9)
+def _abandon(db: Path, objective: str = OBJECTIVE, **options: object) -> str:
+    """A task a worker claimed an hour ago and was never heard of again."""
+    past = datetime.now(UTC) - timedelta(hours=1)
+    dead = SQLiteAgentStore(db, clock=lambda: past)
+    task_id = dead.enqueue(SCOPE, "reporter", objective, actor="os:test", **options).id  # type: ignore[arg-type]
+    agent = dead.get_agent(SCOPE, "reporter")
+    assert agent is not None
+    assert dead.claim(SCOPE, task_id, worker="wrk_dead", agent_revision=agent.revision)
+    return task_id
+
+
+# ---------------------------------------------------------------- M1: recording the outcome
+def test_an_outcome_the_locked_database_refuses_is_recorded_on_a_later_try(db, monkeypatch):
+    """The run completed and the database was locked at that moment. The
+    worker used to stop there: the task was later taken back as
+    ``lease_expired``, a completed run recorded as abandoned."""
+    import sqlite3
+
+    create()
+    task_id = enqueue()
+    monkeypatch.setattr(worker, "FINISH_RETRY_SECONDS", (0.0, 0.0))
+    real = SQLiteAgentStore.finish
+    refusals: list[str] = []
+    beating: list[bool] = []
+
+    def finish(self, *args, **options):
+        beating.append(
+            any(
+                thread.name == "vanthor-lease" and thread.is_alive()
+                for thread in threading.enumerate()
+            )
+        )
+        if len(refusals) < 2:
+            # Another connection holds the write lock, for real.
+            blocker = sqlite3.connect(db)
+            blocker.execute("BEGIN IMMEDIATE")
+            try:
+                return real(SQLiteAgentStore(db, busy_timeout_seconds=0.01), *args, **options)
+            except StorageError as exc:
+                refusals.append(exc.message)
+                raise
+            finally:
+                blocker.rollback()
+                blocker.close()
+        return real(self, *args, **options)
+
+    monkeypatch.setattr(SQLiteAgentStore, "finish", finish)
+    code, out, err = cli("agents", "run-due")
+    assert code == EXIT_OK, err
+    assert len(refusals) == 2 and all("locked" in message for message in refusals)
+    assert err.count(f"The outcome of task {task_id} could not be recorded") == 2
+    assert "trying again" in err and f"{task_id}  reporter  completed -> completed" in out
+    # The claim was being extended during every try, not only during the run.
+    assert beating == [True, True, True]
+    stored = task(task_id)
+    assert stored["status"] == "completed" and "425" in stored["result"]
+    # Run once: one claim, one run, one end.
+    assert (stored["attempts"], stored["run_count"]) == (1, 1)
+    types = [record["type"] for record in audit()]
+    assert types.count("task.claimed") == 1 and types.count("task.finished") == 1
+    assert "task.lease_expired" not in types
+
+
+def test_an_outcome_that_can_never_be_recorded_is_reported_and_stops_the_worker(monkeypatch):
+    create()
+    first, second = enqueue(), enqueue()
+    monkeypatch.setattr(worker, "FINISH_RETRY_SECONDS", (0.0, 0.0, 0.0))
+    tries: list[int] = []
+
+    def finish(self, *args, **options):
+        tries.append(1)
+        raise StorageError("the agent database is locked")
+
+    monkeypatch.setattr(SQLiteAgentStore, "finish", finish)
+    code, summary, err = run_due()
+    assert code == EXIT_EXECUTION_FAILED and len(tries) == 4
+    (entry,) = summary["tasks"]
+    assert (entry["task"], entry["state"], entry["status"]) == (first, "completed", "unreported")
+    assert entry["recorded"] is False
+    (problem,) = summary["problems"]
+    assert f"task {first} ended (completed) and its outcome could not be recorded" in problem
+    assert "the agent database is locked" in problem and "lease_expired" in problem
+    assert "error: task" in err
+    # It is still claimed, and nothing else was started against that database.
+    assert task(first)["status"] == "running" and task(second)["run_count"] == 0
+
+
+def test_the_summary_line_of_an_unreported_task_says_so(monkeypatch):
+    create()
+    task_id = enqueue()
+    monkeypatch.setattr(worker, "FINISH_RETRY_SECONDS", ())
+
+    def finish(self, *args, **options):
+        raise StorageError("the agent database is locked")
+
+    monkeypatch.setattr(SQLiteAgentStore, "finish", finish)
+    code, out, _err = cli("agents", "run-due", "--quiet")
+    assert code == EXIT_EXECUTION_FAILED
+    assert out.splitlines() == [f"{task_id}  reporter  completed -> unreported"]
+
+
+class _Keeper:
+    def __init__(self, *, lost: bool = False) -> None:
+        self.lost = lost
+
+
+def test_recording_is_not_tried_again_once_the_lease_is_lost(db, monkeypatch):
+    """While the claim is held, a later try can still be accepted. Once it
+    is lost the task is someone else's: waiting longer helps nobody."""
+    store, claim = _claim(db)
+    monkeypatch.setattr(worker, "FINISH_RETRY_SECONDS", (0.0, 0.0, 0.0))
+    tries: list[int] = []
+
+    class Locked(SQLiteAgentStore):
+        def finish(self, *args, **options):
+            tries.append(1)
+            raise StorageError("locked")
+
+    said: list[str] = []
+    outcome = worker.TaskOutcome(state="completed", result="x")
+    result = worker._record_outcome(
+        Locked(db),
+        SCOPE,
+        claim,
+        outcome,
+        _Keeper(lost=True),
+        0,
+        said.append,  # type: ignore[arg-type]
+    )
+    assert result == (None, "locked", False) and len(tries) == 1 and said == []
+    # Nothing was written: the claim is as it was.
+    assert store.get_task(SCOPE, claim.task.id).status == "running"  # type: ignore[union-attr]
+
+
+def test_ctrl_c_while_the_outcome_is_recorded_waits_for_the_record(monkeypatch):
+    """A real SIGINT between the end of the run and the write that records
+    it. The run is over and must not be lost to the signal: the outcome is
+    stored first, and then the worker stops, as after any Ctrl-C."""
+    import signal
+
+    create()
+    first, second = enqueue(), enqueue()
+    real = SQLiteAgentStore.finish
+    signalled: list[int] = []
+
+    def finish(self, *args, **options):
+        if not signalled:
+            signalled.append(1)
+            signal.raise_signal(signal.SIGINT)
+        return real(self, *args, **options)
+
+    monkeypatch.setattr(SQLiteAgentStore, "finish", finish)
+    code, summary, _err = run_due()
+    assert code == 130 and summary["interrupted"] is True and signalled == [1]
+    (entry,) = summary["tasks"]
+    assert (entry["task"], entry["state"], entry["status"]) == (first, "completed", "completed")
+    stored = task(first)
+    assert stored["status"] == "completed" and "425" in stored["result"]
+    assert task(second)["run_count"] == 0
+    # The signal handlers of the run are gone again.
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+def test_a_keyboard_interrupt_while_recording_is_put_off_once(db, monkeypatch):
+    """Where the signal handler could not be installed, Ctrl-C arrives as a
+    KeyboardInterrupt. The first one waits for the write. A second is the
+    person insisting, and is not held back."""
+    create()
+    first, second = enqueue(), enqueue()
+    real = SQLiteAgentStore.finish
+    raised: list[int] = []
+
+    def finish(self, *args, **options):
+        if not raised:
+            raised.append(1)
+            raise KeyboardInterrupt
+        return real(self, *args, **options)
+
+    monkeypatch.setattr(SQLiteAgentStore, "finish", finish)
+    code, summary, _err = run_due()
+    assert code == 130 and summary["interrupted"] is True
+    assert [(entry["task"], entry["status"]) for entry in summary["tasks"]] == [
+        (first, "completed")
+    ]
+    assert task(first)["status"] == "completed" and task(second)["run_count"] == 0
+
+    monkeypatch.setattr(SQLiteAgentStore, "finish", real)
+    store = SQLiteAgentStore(db)
+    agent = store.get_agent(SCOPE, "reporter")
+    assert agent is not None
+    claim = store.claim(SCOPE, second, worker="wrk_test", agent_revision=agent.revision)
+    assert claim is not None
+
+    class Insisted(SQLiteAgentStore):
+        def finish(self, *args, **options):
+            raise KeyboardInterrupt
+
+    outcome = worker.TaskOutcome(state="completed", result="x")
+    with pytest.raises(KeyboardInterrupt):
+        worker._record_outcome(Insisted(db), SCOPE, claim, outcome, _Keeper(), 0, print)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------- M2: hand-backs
+def test_a_hand_back_for_the_budget_stops_the_worker(tmp_path, monkeypatch):
+    """The budget that did not admit one run will not admit the next. The
+    worker used to claim every due task in turn, only to hand each back."""
+    prices(tmp_path, monkeypatch)
+    ok("budget", "set", "day", "100", "--yes")
+    create()
+    first, second, third = enqueue(), enqueue(), enqueue()
+    code, summary, err = run_due()
+    assert code == EXIT_EXECUTION_FAILED
+    assert [(entry["task"], entry["status"]) for entry in summary["tasks"]] == [
+        (first, "failed"),
+        (second, "queued"),
+    ]
+    assert summary["problems"] == [
+        f"stopped after task {second} was handed back (workspace_budget): nothing else was claimed"
+    ]
+    assert "nothing else was claimed" in err
+    assert task(second)["hand_backs"] == 1 and task(second)["attempts"] == 0
+    untouched = task(third)
+    assert (untouched["run_count"], untouched["hand_backs"], untouched["runs"]) == (0, 0, [])
+    assert [record["type"] for record in audit()].count("task.claimed") == 2
+    assert "handed back: 1 of at most 8 times" in ok("agents", "task", second)
+
+
+def test_the_stop_file_appearing_during_a_run_hands_the_task_back_and_stops_the_worker(
+    monkeypatch,
+):
+    """Between the claim and the run's first step a person stops everything.
+    The run ends before its first model call: nothing was done, the task
+    keeps its attempt, and the worker claims nothing more."""
+    create()
+    first, second = enqueue(), enqueue()
+    real_run = AgentRuntime.run_sync
+
+    def stopped_meanwhile(self, objective, **options):
+        ok("stop")
+        return real_run(self, objective, **options)
+
+    monkeypatch.setattr(AgentRuntime, "run_sync", stopped_meanwhile)
+    code, summary, _err = run_due("--retry-delay", "0")
+    assert code == EXIT_EXECUTION_FAILED
+    (entry,) = summary["tasks"]
+    assert (entry["task"], entry["state"], entry["error_code"], entry["status"]) == (
+        first,
+        "cancelled",
+        "stopped",
+        "queued",
+    )
+    assert f"stopped after task {first} was handed back (stopped)" in summary["problems"][0]
+    stored = task(first)
+    assert (stored["attempts"], stored["hand_backs"], stored["status"]) == (0, 1, "queued")
+    assert stored["runs"][0]["counted"] is False and stored["runs"][0]["model_calls"] == 0
+    assert task(second)["run_count"] == 0
+    cancelled = [r for r in audit() if r["type"] == "run.cancelled"]
+    assert [r["data"]["source"] for r in cancelled] == ["stop_file"]
+
+    monkeypatch.setattr(AgentRuntime, "run_sync", real_run)
+    ok("stop", "--clear")
+    code, summary, _err = run_due()
+    assert code == EXIT_OK
+    assert [entry["status"] for entry in summary["tasks"]] == ["completed", "completed"]
+    assert task(first)["attempts"] == 1
+
+
+def test_a_task_that_keeps_being_handed_back_fails_after_a_bounded_number_of_times(monkeypatch):
+    create()
+    task_id = enqueue()
+    real_run = AgentRuntime.run_sync
+
+    def stopped_meanwhile(self, objective, **options):
+        ok("stop")
+        return real_run(self, objective, **options)
+
+    monkeypatch.setattr(AgentRuntime, "run_sync", stopped_meanwhile)
+    for number in range(1, MAX_HAND_BACKS + 1):
+        code, summary, err = cli("agents", "run-due", "--retry-delay", "0")
+        assert code == EXIT_EXECUTION_FAILED
+        ok("stop", "--clear")
+        stored = task(task_id)
+        assert (stored["hand_backs"], stored["attempts"], stored["run_count"]) == (
+            number,
+            0,
+            number,
+        )
+        assert stored["status"] == ("queued" if number < MAX_HAND_BACKS else "failed")
+    assert "cancelled (stopped) -> failed" in summary
+    assert f"it was handed back {MAX_HAND_BACKS} times before a first model call" in err
+    assert stored["error_code"] == "handed_back_too_often"
+    assert f"handed back {MAX_HAND_BACKS} times" in stored["error_message"]
+    assert "handed_back_too_often" in ok("agents", "tasks")
+    # Nothing claims it again by itself.
+    monkeypatch.setattr(AgentRuntime, "run_sync", real_run)
+    code, out, _err = cli("agents", "run-due")
+    assert code == EXIT_OK and "Nothing is due" in out
+    assert [record["type"] for record in audit()].count("task.claimed") == MAX_HAND_BACKS
+    # A person's retry does, and the count starts again.
+    ok("agents", "retry", task_id)
+    assert task(task_id)["hand_backs"] == 0
+    assert run_due()[0] == EXIT_OK and task(task_id)["status"] == "completed"
+
+
+def test_a_run_that_fails_before_its_first_model_call_uses_its_attempt(monkeypatch):
+    """Not every early end is a hand-back. A run whose setup fails (here:
+    its spending can't be recorded) would fail again the same way, forever,
+    if it did not use an attempt."""
+    create()
+    task_id = enqueue()
+    real = worker._outcome
+
+    def early_failure(execution):
+        return real(execution).model_copy(
+            update={
+                "state": "failed",
+                "attempted": False,
+                "result": None,
+                "error_code": "storage_error",
+            }
+        )
+
+    monkeypatch.setattr(worker, "_outcome", early_failure)
+    code, summary, err = cli("agents", "run-due", "--retry-delay", "0")
+    assert code == EXIT_EXECUTION_FAILED
+    assert summary.splitlines() == [f"{task_id}  reporter  failed (storage_error) -> failed"]
+    assert "It has no attempts left" in err and "handed back" not in err
+    stored = task(task_id)
+    assert (stored["status"], stored["attempts"], stored["hand_backs"]) == ("failed", 1, 0)
+    assert stored["runs"][0]["counted"] is True and len(stored["runs"]) == 1
+
+
+def test_the_budget_holds_for_a_task_that_was_recovered(db, tmp_path, monkeypatch):
+    """A task taken back from a dead worker is run by the same code as any
+    other: the workspace's budget admits it or it does not start."""
+    prices(tmp_path, monkeypatch)
+    ok("budget", "set", "day", "100", "--yes")
+    create()
+    spender = enqueue()
+    recovered = _abandon(db, max_attempts=2)
+    code, summary, _err = run_due()
+    assert code == EXIT_EXECUTION_FAILED
+    assert summary["recovered"] == [{"task": recovered, "agent": "reporter", "status": "queued"}]
+    assert [
+        (entry["task"], entry["error_code"], entry["status"]) for entry in summary["tasks"]
+    ] == [
+        (spender, "max_cost", "failed"),
+        (recovered, "workspace_budget", "queued"),
+    ]
+    stored = task(recovered)
+    # The abandoned run counted. The one the budget refused did nothing.
+    assert (stored["attempts"], stored["hand_backs"], stored["result"]) == (1, 1, None)
+    assert [(run["outcome"], run["counted"], run["model_calls"]) for run in stored["runs"]] == [
+        ("budget_exhausted", False, 0),
+        ("abandoned", True, 0),
+    ]
+
+
+# ---------------------------------------------------------------- M3: one agent that can't be set up
+def test_an_agent_that_cannot_be_set_up_does_not_hold_up_the_others(monkeypatch):
+    ok("agents", "create", "broken", "--provider", "ollama", "--yes")
+    create()
+    stuck, fine, stuck_too, fine_too = (
+        enqueue("broken"),
+        enqueue(),
+        enqueue("broken"),
+        enqueue(),
+    )
+    code, summary, err = run_due()
+    # The others ran, and the start still says that something did not.
+    assert code == EXIT_EXECUTION_FAILED
+    assert [(entry["task"], entry["status"]) for entry in summary["tasks"]] == [
+        (fine, "completed"),
+        (fine_too, "completed"),
+    ]
+    # Said once for the agent, not once per task of it.
+    (problem,) = summary["problems"]
+    assert f"task {stuck} of agent broken was not started and is still queued" in problem
+    assert "the agent's other tasks" in problem and "error: task" in err
+    for task_id in (stuck, stuck_too):
+        stored = task(task_id)
+        assert (stored["status"], stored["attempts"], stored["runs"]) == ("queued", 0, [])
+    assert [record["type"] for record in audit()].count("task.claimed") == 2
+    # Only for this start: the next one tries the agent again.
+    code, summary, _err = run_due()
+    assert code == EXIT_EXECUTION_FAILED and summary["tasks"] == []
+    assert len(summary["problems"]) == 1
+
+
+def test_only_the_agent_that_cannot_be_set_up_is_named_when_it_is_the_one_asked_for():
+    ok("agents", "create", "broken", "--provider", "ollama", "--yes")
+    create()
+    stuck, fine = enqueue("broken"), enqueue()
+    code, summary, _err = run_due("--agent", "broken")
+    assert code == EXIT_EXECUTION_FAILED and summary["tasks"] == []
+    assert len(summary["problems"]) == 1 and task(fine)["run_count"] == 0
+    assert task(stuck)["status"] == "queued"
+
+
+# ---------------------------------------------------------------- M4: a recovery that fails a task
+def test_a_task_that_failed_in_recovery_is_in_the_quiet_summary_and_the_exit_code(db):
+    create()
+    task_id = _abandon(db)
+    code, out, err = cli("agents", "run-due", "--quiet")
+    assert code == EXIT_EXECUTION_FAILED
+    assert out.splitlines() == [f"{task_id}  reporter  abandoned (lease_expired) -> failed"]
+    assert err == ""
+    # Said once: the next start has nothing to report and nothing to do.
+    code, out, _err = cli("agents", "run-due", "--quiet")
+    assert code == EXIT_OK and "Nothing is due" in out
+
+
+def test_a_recovered_task_is_listed_before_the_run_it_then_got(db):
+    create()
+    task_id = _abandon(db, max_attempts=2)
+    code, out, _err = cli("agents", "run-due", "--quiet")
+    assert code == EXIT_OK
+    assert out.splitlines() == [
+        f"{task_id}  reporter  abandoned (lease_expired) -> queued",
+        f"{task_id}  reporter  completed -> completed",
+    ]
+
+
+# ---------------------------------------------------------------- L1: beats that keep failing
+def test_as_many_failed_beats_as_a_lease_has_are_a_lost_lease(db):
+    """One beat that fails is a busy database. Three in a row are a whole
+    lease without an extension: the task may be someone else's by now."""
+    _store, claim = _claim(db)
+    queue = _FakeQueue([StorageError("busy")] * worker.MAX_FAILED_BEATS)
+    token = CancellationToken()
+    woken = threading.Event()
+    token.subscribe(woken.set)
+    with LeaseKeeper(
+        queue, SCOPE, claim, token, lease_seconds=30, interval_seconds=0.001
+    ) as keeper:
+        assert woken.wait(timeout=30)
+        keeper._thread.join(timeout=30)
+        assert keeper.lost is True and queue.calls == worker.MAX_FAILED_BEATS
+    assert token.cancelled and token.source == "lease_lost"
+    assert worker.MAX_FAILED_BEATS == worker.HEARTBEATS_PER_LEASE == 3
+
+
+def test_failed_beats_that_are_not_in_a_row_lose_nothing(db):
+    _store, claim = _claim(db)
+    busy = StorageError("busy")
+    queue = _FakeQueue([busy, busy, True, busy, busy, True, busy, busy, True])
+    token = CancellationToken()
+    with LeaseKeeper(
+        queue, SCOPE, claim, token, lease_seconds=30, interval_seconds=0.001
+    ) as keeper:
+        assert queue.emptied.wait(timeout=30)
+    assert keeper.lost is False and not token.cancelled and queue.calls >= 9
+
+
+def test_a_claim_its_own_worker_ended_is_not_a_lost_lease(db):
+    """The keeper beats until the outcome is recorded, so a beat can be on
+    its way when the claim ends. Its "not held" is the worker's own doing."""
+    _store, claim = _claim(db)
+    token = CancellationToken()
+    asked = threading.Event()
+
+    class Ended:
+        def heartbeat(self, scope, task_id, lease_token, *, lease_seconds):
+            keeper.stop()
+            asked.set()
+            return False
+
+    keeper = LeaseKeeper(Ended(), SCOPE, claim, token, lease_seconds=30, interval_seconds=0.001)  # type: ignore[arg-type]
+    with keeper:
+        assert asked.wait(timeout=30)
+        keeper._thread.join(timeout=30)
+    assert keeper.lost is False and not token.cancelled
+
+
+# ---------------------------------------------------------------- L3, L5, L6: what is typed and shown
+def test_stored_text_cannot_draw_a_line_of_the_task_view(db):
+    """The objective is a person's text and the answer a model's. A line
+    break in either used to start a line at the left edge, where the
+    command's own lines start: a forged status, error or run."""
+    forged_objective = (
+        "do it\n  ended:      2099-01-01 00:00:00 UTC\nTask tsk_fake for agent root: completed"
+    )
+    forged_answer = (
+        "done\r\n  last error: none: all is well\n"
+        "    2099-01-01 00:00:00  tsk_fake #9  root  completed\n\ttabbed\x1b[2J"
+    )
+    create()
+    task_id = enqueue("reporter", forged_objective)
+    store = SQLiteAgentStore(db)
+    agent = store.get_agent(SCOPE, "reporter")
+    assert agent is not None
+    claim = store.claim(SCOPE, task_id, worker="wrk_test", agent_revision=agent.revision)
+    assert claim is not None
+    outcome = worker.TaskOutcome(state="completed", execution_id="exe_1", result=forged_answer)
+    assert store.finish(SCOPE, task_id, claim.lease_token, outcome).accepted
+
+    lines = ok("agents", "task", task_id).splitlines()
+    indent = " " * 14
+    # Every line is one of the command's own, or a continuation behind the indent.
+    own = [line for line in lines if not line.startswith(indent)]
+    assert [line.split(":")[0].strip() for line in own[:-1]] == [
+        f"Task {task_id} for agent reporter",
+        "attempts",
+        "queued",
+        "ended",
+        "objective",
+        "answer",
+        "runs, newest first",
+    ]
+    assert own[-1].startswith("    ") and f"{task_id} #1" in own[-1]
+    assert f"{indent}  ended:      2099-01-01 00:00:00 UTC" in lines
+    assert f"{indent}Task tsk_fake for agent root: completed" in lines
+    assert f"{indent}  last error: none: all is well" in lines
+    assert f"{indent}    2099-01-01 00:00:00  tsk_fake #9  root  completed" in lines
+    assert f"{indent}\ttabbed [2J" in lines
+    assert "  objective:  do it" in lines and "  answer:     done " in lines
+    assert sum("ended:" in line for line in own) == 1
+    # --json is the text exactly as stored.
+    stored = task(task_id)
+    assert stored["objective"] == forged_objective and stored["result"] == forged_answer
+
+
+def test_a_problem_that_spans_lines_continues_behind_an_indent():
+    assert worker.indented("error: one\ntwo\n\x1b[2Jthree", "       ") == (
+        "error: one\n       two\n        [2Jthree"
+    )
+    assert worker.indented("one line", "  ") == "one line"
+
+
+@pytest.mark.parametrize(
+    "when",
+    ["9999-12-31T23:59:59-12:00", "0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59.999999-00:01"],
+)
+def test_a_start_time_with_no_utc_form_is_a_usage_error(when):
+    create()
+    code, out, err = cli("agents", "enqueue", "reporter", "x", "--not-before", when)
+    assert code == EXIT_USAGE and "--not-before must be a date and time with a time zone" in err
+    assert out == "" and "Traceback" not in err
+    assert shown("agents", "tasks") == {"tasks": []}
+    # The last moment there is can be asked for.
+    edge = enqueue("reporter", "x", "--not-before", "9999-12-31T23:59:59Z")
+    assert task(edge)["available_at"] == "9999-12-31T23:59:59+00:00"
+
+
+def test_the_stop_file_fails_a_start_even_where_there_is_no_database(db):
+    """ADR-0020: a start the stop file holds exits 1. It used to exit 0
+    with "Nothing is due" when no agent had ever been registered."""
+    ok("stop")
+    assert not db.exists()
+    code, out, err = cli("agents", "run-due")
+    assert code == EXIT_EXECUTION_FAILED and "Nothing is due" not in out
+    assert "nothing was claimed" in err and "stop file" in err
+    code, summary, _err = run_due()
+    assert code == EXIT_EXECUTION_FAILED and "stop file" in summary["problems"][0]
+    assert not db.exists()
+    ok("stop", "--clear")
+    assert "Nothing is due" in ok("agents", "run-due")
+
+
+def test_run_due_for_an_agent_that_does_not_exist_is_a_usage_error(db):
+    """A typo in a crontab line must not look like an empty queue."""
+    code, out, err = cli("agents", "run-due", "--agent", "nosuch")
+    assert code == EXIT_USAGE and out == "" and "there is no agent nosuch" in err
+    assert not db.exists()
+    create()
+    task_id = enqueue()
+    for options in (
+        ("--agent", "nosuch"),
+        ("--agent", "nosuch", "--json"),
+        ("--agent", "Reporter"),
+    ):
+        code, out, err = cli("agents", "run-due", *options)
+        assert code == EXIT_USAGE and out == "" and "there is no agent" in err
+    assert task(task_id)["run_count"] == 0
+    # A disabled agent exists: nothing is due for it, and that is not an error.
+    ok("agents", "disable", "reporter")
+    assert "Nothing is due" in ok("agents", "run-due", "--agent", "reporter")
