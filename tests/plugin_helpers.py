@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import io
 import json
 import sys
@@ -91,6 +92,11 @@ class PluginFactory:
         (package / "vanthor-plugin.json").write_text(text, encoding="utf-8")
         self.modules.append(module)
         self._monkeypatch.delitem(sys.modules, module, raising=False)
+        # The import system caches each sys.path directory's listing and only
+        # re-reads it when the directory's mtime changes. Packages made in
+        # quick succession can share one mtime (coarse on Windows), so a new
+        # package would be "not importable" until the caches are dropped.
+        importlib.invalidate_caches()
         return module
 
     def directory(self, module: str) -> Path:
