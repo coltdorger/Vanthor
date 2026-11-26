@@ -457,14 +457,63 @@ vanthor run                    (cli/security.py, before the model is called)
   are claims that partition data. The audit log's actor is `os:<account>` or `runtime`, recorded
   and not verified.
 
+### Limits, stopping and secrets (ADR-0018, slice 2)
+
+```text
+a person, at the CLI                                  stored, per (user, workspace)
+  vanthor budget set day|month|run AMOUNT ─► asks ─► workspace_budgets + audit record   one transaction
+  vanthor secrets map PLUGIN NAME VARIABLE ─► asks ─► policy document  + audit record   one transaction
+  vanthor stop                             ─► creates <data dir>/STOP  (any workspace, no database)
+
+vanthor run
+  stop file there?            ─► not started
+  workspace has a budget?     ─► a price for every model it may use, or not started
+  ─► AgentRuntime(spending=ledger, stop_check=..., secrets=broker)
+       reserve (BEGIN IMMEDIATE): min(max_cost, run budget, left today, left this month)
+           ─► that is this run's max_cost            refused ─► budget_exhausted, no model call
+       before each model call and each tool call: cancelled? stop file?
+       before a plugin tool runs: broker reads the mapped variables ─► ToolContext.secrets
+       every tool result: the values handed out in this run are replaced by "[secret removed]"
+       finally: settle (the reservation becomes what the run cost), audit run.cancelled if it was
+  Ctrl-C ─► token.interrupt() ─► the run's task is cancelled ─► ends as cancelled, exit 130
+  Ctrl-C again ─► the process exits now
+```
+
+- **Budgets are reservations.** A run takes its share of the budget under the database's write
+  lock before it calls a model, is held to it by the existing `max_cost` check, and reports
+  what it cost when it ends. Runs admitted together can't hold more than the budget between
+  them. An unknown cost counts as the whole reservation, and so does a run that never reported
+  back, until a person runs `vanthor budget release`. Days and months are UTC.
+  `memory/usage.py` has the protocols (`SpendingLedger` for a run, `BudgetStore` for the CLI),
+  `memory/sqlite_usage.py` the adapter (migration 6).
+- **The runtime can reserve and settle, and nothing else.** `set_budget`, `clear_budget` and
+  `release` are called only from `cli/budget.py`. Budget changes use the audit log's own
+  `append_record`, inside the same transaction.
+- **Stopping.** `CancellationToken.cancel()` is seen between steps. `interrupt()` also cancels
+  the task the run is waiting in, and the runtime turns the cancellation it asked for into a
+  normal return (`cli/interrupt.py` wires SIGINT, SIGTERM and Ctrl-Break to it). `stop_check` is
+  a function the CLI builds over the stop file (`cli/stop.py`), and a check that fails counts as
+  a stop. A cancelled run publishes its events, settles its usage, records `run.cancelled` and
+  saves no session. A synchronous tool's thread can't be killed: its result is discarded.
+- **Secrets are handed over, never fetched.** A manifest names secrets (only with the `secrets`
+  capability), a person maps each name to an environment variable in one workspace
+  (`WorkspacePolicy.secrets`, changed through `change_policy` like every grant), and
+  `security/secrets.py:EnvironmentSecretBroker` resolves them at each call into
+  `ToolContext.secrets`. `tools/base.py:SecretValue` masks itself everywhere but `reveal()`.
+  `os.environ` is named in `config/` and `cli/` only, and handed to the broker in one place.
+  Values are in no event, audit record, session or model context. An in-process plugin can
+  still read the environment itself: this is the supported road, not a wall.
+- **A plain run still writes nothing.** The ledger is opened only when the workspace has a
+  budget or `VANTHOR_RECORD_USAGE=true`.
+
 ## 10. Deliberately not built yet
 
 More hosted providers (OpenAI), extended thinking, prompt caching and image input for the Anthropic
 adapter (ADR-0014 section 7), retry backoff, an async HTTP client for Ollama streaming, a PostgreSQL store for sessions and knowledge, a vector index (retrieval scans every stored vector), ingestion of PDF, HTML or code, retrieval that uses the conversation as well as the objective, a knowledge tool the model can call, summarizing or
 compacting old history, session and knowledge retention and encryption at rest, agents,
 an HTTP API, a scheduler, multi-agent orchestration, sandboxed code execution, spending limits
-across executions (per user, workspace or day), routing with health memory. From the v0.4 plan
-(ADR-0018): process isolation for plugins, a secrets broker, authentication, Ctrl-C and a stop
-file wired to cancellation, plugin event handlers and integrations, policy rules per agent or
+per user across workspaces, routing with health memory. From the v0.4 plan
+(ADR-0018): process isolation for plugins, a secret store other than environment variables
+(keyring), authentication, killing a tool that is running, plugin event handlers and integrations, policy rules per agent or
 per argument, audit export and anchoring, and the security evaluation suite. Each has a home in the
 roadmap, and none of them requires changing the loop's contract.

@@ -77,7 +77,7 @@ and that is a founder decision (decision 1 below).
 | Slice | Contents | Status |
 |---|---|---|
 | **1. Release-gate core** | Plugin manifest and loading, per-workspace policy, the CLI approver, the audit log, the gate test | Implemented with this ADR |
-| **2. Limits and secrets** | Spending limits across runs (per workspace and per day, from a stored usage ledger). Ctrl-C and a stop file wired to the `CancellationToken`. Secret references and a broker, so a plugin tool is handed one named secret instead of reading the environment | Planned. The secret *store* needs decision 2 |
+| **2. Limits and secrets** | Spending limits across runs (per workspace and per day, from a stored usage ledger). Ctrl-C and a stop file wired to the `CancellationToken`. Secret references and a broker, so a plugin tool is handed one named secret instead of reading the environment | Implemented (section 10). Secrets come from environment variables only: a secret *store* still needs decision 2 |
 | **3. Isolation and evaluation** | A plugin host process if the founder approves it. The security evaluation suite: an injection corpus, a hostile-plugin corpus, policy fuzzing, run in CI | Planned. Needs decision 1 |
 | **4. Authentication** | Real authentication and authorization, when there is something to authenticate to | Belongs with the HTTP API. Decision 3 |
 
@@ -91,9 +91,9 @@ The eleven objectives, mapped:
 | Human approval checkpoints | Slice 1 |
 | Audit logs | Slice 1 |
 | Authentication | Slice 1 records who the OS says is acting and claims nothing more. Slice 4 |
-| Spending limits | Per run: exists (`max_cost`, ADR-0012). Across runs: slice 2 |
-| Cancellation | Cooperative token and timeouts: exist. Ctrl-C and a stop file: slice 2 |
-| Secure secret management | Slice 2 |
+| Spending limits | Per run: `max_cost` (ADR-0012). Per workspace, per day and month: slice 2, section 10 |
+| Cancellation | Cooperative token and timeouts: exist. Ctrl-C and a stop file: slice 2, section 10 |
+| Secure secret management | Slice 2, section 10: references and a broker over environment variables |
 | Execution isolation | Workspace isolation of policy, plugins and audit: slice 1. Process isolation: slice 3 |
 | Security evaluation | Slice 1 adds invariants to `tests/security/`. The evaluation suite: slice 3 |
 
@@ -450,6 +450,129 @@ must name a tool of the workspace.
 one of the harness's own lines (`[APPROVAL] ...`), and a run cancelled between the audit record
 and the tool call leaving an "allowed" record for a call that did not happen.
 
+### 10. Slice 2: spending limits, stopping, and secrets (2026-11-26)
+
+Three things that share one rule: **only a person at the command line changes them, and nothing
+a model outputs can.** There is no tool for a budget, a secret mapping or the stop file, the
+runtime is handed no object that could change one, and `tests/security/
+test_limits_secrets_security.py` holds that over the source tree.
+
+#### 10.1 Spending limits across runs
+
+`VANTHOR_MAX_COST` bounds one run. A **budget** bounds a workspace: `vanthor budget set
+day|month AMOUNT` caps what all its runs spend in a day or a month, and `budget set run AMOUNT`
+caps any single run. Budgets and a usage ledger are three tables in the same database
+(migration 6), keyed by user and workspace like everything else.
+
+- **Reserve, then settle.** "Is there budget left? Then run" is a race: two runs that start
+  together both see the same remainder and both spend it. So a run does not look at the
+  remainder, it takes part of it. Before its first model call it *reserves* the smallest of its
+  own `max_cost`, the workspace's `run` budget and what the day and the month have left. The
+  reservation is written under SQLite's write lock (`BEGIN IMMEDIATE`) and counts as spent from
+  that moment. That amount becomes the run's `max_cost`, which the runtime already enforces
+  after every model response. When the run ends, however it ends, it *settles*: the reservation
+  is replaced by what the run cost. Reservations admitted at the same time therefore never add
+  up to more than the budget.
+  *What can still go over:* exactly what `max_cost` can go over, the one model call that crosses
+  the line, because a call's cost is known only when it is over. So with N runs at once the
+  worst case is N final calls, not N budgets.
+  *The alternatives:* checking before and summing after is the race. A lock held for the whole
+  run would allow one run per workspace at a time. Splitting the remainder evenly needs to know
+  how many runs are coming.
+- **Without a per-run limit a run reserves everything that is left**, so a second run can't
+  start while it runs. That is correct (nothing else is known about how much it will spend) and
+  inconvenient, so `budget show` and `budget set` say so and name the fix: `budget set run`.
+- **Unknown is never zero** (ADR-0012), in three places. A workspace with a budget does not
+  start a run whose model has no price: `vanthor run` refuses before any call, naming the model.
+  A run whose cost becomes unknown anyway is stopped (`cost_unknown`, as before) and *charged
+  its whole reservation*, not the part that happens to be known. A reservation that was never
+  settled (the process was killed) keeps counting in full. Each is an estimate in the cautious
+  direction, visible in `budget show`, and a person can replace it by the known amount with
+  `vanthor budget release RUN_ID` (confirmed and audited as `budget.released`. An unsettled
+  reservation can be released only once the run's time limit plus a minute has passed, so a
+  living run's reservation can't be taken from under it).
+- **A budget is in the price table's currency** and is refused without one. A budget in another
+  currency than the current price table admits nothing, rather than comparing dollars to euros.
+- **A budget of exactly 0 means "free models only"**: it admits a run with a cap of 0, which a
+  model priced at 0 never crosses.
+- **A day is a UTC day, a month a UTC month.** Local time was the alternative, and it is what a
+  person means by "today". But the ledger is shared by every process that opens the database,
+  and "local" is per process: two shells with different `TZ`, or a laptop that travels, would
+  disagree about which day a run belongs to, and a budget could be dodged by changing a
+  variable. Local days also have 23 and 25 hours twice a year. UTC is one answer for everyone,
+  it is what the audit log and sessions already use, and `budget show` prints when each budget
+  resets. The cost is that the reset is not at the user's midnight.
+- **Raising, setting or clearing a budget is a widening change**: confirmed on a terminal or
+  with `--yes`, and written with a `budget.changed` audit record in the same transaction, by
+  the same `append_record` the policy store uses. Lowering one is not asked about, and is still
+  recorded.
+- **A plain run still writes nothing.** The ledger is only opened when the workspace has a
+  budget (looked up without creating or migrating a database) or with
+  `VANTHOR_RECORD_USAGE=true`. `vanthor usage [--by day|model] [--days N]` reports what was
+  recorded: runs, calls, tokens and cost, with "at least" where a cost is incomplete.
+- The ledger stores numbers, model names and execution IDs. No objective, no message, no
+  argument.
+
+#### 10.2 Stopping a run
+
+- **Ctrl-C.** The first one ends the run as `cancelled`, the way any run ends: the model call or
+  tool it was waiting for is abandoned, its last events are published, its usage is reported
+  and settled, the audit log gets a `run.cancelled` record, no session is saved for the
+  unfinished turn, and the command prints its usual outcome and exits with **130** (128 + SIGINT,
+  the shell convention) and no traceback. The second one ends the process at once
+  (`os._exit(130)`), for when the clean ending is itself stuck. SIGTERM and, on Windows,
+  Ctrl-Break get the clean ending too.
+  *How:* the signal handler only marks the run's `CancellationToken` as interrupted. The token
+  schedules the cancellation of the run's task on the event loop, and the runtime absorbs the
+  cancellation it asked for and returns the `Execution` normally. A cancellation that came
+  from anywhere else still propagates, as asyncio requires.
+  *Limit:* a synchronous tool runs in a thread, and Python cannot kill a thread. The run ends
+  and the result is discarded, but the tool's code runs to its end. Killing a tool needs the
+  plugin host process (decision 1).
+- **The stop file.** While anything exists at `<data dir>/STOP` (`VANTHOR_STOP_FILE` overrides
+  the path), no run starts and every running one ends as `cancelled` before its next model call
+  or tool call. `vanthor stop` creates it, `vanthor stop --clear` removes it, and so do `touch`
+  and a file manager: an emergency stop must not depend on the program it stops. It covers every
+  workspace that shares the data directory, on purpose. **A check that can't be made counts as
+  a stop.** The runtime is handed a function to ask and never a path, so it cannot create or
+  remove the file.
+- Both are recorded as `run.cancelled` with a short source word chosen by the harness
+  (`interrupt`, `stop_file`, `caller`, `task`), never free text. Creating and clearing the stop
+  file is not audited and not confirmed: the file belongs to no workspace, and anyone who can
+  run `vanthor stop --clear` can also delete the file.
+
+#### 10.3 Secret references and a broker
+
+Before this slice a plugin that needed a token read `os.environ`, which hands it every other
+variable too and leaves no record. Now:
+
+- **A manifest names the secrets a plugin needs** (`"secrets": [{"name": "api_token"}]`), and
+  may only do so if it declares the `secrets` capability. Both are shown at `plugins enable` and
+  are part of the manifest digest, so asking for one more secret later means enabling again.
+- **A person maps each name to an environment variable, per workspace**: `vanthor secrets map
+  PLUGIN NAME VARIABLE` (confirmed, audited as `secret.mapped`), `unmap`, and `list`, which
+  shows names and whether each variable is set and never a value. The mapping lives in the
+  workspace's policy document, so it is changed by the same audited transaction as every other
+  grant and disappears when the plugin is disabled. The harness's own variables (`VANTHOR_*`,
+  the providers' API keys) can't be mapped.
+- **The broker resolves at call time.** Just before a tool of that plugin runs, the harness
+  reads the mapped variables and puts the values in `ToolContext.secrets`, a read-only mapping
+  of `SecretValue` objects. A `SecretValue` shows `**********` to `str`, `repr`, f-strings,
+  logging and tracebacks, can't be pickled, copied or subclassed, and gives up its string only
+  to `reveal()`. A built-in tool, a plugin without the capability, another workspace and an
+  unmapped name all get nothing.
+- **Values never reach events, the audit log, sessions, the model's context or the console.**
+  Nothing stores one: the policy holds a variable's *name*, the `secrets.provided` event holds
+  secret names. And because a tool could put its secret in its result, every tool result of a
+  run is searched for the values that run handed out (as they are and as JSON writes them) and
+  they are replaced by `[secret removed]` before the result goes anywhere. The canary test
+  hands a secret to a plugin that returns it, raises it and logs it, then searches every output
+  and the database file for it.
+- **What this is not.** A plugin is still in-process code and can read `os.environ` itself
+  (section 1). The broker makes the right way the easy one and records it, and the example
+  plugin test forbids `environ` there. Redaction removes exact copies: a tool that transforms a
+  secret (base64, reversed, split in two) defeats it. And the backend is the environment only.
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -483,7 +606,7 @@ Each has a recommendation. None is built.
    the standard library has no authenticated encryption).
    **Recommendation:** slice 2 builds secret *references* and the broker on environment
    variables, with no new dependency. `keyring` as an optional extra afterwards, like the
-   `anthropic` extra.
+   `anthropic` extra. **Slice 2 built exactly that** (section 10.3). The store is still open.
 3. **Authentication.** **Recommendation:** nothing beyond the OS account until the HTTP API
    exists, then token authentication designed with it. No signed approvals before that.
 4. **Should every run be audited?** Today a run is audited once its workspace has a stored
@@ -503,6 +626,24 @@ Each has a recommendation. None is built.
    content, so that this is tolerable. A retention or export command, if wanted, is a new
    decision because it is a way to remove evidence.
 
+**Added by slice 2, each built the recommended way and easy to change:**
+
+9. **UTC or local days for budgets.** Built: UTC (section 10.1 has the reasons).
+   **Recommendation:** keep UTC. If local midnight matters more, the honest version is a
+   time zone *stored with the budget*, not the process's.
+10. **What an unknown cost is charged.** Built: the run's whole reservation, until a person runs
+    `budget release`. With no per-run limit that is everything the budget had left, which is
+    harsh after one Ctrl-C during a model call. **Recommendation:** keep it (the alternative is
+    counting unknown as zero) and consider *requiring* a `run` budget or `VANTHOR_MAX_COST`
+    before a day or month budget can be set. Today it is a printed note.
+11. **Should usage always be recorded?** Built: only with a budget or `VANTHOR_RECORD_USAGE`.
+    **Recommendation:** decide it together with decision 4 (always-on audit). It is the same
+    question about "a plain run writes nothing".
+12. **The stop file is global to a data directory.** **Recommendation:** keep it. A per-workspace
+    stop can be added as a second file if it is ever needed.
+13. **Exit code 130 for an interrupted run**, and SIGTERM treated like the first Ctrl-C.
+    **Recommendation:** keep both.
+
 ## Consequences
 
 - A tool can be added without editing VANTHOR, and it is subject to everything a built-in is.
@@ -516,6 +657,13 @@ Each has a recommendation. None is built.
   The message names the command that fixes it.
 - `Tool`, `ToolContext` and `PolicyDecision` each gain one field with a default. Existing tools
   and policies are unaffected.
+- Slice 2: the database gains three tables (migration 6), created the first time a budget is
+  set or usage is recorded. `ToolContext` gains `secrets`, the policy document gains an optional
+  `secrets` key that is left out when empty (so stored slice-1 documents and their hashes are
+  unchanged), and a manifest gains an optional `secrets` list (a manifest without one has the
+  digest it had). `AgentRuntime` gains `spending=`, `stop_check=` and `secrets=`, all optional.
+- Slice 2: a workspace with a budget needs a price for every model it may use, or its runs do
+  not start. That is the point, and it will be felt with a router whose fallback is unpriced.
 
 ## Security implications
 
@@ -536,3 +684,18 @@ This ADR is mostly security, so only the residual risks are listed here.
 - **The prompt shows what the model chose to put in the arguments.** It is sanitized for the
   terminal. It can still be misleading text, and the tool name and plugin shown above it are the
   harness's own.
+- **Slice 2: a budget limits honest spending, not a hostile process.** The ledger is a file the
+  OS user can edit, an enabled plugin runs as that user, and a budget is enforced by the
+  `vanthor run` that reads it. It protects against a model that loops, a script that runs too
+  often and a mistake. It is passed by at most one model call per concurrent run.
+- **Slice 2: the broker is a courtesy to honest plugins.** In-process code can still read the
+  environment, the API key included. Redaction catches exact copies of a handed value in tool
+  results, not a transformed one, and not a value the tool sends somewhere itself. A tool that
+  calls `reveal()` has the string. Real containment is the plugin host (decision 1), where the
+  child's environment holds only what the broker put there.
+- **Slice 2: a mapped variable's value is whatever the shell has.** VANTHOR does not check that
+  it is the intended secret, and a variable name in the policy tells a reader of the database
+  which variable matters.
+- **Slice 2: the stop file can be removed by anything that can write the data directory**, and
+  it is checked between steps: a model call already on its way finishes (within the provider
+  timeout) unless a person presses Ctrl-C.

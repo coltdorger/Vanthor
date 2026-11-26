@@ -246,7 +246,9 @@ def test_a_plugin_tool_gets_only_the_capabilities_its_workspace_granted(
 ):
     from tests.plugin_helpers import manifest_for
 
-    manifest = manifest_for("probe", capabilities=["network", "secrets"])
+    manifest = manifest_for(
+        "probe", capabilities=["network", "secrets"], secrets=[{"name": "api_token"}]
+    )
     module = plugin_factory.make("probe", manifest=manifest)
     monkeypatch.setenv("VANTHOR_PLUGIN_MODULES", module)
     assert cli("plugins", "enable", "probe", "--yes")[0] == EXIT_OK
@@ -428,13 +430,21 @@ def test_a_tool_is_handed_nothing_that_reaches_policy_plugins_or_the_audit_log(
         "user_id",
         "workspace_id",
         "capabilities",
+        "secrets",
     }
-    # Every value in the context is plain, immutable data: identifiers and
-    # capability names. No object with methods, no reference to walk along.
+    # Every value in the context is plain, immutable data: identifiers,
+    # capability names, and a read-only mapping of the secrets this call was
+    # handed (none here: the plugin asked for none). No object with methods
+    # that lead anywhere, no reference to walk along.
+    from types import MappingProxyType
+
     for field in fields(ToolContext):
         value = getattr(context, field.name)
-        assert type(value) in {str, frozenset}, field.name
+        assert type(value) in {str, frozenset, MappingProxyType}, field.name
         assert all(type(item) is str for item in value) if type(value) is frozenset else True
+    assert dict(context.secrets) == {}
+    with pytest.raises(TypeError):
+        context.secrets["api_token"] = "x"  # type: ignore[index]
     with pytest.raises(AttributeError):
         context.capabilities = frozenset({"secrets"})  # type: ignore[misc]
     # And none of the harness's objects is among them, under any name.
@@ -667,7 +677,7 @@ def test_a_policy_is_stored_from_exactly_one_place():
                 callers[node.func.attr].add(path.relative_to(SRC).as_posix())
     assert callers == {
         "put_policy": {"cli/security.py"},
-        "change_policy": {"cli/plugins.py", "cli/policy.py"},
+        "change_policy": {"cli/plugins.py", "cli/policy.py", "cli/secrets.py"},
     }
 
 

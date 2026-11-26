@@ -106,6 +106,27 @@ class PolicyConflict(StorageError):
     code = "policy_conflict"
 
 
+class BudgetExceeded(VanthorError):
+    """A run was not admitted: the workspace's spending budget has no room for
+    it, or the budget can't be evaluated for it (ADR-0018, slice 2).
+
+    Raised before any model call. The message holds amounts, periods and
+    counts, never conversation text.
+    """
+
+    code = "workspace_budget"
+
+
+class SecretUnavailable(VanthorError):
+    """A secret a tool asked for is not available to it (ADR-0018, slice 2).
+
+    The message names the secret, never a value and never the environment
+    variable it is mapped to.
+    """
+
+    code = "secret_unavailable"
+
+
 class PluginError(VanthorError):
     """A plugin can't be used: its manifest is invalid, it is not the plugin
     that was approved, or what it registered is not what it declared

@@ -25,7 +25,7 @@ from pydantic import (
     model_validator,
 )
 
-from vanthor.config.paths import DATABASE_FILE_NAME, default_data_dir
+from vanthor.config.paths import DATABASE_FILE_NAME, STOP_FILE_NAME, default_data_dir
 from vanthor.context.budget import (
     DEFAULT_MAX_CHARS,
     DEFAULT_MAX_KNOWLEDGE_CHARS,
@@ -153,6 +153,16 @@ class Settings(BaseModel):
     # the first `plugins enable` or `policy` change) is always recorded, and
     # there is no setting that turns that off.
     audit: bool = False
+    # --- Spending limits, stopping and secrets (ADR-0018, slice 2).
+    # Whether `vanthor run` writes each run's token usage and cost to the
+    # usage ledger even in a workspace with no budget. A workspace that has
+    # a budget (`vanthor budget set`) is always recorded: the budget is
+    # computed from the ledger.
+    record_usage: bool = False
+    # The emergency stop file. While anything exists at this path, no run
+    # starts and every running one ends before its next model or tool call.
+    # Unset means a file named STOP next to the database.
+    stop_file: Path | None = None
 
     @model_validator(mode="after")
     def _max_cost_needs_prices(self) -> Self:
@@ -215,6 +225,12 @@ class Settings(BaseModel):
         else:
             path = (self.data_dir or default_data_dir(environ)) / DATABASE_FILE_NAME
         return path.expanduser().absolute()
+
+    def stop_file_path(self, environ: Mapping[str, str] | None = None) -> Path:
+        """Where the emergency stop file is looked for. Nothing is created."""
+        if self.stop_file is not None:
+            return self.stop_file.expanduser().absolute()
+        return self.database_path(environ).parent / STOP_FILE_NAME
 
     def context_budget(self) -> ContextBudget:
         return ContextBudget(

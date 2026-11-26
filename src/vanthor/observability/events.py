@@ -46,6 +46,11 @@ class EventType(StrEnum):
     KNOWLEDGE_DEGRADED = "knowledge.degraded"
     LIMIT_REACHED = "limit.reached"
     USAGE_REPORTED = "usage.reported"
+    # Slice 2 of ADR-0018: the workspace budget and the secrets broker.
+    BUDGET_RESERVED = "budget.reserved"
+    BUDGET_SETTLED = "budget.settled"
+    BUDGET_FAILED = "budget.failed"
+    SECRETS_PROVIDED = "secrets.provided"
 
 
 class Event(BaseModel):
@@ -259,6 +264,25 @@ def _render(event: Event) -> str | None:
                 f"[USAGE] {d['model_calls']} model call(s), {d['input_tokens']} in / "
                 f"{d['output_tokens']} out tokens, cost {_render_cost(d['cost'])}"
             )
+        case EventType.BUDGET_RESERVED:
+            if d["cap"] is None:
+                return "[BUDGET] This run's usage is recorded (the workspace has no budget)"
+            return (
+                f"[BUDGET] Reserved {d['cap']} {d['currency']} of the workspace's budget: "
+                "this run may spend no more"
+            )
+        case EventType.BUDGET_SETTLED:
+            note = "" if d["cost_known"] else " (its cost is unknown, so its reservation counts)"
+            return f"[BUDGET] Recorded: {d['charged']} {d['currency']} counted{note}"
+        case EventType.BUDGET_FAILED:
+            return (
+                f"[BUDGET] Could not record this run's usage ({d['error']}): "
+                "what it reserved keeps counting against the budget"
+            )
+        case EventType.SECRETS_PROVIDED:
+            missing = f", not available: {', '.join(d['missing'])}" if d["missing"] else ""
+            handed = ", ".join(d["names"]) or "none"
+            return f"[SECRETS] {d['tool']} was handed: {handed}{missing}"
         case EventType.EXECUTION_COMPLETED:
             return f"[CORE] Execution completed in {d['iterations']} iteration(s)"
         case EventType.EXECUTION_FAILED:

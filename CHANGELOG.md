@@ -175,6 +175,38 @@ All notable changes to VANTHOR are documented here. The format follows
   separate processes, two workspaces, a plugin enabled in one), and invariants: nothing a model
   outputs changes the stored policy, a policy is stored from exactly one function, only the CLI
   imports `plugins/`, only the loader imports a module by name.
+- **Spending limits across runs** (ADR-0018, slice 2). `vanthor budget show | set | clear |
+  release`: a budget per run, per UTC day and per UTC month for each workspace, in the price
+  table's currency, stored in SQLite (migration 6). A run reserves the most it may spend before
+  its first model call, under the database's write lock, and settles what it cost when it ends,
+  so runs at the same time can't overspend together by more than one model call each. A model
+  with no price is not started under a budget. An unknown cost, and a run that never reported
+  back, count as the whole reservation until `budget release`. Setting, raising or clearing a
+  budget is confirmed (or `--yes`) and audited (`budget.changed`).
+- `vanthor usage [--by day|model] [--days N] [--json]`: recorded runs, model calls, tokens and
+  cost. Usage is recorded for a workspace with a budget, or with `VANTHOR_RECORD_USAGE=true`.
+- **Ctrl-C ends `vanthor run` cleanly**: state `cancelled`, final events, usage, a
+  `run.cancelled` audit record, no half-saved session, no traceback, exit code 130. A second
+  Ctrl-C exits at once. SIGTERM and Ctrl-Break are handled the same way.
+- **Emergency stop file**: while `<data dir>/STOP` exists (`VANTHOR_STOP_FILE` to move it), no
+  run starts and running ones end before their next model call or tool call. `vanthor stop
+  [--clear | --status]`.
+- **Secret references and a broker.** A plugin manifest may declare `secrets` (with the
+  `secrets` capability). `vanthor secrets map | unmap | list` maps a name to an environment
+  variable per workspace (confirmed and audited, values never shown). The harness hands the
+  values to that plugin's tools in `ToolContext.secrets` as `SecretValue` objects, and removes
+  any value it handed out from the run's tool results. Values are not stored and do not reach
+  events, the audit log, sessions or the model's context.
+- `AgentRuntime(spending=, stop_check=, secrets=)`, `CancellationToken.interrupt()` and
+  `subscribe()`, `Execution.cancel_source` and `budget_cap`, the events `budget.reserved`,
+  `budget.settled`, `budget.failed` and `secrets.provided`, `cancelled_by` in `run --json`, and
+  a `slow` scenario for trying Ctrl-C. `plugins show` and `plugins enable` list the secrets a
+  plugin asks for.
+- Tests: `tests/security/test_limits_secrets_security.py` (a canary secret handed to a plugin
+  that returns, raises and logs it is in no output and not in the database file; nothing a
+  model outputs changes a budget, a mapping or the stop state; who may call what, asserted over
+  the source tree), and a real SIGINT sent to `vanthor run` in a child process (POSIX; the
+  handler is tested directly everywhere).
 
 ### Security
 
@@ -217,6 +249,10 @@ hostile model output in front of an inattentive person.
 
 ### Changed
 
+- `SecretValue` and the `secrets` field are new on `ToolContext`. A manifest that declares the
+  `secrets` capability must now name at least one secret, and one that names secrets must
+  declare the capability.
+- `vanthor audit list` shows the period, secret and variable of budget and secret records.
 - `vanthor run` takes its tools and policy from the workspace: the built-in tools and
   `VANTHOR_ALLOWED_TOOLS` as before when nothing is stored, plus the workspace's enabled plugins
   and rules when something is. With a stored policy, `VANTHOR_ALLOWED_TOOLS` stays a ceiling for

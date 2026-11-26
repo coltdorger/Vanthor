@@ -194,3 +194,16 @@ def test_a_plugin_module_must_be_a_top_level_package_name():
     for bad in ("os.path", "../evil", "a b", "9lives", "x" * 65):
         with pytest.raises(ConfigurationError, match="VANTHOR_PLUGIN_MODULES"):
             Settings.from_env({"VANTHOR_PLUGIN_MODULES": bad})
+
+
+def test_usage_recording_and_the_stop_file_are_off_and_beside_the_database_by_default(tmp_path):
+    settings = Settings.from_env({"VANTHOR_DB_PATH": str(tmp_path / "d" / "vanthor.db")})
+    assert settings.record_usage is False and settings.stop_file is None
+    assert settings.stop_file_path() == tmp_path / "d" / "STOP"
+
+    chosen = Settings.from_env(
+        {"VANTHOR_RECORD_USAGE": "true", "VANTHOR_STOP_FILE": str(tmp_path / "halt")}
+    )
+    assert chosen.record_usage is True and chosen.stop_file_path() == tmp_path / "halt"
+    with pytest.raises(ConfigurationError):
+        Settings.from_env({"VANTHOR_RECORD_USAGE": "sometimes"})

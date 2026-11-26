@@ -18,6 +18,10 @@ Examples::
     vanthor plugins enable example-notes
     vanthor policy show
     vanthor audit list
+    vanthor budget set day 2.50
+    vanthor usage --by model
+    vanthor secrets map weather api_token WEATHER_TOKEN
+    vanthor stop
 
 Progress lines go to stderr and the final answer goes to stdout, so
 ``vanthor run ... > answer.txt`` captures only the answer. The exit code is 0
@@ -44,6 +48,13 @@ plugin. ``vanthor plugins enable`` and ``vanthor policy`` change it, and from
 then on every policy decision of a run in that workspace is written to the
 audit log. A tool that needs approval asks on the terminal. Without one it is
 declined, unless ``--approve TOOL`` named it for this run (ADR-0018).
+
+A workspace with a budget (``vanthor budget set``) admits a run only while
+the budget has room, and holds the run to what it reserved. Ctrl-C ends a run
+as cancelled, cleanly, and a second Ctrl-C exits at once. A stop file
+(``vanthor stop``) halts every run that uses the same data directory. A
+plugin's secrets come from the environment variables a person mapped with
+``vanthor secrets map`` and from nowhere else (ADR-0018, slice 2).
 """
 
 from __future__ import annotations
@@ -51,6 +62,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -58,23 +70,32 @@ from typing import TextIO
 
 from vanthor import __version__
 from vanthor.cli import audit as audit_cli
+from vanthor.cli import budget as budget_cli
 from vanthor.cli import knowledge as knowledge_cli
 from vanthor.cli import plugins as plugins_cli
 from vanthor.cli import policy as policy_cli
+from vanthor.cli import secrets as secrets_cli
 from vanthor.cli import security
 from vanthor.cli import sessions as sessions_cli
+from vanthor.cli import stop as stop_cli
 from vanthor.cli.approval import ConsoleApprover
+from vanthor.cli.interrupt import EXIT_INTERRUPTED, InterruptHandler, handling_interrupts
 from vanthor.cli.scenarios import SCENARIOS, build_scenario
 from vanthor.config.settings import Settings
 from vanthor.context.builder import ContextBuilder
 from vanthor.core.errors import ConfigurationError, PluginError, StorageError
+from vanthor.gateway.accounting import PriceTable
 from vanthor.gateway.factory import DEFAULT_MOCK_MODEL, PROVIDER_NAMES, build_provider
 from vanthor.gateway.provider import ModelProvider
 from vanthor.gateway.streaming import StreamingModelProvider
 from vanthor.memory import AuditLog, Retriever, SessionStore, count_stored_documents
+from vanthor.memory.sqlite_usage import read_budgets
+from vanthor.memory.usage import SpendingLedger
 from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink, terminal_safe
 from vanthor.runtime.agent import AgentRuntime
-from vanthor.runtime.execution import Execution
+from vanthor.runtime.execution import CancellationToken, Execution
+from vanthor.runtime.state import ExecutionState
+from vanthor.security.secrets import SecretBroker
 from vanthor.security.workspace import WorkspacePermissionPolicy
 from vanthor.tools.registry import ToolRegistry
 
@@ -158,6 +179,9 @@ def build_parser() -> argparse.ArgumentParser:
     plugins_cli.add_parser(sub)
     policy_cli.add_parser(sub)
     audit_cli.add_parser(sub)
+    budget_cli.add_parsers(sub)
+    secrets_cli.add_parser(sub)
+    stop_cli.add_parser(sub)
     return parser
 
 
@@ -182,8 +206,26 @@ def main(
         print(f"error: {exc.message}", file=err)
         return EXIT_USAGE
 
+    try:
+        return _dispatch(args, settings, out, err, answers)
+    except KeyboardInterrupt:
+        # Ctrl-C outside a run (a management command, or the moments before
+        # and after the run itself): no traceback, the shell's exit code.
+        print("\ninterrupted", file=err)
+        return EXIT_INTERRUPTED
+
+
+def _dispatch(
+    args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, answers: TextIO
+) -> int:
     if args.command == "tools":
         return _cmd_tools(settings, out, err)
+    if args.command in {"budget", "usage"}:
+        return budget_cli.run(args, settings, out, err, answers)
+    if args.command == "secrets":
+        return secrets_cli.run(args, settings, out, err, answers)
+    if args.command == "stop":
+        return stop_cli.run(args, settings, out, err)
     if args.command == "plugins":
         return plugins_cli.run(args, settings, out, err, answers)
     if args.command == "policy":
@@ -278,10 +320,21 @@ def _cmd_run(
         return EXIT_USAGE
 
     verbose = not args.quiet and not args.json
+    stop_file = settings.stop_file_path()
+    stopped = stop_cli.stop_reason(stop_file)
+    if stopped is not None:
+        # Before anything is opened, loaded or imported.
+        print(terminal_safe(f"error: not started: {stopped}"), file=err)
+        return EXIT_EXECUTION_FAILED
     try:
         store, session_id = _open_session(args, settings, err, announce=verbose)
         retriever = _open_knowledge(args, settings, err, announce=verbose)
-        registry, policy, audit, audit_key = _open_security(args, settings, err, announce=verbose)
+        registry, policy, audit, audit_key, broker = _open_security(
+            args, settings, err, announce=verbose
+        )
+        spending = _open_spending(
+            args, settings, prices, provider.name, model, err, announce=verbose
+        )
     except _SessionUnavailable as exc:
         print(terminal_safe(f"error: {exc}", keep="\n"), file=err)
         return EXIT_USAGE
@@ -313,6 +366,9 @@ def _cmd_run(
         context=ContextBuilder(budget=settings.context_budget()),
         sessions=store,
         knowledge=retriever,
+        spending=spending,
+        stop_check=stop_cli.stop_check(stop_file),
+        secrets=broker,
     )
     if verbose:
         print(
@@ -325,12 +381,15 @@ def _cmd_run(
                 f"[VANTHOR] Provider {provider.name} can't stream: responses will arrive whole",
                 file=err,
             )
-    execution = runtime.run_sync(
-        args.objective,
-        session_id=session_id,
-        user_id=settings.user_id,
-        workspace_id=settings.workspace_id,
-    )
+    token = CancellationToken()
+    with handling_interrupts(InterruptHandler(token, err, announce=not args.json)):
+        execution = runtime.run_sync(
+            args.objective,
+            session_id=session_id,
+            user_id=settings.user_id,
+            workspace_id=settings.workspace_id,
+            cancel=token,
+        )
 
     if args.json:
         usage = execution.usage_summary()
@@ -345,6 +404,7 @@ def _cmd_run(
             "result": execution.result,
             "error_code": execution.error_code,
             "error_message": execution.error_message,
+            "cancelled_by": execution.cancel_source,
             "provider": execution.provider,
             "model": execution.model,
             "iterations": execution.iterations,
@@ -358,7 +418,10 @@ def _cmd_run(
         if verbose:
             print(file=out)  # visually separate the event log from the answer
         _print_outcome(execution, out)
-    return EXIT_OK if execution.succeeded else EXIT_EXECUTION_FAILED
+    if execution.succeeded:
+        return EXIT_OK
+    interrupted = execution.state is ExecutionState.CANCELLED and token.source == "interrupt"
+    return EXIT_INTERRUPTED if interrupted else EXIT_EXECUTION_FAILED
 
 
 class _SessionUnavailable(Exception):
@@ -410,7 +473,9 @@ def _open_session(
 
 def _open_security(
     args: argparse.Namespace, settings: Settings, err: TextIO, *, announce: bool
-) -> tuple[ToolRegistry, WorkspacePermissionPolicy, AuditLog | None, bytes | None]:
+) -> tuple[
+    ToolRegistry, WorkspacePermissionPolicy, AuditLog | None, bytes | None, SecretBroker | None
+]:
     """The tools, the policy and the audit log of this run's workspace (ADR-0018).
 
     All three are decided here, before the model is called, from what a
@@ -455,7 +520,63 @@ def _open_security(
                 file=err,
             )
     policy = security.workspace_policy(settings, loaded.document, denied=args.deny_tool)
-    return registry, policy, audit, audit_key
+    broker = secrets_cli.broker(settings, loaded.document)
+    if announce and broker is not None:
+        for row in secrets_cli.rows(loaded.document, os.environ):
+            if not row["set"]:
+                # Names only. Said before the run, so that a tool failing for
+                # want of a secret is not a puzzle afterwards.
+                why = (
+                    "is not mapped"
+                    if row["variable"] is None
+                    else "has no value: its variable is not set"
+                )
+                print(
+                    terminal_safe(f"[SECRETS] {row['plugin']}: secret {row['name']} {why}"),
+                    file=err,
+                )
+    return registry, policy, audit, audit_key, broker
+
+
+def _open_spending(
+    args: argparse.Namespace,
+    settings: Settings,
+    prices: PriceTable,
+    provider_name: str,
+    model: str,
+    err: TextIO,
+    *,
+    announce: bool,
+) -> SpendingLedger | None:
+    """The spending ledger this run is admitted by, or None (ADR-0018, slice 2).
+
+    A workspace with a budget always uses it. Without a budget the ledger is
+    only written with ``VANTHOR_RECORD_USAGE``, so a plain run still creates
+    no file. A budget that can't be enforced for this run (no price for the
+    model it would use) stops the run here, before it costs anything.
+    """
+    path, scope = settings.database_path(), settings.scope()
+    try:
+        budgets = read_budgets(path, scope)
+        if not budgets and not settings.record_usage:
+            return None
+        problem = budget_cli.budget_problem(
+            budgets,
+            prices,
+            budget_cli.priced_models(
+                settings, scenario=bool(args.scenario), provider_name=provider_name, model=model
+            ),
+            scope,
+        )
+        if problem is not None:
+            raise _SessionUnavailable(problem)
+        ledger = budget_cli.open_store(path)
+    except (StorageError, ConfigurationError) as exc:
+        raise _SessionUnavailable(exc.message) from exc
+    if announce:
+        what = "Enforcing this workspace's budget" if budgets else "Recording usage"
+        print(terminal_safe(f"[BUDGET] {what} in {path} ({scope})"), file=err)
+    return ledger
 
 
 def _open_knowledge(

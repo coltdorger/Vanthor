@@ -57,6 +57,7 @@ class Harness:
         knowledge: Retriever | None = None,
         audit: AuditLog | None = None,
         audit_key: bytes | None = None,
+        **runtime_options: Any,
     ) -> None:
         self.sink = MemorySink()
         self.runtime = AgentRuntime(
@@ -72,6 +73,8 @@ class Harness:
             knowledge=knowledge,
             audit=audit,
             audit_key=audit_key,
+            # prices=, spending=, stop_check=, secrets= (ADR-0018, slice 2).
+            **runtime_options,
         )
 
     def run(self, objective: str = "Calculate 25 multiplied by 17", **kw: Any) -> Execution:
