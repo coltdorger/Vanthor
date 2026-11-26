@@ -8,6 +8,7 @@ import os
 import sys
 import threading
 import time
+import types
 
 import pytest
 
@@ -271,9 +272,16 @@ def test_each_question_of_a_cut_view_discards_what_was_typed_ahead(terminal):
 
 def test_input_that_is_not_a_terminal_is_left_alone(monkeypatch, tmp_path):
     calls: list[object] = []
-    import termios
-
-    monkeypatch.setattr(termios, "tcflush", lambda *args: calls.append(args))
+    # Stand-ins for both platforms' flush calls, so the test means the same
+    # thing on POSIX (termios) and Windows (msvcrt): neither may be touched.
+    fake_termios = types.SimpleNamespace(
+        TCIFLUSH=0, error=OSError, tcflush=lambda *args: calls.append(args)
+    )
+    fake_msvcrt = types.SimpleNamespace(
+        kbhit=lambda: calls.append("kbhit") or False, getwch=lambda: calls.append("getwch")
+    )
+    monkeypatch.setitem(sys.modules, "termios", fake_termios)
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
     piped = io.StringIO("y\n")
     discard_pending_input(piped)
     assert piped.read() == "y\n"
