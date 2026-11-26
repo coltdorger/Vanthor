@@ -369,6 +369,14 @@ vanthor agents enqueue lead "Ask math to calculate 17 times 25 and also ask writ
 vanthor agents update lead --wait-at-most 30m   # wait half an hour for an answer, not for ever
 vanthor agents cancel TASK_ID --tree       # the task and every queued task below it
 vanthor agents update lead --no-delegates  # it can ask nobody any more
+
+# verification (asks first): a second agent reads every answer `lead` gets back
+vanthor agents create reviewer --description "Checks answers"
+vanthor agents update lead --verify-with reviewer
+vanthor agents enqueue lead "Ask math to calculate 17 times 25"
+vanthor agents run-due                     # lead asks, math answers, reviewer checks, lead is run again
+vanthor agents tree TASK_ID                # the check hangs under lead's task, with its verdict
+vanthor agents update lead --no-verify     # nothing is checked any more
 ```
 
 - **Delegated work never has more authority than the agent that asked.** It gets the tools
@@ -384,6 +392,17 @@ vanthor agents update lead --no-delegates  # it can ask nobody any more
   unless its agent has `--wait-at-most`: then it is run again when that time is up and is
   told what is not finished (work that is queued and can be started is started first). An agent with a budget of its own can be asked too: its work
   for others counts against both budgets. Tried with the mock provider only (ADR-0021).
+- **A verifier gives a second opinion, not a guarantee.** With `--verify-with`, VANTHOR
+  itself (no model) queues a check when a delegated task completes. The verifier is shown
+  the request and the answer as data, has no tools, and must end with a `VERDICT` line that
+  carries a random token VANTHOR chose for that check, and `accepted`, `rejected` or
+  `unsure`. Anything VANTHOR can't read as exactly that is recorded as
+  `unsure`, never as accepted. It is never the agent that did the work or one the work
+  was done for. The task that asked waits for the check and is shown the verdict beside
+  the answer. A verdict changes nothing by itself: no retry, no trigger. It is another
+  model reading the first one's output, so give the verifier a different model where you
+  can (`--model`). If a check can't be made (the verifier is disabled, the tree is full),
+  the answer is used without one and the audit log says so.
 
 - **Nobody is asked anything in a background run.** A tool that needs approval is declined,
   unless you approved it for that agent beforehand (`agents create ... --approve TOOL`, which

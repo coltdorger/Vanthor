@@ -172,9 +172,24 @@ that would otherwise be queued again for nobody. What is below a task that faile
 (ADR-0021, decision 12, and section 16). Only
 `cli/worker.py` binds a ledger to a second agent (`for_agent(payer, also=runner)`): a
 delegated run is counted against the agent that pays and the agent that runs it, and a
-second agent can only narrow what a run may spend. A database at schema version 11 is read
-as it is by a store that only looks (`READABLE_VERSIONS`): whoever adds migration 13
+second agent can only narrow what a run may spend. A database at schema version 12 is read
+as it is by a store that only looks (`READABLE_VERSIONS`): whoever adds migration 14
 decides again.
+
+Verification (ADR-0021, section 17): only `cli/agents.py` names an agent's verifier
+(`--verify-with`), and only `finish` in `memory/sqlite_agents.py` queues a check
+(`queue_verification`) and reads a verdict (`parse_verdict`), each in the write that
+completes a task. No tool and no model can ask for a check, name a verifier or state a
+verdict: never add an argument for any of them. A check is a row of `agent_delegations`
+with `verifies` set, so it joins the tree's and the chain's count like delegated work: a
+new kind of harness-queued task must do the same. A checking run gets no tool
+(`memory.verification.for_checking`, applied by the worker after the ceiling): never run a
+check with its agent's own configuration. A verdict is one of three words read from one
+exact line, and anything else is `unsure`, never `accepted`: do not loosen
+`parse_verdict` without an ADR. A verdict causes nothing: `agent_verdicts` has one insert
+and no update, nothing that decides (which task is due, a claim, a cancel, a trigger)
+reads it, and a checking task fires no trigger
+(`tests/security/test_verification_gate.py`).
 
 Don't create empty packages for future subsystems (scheduler, …). Create them when
 the first real code for them lands.

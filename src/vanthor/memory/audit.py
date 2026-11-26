@@ -110,6 +110,15 @@ RETENTION_PRUNED = "retention.pruned"
 # that was asked for and queued nothing says so here, with the reason: a
 # model reaching a bound or naming an agent it may not use is worth knowing.
 DELEGATION_REFUSED = "delegation.refused"
+# v0.6 slice 3: verification (ADR-0021, section 17). A task the harness
+# queued to check a delegated answer is a ``task.enqueued`` record whose
+# actor is ``verification`` and which names the task it checks. A check
+# that was due and was not queued says so here, with the reason. And the
+# verdict the harness read from a check's answer is a record of its own,
+# written with the ending of the checking task: the word, whether it could
+# be read, and the tasks it is about. Never the checker's reason.
+VERIFICATION_SKIPPED = "verification.skipped"
+VERIFICATION_VERDICT = "verification.verdict"
 
 
 class _Frozen(BaseModel):

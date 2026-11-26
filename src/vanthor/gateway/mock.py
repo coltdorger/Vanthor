@@ -106,6 +106,54 @@ _DELEGATED = re.compile(
 _DELEGATED_ANSWER = (
     "<<<VANTHOR_DELEGATED_ANSWER {0} {1}>>>\n(.*?)\n<<<END_VANTHOR_DELEGATED_ANSWER {0} {1}>>>"
 )
+# Verification (ADR-0021, section 17). An objective that begins with these
+# words is the harness asking for a check of the work shown before it. The
+# mock checks by three fixed rules, on the answer alone: it accepts an
+# answer in the mock's own way of stating a result or of quoting, rejects
+# the mock's own "I can only handle simple arithmetic" (which answers
+# nothing), and is unsure about everything else, also about work with no
+# answer. tests/unit/test_mock_provider.py holds these words against the
+# real objective (``memory.verification``), which this package can't import.
+VERIFICATION_OPENING = "VERIFICATION TASK."
+_ACCEPTABLE = re.compile(
+    r"^(?:The (?:previous )?result (?:is|was) |According to |Agent \S+ answered)"
+)
+_NO_ANSWER = "I can only handle simple arithmetic in mock mode"
+
+
+# Where a check's frame states the token its verdict line must carry: in the
+# harness's words above the first delimiter, never inside a text.
+_VERDICT_TOKEN = re.compile(r"Your verdict token is ([0-9a-f]{16})\.")
+
+
+def _verdict_on_delegated(messages: Sequence[Message]) -> str:
+    """The mock's check of the first piece of work it is shown. Its last
+    line carries the token the frame states, as a real verifier's must."""
+    for message in messages:
+        if message.role is not Role.USER or not message.text:
+            continue
+        block = _DELEGATED.search(message.text)
+        if block is None:
+            continue
+        stated = _VERDICT_TOKEN.search(message.text[: block.start()])
+        line = "VERDICT: " if stated is None else f"VERDICT {stated.group(1)}: "
+        number, token, agent, _task, _status, body = block.groups()
+        answer = re.search(_DELEGATED_ANSWER.format(number, token), body, re.DOTALL)
+        if answer is None:
+            return f"Agent {agent} gave no answer to check.\n{line}unsure"
+        text = answer.group(1).strip()
+        if text.startswith(_NO_ANSWER):
+            return f"Agent {agent} did not do what was asked.\n{line}rejected"
+        if _ACCEPTABLE.match(text):
+            return f"Agent {agent} answered what was asked.\n{line}accepted"
+        return f"I can't tell whether agent {agent} did what was asked.\n{line}unsure"
+    return "There is no work to check.\nVERDICT: unsure"
+
+
+_DELEGATED_VERDICT = (
+    r"<<<VANTHOR_DELEGATED_VERDICT {0} {1} \| checked by agent: (\S+) \| task: \S+ "
+    r"\| verdict: ([^>\n]*)>>>"
+)
 
 
 def _estimate_tokens(request: ModelRequest) -> int:
@@ -170,6 +218,12 @@ def _answer_from_delegated(messages: Sequence[Message]) -> str | None:
                 if answer is None
                 else f"Agent {agent} answered (task {task}): {answer.group(1)[:_MAX_QUOTE_CHARS]}"
             )
+            # The verdict of a check, as the harness wrote it on the
+            # delimiter line (section 17). Said after the answer, and
+            # nothing else is done with it.
+            checked = re.search(_DELEGATED_VERDICT.format(number, token), body)
+            if checked is not None and answer is not None:
+                said[-1] += f" [checked by agent {checked.group(1)}: {checked.group(2)}]"
         if said:
             return " ".join(said)
     return None
@@ -210,6 +264,8 @@ class ArithmeticMockProvider:
         objective = next(
             (m.text for m in reversed(request.messages) if m.role is Role.USER and m.text), ""
         )
+        if objective.startswith(VERIFICATION_OPENING):
+            return self._final(_verdict_on_delegated(request.messages), usage_in)
         handing = _DELEGATE.search(objective)
         if handing is not None and any(t.name == "delegate" for t in request.tools):
             # What was delegated has been answered: say so, and stop. If

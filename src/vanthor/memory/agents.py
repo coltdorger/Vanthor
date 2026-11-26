@@ -262,6 +262,13 @@ class AgentConfig(_Frozen):
     wait_at_most_seconds: float | None = Field(
         default=None, ge=MIN_WAIT_SECONDS, le=MAX_WAIT_SECONDS, allow_inf_nan=False
     )
+    # The agent that checks what this agent's tasks delegate (ADR-0021,
+    # section 17). When a task this agent delegated completes, the harness
+    # queues a task for the agent named here: it is shown the request and
+    # the answer and gives a verdict, which the delegating task's next run
+    # is shown beside the answer. None: nothing is checked. A person names
+    # it, and no model can: it is no argument of any tool.
+    verify_with: AgentId | None = None
 
     @model_serializer(mode="wrap")
     def _document(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
@@ -276,6 +283,9 @@ class AgentConfig(_Frozen):
         # must still hash to what its records hold.
         if self.wait_at_most_seconds is None:
             document.pop("wait_at_most_seconds", None)
+        # And for an agent with no verifier: one stored by slice 2.
+        if self.verify_with is None:
+            document.pop("verify_with", None)
         return document
 
     @model_validator(mode="after")
@@ -498,6 +508,19 @@ class Finished(_Frozen):
     # queued, and the triggers that were due and queued nothing.
     fired: tuple[Fired, ...] = ()
     trigger_notices: tuple[TriggerNotice, ...] = ()
+    # Verification (ADR-0021, section 17), all in the same write. The task
+    # the harness queued to check this one's answer, and for which agent.
+    verification_task: str = ""
+    verification_agent: str = ""
+    # Not empty: a check was due (the delegating agent names a verifier)
+    # and was not queued. The reason, and a sentence for a person.
+    verification_skipped: str = ""
+    verification_note: str = ""
+    # Not empty: this task was a check, and this is the verdict the harness
+    # read from its answer. ``verdict_parsed`` is False when the answer
+    # held none that could be read, which is recorded as ``unsure``.
+    verdict: str = ""
+    verdict_parsed: bool = True
 
 
 class TreeCancelled(_Frozen):

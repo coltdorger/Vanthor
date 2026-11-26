@@ -445,7 +445,7 @@ def test_the_order_never_makes_a_queue_stand_still(db, agents, store, clock):
     raw(
         db,
         "INSERT INTO agent_delegations VALUES ('local', 'alpha', ?, 'lead', ?, 'math', 1, "
-        "?, 1, 'lead', '{}', ?, ?)",
+        "?, 1, 'lead', '{}', ?, ?, '', '')",
         parent,
         child,
         parent,

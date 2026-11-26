@@ -41,7 +41,7 @@ from vanthor.memory.agents import (
     TaskRecord,
 )
 from vanthor.memory.audit import DELEGATION_REFUSED, AuditEntry
-from vanthor.memory.delegated import DelegatedResult
+from vanthor.memory.delegated import DelegatedResult, Verification
 from vanthor.memory.delegation import (
     DELEGATE_TOOL,
     DELEGATION_ACTOR,
@@ -60,6 +60,7 @@ from vanthor.memory.delegation import (
 from vanthor.memory.sqlite import DEFAULT_BUSY_TIMEOUT_SECONDS, Connection, SQLiteDatabase
 from vanthor.memory.sqlite_agents import (
     DELEGATION_VERSION,
+    VERIFY_VERSION,
     WAIT_VERSION,
     _get_agent,
     _get_task,
@@ -73,35 +74,57 @@ from vanthor.memory.sqlite_agents import (
 )
 from vanthor.memory.sqlite_security import append_record
 from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
+from vanthor.memory.verification import VERDICTS
 
-_SQL_DELEGATION_COLUMNS = (
+_COLUMNS_BEFORE_12 = (
     "task_id, agent_id, parent_task_id, parent_agent_id, parent_run, root_task_id, depth, "
-    "payer_agent_id, authority, created_at, wait_until"
+    "payer_agent_id, authority, created_at"
 )
-# The same row from a version 11 database, for a store that only looks:
-# migration 12 added ``wait_until``, and a row from before it has no
-# deadline, which is what NULL says (ADR-0021, section 15.7).
-_DELEGATION_COLUMNS_OF_11 = (
-    "task_id, agent_id, parent_task_id, parent_agent_id, parent_run, root_task_id, depth, "
-    "payer_agent_id, authority, created_at, NULL AS wait_until"
-)
+_SQL_DELEGATION_COLUMNS = f"{_COLUMNS_BEFORE_12}, wait_until, verifies"
+# The same row from an older database, for a store that only looks. A row
+# from before migration 12 has no deadline, which is what NULL says
+# (ADR-0021, section 15.7), and one from before migration 13 checks nothing,
+# which is what '' says (section 17.8).
+_DELEGATION_COLUMNS_OF_12 = f"{_COLUMNS_BEFORE_12}, wait_until, '' AS verifies"
+_DELEGATION_COLUMNS_OF_11 = f"{_COLUMNS_BEFORE_12}, NULL AS wait_until, '' AS verifies"
 _DELEGATION_WHERE = "WHERE user_id = ? AND workspace_id = ? AND task_id = ?"
+# In the order they were delegated. ``rowid`` and not ``created_at``: two
+# rows can share a timestamp on a coarse clock.
+_CHILDREN_WHERE = (
+    "WHERE user_id = ? AND workspace_id = ? AND parent_task_id = ? ORDER BY rowid LIMIT ?"
+)
+_TREE_WHERE = "WHERE user_id = ? AND workspace_id = ? AND root_task_id = ? ORDER BY rowid LIMIT ?"
+
+
 _SQL_GET_DELEGATION = f"SELECT {_SQL_DELEGATION_COLUMNS} FROM agent_delegations {_DELEGATION_WHERE}"  # noqa: S608 - constants only
+_SQL_GET_DELEGATION_OF_12 = (
+    f"SELECT {_DELEGATION_COLUMNS_OF_12} FROM agent_delegations {_DELEGATION_WHERE}"  # noqa: S608 - constants only
+)
 _SQL_GET_DELEGATION_OF_11 = (
     f"SELECT {_DELEGATION_COLUMNS_OF_11} FROM agent_delegations {_DELEGATION_WHERE}"  # noqa: S608 - constants only
 )
+_SQL_CHILDREN = f"SELECT {_SQL_DELEGATION_COLUMNS} FROM agent_delegations {_CHILDREN_WHERE}"  # noqa: S608 - constants only
+_SQL_CHILDREN_OF_12 = f"SELECT {_DELEGATION_COLUMNS_OF_12} FROM agent_delegations {_CHILDREN_WHERE}"  # noqa: S608 - constants only
+_SQL_CHILDREN_OF_11 = f"SELECT {_DELEGATION_COLUMNS_OF_11} FROM agent_delegations {_CHILDREN_WHERE}"  # noqa: S608 - constants only
+_SQL_TREE = f"SELECT {_SQL_DELEGATION_COLUMNS} FROM agent_delegations {_TREE_WHERE}"  # noqa: S608 - constants only
+_SQL_TREE_OF_12 = f"SELECT {_DELEGATION_COLUMNS_OF_12} FROM agent_delegations {_TREE_WHERE}"  # noqa: S608 - constants only
+_SQL_TREE_OF_11 = f"SELECT {_DELEGATION_COLUMNS_OF_11} FROM agent_delegations {_TREE_WHERE}"  # noqa: S608 - constants only
 _SQL_INSERT_DELEGATION = (
     "INSERT INTO agent_delegations (user_id, workspace_id, task_id, agent_id, parent_task_id, "
     "parent_agent_id, parent_run, root_task_id, depth, payer_agent_id, authority, created_at, "
-    "wait_until) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    "wait_until, verifies) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
+# What a *run* delegated and what a *task* delegated, for the bounds on
+# what a model may ask for. A task that checks an answer hangs under the
+# same parent and was queued by the harness (section 17): it is not counted
+# here. It is counted in the tree and in the chain, below.
 _SQL_COUNT_BY_RUN = (
     "SELECT COUNT(*) FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
-    "AND parent_task_id = ? AND parent_run = ?"
+    "AND parent_task_id = ? AND parent_run = ? AND verifies = ''"
 )
 _SQL_COUNT_BY_PARENT = (
     "SELECT COUNT(*) FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
-    "AND parent_task_id = ?"
+    "AND parent_task_id = ? AND verifies = ''"
 )
 # The tasks of one chain: the follow-ups a trigger queued and the tasks
 # that were delegated, counted together (the chain's first task is not in
@@ -119,16 +142,11 @@ _SQL_COUNT_BY_ROOT = (
     "SELECT COUNT(*) FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
     "AND root_task_id = ?"
 )
-# In the order they were delegated. ``rowid`` and not ``created_at``: two
-# rows can share a timestamp on a coarse clock.
-_CHILDREN_WHERE = (
-    "WHERE user_id = ? AND workspace_id = ? AND parent_task_id = ? ORDER BY rowid LIMIT ?"
+# The verdict the harness read from a check's answer (section 17).
+_SQL_VERDICT = (
+    "SELECT verdict, parsed, reason FROM agent_verdicts "
+    "WHERE user_id = ? AND workspace_id = ? AND task_id = ?"
 )
-_TREE_WHERE = "WHERE user_id = ? AND workspace_id = ? AND root_task_id = ? ORDER BY rowid LIMIT ?"
-_SQL_CHILDREN = f"SELECT {_SQL_DELEGATION_COLUMNS} FROM agent_delegations {_CHILDREN_WHERE}"  # noqa: S608 - constants only
-_SQL_CHILDREN_OF_11 = f"SELECT {_DELEGATION_COLUMNS_OF_11} FROM agent_delegations {_CHILDREN_WHERE}"  # noqa: S608 - constants only
-_SQL_TREE = f"SELECT {_SQL_DELEGATION_COLUMNS} FROM agent_delegations {_TREE_WHERE}"  # noqa: S608 - constants only
-_SQL_TREE_OF_11 = f"SELECT {_DELEGATION_COLUMNS_OF_11} FROM agent_delegations {_TREE_WHERE}"  # noqa: S608 - constants only
 # What a tree's view and a parent's next run need of a task. Never the
 # lease token.
 _SQL_TASK_FACTS = (
@@ -138,6 +156,19 @@ _SQL_TASK_FACTS = (
 # More than any tree can hold: a row past the bound is a row the bound did
 # not make, and a reader does not follow it forever.
 _READ_LIMIT = 4 * MAX_TREE_TASKS
+# The check of one task's answer: the first row that names it.
+_SQL_CHECK_BY_SUBJECT = (
+    f"SELECT {_SQL_DELEGATION_COLUMNS} FROM agent_delegations "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND verifies = ? ORDER BY rowid LIMIT 1"
+)
+# The token a check's verdict line must carry. Read for the run that is to
+# check, and for nothing else: no view shows it.
+_SQL_VERDICT_MARK = (
+    "SELECT verdict_token FROM agent_delegations "
+    "WHERE user_id = ? AND workspace_id = ? AND task_id = ? AND verifies != ''"
+)
+# What the store that writes reads its own rows at.
+LATEST = VERIFY_VERSION
 
 
 def authority_hash(document: str) -> str:
@@ -201,7 +232,7 @@ class SQLiteDelegationStore:
                     message="this run no longer holds its task, and can delegate nothing",
                 )
             asking = _get_agent(connection, scope, parent.agent_id)
-            above = _get_delegation(connection, scope, parent.id, wait=True)
+            above = _get_delegation(connection, scope, parent.id, LATEST)
             target = _get_agent(connection, scope, agent_id)
             refusal = _why_not(
                 connection, scope, parent, asking, above, target, agent_id, objective
@@ -278,6 +309,7 @@ class SQLiteDelegationStore:
                     document,
                     _stamp(now),
                     None if wait_until is None else _stamp(wait_until),
+                    "",
                 ),
             )
             return Delegated(
@@ -307,7 +339,7 @@ class SQLiteDelegationStore:
             version = readable_version(self._database, connection)
             if version < DELEGATION_VERSION:
                 return None
-            return _get_delegation(connection, scope, task_id, wait=version >= WAIT_VERSION)
+            return _get_delegation(connection, scope, task_id, version)
 
     def lineage(self, scope: Scope, task_id: str) -> tuple[DelegationRecord, ...]:
         """The delegations above ``task_id``, its own first and then its
@@ -318,22 +350,25 @@ class SQLiteDelegationStore:
             version = readable_version(self._database, connection)
             if version < DELEGATION_VERSION:
                 return ()
-            wait = version >= WAIT_VERSION
             rows: list[DelegationRecord] = []
-            step = _get_delegation(connection, scope, task_id, wait=wait)
+            step = _get_delegation(connection, scope, task_id, version)
             # One more than a tree can be deep: a stored row that points
             # back up is not followed forever.
             for _ in range(MAX_DELEGATION_DEPTH + 1):
                 if step is None:
                     break
                 rows.append(step)
-                step = _get_delegation(connection, scope, step.parent_task_id, wait=wait)
+                step = _get_delegation(connection, scope, step.parent_task_id, version)
             return tuple(rows)
 
     def results_for(self, scope: Scope, task_id: str) -> tuple[DelegatedResult, ...]:
         """What ``task_id``'s children have to show, in the order they were
         delegated: every child, over or not. Texts as they are stored: the
         caller cleans and cuts them before a model is shown any.
+
+        A task that *checks* a child's answer (section 17) is not in it as
+        a child of its own: it is on the child it checks, as that child's
+        ``verification``, with the verdict the harness read.
 
         A child whose delegation row can't be read is in it as
         ``unreadable``, with nothing of its task: one bad row must not keep
@@ -344,16 +379,26 @@ class SQLiteDelegationStore:
             version = readable_version(self._database, connection)
             if version < DELEGATION_VERSION:
                 return ()
-            found = (
-                connection.execute(_SQL_CHILDREN, (*key, task_id, _READ_LIMIT))
-                if version >= WAIT_VERSION
-                else connection.execute(_SQL_CHILDREN_OF_11, (*key, task_id, _READ_LIMIT))
-            )
+            found = _children(connection, version, (*key, task_id, _READ_LIMIT))
             results: list[DelegatedResult] = []
-            for row in found.fetchall():
+            checks: dict[str, Verification] = {}
+            for row in found:
                 try:
                     child = _delegation(row)
                 except StorageError:
+                    if row[11]:
+                        # A check whose row can't be read is no child of
+                        # its own either: the answer it was to check is
+                        # shown with a check that says nothing.
+                        checks.setdefault(
+                            str(row[11]),
+                            Verification(
+                                task_id=_shown_id(row[0]),
+                                agent_id=_shown_id(row[1]),
+                                status="unreadable",
+                            ),
+                        )
+                        continue
                     results.append(
                         DelegatedResult(
                             task_id=_shown_id(row[0]),
@@ -363,34 +408,65 @@ class SQLiteDelegationStore:
                         )
                     )
                     continue
-                facts = connection.execute(_SQL_TASK_FACTS, (*key, child.task_id)).fetchone()
-                if facts is None:
-                    results.append(
-                        DelegatedResult(
-                            task_id=child.task_id,
-                            agent_id=child.agent_id,
-                            parent_run=child.parent_run,
-                            status="removed",
-                        )
-                    )
+                if child.verifies:
+                    # The first check of a task is the one that counts: the
+                    # harness queues one, and a second row is one somebody
+                    # edited in.
+                    checks.setdefault(child.verifies, _verification(connection, scope, child))
                     continue
-                status = str(facts[1])
-                results.append(
-                    DelegatedResult(
-                        task_id=child.task_id,
-                        agent_id=child.agent_id,
-                        parent_run=child.parent_run,
-                        status=status,  # type: ignore[arg-type]  # validated by the model
-                        objective=str(facts[3]),
-                        result=(
-                            str(facts[4])
-                            if status == "completed" and facts[4] is not None
-                            else None
-                        ),
-                        error_code=str(facts[5]) if status in FINAL_STATUSES else "",
-                    )
+                results.append(_result(connection, scope, child))
+            return tuple(
+                result.model_copy(update={"verification": checks[result.task_id]})
+                if result.task_id in checks and result.status != "unreadable"
+                else result
+                for result in results
+            )
+
+    def subject_of(self, scope: Scope, task_id: str) -> DelegatedResult | None:
+        """What the checking task ``task_id`` is to check: the task it
+        verifies, with what it was asked and what it answered, marked
+        ``to_check``. None for a task that checks nothing. Texts as stored:
+        the caller cleans and cuts them before a model is shown any.
+
+        Raises :class:`StorageError` for a row that can't be read: whoever
+        asks this is about to run the task."""
+        with self._database.transaction(write=False) as connection:
+            version = readable_version(self._database, connection)
+            if version < VERIFY_VERSION:
+                return None
+            own = _get_delegation(connection, scope, task_id, version)
+            if own is None or not own.verifies:
+                return None
+            work = _get_delegation(connection, scope, own.verifies, version)
+            if work is None:
+                return DelegatedResult(
+                    task_id=own.verifies, agent_id="", parent_run=0, status="removed", to_check=True
                 )
-            return tuple(results)
+            stored = connection.execute(
+                _SQL_VERDICT_MARK, (scope.user_id, scope.workspace_id, task_id)
+            ).fetchone()
+            token = "" if stored is None else str(stored[0])
+            if re.fullmatch(r"[0-9a-f]{16}", token) is None:
+                raise StorageError(
+                    f"the stored delegation of task {task_id} has no token for its verdict "
+                    "and can't be used"
+                )
+            return _result(connection, scope, work).model_copy(
+                update={"to_check": True, "verdict_token": token}
+            )
+
+    def verification_of(self, scope: Scope, task_id: str) -> Verification | None:
+        """The check of ``task_id``'s answer, with its verdict, or None
+        when nothing checks it."""
+        key = (scope.user_id, scope.workspace_id)
+        with self._database.transaction(write=False) as connection:
+            version = readable_version(self._database, connection)
+            if version < VERIFY_VERSION:
+                return None
+            row = connection.execute(_SQL_CHECK_BY_SUBJECT, (*key, task_id)).fetchone()
+            if row is None:
+                return None
+            return _verification(connection, scope, _delegation(row))
 
     def tree(self, scope: Scope, task_id: str) -> tuple[TreeNode, ...]:
         """The delegation tree ``task_id`` is part of, its first task first,
@@ -408,12 +484,8 @@ class SQLiteDelegationStore:
             else:
                 own = connection.execute(_SQL_ROOT_OF, (*key, task_id)).fetchone()
                 root = task_id if own is None else _shown_id(own[0])
-                stored = (
-                    connection.execute(_SQL_TREE, (*key, root, _READ_LIMIT))
-                    if version >= WAIT_VERSION
-                    else connection.execute(_SQL_TREE_OF_11, (*key, root, _READ_LIMIT))
-                )
-                rows = [_delegation_for_view(row) for row in stored.fetchall()]
+                stored = _tree_rows(connection, version, (*key, root, _READ_LIMIT))
+                rows = [_delegation_for_view(row) for row in stored]
             first = _node(connection, scope, root, None)
             if first is None and not rows:
                 return ()
@@ -428,7 +500,14 @@ class SQLiteDelegationStore:
                     parent_run=row.parent_run,
                     depth=row.depth,
                     wait_until=row.wait_until,
+                    verifies=row.verifies,
                 )
+                if row.verifies:
+                    verdict = connection.execute(_SQL_VERDICT, (*key, row.task_id)).fetchone()
+                    if verdict is not None and str(verdict[0]) in VERDICTS:
+                        node = node.model_copy(
+                            update={"verdict": str(verdict[0]), "verdict_parsed": bool(verdict[1])}
+                        )
                 nodes.append(node if readable else node.model_copy(update={"unreadable": True}))
             now = self._clock()
         # A task waits while a child of it is not over and is still waited
@@ -471,6 +550,9 @@ def _why_not(
         or named not in asking.config.delegates
         or DELEGATE_TOOL not in asking.config.tools
         or (above is not None and DELEGATE_TOOL not in _ceiling_of(above).tools)
+        # A task that checks an answer delegates nothing (section 17). Its
+        # ceiling has no tool, so the line above says so already.
+        or (above is not None and above.verifies)
         or target is None
     ):
         # One answer for "not in the list", "no such agent" and "the list
@@ -492,7 +574,7 @@ def _why_not(
         if step is None:
             break
         ancestors.add(step.parent_agent_id)
-        step = _get_delegation(connection, scope, step.parent_task_id, wait=True)
+        step = _get_delegation(connection, scope, step.parent_task_id, LATEST)
     if target.id in ancestors:
         return "cycle", "an agent can't delegate to itself or to an agent it is working for"
     if target.status != "enabled":
@@ -605,17 +687,86 @@ def _delegation_for_view(row: tuple[object, ...]) -> tuple[DelegationRecord, boo
 
 
 def _get_delegation(
-    connection: Connection, scope: Scope, task_id: str, *, wait: bool
+    connection: Connection, scope: Scope, task_id: str, version: int
 ) -> DelegationRecord | None:
-    """``wait``: whether the database has the ``wait_until`` column (it has
-    for every store that writes: only a look can be at a version before)."""
+    """``version``: the schema version the database is read at (the latest
+    for every store that writes: only a look can be at one before)."""
     key = (scope.user_id, scope.workspace_id, task_id)
-    row = (
-        connection.execute(_SQL_GET_DELEGATION, key).fetchone()
-        if wait
-        else connection.execute(_SQL_GET_DELEGATION_OF_11, key).fetchone()
-    )
+    # One statement per version, each a constant: a row is read with the
+    # columns its database has, and no statement is put together here.
+    if version >= VERIFY_VERSION:
+        row = connection.execute(_SQL_GET_DELEGATION, key).fetchone()
+    elif version >= WAIT_VERSION:
+        row = connection.execute(_SQL_GET_DELEGATION_OF_12, key).fetchone()
+    else:
+        row = connection.execute(_SQL_GET_DELEGATION_OF_11, key).fetchone()
     return None if row is None else _delegation(row)
+
+
+def _children(
+    connection: Connection, version: int, values: tuple[object, ...]
+) -> list[tuple[object, ...]]:
+    """The rows under one task, read at ``version``."""
+    if version >= VERIFY_VERSION:
+        return list(connection.execute(_SQL_CHILDREN, values).fetchall())
+    if version >= WAIT_VERSION:
+        return list(connection.execute(_SQL_CHILDREN_OF_12, values).fetchall())
+    return list(connection.execute(_SQL_CHILDREN_OF_11, values).fetchall())
+
+
+def _tree_rows(
+    connection: Connection, version: int, values: tuple[object, ...]
+) -> list[tuple[object, ...]]:
+    """The rows of one tree, read at ``version``."""
+    if version >= VERIFY_VERSION:
+        return list(connection.execute(_SQL_TREE, values).fetchall())
+    if version >= WAIT_VERSION:
+        return list(connection.execute(_SQL_TREE_OF_12, values).fetchall())
+    return list(connection.execute(_SQL_TREE_OF_11, values).fetchall())
+
+
+def _result(connection: Connection, scope: Scope, child: DelegationRecord) -> DelegatedResult:
+    """What a run is shown of the task ``child`` is the row of."""
+    facts = connection.execute(
+        _SQL_TASK_FACTS, (scope.user_id, scope.workspace_id, child.task_id)
+    ).fetchone()
+    if facts is None:
+        return DelegatedResult(
+            task_id=child.task_id,
+            agent_id=child.agent_id,
+            parent_run=child.parent_run,
+            status="removed",
+        )
+    status = str(facts[1])
+    return DelegatedResult(
+        task_id=child.task_id,
+        agent_id=child.agent_id,
+        parent_run=child.parent_run,
+        status=status,  # type: ignore[arg-type]  # validated by the model
+        objective=str(facts[3]),
+        result=(str(facts[4]) if status == "completed" and facts[4] is not None else None),
+        error_code=str(facts[5]) if status in FINAL_STATUSES else "",
+    )
+
+
+def _verification(connection: Connection, scope: Scope, check: DelegationRecord) -> Verification:
+    """The check ``check`` is the row of, as a run and a person are shown
+    it. The verdict is the stored one, and only for a check that completed:
+    a row that says anything else than one of the three words is no
+    verdict."""
+    key = (scope.user_id, scope.workspace_id)
+    facts = connection.execute(_SQL_TASK_FACTS, (*key, check.task_id)).fetchone()
+    status = "removed" if facts is None else str(facts[1])
+    row = connection.execute(_SQL_VERDICT, (*key, check.task_id)).fetchone()
+    known = row is not None and str(row[0]) in VERDICTS and status in {"completed", "removed"}
+    return Verification(
+        task_id=check.task_id,
+        agent_id=check.agent_id,
+        status=status,  # type: ignore[arg-type]  # validated by the model
+        verdict=str(row[0]) if known and row is not None else None,  # type: ignore[arg-type]
+        parsed=bool(row[1]) if known and row is not None else True,
+        reason=str(row[2]) if known and row is not None and row[1] else "",
+    )
 
 
 def _delegation(row: tuple[object, ...]) -> DelegationRecord:
@@ -633,6 +784,7 @@ def _delegation(row: tuple[object, ...]) -> DelegationRecord:
             authority=str(row[8]),
             created_at=_moment(row[9], what),
             wait_until=_optional_moment(row[10], what),
+            verifies=str(row[11]),
         )
     except ValidationError as exc:
         raise StorageError(f"{what} is not valid and can't be used") from exc
@@ -660,6 +812,7 @@ def _node(
             created_at=_moment(facts[6], what),
             finished_at=_optional_moment(facts[7], what),
             wait_until=None if row is None else row.wait_until,
+            verifies="" if row is None else row.verifies,
         )
     except ValidationError as exc:
         raise StorageError(f"{what} is not valid and can't be used") from exc

@@ -633,6 +633,55 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 12",
         ),
     ),
+    Migration(
+        # Verification (ADR-0021, slice 3, section 17). A task the harness
+        # queued to check a delegated answer is a row of agent_delegations
+        # like the work it checks: it hangs under the same parent, in the
+        # same tree, is waited for until the same deadline, and is counted
+        # against the same payer. One column says which task it checks:
+        # * agent_delegations.verifies: the task whose answer this task
+        #   checks. '': it checks nothing and is delegated work, which is
+        #   what every row written before this migration means.
+        # * agent_delegations.verdict_token: for a check, a random token the
+        #   harness chose when it queued the check, after the work was
+        #   answered. The verifier is told it, and only a last line that
+        #   carries it is read as a verdict: the work can't have written
+        #   one. '' for every other row. Never shown in a view or a record.
+        # And one table holds the verdict the harness read, written once in
+        # the write that completes the checking task. It is a table of its
+        # own because a delegation's row is never updated (section 15.2).
+        # The reason is the checker's own words, already cleaned of secrets
+        # when its answer was stored, and cut.
+        # No existing column changes its meaning. A store that only looks
+        # reads a version 12 database with the statements of before
+        # (sqlite_agents.READABLE_VERSIONS).
+        version=13,
+        name="tasks that check a delegated answer, and their verdicts",
+        statements=(
+            "ALTER TABLE agent_delegations ADD COLUMN verifies TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE agent_delegations ADD COLUMN verdict_token TEXT NOT NULL DEFAULT ''",
+            """
+            CREATE INDEX agent_delegations_by_verified
+                ON agent_delegations (user_id, workspace_id, verifies)
+                WHERE verifies != ''
+            """,
+            """
+            CREATE TABLE agent_verdicts (
+                user_id         TEXT    NOT NULL,
+                workspace_id    TEXT    NOT NULL,
+                task_id         TEXT    NOT NULL,
+                subject_task_id TEXT    NOT NULL,
+                verdict         TEXT    NOT NULL
+                                CHECK (verdict IN ('accepted', 'rejected', 'unsure')),
+                parsed          INTEGER NOT NULL CHECK (parsed IN (0, 1)),
+                reason          TEXT    NOT NULL DEFAULT '',
+                decided_at      TEXT    NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, task_id)
+            )
+            """,
+            "PRAGMA user_version = 13",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

@@ -116,6 +116,7 @@ from vanthor.memory.sqlite_schedules import SQLiteScheduleStore
 from vanthor.memory.sqlite_usage import read_agent_periods
 from vanthor.memory.store import Scope
 from vanthor.memory.usage import AgentAllowance, AgentSpending, PeriodStatus, SpendingLedger
+from vanthor.memory.verification import for_checking
 from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink, terminal_safe
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import CancellationToken, Execution, ExecutionLimits
@@ -161,6 +162,10 @@ INVALID_DELEGATION = "invalid_delegation"
 # ``delegate`` tool from that agent. The right to ask was withdrawn, so
 # what was asked is not done.
 DELEGATION_REVOKED = "delegation_revoked"
+# Why a task that checks another's answer did not run: there is no answer
+# to check any more (the task it checks was removed, or its row was changed).
+# A check with nothing to read gives no verdict, and is not run for one.
+NOTHING_TO_CHECK = "nothing_to_check"
 # A hand-back for one of these would meet every other task of this start too.
 _HALTING_CODES = frozenset({BUDGET_CODE, STOPPED_CODE})
 # ``agents work``: how long the loop waits between two looks, and the bounds
@@ -204,6 +209,10 @@ class SpecialistOverBudget(AgentOverBudget):
     (ADR-0021, section 15.4: a delegated run is counted against the agent
     that pays and the agent that runs it). That is a matter of the agent,
     not of the tree: none of its tasks would be admitted."""
+
+
+class _NothingToCheck(Exception):
+    """A task that checks an answer, and there is no answer to check."""
 
 
 class _Revoked(Exception):
@@ -1126,7 +1135,16 @@ def _lineage(
                 "gone: delegated work does not run without every agent it was delegated for"
             )
             continue
-        if row.agent_id not in upper.config.delegates or DELEGATE_TOOL not in upper.config.tools:
+        if row is rows[0] and row.verifies:
+            # A task that checks an answer (ADR-0021, section 17). The right
+            # it runs on is not a place in a list: it is that the agent the
+            # work was done for still names this agent as its verifier.
+            if upper.config.verify_with != row.agent_id:
+                revoked = revoked or (
+                    f"agent {upper.id} no longer has agent {row.agent_id} check what it "
+                    "delegates: the check was withdrawn after this task was queued"
+                )
+        elif row.agent_id not in upper.config.delegates or DELEGATE_TOOL not in upper.config.tools:
             revoked = revoked or (
                 f"agent {upper.id} may no longer delegate to agent {row.agent_id}: the "
                 "delegation was withdrawn after this task was queued"
@@ -1425,6 +1443,8 @@ def _run_claim(
             config, shown = _delegation_setup(settings, scope, claim, parts, delegations, say)
         except _Revoked as exc:
             unrunnable, unrunnable_code = str(exc), DELEGATION_REVOKED
+        except _NothingToCheck as exc:
+            unrunnable, unrunnable_code = str(exc), NOTHING_TO_CHECK
         except (StorageError, TreeUnavailable) as exc:
             # A row that can't be read, or an agent above that is gone.
             unrunnable = str(getattr(exc, "message", exc))
@@ -1606,6 +1626,7 @@ def _run_claim(
         )
     else:
         say(_ending(finished.task, outcome, handed_back=finished.handed_back))
+    _report_verification(report, say, entry, task.id, finished)
     _report_below(say, entry, task.id, finished.abandoned, finished.left_running)
     _report_triggers(report, say, finished.fired, finished.trigger_notices)
     if finished.handed_back and outcome.error_code in _HALTING_CODES:
@@ -1615,6 +1636,50 @@ def _run_claim(
         report.problems.append(
             f"stopped after task {task.id} was handed back ({outcome.error_code}): "
             "nothing else was claimed"
+        )
+
+
+def _report_verification(
+    report: _Report,
+    say: Callable[[str], None],
+    entry: dict[str, object],
+    task_id: str,
+    finished: Finished,
+) -> None:
+    """What the end of a task did about verification (ADR-0021, section
+    17): the check the harness queued for its answer, the check that was due
+    and was not queued, or, for a task that was itself a check, the verdict
+    the harness read. Words and IDs only: never the checker's reason."""
+    if finished.verification_task:
+        entry["verification"] = {
+            "task": finished.verification_task,
+            "agent": finished.verification_agent,
+        }
+        say(
+            f"The answer of task {task_id} is checked by agent {finished.verification_agent} "
+            f"(task {finished.verification_task}): the task that waits for it is run again "
+            "when the check is over too"
+        )
+    elif finished.verification_skipped:
+        entry["verification_skipped"] = finished.verification_skipped
+        text = finished.verification_note or f"the answer of task {task_id} is not checked"
+        if finished.verification_skipped in {"failed", "invalid"}:
+            # Something is wrong with what is stored. The other reasons are
+            # rules doing what they are for, and are said without exit 1.
+            report.problems.append(text)
+        else:
+            say(text[:1].upper() + text[1:] + f" ({finished.verification_skipped})")
+    if finished.verdict:
+        entry["verdict"] = finished.verdict
+        entry["verdict_parsed"] = finished.verdict_parsed
+        say(
+            f"Task {task_id} checked another task's answer: {finished.verdict}"
+            + (
+                ""
+                if finished.verdict_parsed
+                else " (its answer ended in no verdict that could be read)"
+            )
+            + ". A verdict changes nothing by itself: it is shown beside the answer"
         )
 
 
@@ -1648,6 +1713,19 @@ def _delegation_setup(
     config = narrowed_by_tree(
         claim.agent.config, None if origin is None else origin.ceiling(), above
     )
+    if origin is not None and origin.verifies:
+        # A check (ADR-0021, section 17): the verifier's configuration under
+        # the ceiling of the work it checks and under every agent above,
+        # and then with no tool, no approval and nobody to delegate to,
+        # whatever the stored rows say. It is shown the work it checks, as
+        # delimited data, and none of its own task's children (it has none).
+        work = delegations.subject_of(scope, task.id)
+        if work is None or work.status != "completed" or work.result is None:
+            raise _NothingToCheck(
+                f"task {origin.verifies}, whose answer this task was to check, has no answer "
+                "to show any more"
+            )
+        return for_checking(config), prepared((work,), redactor(parts.stored_text_secrets()))
     depth = 0 if origin is None else origin.depth
     if config.delegates and DELEGATE_TOOL in config.tools and depth < MAX_DELEGATION_DEPTH:
         roles = {

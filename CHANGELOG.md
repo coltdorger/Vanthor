@@ -76,6 +76,52 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Added
 
+- **v0.6 slice 3: independent verification** (ADR-0021, section 17, with fourteen more
+  decisions for the founder, 29 to 43). Tried with the mock provider only.
+  - `vanthor agents create | update --verify-with AGENT` names an agent that checks what
+    this agent's tasks delegate, and `agents update --no-verify` takes it away. Confirmed
+    and audited like every change to an agent. Before the question the command says what a
+    check is given and what it may use. An agent without the option is stored exactly as
+    before.
+  - When a delegated task completes, **the harness queues a task for the verifier, in the
+    same write**. No model asks for it and none can prevent it. The verifier is shown what
+    was asked and what was answered as delimited, untrusted data, under an objective that
+    is the harness's own, and runs with **no tools**, nobody to delegate to, and limits no
+    larger than the work's.
+  - The verifier must end its answer with `VERDICT <token>: accepted`,
+    `VERDICT <token>: rejected` or `VERDICT <token>: unsure`. The token is random, chosen by
+    the harness for each check after the work was answered, and stated to the verifier
+    outside the work: a verdict line in the work itself, also one the checker quotes last,
+    has no token and is not read. The harness reads the line strictly, once, and stores it.
+    Anything else (another word, another case, a second mention of a verdict, no answer) is
+    recorded as `unsure` and marked as not readable. In delegated text a model is shown,
+    the word "verdict" is hyphenated.
+  - Never the agent that did the work, the agent that asked for it, an agent above it in
+    the tree, or an agent whose own work is below it.
+  - `agents disable` of a verifier, `agents update --no-verify` and `--verify-with OTHER`
+    cancel the checks that are queued for it, in the same write (`task.cancelled`, because
+    `verifier_withdrawn`): the task that waits goes on with the answer shown as not
+    checked. A check that is due and is not queued (the verifier is off, is not
+    independent, the tree is full) leaves a `verification.skipped` record with the reason.
+  - The delegating task waits for the check as it waits for the work, until the same
+    deadline (`--wait-at-most`), and its next run is shown the verdict beside the answer,
+    with the checker's reason (at most 300 characters) as data.
+  - **A verdict changes nothing by itself**: no retry, no trigger, no cancel. A checking
+    task sets off no trigger of its agent.
+  - A check is one of the at most 8 tasks of its tree and 10 of its chain, and is not
+    counted against what a run (3) or a task (4) may delegate. The agent the tree began
+    with pays, and the verifier is the second name on the ledger row.
+  - `agents tree` shows a check under the task that waits for it, with the task it checks
+    and its verdict. `agents task` shows who checked an answer, and what a check checked.
+    `--json`: `verifies`, `verdict`, `verdict_parsed` in the tree, `verification` and
+    `verdict` on a task, and `verification`, `verification_skipped`, `verdict` in
+    `run-due`.
+  - Audit: `task.enqueued` with the actor `verification`, `verification.skipped` and
+    `verification.verdict` (the word and the tasks, never the checker's reason).
+  - Migration 13: `agent_delegations.verifies` and the table `agent_verdicts`. A read-only
+    command reads a version 12 database as it is.
+  - Not built: checking the final answer of the task a person queued, a rule that a task
+    must not go on without a verdict (verification fails open), and a verifier with tools.
 - **v0.6 slice 2: parallel children and waiting** (ADR-0021, section 15, with ten more
   decisions for the founder, 19 to 28). Tested with the mock provider only.
   - **One run can hand work to several agents.** Up to 3 `delegate` calls in one run

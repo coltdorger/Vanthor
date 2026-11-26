@@ -519,7 +519,7 @@ def test_a_stored_loop_of_rows_is_walked_once(db, agents, store):
     raw(
         db,
         "INSERT INTO agent_delegations VALUES ('local', 'alpha', ?, 'patient', ?, 'math', 1, "
-        "?, 1, 'patient', '{}', ?, NULL)",
+        "?, 1, 'patient', '{}', ?, NULL, '', '')",
         parent,
         child,
         parent,
@@ -599,7 +599,7 @@ def test_a_look_at_a_version_11_database_reads_it_as_it_is_and_changes_nothing(
     # every look gives the rows it gave before.
     migrated = SQLiteAgentStore(db, clock=clock)
     after = SQLiteDelegationStore(db, clock=clock)
-    assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)] and LATEST_VERSION == 12
+    assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)] and LATEST_VERSION == 13
     assert {
         "due": migrated.next_due(SCOPE),
         "due_lead": migrated.next_due(SCOPE, agent_id="lead"),
