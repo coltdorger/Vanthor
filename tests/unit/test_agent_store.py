@@ -26,6 +26,7 @@ from vanthor.memory.agents import (
     AgentConfig,
     AgentRegistry,
     Claim,
+    Enqueued,
     TaskOutcome,
     TaskQueue,
 )
@@ -957,7 +958,7 @@ def test_a_claim_that_cannot_be_recorded_does_not_happen(store, db):
 def test_an_older_database_is_migrated_and_keeps_its_data(db):
     sessions = SQLiteSessionStore(db)
     connection = sqlite3.connect(db)
-    for table in ("agent_runs", "agent_tasks", "agents"):
+    for table in ("agent_schedules", "agent_runs", "agent_tasks", "agents"):
         connection.execute(f"DROP TABLE {table}")
     connection.execute("PRAGMA user_version = 6")
     connection.commit()
@@ -973,3 +974,234 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
 def test_looking_for_the_tables_creates_nothing(db):
     assert has_agent_tables(db) is False
     assert not db.exists() and not db.parent.exists()
+
+
+# ================================================================ slice 2: keys
+def test_a_task_with_a_key_is_queued_once_however_often_it_is_asked_for(store, db, clock):
+    register(store)
+    first = store.enqueue_once(SCOPE, "reporter", OBJECTIVE, dedupe_key="report:1", actor=ACTOR)
+    assert isinstance(first, Enqueued) and first.created is True
+    assert first.task.dedupe_key == "report:1" and first.task.status == "queued"
+    records = len(audit_types(db))
+    clock.advance(60)
+    again = store.enqueue_once(
+        SCOPE, "reporter", "something else", dedupe_key="report:1", actor=ACTOR, max_attempts=5
+    )
+    # The task that is there, unchanged, and nothing written about it.
+    assert again.created is False and again.task == first.task
+    assert len(store.list_tasks(SCOPE)) == 1 and len(audit_types(db)) == records
+    # The key is in the record of the one enqueue, the objective is not.
+    (record,) = [
+        entry
+        for entry in SQLiteSecurityStore(db).list_records(SCOPE, limit=50)
+        if entry.type == "task.enqueued"
+    ]
+    assert record.data == {
+        "task": first.task.id,
+        "agent": "reporter",
+        "max_attempts": 1,
+        "key": "report:1",
+    }
+    # Another key is another task. So is no key at all.
+    other = store.enqueue_once(SCOPE, "reporter", OBJECTIVE, dedupe_key="report:2", actor=ACTOR)
+    assert other.created is True and other.task.id != first.task.id
+    assert store.enqueue(SCOPE, "reporter", OBJECTIVE, actor=ACTOR).dedupe_key == ""
+    assert store.enqueue(SCOPE, "reporter", OBJECTIVE, actor=ACTOR).dedupe_key == ""
+    assert len(store.list_tasks(SCOPE)) == 4
+
+
+def test_a_key_is_never_free_again_and_belongs_to_one_agent_in_one_workspace(store):
+    register(store)
+    register(store, "other")
+    register(store, scope=OTHER)
+    first = store.enqueue_once(SCOPE, "reporter", OBJECTIVE, dedupe_key="k", actor=ACTOR).task
+    for finish in ("completed", "cancelled"):
+        if finish == "completed":
+            claim = claim_next(store)
+            store.finish(SCOPE, claim.task.id, claim.lease_token, done())
+        again = store.enqueue_once(SCOPE, "reporter", OBJECTIVE, dedupe_key="k", actor=ACTOR)
+        # A task that is over still holds its key: the work was asked for
+        # once and was done once. `retry` is how that task runs again.
+        assert again.created is False and again.task.id == first.id
+        assert again.task.status == "completed"
+    assert store.enqueue_once(SCOPE, "other", OBJECTIVE, dedupe_key="k", actor=ACTOR).created
+    assert store.enqueue_once(OTHER, "reporter", OBJECTIVE, dedupe_key="k", actor=ACTOR).created
+
+
+@pytest.mark.parametrize("key", ["", " ", "-x", "a b", "a/b", "x" * 65, "k\n", "é"])
+def test_a_key_that_is_not_a_key_is_refused(store, key):
+    register(store)
+    with pytest.raises(StorageError, match="key must be"):
+        store.enqueue_once(SCOPE, "reporter", OBJECTIVE, dedupe_key=key, actor=ACTOR)
+    assert store.list_tasks(SCOPE) == ()
+
+
+def test_many_callers_with_one_key_queue_one_task(store, db, clock):
+    register(store)
+    created: list[bool] = []
+    ids: set[str] = set()
+    errors: list[BaseException] = []
+    start = threading.Barrier(8)
+
+    def caller() -> None:
+        try:
+            mine = SQLiteAgentStore(db, busy_timeout_seconds=30, clock=clock)
+            start.wait(timeout=30)
+            queued = mine.enqueue_once(
+                SCOPE, "reporter", OBJECTIVE, dedupe_key="nightly:2026-11-26", actor=ACTOR
+            )
+            created.append(queued.created)
+            ids.add(queued.task.id)
+        except BaseException as exc:  # reported by the assertion below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=caller) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert errors == []
+    assert sorted(created) == [False] * 7 + [True] and len(ids) == 1
+    assert len(store.list_tasks(SCOPE)) == 1
+    assert audit_types(db).count("task.enqueued") == 1
+    assert SQLiteSecurityStore(db).verify(SCOPE).ok
+
+
+def test_the_database_itself_refuses_a_second_task_with_one_key(store, db):
+    register(store)
+    store.enqueue_once(SCOPE, "reporter", OBJECTIVE, dedupe_key="k", actor=ACTOR)
+    connection = sqlite3.connect(db)
+    try:
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+            connection.execute(
+                "INSERT INTO agent_tasks (user_id, workspace_id, id, agent_id, objective, "
+                "status, queue_seq, attempts, max_attempts, runs, available_at, created_at, "
+                "updated_at, dedupe_key) SELECT user_id, workspace_id, 'tsk_forged', agent_id, "
+                "objective, status, queue_seq + 1, attempts, max_attempts, runs, available_at, "
+                "created_at, updated_at, dedupe_key FROM agent_tasks"
+            )
+    finally:
+        connection.close()
+    assert len(store.list_tasks(SCOPE)) == 1
+
+
+# ================================================================ slice 2: one at a time
+def test_an_agent_that_runs_one_task_at_a_time_gets_its_next_task_when_the_first_is_over(
+    store, clock
+):
+    agent = register(store, one_at_a_time=True)
+    register(store, "other")
+    first = store.enqueue(SCOPE, "reporter", "one", actor=ACTOR)
+    second = store.enqueue(SCOPE, "reporter", "two", actor=ACTOR)
+    elsewhere = store.enqueue(SCOPE, "other", "three", actor=ACTOR)
+    claim = claim_next(store)
+    assert claim.task.id == first.id
+    # Its second task is not due while the first runs, and can't be claimed
+    # even by a worker that goes for it directly.
+    due = store.next_due(SCOPE)
+    assert due is not None and due.id == elsewhere.id
+    assert store.next_due(SCOPE, agent_id="reporter") is None
+    assert store.claim(SCOPE, second.id, worker="wrk_b", agent_revision=agent.revision) is None
+    waiting = store.get_task(SCOPE, second.id)
+    assert waiting is not None and waiting.status == "queued" and waiting.attempts == 0
+    # Another agent is not held up by it.
+    assert claim_next(store, worker="wrk_b").task.id == elsewhere.id
+    store.finish(SCOPE, claim.task.id, claim.lease_token, done())
+    assert claim_next(store, worker="wrk_c").task.id == second.id
+
+
+def test_an_agent_without_the_setting_runs_as_many_tasks_as_there_are_workers(store):
+    register(store)
+    store.enqueue(SCOPE, "reporter", "one", actor=ACTOR)
+    store.enqueue(SCOPE, "reporter", "two", actor=ACTOR)
+    assert claim_next(store).task.objective == "one"
+    assert claim_next(store, worker="wrk_b").task.objective == "two"
+
+
+def test_a_dead_workers_task_holds_a_one_at_a_time_agent_only_until_it_is_recovered(store, clock):
+    register(store, one_at_a_time=True)
+    store.enqueue(SCOPE, "reporter", "one", actor=ACTOR)
+    second = store.enqueue(SCOPE, "reporter", "two", actor=ACTOR)
+    claim_next(store, lease_seconds=30)
+    clock.advance(31)
+    assert store.next_due(SCOPE) is None  # still held: nobody has taken it back yet
+    (recovered,) = store.recover_expired(SCOPE)
+    assert recovered.requeued is False
+    assert claim_next(store, worker="wrk_b").task.id == second.id
+
+
+def test_of_many_workers_only_one_runs_a_task_of_a_one_at_a_time_agent(store, db, clock):
+    agent = register(store, one_at_a_time=True)
+    tasks = [store.enqueue(SCOPE, "reporter", f"task {n}", actor=ACTOR) for n in range(8)]
+    won: list[Claim] = []
+    errors: list[BaseException] = []
+    start = threading.Barrier(8)
+
+    def worker(number: int) -> None:
+        try:
+            mine = SQLiteAgentStore(db, busy_timeout_seconds=30, clock=clock)
+            start.wait(timeout=30)
+            # Each worker goes for a different task: the claim, not the
+            # queue's order, is what has to keep them apart.
+            claim = mine.claim(
+                SCOPE, tasks[number].id, worker=f"wrk_{number}", agent_revision=agent.revision
+            )
+            if claim is not None:
+                won.append(claim)
+        except BaseException as exc:  # reported by the assertion below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(number,)) for number in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert errors == []
+    assert len(won) == 1
+    assert [task.status for task in store.list_tasks(SCOPE)].count("running") == 1
+    assert audit_types(db).count("task.claimed") == 1
+
+
+# ================================================================ slice 2: backoff
+def test_a_task_waits_longer_after_every_attempt_that_failed(store, clock):
+    register(store)
+    store.enqueue(SCOPE, "reporter", "one", actor=ACTOR, max_attempts=4)
+    waits = []
+    for _attempt in range(3):
+        claim = claim_next(store)
+        before = clock.now
+        task = store.finish(
+            SCOPE, claim.task.id, claim.lease_token, failed(), retry_delay_seconds=300
+        ).task
+        assert task is not None and task.status == "queued"
+        waits.append((task.available_at - before).total_seconds())
+        # Not a second before its time.
+        clock.now = task.available_at - timedelta(seconds=1)
+        assert store.next_due(SCOPE) is None
+        clock.now = task.available_at
+    assert waits == [300, 600, 1200]
+    claim = claim_next(store)
+    task = store.finish(SCOPE, claim.task.id, claim.lease_token, failed()).task
+    assert task is not None and task.status == "failed" and task.attempts == 4
+
+
+def test_the_backoff_of_attempts_and_of_hand_backs_are_counted_apart(store, clock):
+    register(store)
+    store.enqueue(SCOPE, "reporter", "one", actor=ACTOR, max_attempts=3)
+    handed = TaskOutcome(state="cancelled", attempted=False, error_code=CANCELLED_CODE)
+
+    def wait_after(outcome: TaskOutcome) -> float:
+        claim = claim_next(store)
+        before = clock.now
+        task = store.finish(
+            SCOPE, claim.task.id, claim.lease_token, outcome, retry_delay_seconds=100
+        ).task
+        assert task is not None and task.status == "queued"
+        clock.now = task.available_at
+        return (task.available_at - before).total_seconds()
+
+    # First failure, first hand-back, second hand-back, second failure.
+    assert wait_after(failed()) == 100
+    assert wait_after(handed) == 100
+    assert wait_after(handed) == 200
+    assert wait_after(failed()) == 200

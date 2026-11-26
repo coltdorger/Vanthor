@@ -173,6 +173,7 @@ def test_an_agent_stores_its_limits_and_gets_only_tools_that_exist(monkeypatch):
         "max_total_tokens": 5000,
         "max_cost": None,
         "max_attempts": 2,
+        "one_at_a_time": False,
     }
     text = ok("agents", "show", "reporter")
     assert "Agent reporter (enabled)" in text and "5 model calls, 3 tool calls, 30 s" in text

@@ -81,6 +81,11 @@ TASK_FINISHED = "task.finished"
 TASK_LEASE_EXPIRED = "task.lease_expired"
 TASK_CANCELLED = "task.cancelled"
 TASK_REQUEUED = "task.requeued"
+# v0.5 slice 2: schedules. Storing or changing one is a person's decision,
+# like an agent. A firing that queues a task is a ``task.enqueued`` record
+# that names the schedule and says how many firings went by without one.
+SCHEDULE_CREATED = "schedule.created"
+SCHEDULE_CHANGED = "schedule.changed"
 
 
 class _Frozen(BaseModel):

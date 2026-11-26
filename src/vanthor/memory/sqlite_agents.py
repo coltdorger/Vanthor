@@ -1,8 +1,8 @@
 """The SQLite agent registry and task queue (ADR-0020).
 
 Agents, their tasks and every attempt at one, in the same file as sessions,
-knowledge, policies, the audit log and the usage ledger (migration 7 in
-:mod:`vanthor.memory.sqlite`). The connection rules are that module's: one
+knowledge, policies, the audit log and the usage ledger (migrations 7 and 8
+in :mod:`vanthor.memory.sqlite`). The connection rules are that module's: one
 connection per operation, explicit transactions, bound parameters only, the
 scope in every key and every statement.
 
@@ -45,6 +45,7 @@ from vanthor.core.errors import StorageError
 from vanthor.memory.agents import (
     ABANDONED,
     COMPLETED,
+    DEDUPE_KEY_PATTERN,
     DEFAULT_LEASE_SECONDS,
     DEFAULT_RETRY_DELAY_SECONDS,
     HAND_BACK_CODES,
@@ -63,6 +64,7 @@ from vanthor.memory.agents import (
     AgentRecord,
     AgentStatus,
     Claim,
+    Enqueued,
     Finished,
     Recovered,
     RunRecord,
@@ -115,7 +117,7 @@ _SQL_UPDATE_AGENT = (
 _SQL_TASK_COLUMNS = (
     "id, agent_id, objective, status, attempts, max_attempts, runs, available_at, created_at, "
     "updated_at, started_at, finished_at, lease_owner, lease_expires_at, execution_id, result, "
-    "error_code, error_message, hand_backs"
+    "error_code, error_message, hand_backs, dedupe_key, schedule_id, scheduled_for"
 )
 _SQL_GET_TASK = (
     f"SELECT {_SQL_TASK_COLUMNS} FROM agent_tasks "  # noqa: S608 - constants only
@@ -153,8 +155,23 @@ _SQL_NEXT_QUEUE_SEQ = (
 )
 _SQL_INSERT_TASK = (
     "INSERT INTO agent_tasks (user_id, workspace_id, id, agent_id, objective, status, "
-    "queue_seq, attempts, max_attempts, runs, available_at, created_at, updated_at) "
-    "VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, ?, 0, ?, ?, ?)"
+    "queue_seq, attempts, max_attempts, runs, available_at, created_at, updated_at, "
+    "dedupe_key, schedule_id, scheduled_for) "
+    "VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, ?, 0, ?, ?, ?, ?, ?, ?)"
+)
+_SQL_TASK_BY_KEY = (
+    "SELECT id FROM agent_tasks "
+    "WHERE user_id = ? AND workspace_id = ? AND agent_id = ? AND dedupe_key = ?"
+)
+# The agents that have a task running now. Asked for the agents that run one
+# task at a time: their other tasks wait.
+_SQL_RUNNING_AGENTS = (
+    "SELECT DISTINCT agent_id FROM agent_tasks "
+    "WHERE user_id = ? AND workspace_id = ? AND status = 'running'"
+)
+_SQL_AGENT_IS_RUNNING = (
+    "SELECT 1 FROM agent_tasks "
+    "WHERE user_id = ? AND workspace_id = ? AND agent_id = ? AND status = 'running' LIMIT 1"
 )
 _SQL_CLAIM_TASK = (
     "UPDATE agent_tasks SET status = 'running', attempts = attempts + 1, runs = runs + 1, "
@@ -388,53 +405,70 @@ class SQLiteAgentStore:
         max_attempts: int | None = None,
         available_at: datetime | None = None,
     ) -> TaskRecord:
-        if not objective.strip():
-            raise StorageError("a task needs an objective")
-        if len(objective) > MAX_OBJECTIVE_CHARS:
-            raise StorageError(f"an objective must fit in {MAX_OBJECTIVE_CHARS} characters")
+        return self._enqueue(scope, agent_id, objective, "", actor, max_attempts, available_at).task
+
+    def enqueue_once(
+        self,
+        scope: Scope,
+        agent_id: str,
+        objective: str,
+        *,
+        dedupe_key: str,
+        actor: str,
+        max_attempts: int | None = None,
+        available_at: datetime | None = None,
+    ) -> Enqueued:
+        if re.fullmatch(DEDUPE_KEY_PATTERN, dedupe_key) is None:
+            raise StorageError(
+                "a task's key must be 1 to 64 letters, digits or . _ : - and start with a "
+                "letter or a digit"
+            )
+        return self._enqueue(
+            scope, agent_id, objective, dedupe_key, actor, max_attempts, available_at
+        )
+
+    def _enqueue(
+        self,
+        scope: Scope,
+        agent_id: str,
+        objective: str,
+        dedupe_key: str,
+        actor: str,
+        max_attempts: int | None,
+        available_at: datetime | None,
+    ) -> Enqueued:
+        check_objective(objective)
         if max_attempts is not None and not 1 <= max_attempts <= MAX_ATTEMPTS:
             raise StorageError(f"a task may have 1 to {MAX_ATTEMPTS} attempts")
         if available_at is not None and available_at.tzinfo is None:
             raise StorageError("a task's start time needs a time zone")
-        key = (scope.user_id, scope.workspace_id)
-        task_id = f"tsk_{uuid.uuid4().hex[:16]}"
         with self._database.transaction(write=True) as connection:
             agent = _get_agent(connection, scope, agent_id)
             if agent is None:
                 raise StorageError(f"there is no agent {agent_id} for {scope}")
+            if dedupe_key:
+                # Looked up under the write lock that the insert below is
+                # made under: of two callers with one key, the second finds
+                # the first one's task here. Nothing is written for it, so
+                # there is nothing for the audit log to say.
+                row = connection.execute(
+                    _SQL_TASK_BY_KEY, (scope.user_id, scope.workspace_id, agent_id, dedupe_key)
+                ).fetchone()
+                if row is not None:
+                    return Enqueued(task=_existing(connection, scope, str(row[0])), created=False)
             now = self._clock()
-            attempts = agent.config.max_attempts if max_attempts is None else max_attempts
-            (sequence,) = connection.execute(_SQL_NEXT_QUEUE_SEQ, key).fetchone()
-            connection.execute(
-                _SQL_INSERT_TASK,
-                (
-                    *key,
-                    task_id,
-                    agent_id,
-                    objective,
-                    sequence,
-                    attempts,
-                    _stamp(now if available_at is None else available_at),
-                    _stamp(now),
-                    _stamp(now),
-                ),
-            )
-            # The task and the agent, never the objective: the log is
-            # forever, and a task's text is its owner's to delete one day.
-            append_record(
+            task_id = insert_task(
                 connection,
                 scope,
-                AuditEntry(
-                    type=TASK_ENQUEUED,
-                    actor=actor,
-                    data={"task": task_id, "agent": agent_id, "max_attempts": attempts},
-                ),
-                now,
+                agent,
+                objective,
+                now=now,
+                actor=actor,
+                max_attempts=max_attempts,
+                available_at=available_at,
+                dedupe_key=dedupe_key,
             )
-            task = _get_task(connection, scope, task_id)
-        if task is None:  # pragma: no cover - it was written in this transaction
-            raise StorageError(f"task {task_id} disappeared while it was being stored")
-        return task
+            return Enqueued(task=_existing(connection, scope, task_id), created=True)
 
     def get_task(self, scope: Scope, task_id: str) -> TaskRecord | None:
         with self._database.transaction(write=False) as connection:
@@ -465,10 +499,22 @@ class SQLiteAgentStore:
     ) -> TaskRecord | None:
         key = (scope.user_id, scope.workspace_id)
         with self._database.transaction(write=False) as connection:
+            # Agents that run one task at a time and have one running: their
+            # other tasks are not due until it is over. (This only keeps a
+            # worker from looking at them. What keeps two of them from
+            # running is the same check in ``claim``, under the write lock.)
+            held = {
+                str(row[0])
+                for row in connection.execute(_SQL_RUNNING_AGENTS, key).fetchall()
+                if _one_at_a_time(connection, scope, str(row[0]))
+            }
             cursor = connection.execute(
                 _SQL_NEXT_DUE, (*key, _stamp(self._clock()), agent_id, agent_id, *key)
             )
-            found = next((str(row[0]) for row in cursor if row[1] not in skip_agents), None)
+            found = next(
+                (str(row[0]) for row in cursor if row[1] not in skip_agents and row[1] not in held),
+                None,
+            )
             cursor.close()
             return None if found is None else _get_task(connection, scope, found)
 
@@ -492,6 +538,15 @@ class SQLiteAgentStore:
                 return None
             agent = _get_agent(connection, scope, task.agent_id)
             if agent is None or agent.status != "enabled" or agent.revision != agent_revision:
+                return None
+            if (
+                agent.config.one_at_a_time
+                and connection.execute(_SQL_AGENT_IS_RUNNING, (*key, agent.id)).fetchone()
+                is not None
+            ):
+                # Decided here, under the write lock, and nowhere else: of
+                # two workers that each go for a task of this agent, the
+                # second one finds the first one's task running.
                 return None
             token = secrets.token_hex(16)
             # A claim can be extended, but never past the end of the longest
@@ -601,10 +656,12 @@ class SQLiteAgentStore:
                 error_code = HANDED_BACK_TOO_OFTEN
             elif attempts < task.max_attempts:
                 status = "queued"
-                if handed_back:
-                    # Twice as long after every hand-back: whatever kept the
-                    # run from starting is given more time each time.
-                    delay = min(delay * 2 ** (hand_backs - 1), MAX_RETRY_DELAY_SECONDS)
+                # Backoff. Twice as long after every hand-back: whatever kept
+                # the run from starting is given more time each time. And
+                # twice as long after every attempt that failed, for the
+                # same reason: a provider that is down is not helped by
+                # being asked again at once, or at a steady beat.
+                delay = backoff_seconds(delay, hand_backs if handed_back else attempts)
             else:
                 status = "failed"
             available = now + timedelta(seconds=delay) if status == "queued" else task.available_at
@@ -845,6 +902,79 @@ def has_agent_tables(path: Path) -> bool:
         return connection.execute(_SQL_TABLE_EXISTS, ("agent_tasks",)).fetchone() is not None
 
 
+# ---------------------------------------------------------------- shared with the schedules
+def backoff_seconds(base: float, times: int) -> float:
+    """How long to wait after the ``times``-th failure in a row: ``base``,
+    then twice as long each time, and never more than a week.
+
+    No random part (jitter). Jitter keeps many clients from retrying in
+    step against one server. Here one worker runs one task at a time, and a
+    wait that can be computed by hand is worth more than one that can't.
+    """
+    return min(base * (1 << min(max(times - 1, 0), 32)), MAX_RETRY_DELAY_SECONDS)
+
+
+def check_objective(objective: str) -> None:
+    if not objective.strip():
+        raise StorageError("a task needs an objective")
+    if len(objective) > MAX_OBJECTIVE_CHARS:
+        raise StorageError(f"an objective must fit in {MAX_OBJECTIVE_CHARS} characters")
+
+
+def insert_task(
+    connection: Connection,
+    scope: Scope,
+    agent: AgentRecord,
+    objective: str,
+    *,
+    now: datetime,
+    actor: str,
+    max_attempts: int | None = None,
+    available_at: datetime | None = None,
+    dedupe_key: str = "",
+    schedule_id: str = "",
+    scheduled_for: datetime | None = None,
+    missed: int = 0,
+) -> str:
+    """Add a queued task and its audit record, inside the caller's write
+    transaction. The one place a task row is created, whoever queues it: a
+    person (``enqueue``) or a schedule's firing. Returns the task's ID."""
+    key = (scope.user_id, scope.workspace_id)
+    task_id = f"tsk_{uuid.uuid4().hex[:16]}"
+    attempts = agent.config.max_attempts if max_attempts is None else max_attempts
+    (sequence,) = connection.execute(_SQL_NEXT_QUEUE_SEQ, key).fetchone()
+    connection.execute(
+        _SQL_INSERT_TASK,
+        (
+            *key,
+            task_id,
+            agent.id,
+            objective,
+            sequence,
+            attempts,
+            _stamp(now if available_at is None else available_at),
+            _stamp(now),
+            _stamp(now),
+            dedupe_key,
+            schedule_id,
+            None if scheduled_for is None else _stamp(scheduled_for),
+        ),
+    )
+    # The task and the agent, never the objective: the log is forever, and a
+    # task's text is its owner's to delete one day.
+    data: dict[str, object] = {"task": task_id, "agent": agent.id, "max_attempts": attempts}
+    if dedupe_key:
+        data["key"] = dedupe_key
+    if schedule_id and scheduled_for is not None:
+        data |= {
+            "schedule": schedule_id,
+            "scheduled_for": _stamp(scheduled_for),
+            "missed": missed,
+        }
+    append_record(connection, scope, AuditEntry(type=TASK_ENQUEUED, actor=actor, data=data), now)
+    return task_id
+
+
 # ---------------------------------------------------------------- checks
 def _check_limit(limit: int) -> None:
     if not 1 <= limit <= MAX_LIST_LIMIT:
@@ -869,6 +999,11 @@ def _held(connection: Connection, scope: Scope, task_id: str, lease_token: str) 
     if not hmac.compare_digest(str(row[1]).encode(), lease_token.encode()):
         return None
     return _moment(row[2], f"the lease of task {task_id}")
+
+
+def _one_at_a_time(connection: Connection, scope: Scope, agent_id: str) -> bool:
+    agent = _get_agent(connection, scope, agent_id)
+    return agent is not None and agent.config.one_at_a_time
 
 
 def _existing(connection: Connection, scope: Scope, task_id: str) -> TaskRecord:
@@ -961,6 +1096,9 @@ def _task_record(scope: Scope, row: tuple[object, ...]) -> TaskRecord:
             error_code=str(row[16]),
             error_message=str(row[17]),
             hand_backs=row[18],  # type: ignore[arg-type]
+            dedupe_key=str(row[19]),
+            schedule_id=str(row[20]),
+            scheduled_for=_optional_moment(row[21], what),
         )
     except ValidationError as exc:
         raise StorageError(f"{what} is not valid and can't be used") from exc
