@@ -450,8 +450,10 @@ def test_a_new_database_is_at_the_latest_version(store, db):
     # task queue and run history (migration 7, ADR-0020), and their schedules
     # (migration 8, ADR-0020 slice 2), and their triggers and the event logs of
     # their runs (migration 9, ADR-0020 slice 3), and the keys of pruned tasks
-    # (migration 10, ADR-0020 slice 4).
+    # (migration 10, ADR-0020 slice 4), and delegated tasks (migration 11,
+    # ADR-0021).
     assert tables == {
+        "agent_delegations",
         "agent_pruned_keys",
         "agent_triggers",
         "agent_run_events",

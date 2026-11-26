@@ -12,7 +12,7 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 | v0.3 | Persistent memory | Jan 2027 | Resume conversations and retrieve project knowledge across sessions | 🟡 |
 | v0.4 | Extensibility & security | Feb 2027 | Controlled plugins, enforceable permissions across isolated workspaces | 🟡 |
 | v0.5 | Persistent agents | Mar 2027 | A background agent completes bounded tasks without an interactive session | 🟡 |
-| v0.6 | Multi-agent orchestration | Apr 2027 | Specialized agents collaborate with observable histories | ⬜ |
+| v0.6 | Multi-agent orchestration | Apr 2027 | Specialized agents collaborate with observable histories | 🟡 |
 | v0.7 | Forge | May 2027 | Approved engineering assignment, from requirements to tested PR | ⬜ |
 | v0.8 | Enterprise & Mission Control | Jun – Jul 2027 | Simulated end-to-end enterprise workflow | ⬜ |
 | v0.9 | Ambient intelligence | Aug – Sep 2027 | Personalized voice interaction and authorized device automation | ⬜ |
@@ -161,3 +161,38 @@ written to the usage ledger (44, from the review).
 waiting for review. Slice 3 (stored events and triggers) is on `feat/v05-events`, waiting
 for review. Slice 4 (operate) is on `feat/v05-operate` (PR #67), with the fixes of its
 review (ADR-0020, section 12.9).
+
+## v0.6 Multi-agent orchestration: progress
+
+The plan is [ADR-0021](docs/decisions/0021-v06-plan-multi-agent-orchestration.md), in four
+slices. Slice 1 (the release-gate core: delegation) is implemented on `feat/v06-plan`, with
+its own test through the real CLI in separate processes
+(`tests/security/test_delegation_gate.py`), with the mock provider. **Nothing has been tried
+with a real model**, and that matters more here than in any earlier milestone: whether a
+model ends its run after delegating, and what it does with another agent's answer, is
+behaviour the mock provider can't show (ADR-0021, section 13 and decision 16).
+
+| Objective (FOUNDATION §6.9) | Status |
+|---|---|
+| Task delegation | 🟡 slice 1. A `delegate` tool, built by the worker for one claimed task. An agent may ask only the agents a person listed for it (`agents create \| update --delegate-to`, confirmed and audited). The queue decides, in one transaction with the audit record. At most 2 deep, 1 per run, 4 per task, 8 tasks per tree, and never an agent already above the task |
+| Parent and child executions | 🟡 slice 1. A delegated task names the task and the run that asked. The asking run ends, its task goes back to the queue, is not due while a child is unfinished, and is run again from the beginning with each child's answer as marked, cleaned and bounded data. No run is suspended: the runtime can't do that (ADR-0021, section 8) |
+| Specialized agents | 🟡 slice 1: an agent's description is its role, shown to the model that chooses. Its tools, instructions, model and limits make it a specialist. Templates: planned |
+| Resource allocation | 🟡 slice 1. Delegated work gets the tools and approvals both agents have and the smaller of every limit, stored on the child as a ceiling. The agent the tree began with pays for every run in it. An agent with a budget of its own can't be delegated to yet. Shares per child: slice 2 |
+| Controlled communication | 🟡 slice 1. One channel: an objective down, an answer up. No agent-to-agent message, no shared scratchpad |
+| Observable histories (the release gate) | 🟡 slice 1. `vanthor agents tree TASK`, `agents task` (who delegated it, what it delegated), the stored log of every run (`agents log`, with a `delegation.results` event for what a run was shown), and audit records (`task.enqueued` by `delegation`, `delegation.refused`) |
+| Parallel independent work | ⬜ slice 2. Two workers already run two tasks at once (v0.5). One run asking several agents is not built |
+| Independent verification | ⬜ slice 3 |
+| Shared project context | ⬜ slice 4. Agents of a workspace already read the same project knowledge (v0.3). Writing to it is not built |
+| Conflict resolution | ⬜ slice 4 |
+
+**Waiting on the founder** (ADR-0021, "Decisions for the founder", 1 to 16): **how a parent
+waits (its task is run again, the decision a later slice can't cheaply undo)**, who may
+delegate to whom (a stored list, four gates in all), **whose budget pays (the agent the tree
+began with)**, authority only narrowing at run time, the bounds, what a parent's next run is
+shown (nothing of its own earlier run), a cycle of agents being refused, roles now and
+templates later, what a prune does to a delegation's row, **a delegated task setting off its
+agent's triggers**, a waiting parent having no deadline, a failed parent not cancelling its
+children, a refusal being an audit record, how verification should be built, `vanthor run`
+not being able to delegate, and **trying slice 1 with a real model before slice 2**.
+
+**Agent:** Claude Code. The plan and slice 1 are on `feat/v06-plan`, waiting for review.

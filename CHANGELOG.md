@@ -8,6 +8,43 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Added
 
+- **v0.6 plan and slice 1: delegation** (ADR-0021, with the four slices, the reasoning, what
+  is planned and not built, and sixteen decisions for the founder). Tested with the mock
+  provider only.
+  - **An agent can ask another agent.** `vanthor agents create | update --delegate-to ID`
+    (repeatable, at most 8, `update --no-delegates` removes them) stores which agents an
+    agent's runs may ask. The command asks first, prints what the list puts behind a
+    model's choice, and is audited. The agent also needs the tool: `--tool delegate`, a
+    rule in the workspace policy, and the name in `VANTHOR_ALLOWED_TOOLS`.
+  - **The `delegate` tool** (`agent`, `task`). The worker builds it for one claimed task.
+    The model's part is a name out of the stored list and a text. The queue decides, under
+    the write lock, and the new task and its `task.enqueued` audit record (actor
+    `delegation`) are one transaction. A refused call is a `delegation.refused` record
+    with a reason from a fixed set. The model is told the reason in the harness's words, and
+    the run goes on.
+  - **Authority only narrows.** Delegated work runs with the tools and pre-approvals both
+    agents have and the smaller of every limit. The ceiling is stored with the task and
+    applied when it runs, so a later change to either agent can only narrow it further.
+  - **Bounds.** At most 2 delegations deep, 1 per run, 4 per task, 8 tasks in a tree, and
+    never an agent that is already above the task. Constants, not settings.
+  - **Budget.** Every run of a tree is counted against the agent the tree began with. An
+    agent with a budget of its own can't be delegated to yet (`target_budget`).
+  - **Waiting.** A run that delegated ends, and its task goes back to the queue (shown as
+    `delegated` in the worker's summary, not a failure, and not an attempt). It is not due
+    while a task it delegated is queued or running. Then it is run again from the
+    beginning, and is shown what each child was asked and answered: cleaned of secrets,
+    then cut (500 and 4,000 characters), in a frame marked as data from another agent.
+  - **Histories.** `vanthor agents tree TASK [--json]` prints the tree a task belongs to.
+    `agents task` shows who delegated a task and what it delegated. `agents show` lists
+    the agents that may delegate to an agent. A run's stored log has a
+    `delegation.results` event for what it was shown.
+  - Migration 11 (one new table, `agent_delegations`, and no change to an existing one). A
+    command that only looks reads a version 10 database as it is.
+  - A new package, `vanthor.agents`, for the tool. `cli` is the only importer, and it
+    imports nothing above `memory` and `tools` (`tests/security/test_security_invariants.py`).
+  - The mock provider delegates when the objective says "Ask NAME to ..." and the tool is
+    offered, and quotes a delegated answer it is shown.
+
 - **v0.5 slice 4: operate** (ADR-0020, section 12, with the reasoning, what was deliberately
   not built, and ten more decisions for the founder).
   - **Pruning.** `vanthor agents prune [--older-than AGE] [--events-older-than AGE]

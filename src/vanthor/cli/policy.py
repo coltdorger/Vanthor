@@ -23,6 +23,7 @@ from vanthor.config.settings import Settings
 from vanthor.core.errors import PluginError, StorageError
 from vanthor.memory.agents import BUILTIN_ORIGIN
 from vanthor.memory.audit import POLICY_CHANGED
+from vanthor.memory.delegation import DELEGATE_TOOL
 from vanthor.observability.events import terminal_safe
 from vanthor.plugins import discover
 from vanthor.security.workspace import ToolRule, WorkspacePolicy
@@ -98,7 +99,7 @@ def _show(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
             file=out,
         )
     print("Tools (a tool with no rule is denied):", file=out)
-    builtin = set(builtin_registry().names())
+    builtin = {*builtin_registry().names(), DELEGATE_TOOL}
     for name, rule in sorted(document.tools.items()):
         note = ""
         if name in builtin and name not in settings.allowed_tools:
@@ -129,6 +130,11 @@ def known_tools(settings: Settings, document: WorkspacePolicy) -> dict[str, bool
         for name in builtin.names()
         if (tool := builtin.get(name)) is not None
     }
+    # The tool a background run delegates with (ADR-0021). It is not in the
+    # registry of `vanthor run`: the worker builds it for one claimed task
+    # of an agent that may delegate. It is a tool like any other to the
+    # policy, so a rule can name it, and without one it is denied.
+    known[DELEGATE_TOOL] = False
     if document.plugins:
         available = discover(settings.plugin_modules).plugins
         for name, grant in document.plugins.items():
@@ -146,7 +152,7 @@ def tool_origins(document: WorkspacePolicy) -> dict[str, str]:
     """Where each tool of the workspace comes from: the name of the plugin
     it was enabled with, or ``BUILTIN_ORIGIN``. From the policy alone, like
     :func:`known_tools`, and in the same order of precedence."""
-    origins = dict.fromkeys(builtin_registry().names(), BUILTIN_ORIGIN)
+    origins = dict.fromkeys([*builtin_registry().names(), DELEGATE_TOOL], BUILTIN_ORIGIN)
     for name, grant in document.plugins.items():
         origins.update(dict.fromkeys(grant.tools, name))
     return origins

@@ -55,6 +55,7 @@ from vanthor.memory.agents import (
     MAX_AMOUNT_DECIMAL_PLACES,
     MAX_ATTEMPTS,
     MAX_CHAIN_DEPTH,
+    MAX_DELEGATES,
     MAX_HAND_BACKS,
     MAX_TREND_PERIODS,
     TASK_STATUSES,
@@ -67,6 +68,16 @@ from vanthor.memory.agents import (
     RunRecord,
     TaskRecord,
     TaskStatus,
+)
+from vanthor.memory.delegation import (
+    DELEGATE_TOOL,
+    MAX_DELEGATION_DEPTH,
+    MAX_DELEGATIONS_PER_RUN,
+    MAX_DELEGATIONS_PER_TASK,
+    MAX_TREE_TASKS,
+    TreeNode,
+    authority_of,
+    narrowed,
 )
 from vanthor.memory.runlog import InvalidEvent, StoredEvent
 from vanthor.memory.sqlite_agents import SQLiteAgentStore, has_agent_tables
@@ -107,6 +118,11 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
         parser.add_argument("agent", metavar="ID", help="the agent's name: its identity")
         _add_config_options(parser)
     update.add_argument("--no-tools", action="store_true", help="give the agent no tools")
+    update.add_argument(
+        "--no-delegates",
+        action="store_true",
+        help="let the agent delegate to nobody any more",
+    )
     update.add_argument(
         "--no-approve", action="store_true", help="withdraw every approval given beforehand"
     )
@@ -215,6 +231,13 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     )
     metrics.add_argument("--json", action="store_true", help="print JSON")
 
+    tree = actions.add_parser(
+        "tree",
+        help="the delegation tree a task is part of: which task handed work to which agent",
+    )
+    tree.add_argument("task", metavar="TASK_ID")
+    tree.add_argument("--json", action="store_true", help="print JSON")
+
     prune.add_parser(actions)
     schedules.add_parser(actions)
     triggers.add_parser(actions)
@@ -246,6 +269,17 @@ def _add_config_options(parser: argparse.ArgumentParser) -> None:
         help="approve EVERY call of this tool by this agent beforehand, whatever its "
         "arguments (repeatable). In a background run nobody can be asked: a tool that needs "
         "approval and is not named here is declined",
+    )
+    parser.add_argument(
+        "--delegate-to",
+        action="append",
+        default=[],
+        metavar="AGENT",
+        help="an agent this one's runs may hand a piece of work to (repeatable, at most "
+        f"{MAX_DELEGATES}). The agent also needs the tool `{DELEGATE_TOOL}` (--tool), and "
+        "the workspace policy decides every call. Delegated work never gets more than this "
+        "agent has: the tools and approvals both have, the smaller of every limit, and "
+        "this agent's budget",
     )
     parser.add_argument("--max-iterations", type=int, help="model calls per run")
     parser.add_argument("--max-tool-calls", type=int, help="tool calls per run")
@@ -305,6 +339,8 @@ def run(
             return prune.run(args, settings, out, err, stdin)
         if args.action == "log":
             return _log(args, settings, out)
+        if args.action == "tree":
+            return _tree(args, settings, out)
         if args.action in {"create", "update"}:
             return _create_or_update(args, settings, out, err, stdin)
         if args.action in {"enable", "disable"}:
@@ -397,11 +433,58 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
         if store is None or task is None:
             raise StorageError(f"there is no task {args.task} for {scope}")
         runs = store.list_runs(scope, task_id=task.id, limit=100)
+        delegations = worker.read_delegations(settings.database_path())
+        origin = delegations.delegation_of(scope, task.id)
+        children = delegations.results_for(scope, task.id)
         if args.json:
-            shown = {**_task_json(task, full=True), "runs": [_run_json(run) for run in runs]}
+            shown = {
+                **_task_json(task, full=True),
+                "runs": [_run_json(run) for run in runs],
+                "delegated_by": (
+                    None
+                    if origin is None
+                    else {
+                        "task": origin.parent_task_id,
+                        "agent": origin.parent_agent_id,
+                        "run": origin.parent_run,
+                        "depth": origin.depth,
+                        "root_task": origin.root_task_id,
+                        "payer": origin.payer_agent_id,
+                    }
+                ),
+                "delegated": [
+                    {
+                        "task": child.task_id,
+                        "agent": child.agent_id,
+                        "run": child.parent_run,
+                        "status": child.status,
+                    }
+                    for child in children
+                ],
+            }
             print(json.dumps(shown, indent=2), file=out)
             return EXIT_OK
         _print_task(task, runs, out)
+        if origin is not None:
+            print(
+                terminal_safe(
+                    f"  delegated by: run {origin.parent_run} of task {origin.parent_task_id} "
+                    f"(agent {origin.parent_agent_id}), {origin.depth} of at most "
+                    f"{MAX_DELEGATION_DEPTH} deep. Counted against the budget of agent "
+                    f"{origin.payer_agent_id}"
+                ),
+                file=out,
+            )
+        for child in children:
+            print(
+                terminal_safe(
+                    f"  delegated:  task {child.task_id} to agent {child.agent_id}, by run "
+                    f"{child.parent_run}: {child.status}"
+                ),
+                file=out,
+            )
+        if origin is not None or children:
+            print(terminal_safe(f"  `vanthor agents tree {task.id}` shows the tree"), file=out)
         return EXIT_OK
     if not 1 <= getattr(args, "limit", 1) <= 1000:
         raise _UsageError("--limit must be between 1 and 1000")
@@ -466,6 +549,105 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
         print(terminal_safe(f"{metrics.agent_id}:"), file=out)
         for line in _metrics_lines(metrics):
             print(terminal_safe(line), file=out)
+    return EXIT_OK
+
+
+def _tree(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
+    """``agents tree``: the delegation tree a task is part of (ADR-0021).
+
+    Reads only. It shows which task handed work to which agent, by which of
+    its runs, and how each stands. No objective and no answer: those are in
+    ``agents task``, and what happened in a run is in ``agents log``. Like
+    the log, this is a view of rows that can be changed and removed, and
+    nothing may be concluded from it about what was *allowed*: the audit
+    log has a ``task.enqueued`` record for every task shown here.
+    """
+    store, scope = _store(settings), settings.scope()
+    nodes = (
+        ()
+        if store is None
+        else worker.read_delegations(settings.database_path()).tree(scope, args.task)
+    )
+    if not nodes:
+        raise StorageError(f"there is no task {args.task} for {scope}")
+    if args.json:
+        shown = {
+            "root": nodes[0].task_id,
+            "audit_record": False,
+            "bounds": {
+                "depth": MAX_DELEGATION_DEPTH,
+                "per_run": MAX_DELEGATIONS_PER_RUN,
+                "per_task": MAX_DELEGATIONS_PER_TASK,
+                "tasks": MAX_TREE_TASKS,
+            },
+            "tasks": [
+                {
+                    "task": node.task_id,
+                    "agent": node.agent_id or None,
+                    "status": node.status,
+                    "waiting": node.waiting,
+                    "run_count": node.runs,
+                    "delegated_by_task": node.parent_task_id or None,
+                    "delegated_by_run": node.parent_run or None,
+                    "depth": node.depth,
+                    "error_code": node.error_code or None,
+                    "created_at": _iso(node.created_at),
+                    "finished_at": _iso(node.finished_at),
+                }
+                for node in nodes
+            ],
+        }
+        print(json.dumps(shown, indent=2), file=out)
+        return EXIT_OK
+    print(
+        terminal_safe(
+            f"Delegation tree of task {nodes[0].task_id} for {scope}: {len(nodes)} task(s), "
+            f"at most {MAX_TREE_TASKS}"
+        ),
+        file=out,
+    )
+    print(
+        "  (a view to read, not the audit record: `vanthor audit list` has a record for "
+        "every task here)",
+        file=out,
+    )
+    children: dict[str, list[TreeNode]] = {}
+    for node in nodes[1:]:
+        children.setdefault(node.parent_task_id, []).append(node)
+
+    def line(node: TreeNode) -> str:
+        state: str = node.status
+        if node.waiting:
+            state += ", waits for what it delegated"
+        elif node.error_code and node.status != "completed":
+            state += f" ({node.error_code})"
+        by = f"  <- run {node.parent_run} of {node.parent_task_id}" if node.parent_task_id else ""
+        marker = "*" if node.task_id == args.task else " "
+        return (
+            f"{marker} {'  ' * node.depth}{node.task_id}  {node.agent_id or '?'}  {state}  "
+            f"{node.runs} run(s){by}"
+        )
+
+    # Depth first, each task once: a stored row that points back up is
+    # shown where it is first met and never followed twice.
+    shown_ids: set[str] = set()
+    pending = [nodes[0]]
+    while pending:
+        node = pending.pop()
+        if node.task_id in shown_ids:
+            continue
+        shown_ids.add(node.task_id)
+        print(terminal_safe(line(node)), file=out)
+        pending.extend(reversed(children.get(node.task_id, [])))
+    for node in nodes[1:]:
+        if node.task_id not in shown_ids:
+            # Its parent is not among this tree's rows. Shown all the same.
+            print(terminal_safe(line(node)), file=out)
+    print(
+        "  `vanthor agents task ID` shows one task with its answer, `vanthor agents log ID` "
+        "what happened in its runs.",
+        file=out,
+    )
     return EXIT_OK
 
 
@@ -577,6 +759,12 @@ def _config(args: argparse.Namespace, base: AgentConfig) -> AgentConfig:
         if removing:
             raise _UsageError(f"--no-budget and {field} can't both be given")
         changes[option] = _amount(value, field, "0.50")
+    if getattr(args, "no_delegates", False):
+        if args.delegate_to:
+            raise _UsageError("--no-delegates and --delegate-to can't both be given")
+        changes["delegates"] = ()
+    elif args.delegate_to:
+        changes["delegates"] = tuple(dict.fromkeys(args.delegate_to))
     if getattr(args, "no_tools", False):
         changes["tools"] = ()
     elif args.tool:
@@ -660,7 +848,10 @@ def _create_or_update(
             f"{', '.join(unknown)} is not a tool of {scope} (see `vanthor tools`): "
             "an agent can only be given tools that exist here"
         )
+    delegation_lines = _delegation_lines(settings, args.agent, config)
     for line in _agent_lines(args.agent, config):
+        print(terminal_safe(line), file=err)
+    for line in delegation_lines:
         print(terminal_safe(line), file=err)
     if config.max_cost is not None and settings.price_table is None:
         print(
@@ -798,9 +989,23 @@ def _queuing_by_itself(
     in ``owed`` is due: its task is queued the next time a worker looks.
     Reads only.
     """
+    store = _store(settings)
+    delegating = sorted(
+        agent.id
+        for agent in (() if store is None else store.list_agents(settings.scope()))
+        if agent_id in agent.config.delegates and agent.status == "enabled"
+    )
     return [
         *schedules.queuing_for(settings, agent_id, owed=owed),
         *triggers.queuing_for(settings, agent_id),
+        *(
+            [
+                f"  agents whose runs may delegate work to it: {', '.join(delegating)} "
+                "(delegated work gets no more than the delegating agent has)"
+            ]
+            if delegating
+            else []
+        ),
     ]
 
 
@@ -984,8 +1189,55 @@ def _agent_lines(agent_id: str, config: AgentConfig, status: str = "") -> list[s
         lines.append(
             f"  all its runs:  at most {' and '.join(budgets)}, in the price table's currency"
         )
+    if config.delegates:
+        lines.append(f"  may delegate to: {', '.join(config.delegates)}")
     if config.instructions:
         lines.append(f"  instructions:  {config.instructions}")
+    return lines
+
+
+def _delegation_lines(settings: Settings, agent_id: str, config: AgentConfig) -> list[str]:
+    """What a person is shown, before the question, about the agents this
+    one may delegate to (ADR-0021): for each, the tools and approvals that
+    are being put behind a model's choice, cut to what delegated work can
+    really use. Raises :class:`_UsageError` for a list that can't be stored.
+    """
+    if not config.delegates:
+        return []
+    if agent_id in config.delegates:
+        raise _UsageError("an agent can't delegate to itself")
+    store, scope = _store(settings), settings.scope()
+    lines = [
+        "  delegation: a run of this agent may queue a task for each agent below, with an "
+        "objective the model writes.",
+        f"    at most {MAX_DELEGATIONS_PER_RUN} per run, {MAX_DELEGATIONS_PER_TASK} per task, "
+        f"{MAX_DELEGATION_DEPTH} deep and {MAX_TREE_TASKS} tasks in all for one task a person "
+        "queued.",
+        "    delegated work is counted against THIS agent's budget, and gets the tools and "
+        "approvals both agents have:",
+    ]
+    ceiling = authority_of(config)
+    for name in config.delegates:
+        target = None if store is None else store.get_agent(scope, name)
+        if target is None:
+            raise _UsageError(
+                f"there is no agent {name} for {scope}: an agent can only delegate to an "
+                "agent that is registered"
+            )
+        usable = narrowed(target.config, ceiling)
+        approved = ", ".join(_approved(tool, usable) for tool in usable.preapproved) or "none"
+        note = "" if target.status == "enabled" else "  (disabled: nothing is delegated to it)"
+        if (target.config.budget_day, target.config.budget_month) != (None, None):
+            note += "  (has a budget of its own: nothing is delegated to it)"
+        lines.append(
+            f"    {name}: tools {', '.join(usable.tools) or 'none'}; approved beforehand: "
+            f"{approved}{note}"
+        )
+    if DELEGATE_TOOL not in config.tools:
+        lines.append(
+            f"    note: without the tool `{DELEGATE_TOOL}` (--tool {DELEGATE_TOOL}) its runs "
+            "have no way to delegate."
+        )
     return lines
 
 

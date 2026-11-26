@@ -59,6 +59,7 @@ from typing import Protocol, TextIO
 
 from pydantic import ValidationError
 
+from vanthor.agents.delegation import delegate_tool
 from vanthor.cli import budget as budget_cli
 from vanthor.cli import runlog, security
 from vanthor.cli.approval import NON_INTERACTIVE, PREAPPROVED
@@ -71,7 +72,7 @@ from vanthor.cli.interrupt import (
 )
 from vanthor.config.settings import Settings
 from vanthor.context.builder import DEFAULT_SYSTEM_PROMPT, ContextBuilder
-from vanthor.core.errors import ConfigurationError, StorageError
+from vanthor.core.errors import ConfigurationError, StorageError, ToolRegistrationError
 from vanthor.gateway.accounting import PriceTable, format_money
 from vanthor.gateway.provider import ModelProvider
 from vanthor.gateway.routing import candidate_models
@@ -99,8 +100,17 @@ from vanthor.memory.agents import (
     TaskRecord,
     TriggerNotice,
 )
+from vanthor.memory.audit import arguments_digest
+from vanthor.memory.delegated import DelegatedResult, prepared
+from vanthor.memory.delegation import (
+    DELEGATE_TOOL,
+    MAX_DELEGATION_DEPTH,
+    DelegationRecord,
+    narrowed,
+)
 from vanthor.memory.schedules import ScheduleStore
 from vanthor.memory.sqlite_agents import SQLiteAgentStore, has_agent_tables
+from vanthor.memory.sqlite_delegation import SQLiteDelegationStore
 from vanthor.memory.sqlite_schedules import SQLiteScheduleStore
 from vanthor.memory.sqlite_usage import read_agent_periods
 from vanthor.memory.store import Scope
@@ -133,6 +143,13 @@ FINISH_RETRY_SECONDS: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0, 8.0)
 # What a task is reported as when its run ended and the outcome could not be
 # written. Not a task status: the task is still ``running`` in the database.
 UNREPORTED = "unreported"
+# What a task is reported as when its run delegated (ADR-0021): the run is
+# over, the task is back in the queue and waits for what it delegated. Not a
+# task status, and not a failure: the start's exit code does not count it.
+DELEGATED = "delegated"
+# Why a delegated task did not run: its stored ceiling can't be read. It
+# fails, it is never run without one.
+INVALID_AUTHORITY = "invalid_authority"
 # A hand-back for one of these would meet every other task of this start too.
 _HALTING_CODES = frozenset({BUDGET_CODE, STOPPED_CODE})
 # ``agents work``: how long the loop waits between two looks, and the bounds
@@ -322,6 +339,16 @@ def open_schedule_store(path: Path) -> SQLiteScheduleStore:
     return SQLiteScheduleStore(path)
 
 
+def open_delegations(path: Path) -> SQLiteDelegationStore:
+    """The one place the CLI chooses the delegation backend (ADR-0021)."""
+    return SQLiteDelegationStore(path)
+
+
+def read_delegations(path: Path) -> SQLiteDelegationStore:
+    """The delegations, for a command that only looks: see :func:`read_store`."""
+    return SQLiteDelegationStore(path, read_only=True)
+
+
 def read_store(path: Path) -> SQLiteAgentStore:
     """The agents and the queue, for a command that only looks. It creates
     nothing, migrates nothing and can't write: an older database is read at
@@ -426,7 +453,7 @@ class _Report:
     def failed(self) -> bool:
         return (
             bool(self.problems)
-            or any(task["status"] != COMPLETED for task in self.tasks)
+            or any(task["status"] not in {COMPLETED, DELEGATED} for task in self.tasks)
             # A task that was taken back and has no attempts left has failed,
             # in this start, even though this worker never ran it.
             or any(task["status"] == "failed" for task in self.recovered)
@@ -669,6 +696,7 @@ def _work(
     # A claim that is lost to another worker is not a task run, so the loop
     # is bounded on its own, not only by the tasks it runs.
     lost_claims, most_lost_claims = 0, args.max_tasks * 3 + 10
+    delegations = open_delegations(settings.database_path())
     while len(report.tasks) < args.max_tasks and not report.interrupted and not report.halted:
         stopped = stop_reason()
         if stopped is not None:
@@ -732,20 +760,35 @@ def _work(
         claim: Claim | None = None
         if agent is not None and agent.status == "enabled":
             try:
+                # Whose budget this task's run is counted against: the
+                # agent's own, or for a delegated task the budget of the
+                # agent its tree began with (ADR-0021).
+                origin = delegations.delegation_of(scope, due.id)
+                billed = _billed(queue, scope, agent, origin)
                 # First what costs nothing: an agent whose budget has no
                 # room is passed over before a provider is built, a plugin
                 # is started or anything is opened for it.
-                _look_at_budget(settings, scope, agent)
+                _look_at_budget(settings, scope, billed)
                 parts = _for_agent(
                     open_run(
                         _agent_settings(settings, agent),
                         err,
                         announce=verbose,
-                        agent_budget=_allowance(agent).limited,
+                        agent_budget=_allowance(billed).limited,
                     ),
                     scope,
-                    agent,
+                    billed,
                 )
+            except StorageError as exc:
+                # The delegation's row or the payer can't be read. Nothing
+                # was claimed. One bad row holds its own agent's tasks for
+                # this start, and not the queue.
+                skipped.add(agent.id)
+                report.problems.append(
+                    f"task {due.id} of agent {agent.id} was not started and is still "
+                    f"queued: {exc.message}"
+                )
+                continue
             except RunUnavailable as exc:
                 # Nothing was claimed, so the agent's tasks are still queued,
                 # untouched. The same problem would meet its next task, so
@@ -795,6 +838,7 @@ def _work(
                         err,
                         stop_reason,
                         interrupted,
+                        delegations=delegations,
                     )
                     if report.tasks and report.tasks[-1].get("error_code") == AGENT_BUDGET_CODE:
                         # The look above saw room and the reservation, which
@@ -940,6 +984,53 @@ def _look_at_budget(settings: Settings, scope: Scope, agent: AgentRecord) -> Non
         raise AgentOverBudget(problem)
 
 
+def _billed(
+    queue: SQLiteAgentStore, scope: Scope, agent: AgentRecord, origin: DelegationRecord | None
+) -> AgentRecord:
+    """The agent a task's run is counted against, as the budget code wants
+    it: ``agent`` itself for a task nobody delegated.
+
+    For a delegated task (ADR-0021) it is the agent the tree began with: a
+    record with **that agent's name and budget** and this agent's provider,
+    model and cost limit. So a delegating agent's budget holds everything done
+    on its behalf, and an agent with nothing left can't go on spending
+    through a specialist.
+
+    Fails closed, as :class:`RunUnavailable` (nothing is claimed, the task
+    stays queued): the payer is gone or switched off, or this agent was
+    given a budget of its own after the task was delegated. One run can't
+    be counted against two agents yet, and running it against one would
+    ignore the other's limit.
+    """
+    if origin is None:
+        return agent
+    payer = queue.get_agent(scope, origin.payer_agent_id)
+    if payer is None or payer.status != "enabled":
+        raise RunUnavailable(
+            f"its work was delegated on behalf of agent {origin.payer_agent_id}, which is "
+            "switched off or gone: delegated work does not run without the agent that pays "
+            "for it"
+        )
+    if (agent.config.budget_day, agent.config.budget_month) != (None, None):
+        raise RunUnavailable(
+            f"agent {agent.id} has a spending budget of its own, and this task was delegated "
+            f"on behalf of agent {payer.id}: one run can't be counted against two budgets"
+        )
+    # The payer's configuration (its name and its budget), answered by this
+    # agent's provider and model and bounded by this agent's cost per run.
+    return payer.model_copy(
+        update={
+            "config": payer.config.model_copy(
+                update={
+                    "provider": agent.config.provider,
+                    "model": agent.config.model,
+                    "max_cost": agent.config.max_cost,
+                }
+            )
+        }
+    )
+
+
 def _for_agent(parts: RunParts, scope: Scope, agent: AgentRecord) -> RunParts:
     """``parts`` with a ledger that records the run under the agent's name
     and holds it to the agent's own budget (ADR-0020, slice 4).
@@ -1040,11 +1131,27 @@ def _run_claim(
     err: TextIO,
     stop_reason: Callable[[], str | None],
     interrupted: Callable[[], bool] = lambda: False,
+    *,
+    delegations: SQLiteDelegationStore | None = None,
 ) -> None:
     verbose = not args.quiet and not args.json
     task, config = claim.task, claim.agent.config
+    # Delegation (ADR-0021). A task another task delegated runs under a
+    # ceiling: its agent's configuration, narrowed to what the delegating
+    # run could do. A ceiling that can't be read fails the task: it is
+    # never run without one. And what this task's own children answered is
+    # made ready for the model: cleaned of secrets, then cut.
+    unrunnable = ""
+    shown: tuple[DelegatedResult, ...] = ()
+    if delegations is not None:
+        try:
+            config, shown = _delegation_setup(settings, scope, claim, parts, delegations, say)
+        except (StorageError, ValueError) as exc:
+            unrunnable = str(getattr(exc, "message", exc))
     known = set(parts.registry.names())
-    missing = sorted(set(config.tools) - known)
+    # The delegate tool is built per run, and only for an agent that has
+    # someone to delegate to: its absence is not a tool that went missing.
+    missing = sorted(set(config.tools) - known - {DELEGATE_TOOL})
     if missing:
         say(
             f"Agent {claim.agent.id} names {', '.join(missing)}, which is not a tool of {scope} "
@@ -1092,6 +1199,8 @@ def _run_claim(
             # ends before its first model call, and the task is handed back.
             token.interrupt("interrupted by the user (Ctrl-C)", source=INTERRUPT_SOURCE)
         try:
+            if unrunnable:
+                raise _Unrunnable(unrunnable)
             runtime = AgentRuntime(
                 provider=parts.provider,
                 registry=parts.registry,
@@ -1118,11 +1227,20 @@ def _run_claim(
                 workspace_id=scope.workspace_id,
                 tools=frozenset(config.tools) & known,
                 cancel=token,
+                delegated=shown,
             )
             # The answer and the error message are stored with the task, so
             # they are cleaned like the log is, and before they are cut.
             outcome = _cleaned(
                 _outcome(execution), execution, redactor(parts.stored_text_secrets())
+            )
+        except _Unrunnable as exc:
+            # Nothing ran. A counted attempt: it would end the same way
+            # next time, and a person has to look.
+            outcome = TaskOutcome(
+                state="failed",
+                error_code=INVALID_AUTHORITY,
+                error_message=str(exc)[:MAX_ERROR_CHARS],
             )
         except Exception as exc:
             # The runtime does not raise for a run that failed. Whatever this
@@ -1185,9 +1303,16 @@ def _run_claim(
             f"({outcome.state}): nothing was recorded for it"
         )
         return
-    entry["status"] = finished.task.status
+    entry["status"] = DELEGATED if finished.delegated else finished.task.status
     report.tasks.append(entry)
-    say(_ending(finished.task, outcome, handed_back=finished.handed_back))
+    if finished.delegated:
+        say(
+            f"Task {task.id} delegated {finished.delegated} task(s) and is back in the queue: "
+            "it is run again when they are over, and is shown what they answered "
+            f"(`vanthor agents tree {task.id}`)"
+        )
+    else:
+        say(_ending(finished.task, outcome, handed_back=finished.handed_back))
     _report_triggers(report, say, finished.fired, finished.trigger_notices)
     if finished.handed_back and outcome.error_code in _HALTING_CODES:
         # The budget has no room, or the stop file is there. The next task
@@ -1197,6 +1322,67 @@ def _run_claim(
             f"stopped after task {task.id} was handed back ({outcome.error_code}): "
             "nothing else was claimed"
         )
+
+
+class _Unrunnable(Exception):
+    """A claimed task that must not be run as it is stored."""
+
+
+def _delegation_setup(
+    settings: Settings,
+    scope: Scope,
+    claim: Claim,
+    parts: RunParts,
+    delegations: SQLiteDelegationStore,
+    say: Callable[[str], None],
+) -> tuple[AgentConfig, tuple[DelegatedResult, ...]]:
+    """What delegation changes about one claimed task's run (ADR-0021):
+    the configuration it runs under, and what it is shown.
+
+    Also puts the ``delegate`` tool into this run's registry, built for
+    this claim, when the agent may delegate at all: it has someone in its
+    stored list, the tool among its tools, and is not already as deep as a
+    delegation may go. Whether a call is *allowed* is still the workspace
+    policy's decision, and whether it queues anything is the store's.
+    """
+    task = claim.task
+    origin = delegations.delegation_of(scope, task.id)
+    config = narrowed(claim.agent.config, None if origin is None else origin.ceiling())
+    depth = 0 if origin is None else origin.depth
+    if config.delegates and DELEGATE_TOOL in config.tools and depth < MAX_DELEGATION_DEPTH:
+        agents = read_store(settings.database_path())
+        roles = {
+            name: found.config.description
+            for name in config.delegates
+            if (found := agents.get_agent(scope, name)) is not None and found.status == "enabled"
+        }
+        clean = redactor(parts.stored_text_secrets())
+        key = parts.audit_key or b""
+        try:
+            parts.registry.register(
+                delegate_tool(
+                    delegations,
+                    scope,
+                    task_id=task.id,
+                    lease_token=claim.lease_token,
+                    delegates=roles,
+                    clean=clean,
+                    # Under the audit key, like a call's arguments: a plain
+                    # hash of a short sentence can be confirmed by guessing.
+                    digest=lambda text: (
+                        arguments_digest(key, {"delegated_objective": text}) if key else ""
+                    ),
+                )
+            )
+        except ToolRegistrationError:
+            # A plugin of this workspace brings a tool of that name. It is
+            # the plugin's tool then, and this run can't delegate.
+            say(
+                f"Agent {claim.agent.id} may delegate, but a plugin's tool is named "
+                f"{DELEGATE_TOOL} in {scope}: this run can't delegate"
+            )
+    shown = prepared(delegations.results_for(scope, task.id), redactor(parts.stored_text_secrets()))
+    return config, shown
 
 
 def _report_triggers(

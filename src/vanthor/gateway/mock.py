@@ -84,6 +84,20 @@ _EXCERPT = re.compile(
     re.DOTALL,
 )
 _MAX_QUOTE_CHARS = 300
+# Delegation (ADR-0021). "Ask NAME to ..." is handed to the agent NAME when
+# the request offers a ``delegate`` tool, and a request that carries what a
+# delegated task answered is answered by quoting that. Like everything in
+# this provider it is a fixed rule: nothing in a result changes what it does.
+_DELEGATE = re.compile(
+    r"\bask\s+([A-Za-z0-9][A-Za-z0-9._-]{0,63})\s+to\s+(.+)", re.IGNORECASE | re.DOTALL
+)
+_DELEGATED = re.compile(
+    r"<<<VANTHOR_DELEGATED (\d+) ([0-9a-f]+) \| agent: (\S+) \| task: (\S+) "
+    r"\| status: (\w+)>>>\n"
+    r"(.*?)\n<<<END_VANTHOR_DELEGATED \1 \2>>>",
+    re.DOTALL,
+)
+_DELEGATED_ANSWER = re.compile(r"^ANSWERED:\n(.*)\Z", re.DOTALL | re.MULTILINE)
 
 
 def _estimate_tokens(request: ModelRequest) -> int:
@@ -133,6 +147,22 @@ def _answer_from_reference(messages: Sequence[Message], objective: str) -> str |
     return None
 
 
+def _answer_from_delegated(messages: Sequence[Message]) -> str | None:
+    """What the first delegated task answered, quoted, or None without one."""
+    for message in messages:
+        if message.role is not Role.USER or not message.text:
+            continue
+        block = _DELEGATED.search(message.text)
+        if block is None:
+            continue
+        _, _, agent, task, status, body = block.groups()
+        answer = _DELEGATED_ANSWER.search(body)
+        if answer is None:
+            return f"Agent {agent} gave no answer (task {task} is {status})."
+        return f"Agent {agent} answered (task {task}): {answer.group(1)[:_MAX_QUOTE_CHARS]}"
+    return None
+
+
 def _operation_on_previous(objective: str) -> tuple[str, int | float] | None:
     """``(operation, operand)`` when the objective applies one to "that"."""
     match = _ON_PREVIOUS.search(objective)
@@ -168,6 +198,24 @@ class ArithmeticMockProvider:
         objective = next(
             (m.text for m in reversed(request.messages) if m.role is Role.USER and m.text), ""
         )
+        handing = _DELEGATE.search(objective)
+        if handing is not None and any(t.name == "delegate" for t in request.tools):
+            # What was delegated has been answered: say so, and stop. If
+            # not, hand it over, once.
+            if (answered := _answer_from_delegated(request.messages)) is not None:
+                return self._final(answered, usage_in)
+            self._call_counter += 1
+            call = ToolCall(
+                id=f"mock_call_{self._call_counter}",
+                name="delegate",
+                arguments={"agent": handing.group(1), "task": handing.group(2).strip()},
+            )
+            return ModelResponse(
+                message=Message.assistant(tool_calls=(call,)),
+                stop_reason=StopReason.TOOL_USE,
+                usage=Usage(input_tokens=usage_in, output_tokens=12),
+                model=self._model,
+            )
         match = _ARITHMETIC.search(objective)
         tool_available = any(t.name == "calculator" for t in request.tools)
         arguments: dict[str, str | int | float] | None = None
@@ -217,7 +265,18 @@ class ArithmeticMockProvider:
 
     def _answer_from_results(self, results: Sequence[ToolResult], usage_in: int) -> ModelResponse:
         result = results[0]
-        if result.is_error:
+        delegated: object = None
+        if not result.is_error:
+            try:
+                delegated = json.loads(result.content)
+            except ValueError:
+                delegated = None
+        if isinstance(delegated, dict) and delegated.get("delegated") is True:
+            text = (
+                f"I handed this to agent {delegated.get('agent')} as task "
+                f"{delegated.get('task')}. Its answer is not available yet."
+            )
+        elif result.is_error:
             text = f"I could not complete the calculation: {result.content}"
         else:
             try:

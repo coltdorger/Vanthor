@@ -62,7 +62,14 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Literal, Protocol, Self, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from vanthor.core.errors import StorageError
 from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
@@ -169,6 +176,9 @@ Amount = Annotated[
     ),
 ]
 ToolName = Annotated[str, Field(pattern=TOOL_NAME_PATTERN)]
+AgentId = Annotated[str, Field(pattern=IDENTIFIER_PATTERN)]
+# How many agents one agent may be allowed to delegate to (ADR-0021).
+MAX_DELEGATES = 8
 
 
 class _Frozen(BaseModel):
@@ -225,9 +235,28 @@ class AgentConfig(_Frozen):
     # apply, and the smaller remainder wins.
     budget_day: Amount | None = None
     budget_month: Amount | None = None
+    # The agents a run of this one may hand a piece of work to (ADR-0021).
+    # Empty: none, and its runs have no way to queue anything. A model picks
+    # a name out of this list and nothing else: the list is the operator's.
+    # It needs the ``delegate`` tool among ``tools`` as well, and the
+    # workspace policy decides every call.
+    delegates: tuple[AgentId, ...] = Field(default=(), max_length=MAX_DELEGATES)
+
+    @model_serializer(mode="wrap")
+    def _document(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        # An agent that delegates to nobody is written exactly as it was
+        # before ``delegates`` existed. The audit log holds the SHA-256 of
+        # an agent's document (``agent.created``, ``task.claimed``): an
+        # agent stored by v0.5 must still hash to what was recorded then.
+        document: dict[str, object] = handler(self)
+        if not self.delegates:
+            document.pop("delegates", None)
+        return document
 
     @model_validator(mode="after")
     def _consistent(self) -> Self:
+        if len(set(self.delegates)) != len(self.delegates):
+            raise ValueError("an agent to delegate to is named twice")
         if len(set(self.tools)) != len(self.tools):
             raise ValueError("a tool is named twice")
         extra = sorted(set(self.preapproved) - set(self.tools))
@@ -421,6 +450,9 @@ class Finished(_Frozen):
     task: TaskRecord | None = None
     # True: the run did nothing and did not use up an attempt.
     handed_back: bool = False
+    # How many tasks the run delegated (ADR-0021). More than 0 for a run
+    # that completed: its task is back in the queue and waits for them.
+    delegated: int = Field(default=0, ge=0)
     # What the task's ending set off, in the same write: the tasks triggers
     # queued, and the triggers that were due and queued nothing.
     fired: tuple[Fired, ...] = ()
