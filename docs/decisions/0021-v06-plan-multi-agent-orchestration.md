@@ -2,10 +2,12 @@
 
 - **Date:** 2026-11-26
 - **Status:** Proposed. Slice 1 (the release-gate core: delegation) is implemented with this
-  ADR on `feat/v06-plan`. Slices 2 to 4 are planned here and not built. Nothing under
-  "Decisions for the founder" is decided: each is built the recommended way where slice 1
-  needed an answer, and is easy to change.
-- **Deciders:** claude (plan, slice 1), founder (everything under "Decisions for the founder")
+  ADR on `feat/v06-plan`. Slice 2 (parallel children and waiting) is implemented on
+  `feat/v06-parallel`: section 15. Slices 3 and 4 are planned here and not built. Nothing
+  under "Decisions for the founder" is decided: each is built the recommended way where a
+  slice needed an answer, and is easy to change.
+- **Deciders:** claude (plan, slices 1 and 2), founder (everything under "Decisions for the
+  founder")
 
 ## Context
 
@@ -113,7 +115,7 @@ that say where things stand.
 | Slice | Contents | Status |
 |---|---|---|
 | **1. Release-gate core: delegation** | The `delegate` tool. A stored list of agents an agent may delegate to. Authority that only narrows (tools, pre-approvals, limits), carried on the child as a ceiling. The delegating agent's budget pays. Bounds on depth, per run, per task and per tree, and no cycles. The parent's task goes back to the queue and is run again with the child's answer as untrusted data. `agents tree`, linked event logs, audit records. The `agents/` package and its layering rule. Migration 11 | Implemented with this ADR |
-| **2. Parallel children and waiting** | More than one child per run. What a parent is shown when some children are over and one is not (wait for all, a deadline, the first N). Cancelling a tree: cancelling a parent cancels its queued children. A share of the budget per child, reserved when it is delegated. Charging one run to two agents' budgets, so that a specialist with a budget of its own can be delegated to | Planned |
+| **2. Parallel children and waiting** | More than one child per run. What a parent is shown when some children are over and one is not (wait for all, a deadline, the first N). Cancelling a tree: cancelling a parent cancels its queued children. A share of the budget per child, reserved when it is delegated. Charging one run to two agents' budgets, so that a specialist with a budget of its own can be delegated to | Implemented, except the budget share (deferred) and "the first N" (not chosen): section 15. Migration 12 |
 | **3. Verification** | A verifier agent, named by a person per delegating agent, that is shown a child's answer and the objective and answers with a verdict from a fixed set. The verdict is what the parent is shown beside the answer. The verifier is never the agent that did the work and has no tool that the work's result could trigger | Planned: section 9 |
 | **4. Shared project context and conflict resolution** | Agents of one workspace already share project knowledge (v0.3). What is new: a child's answer becoming knowledge others can retrieve (a person's decision per document, never automatic), and what happens when two children answer the same question differently (the parent is shown both, marked as in conflict: it is not resolved by the harness) | Planned: section 10 |
 
@@ -296,7 +298,7 @@ queue's write lock, in the transaction that would create the child:
 | Bound | Value | What it stops |
 |---|---|---|
 | **Depth.** A task a person, a schedule or a trigger queued is at 0. What it delegates is at 1 | 2 | A chain: A asks B asks C asks D |
-| **Per run.** Children one run may queue | 1 | A fan-out in one run. More than one is "parallel work": slice 2 |
+| **Per run.** Children one run may queue | 1 (3 since slice 2: section 15.1) | A fan-out in one run. More than one is "parallel work": slice 2 |
 | **Per task.** Children one task may have over all its runs | 4 | A task that delegates again every time it is run again |
 | **Per tree.** Tasks that share a first task, that one included | 8 | Any shape the other three allow together |
 
@@ -344,7 +346,7 @@ the *root* agent's name and budget in the usage ledger, whichever agent runs it.
 | Workspace budget | Applies to every run, as before |
 | The root agent's `budget_day` / `budget_month` | Every run in the tree is counted against it |
 | The running agent's `max_cost` (narrowed by the ceiling) | Bounds each run |
-| The running agent's own `budget_day` / `budget_month` | **Not supported in slice 1:** an agent that has one can't be delegated to |
+| The running agent's own `budget_day` / `budget_month` | **Not supported in slice 1:** an agent that has one can't be delegated to. Since slice 2 the run is counted against both budgets (section 15.4) |
 
 **Why the delegating agent pays.** The other choice is that each agent pays for its own
 runs. Then an agent whose budget is used up could go on spending through its specialists,
@@ -456,7 +458,7 @@ not be called a thing that continues.
 its agent was disabled, or its payer is over budget. `agents tree` shows the parent as
 "waits for what it delegated", and a person ends it by cancelling the child (the parent is
 then run again and told the child was cancelled) or the parent. A deadline for waiting is
-slice 2. And a parent that failed after delegating leaves a child that still runs: its
+slice 2 (built, and off unless a person sets it: section 15.2). And a parent that failed after delegating leaves a child that still runs: its
 answer is shown to the parent only if a person retries the parent. Cancelling down a tree is
 slice 2.
 
@@ -723,6 +725,350 @@ with its end missing is another request. L6: the tool's `agent` argument must lo
 name, and the store also refuses when the asking agent is disabled or its own ceiling has
 no `delegate` tool. Neither can happen through the worker. Both are checked.
 
+### 15. Slice 2: parallel children and waiting
+
+Slice 1 let one run hand one piece of work to one agent and wait for it for ever. Slice 2
+is about what "several" and "for ever" should become. This section says what was built,
+what was left out on purpose, and what each choice costs. Eight new decisions for the
+founder are at the end of the list (19 to 26).
+
+**What slice 2 is, in one table:**
+
+| Planned in section 2 | Built | Where |
+|---|---|---|
+| More than one child per run | Yes: up to 3 | 15.1 |
+| What a parent is shown when a child is not over: wait for all, a deadline, the first N | Wait for all, as before. A deadline, stored per agent, **off unless a person sets it**. Not "the first N" | 15.2 |
+| Cancelling a tree | Yes, as a person's command (`agents cancel --tree`), and for a task that completed without waiting. **Not** for a parent that failed: that is decision 12, and is as it was | 15.3 |
+| Charging one run to two budgets | Yes. A specialist with a budget of its own can now be delegated to | 15.4 |
+| A share of the budget per child, reserved when it is delegated | **No.** Deferred, with the reason | 15.6 |
+| (from issue #71) The exit code while a task is held by its tree | Changed for a switch a person turned | 15.5 |
+
+Three behaviours of slice 1 change, and each is said here and in the decisions so that it
+can be turned back: one run may queue 3 children instead of 1 (decision 19), an agent with
+its own budget is no longer refused as a target (decision 23), and a task that waits because
+an agent above it is switched off no longer makes a start exit with 1 (decision 24).
+Everything else a founder decision covers is as it was: a waiting parent has no deadline
+unless a person stores one (decision 11), and a parent that fails leaves its children
+(decision 12).
+
+#### 15.1 Several children per run
+
+`MAX_DELEGATIONS_PER_RUN` is 3, where it was 1. Nothing else about a delegation changed:
+each child is one call of the tool, checked by the store under the write lock, with its own
+row, ceiling and audit record. The tool's description now tells the model that pieces of
+work which do not depend on each other can each be handed over with a call of their own.
+
+"Parallel" needs one honest sentence. The harness does not run the three children at the
+same moment. They are three queued tasks. One worker runs them one after the other, and
+three workers run them at once, as for any three tasks (ADR-0020). What slice 2 adds is that
+*one run can ask for them together*, so that the parent runs twice (ask, then read) instead
+of once per child.
+
+**Why 3.** The bounds have to fit inside each other, and none of the outer ones moved:
+
+| Bound | Slice 1 | Slice 2 |
+|---|---|---|
+| Per run | 1 | **3** |
+| Per task, over all its runs | 4 | 4 |
+| Depth | 2 | 2 |
+| Per tree | 8 | 8 |
+| Per chain (triggers and delegations together) | 10 | 10 |
+
+So the worst case of one queued task is exactly what it was: 8 tasks in a tree, 10 in a
+chain. Raising the per-run bound changes how *fast* a tree can be filled (one run instead
+of three), and nothing about how *large* it can get. Three and not four, so that a task
+which spent a whole run's worth can still ask once more after it has read the answers
+("ask three, read, ask one follow-up"). Three children that each delegate three more would
+be 13 tasks, and the tree's bound stops that at 8: the fifth grandchild is refused
+(`tree_limit`, recorded), as before.
+
+**The parent still waits for all of them.** The rule "not due while a child is unfinished"
+was already "wait for all" (section 12.3). The parent's next run is shown every child, in
+the order they were delegated, whatever order they ended in. Each has its own delimiters
+and its own status line, so three answers can't be mistaken for one.
+
+**Why not "the first N".** "Run the parent again as soon as two of three have answered"
+sounds like a faster deadline. It is a different thing: the model would have to say, when it
+delegates, how many answers are enough, which is a model choosing something about how the
+queue behaves. A count is also a worse rule than a time. With a deadline the question "why
+did my task go on without the third answer" has an answer a person stored.
+
+#### 15.2 A deadline for waiting
+
+Section 8 ends with the weakness of slice 1: "a child that never ends holds its parent
+forever". With one child that is one stuck task. With three it is three times as likely,
+and one slow specialist holds the answers of two fast ones. So the analysis that made
+decision 11's recommendation ("a stored `--wait-at-most` per agent in slice 2") is stronger
+now than when it was written, and it is built.
+
+**It is off by default.** Decision 11 is the founder's and still open, so an agent without
+`--wait-at-most` behaves exactly as in slice 1: its tasks wait until every child is over.
+An agent stored by slice 1 is written byte for byte as before (the field is left out of the
+document when it is not set), so the SHA-256 in its audit records still matches.
+
+**How it works.** `agents create lead --wait-at-most 30m` stores
+`wait_at_most_seconds` with the agent (1 minute to 7 days). When a run of `lead` delegates,
+the store works out `now + 30 minutes` under the write lock and writes it on the
+delegation's row (`wait_until`). The queue's question "which task is due" then reads:
+
+```text
+a task is not due while it has a child that
+    is queued or running            (slice 1)
+    AND is still waited for         (slice 2: wait_until is NULL, or later than now)
+```
+
+Nothing wakes the parent when the deadline passes. The question simply returns it from then
+on, and the claim asks again under the write lock. That is the same shape as the waiting
+itself (section 8), for the same reason: a wake-up is a write that can be lost, and a
+question asked at every look can't be.
+
+The parent's next run is then shown every child as it stands. One that is not over has its
+status (`queued` or `running`), what it was asked, and `answer: none`. The model decides
+what to do with that: answer with what it has, or say that something is missing.
+
+**Three designs were weighed.**
+
+- **(a) The deadline is a moment stored on each child's row, worked out when the child is
+  queued. Chosen.** One fact, written once, read by one clause.
+- **(b) Work it out at every look, from the agent's stored configuration.** Then changing
+  the agent would move the deadline of work that is already waiting, in either direction.
+  It also needs SQL to read a number out of the agent's JSON document, in the statement
+  every look runs. A person who wants a waiting task to go on now has a direct way: cancel
+  the child.
+- **(c) One deadline for the whole harness, a constant.** No stored field and nothing to
+  explain. But the right time depends on the specialist: ten minutes is long for
+  arithmetic and short for a task that waits for tomorrow's budget. And a constant would
+  change slice 1's behaviour for every agent, which decision 11 does not allow yet.
+
+**What (a) costs.** The deadline is a snapshot. `agents update lead --wait-at-most 5m`
+changes nothing for tasks that are already delegated (the help of `--no-wait-limit` says
+so). And the
+clock starts when the child is *delegated*, not when the parent's run ends: a run that
+delegates in its first second and goes on for a minute has used a minute of the wait. That
+is deliberate. The other starting point would need a second write when the run ends, and
+the tool tells the model to end its run after delegating anyway.
+
+**A deadline can't be reset.** No statement in `src/` updates a delegation's row (a test
+reads the source for this). A retry of the child, a cancel, a retry of the parent, a prune
+and a change of the agent all leave `wait_until` as it was written. This is the same rule
+as for the bounds: what limits work is counted from rows that the work itself can't change.
+
+**What a deadline does not bound.** It bounds how long a parent *waits*. It does not stop
+the child. A child that is running when its parent stops waiting runs to its end, under its
+own limits, and nobody reads its answer (15.3 says what happens to one that is still
+queued). And a deadline is no finer than the worker: with `run-due` from cron every five
+minutes, "wait at most 1m" means "at the first start after a minute".
+
+**It does not make more work.** A parent that is run again after a deadline either answers
+(the task is over) or delegates again, and that is counted by `MAX_DELEGATIONS_PER_TASK`
+like every other delegation. A run that neither completes nor delegates uses up an attempt.
+So a deadline adds at most the runs the bounds already allowed.
+
+#### 15.3 Cancelling a tree
+
+Three situations were mixed up under this heading, and they get three different answers.
+
+**A person wants a piece of work gone.** `vanthor agents cancel TASK --tree` cancels the
+task and every *queued* task below it in its delegation tree, in one write transaction,
+with a `task.cancelled` record for each (the tasks below carry `because: tree_cancelled`
+and the task they hang under). Either all of them are cancelled or none. Without `--tree`
+the command does what it did in slice 1 (the one task), and now says how many children it
+left and how to cancel them too.
+
+| A task below is | `--tree` does |
+|---|---|
+| queued | Cancels it, and goes on below it |
+| over (completed, failed, cancelled) | Nothing to it, and goes on below it: what it left queued has nobody to answer to |
+| **running** | **Nothing, and nothing below it either.** It is named in the command's answer |
+
+*Why a running task is left alone.* A run can't be stopped from another process (ADR-0020:
+`vanthor stop` ends every run before its next step, and that is the only way). And the
+tasks below a running task are what that run, or its next one, is about to read. Cancelling
+them would hand a live run a tree that changed under it. The command says which tasks are
+still running, so that a person can stop the workers and cancel again.
+
+*Why the named task may already be over.* Decision 12 leaves the children of a failed
+parent in the queue. `agents cancel FAILED_TASK --tree` is how a person ends them: the task
+named is not touched, and what is queued below it is cancelled.
+
+**A task completed without waiting any longer.** This can only happen since 15.2: the
+deadline passed, the parent was run again, and it answered. A child of it that is still
+*queued* would now run for nobody, on the delegating agent's budget. So in the write that
+completes the parent, the queued tasks below it are cancelled (`because:
+parent_completed`), by the same walk, with their records. The worker says so, and the
+task's entry in `run-due --json` lists them (`abandoned`).
+
+**A parent failed.** Decision 12: "they run, and their answers are shown only if a person
+retries the parent". It is open, so nothing changed. A task that fails, with or without a
+deadline, leaves its children in the queue, and a test holds that. Decision 21 asks the
+question again, because the walk that would do it now exists.
+
+**A cancelled task sets off no trigger**, here as in slice 1: a trigger is about work that
+ended, and this work was not done.
+
+**Bounds are not reset by a cancel.** The delegation rows stay. A task whose three children
+were cancelled, and that a person then retries, can delegate once more and no further: the
+count per task is of rows, cancelled or not.
+
+#### 15.4 One run, two budgets
+
+Slice 1 refused to delegate to an agent with a budget of its own (section 7): a ledger row
+named one agent, so such a run could be held to one budget only, and silently ignoring the
+other would spend past a limit a person set. Decision 3 recommended lifting the refusal in
+slice 2 by counting the run against both. That is built.
+
+**What a row says now.** Migration 12 adds `also_agent_id` to a ledger row. For a delegated
+run:
+
+| Column | Holds | Whose budget it counts against |
+|---|---|---|
+| `agent_id` | The agent the tree began with: the payer (unchanged) | The payer's day and month |
+| `also_agent_id` | The agent that ran it | That agent's own day and month, if it has any |
+
+It is **one row, counted twice**, not two rows. `vanthor usage` and the workspace's budget
+see the cost once, which is what was spent. Each agent's budget is the sum of the rows that
+name it in either column. No row names one agent twice (the reservation writes nothing in
+the second column when both names are the same, and a tree never has the payer as a
+specialist: section 6).
+
+**Admission needs room in both, under one lock.** The reservation (ADR-0020, slice 4)
+already admitted a run against the workspace's budgets and then the agent's. It now admits
+against a second agent after that, by the same function, in the same transaction. Each step
+can only lower what the run may spend, so the run gets the smallest of: its own cost limit,
+what the workspace has left, what the payer has left, and what the specialist has left. A
+refusal writes nothing.
+
+**Why this is "authority only narrows" and not a widening.** Something that was refused is
+now allowed, which looks like more. What is allowed is a run under *more* limits than any
+run had before. Nothing the payer's budget held is released: the payer still pays for
+everything done on its behalf (decision 3 stands). The specialist's budget now also means
+what a person most likely meant by it: "all runs of this agent", including the ones it does
+for others.
+
+**What it costs.**
+
+- *Two reasons a delegated task can wait for money*, and they are handled differently on
+  purpose. The **payer** has no room: only that task waits, and the specialist's own tasks
+  go on (review M1). The **specialist** has no room: none of its tasks would be admitted,
+  so the agent is passed over, as for any agent over its budget (ADR-0020). When a
+  reservation is refused after a look saw room, the worker reads the ledger again to learn
+  which of the two it was. It does not parse the refusal's sentence.
+- *A specialist's budget can be used up by other agents' work.* A person who gives `math`
+  a budget of 1 a day and lets `lead` delegate to it may find `math` out of budget for its
+  own tasks at noon. `--delegate-to` says, next to such an agent, that delegated work is
+  counted against its budget as well.
+- *The second name is written even when the specialist has no budget.* A budget it is
+  given later then counts what it already ran this month, as it does for the runs under its
+  own name.
+- *The word `target_budget` stays* in the list of refusal reasons. It is not given any
+  more, and audit records of slice 1 hold it.
+
+#### 15.5 The exit code while a task is held by its tree (issue #71)
+
+Slice 1's review left this open: a delegated task that can't start because an agent above
+it is switched off made *every* `run-due` exit with 1 for as long as it was held. A cron
+job that exits 1 every five minutes for a switch a person turned on purpose teaches the
+person to ignore exit 1.
+
+The rule that already existed for a disabled agent's *own* tasks is the right one to copy:
+they are simply not due, and say nothing. So:
+
+| Why a delegated task did not start | Exit code | Said as |
+|---|---|---|
+| An agent above it, or its payer, is **switched off** | **0** (was 1) | A line, and `held` in `--json`. Not a problem |
+| The payer has no room in its budget | 1, as before | A problem, and `over_budget` |
+| The specialist has no room in its own budget | 1, as for any agent over budget | A problem, and `over_budget` |
+| An agent above it is **gone** | 1, as before | A problem: waiting never mends this |
+
+It is said once per worker, so a worker that loops does not repeat it at every look. The
+budget cases stay at 1 because ADR-0020 decided that for an agent's own budget ("work that
+was due did not start"), and a delegated task should not be quieter than a direct one.
+
+**What it costs.** A person who disables `lead` and forgets has queued work that waits with
+exit 0. It is visible in `agents tree` (the parent waits), in the line of every start, and
+in `held`. With a wait deadline on the delegating agent the parent stops waiting by itself.
+
+#### 15.6 Deferred: a share of the budget per child
+
+Section 2 planned "a share of the budget per child, reserved when it is delegated". It is
+not built, and the plan was probably wrong about what is needed.
+
+*What a reserved share would be.* When `lead` delegates, a part of `lead`'s remaining
+budget is set aside for the child, so that the child is sure to have it when it runs.
+
+*Why not now.* A reservation today belongs to one run: it is made when the run starts,
+settled when it ends, and expires with the run's time limit if the process dies (ADR-0018).
+A share reserved at delegation belongs to a *task that has not started*. It would be a
+second kind of reservation, with no run to settle it, no time limit to expire it, and its
+own answers to: what if the child is cancelled, retried, pruned, or never claimed? That is
+a new persistent form in the one table where a mistake costs money, and it would hold a
+person's budget for work that may never run. And it is not needed for safety: every run
+already reserves under the write lock, so three children can't overspend the payer's budget
+together, with or without shares.
+
+*What is actually missing* is the opposite guarantee: not "each child is sure of its
+share", but "one tree can't use more than X". Today a tree of 8 tasks can cost 8 runs'
+worth and more. Decision 25 recommends a cost limit per tree instead of shares: a number
+stored with the delegating agent, checked by the reservation against the sum of the ledger
+rows of that tree. It needs the tree's first task on the ledger row, which is one more
+column, and is small once that is there.
+
+#### 15.7 Migration 12, and how a version 11 database is read
+
+Migration 12 adds two columns and an index, and each column has a default that means "as
+before":
+
+| Column | Default | Which means |
+|---|---|---|
+| `agent_delegations.wait_until` | NULL | Waited for until it is over: every row of slice 1 |
+| `usage_runs.also_agent_id` | `''` | Counted against one agent: every row of before |
+
+Unlike migration 11, this one touches rows that a store which only looks reads. The rule
+from section 11 was: "if it changes what a column *means*, reading as it is stops being
+safe". It does not: no existing column changed its meaning, and the new ones are absent in
+exactly the cases where their default is the truth. So **a version 11 database is read as
+it is**, with the statements of before the columns where today's name one:
+
+- *Which task is due* uses `_SQL_NEXT_DUE_OF_11`, which has no deadline in it.
+- *A delegation's row* is selected with `NULL AS wait_until`.
+- *An agent's runs in the ledger* use the statement that knows one name per row.
+
+`READABLE_VERSIONS` is 7 to 12. `tests/unit/test_parallel.py` builds a real version 11
+database with a delegation and a ledger row, looks at it with every read, and compares the
+rows with what the migrated store gives.
+
+#### 15.8 The other leftovers of issue #71
+
+| Leftover | Now |
+|---|---|
+| The exit code while a task is held by its tree | Changed for a switch (15.5) |
+| A child that is held holds its parent for ever | Bounded where a person stores a deadline (15.2) |
+| The window between the look and the claim | As it was. `HAND_BACK_CODES` is pinned by a v0.5 test, and the run in that window is still narrowed by the stored configuration of the agent that was switched off |
+| One count for triggers and delegations (decision 18) | As it was. Three children per run fill a chain sooner, not further |
+| A removed list fails queued children; running ones are not stopped (decision 17) | As it was. `agents cancel --tree` is the tool for the rest of such a tree |
+| The H1 scenario test runs in one process | As it was, for the speed of the suite on Windows |
+| Not tried with a real model | **Still not.** Decision 16 recommended it before this slice. See decision 26 |
+
+#### 15.9 What was tested, and what was not
+
+`tests/unit/test_parallel.py` (clock handed in): three children and the order they are
+shown in, the deadline to the second on both sides, that no retry, cancel or change of the
+agent moves it, what a completing parent takes with it and what a failing one leaves, the
+tree's cancel (one write, a failure in the middle, a running task, a stored loop of rows,
+another workspace), counts after a cancel, a version 11 database, and the ledger with two
+agents. `tests/integration/test_cli_parallel.py`: the commands and the worker in one
+process, with the mock provider handing work to two agents in one run. A passed deadline
+there is a stored moment set into the past: no test waits.
+`tests/security/test_parallel_gate.py` reads the source: nothing updates a delegation's
+row, only `cli/agents.py` cancels a tree, only the worker binds a ledger to a second agent,
+and the model's arguments are still a name and a text.
+
+Not shown: **a real model**, as before. Whether a model uses three calls sensibly, and what
+it does when it is shown "status: queued, answer: none", is not known. Also not shown: two
+workers in separate processes on the children of one run (the store's tests interleave by
+hand), and the reservation's refusal for the specialist's budget with two real workers (one
+test replaces the look to reach it).
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -749,6 +1095,18 @@ no `delegate` tool. Neither can happen through the worker. Both are checked.
 | The rules in `agents/`, the write in `memory/` | A check and an action in two locks |
 | Requiring approval for every `delegate` call | In the background that means "pre-approved or declined", which the workspace policy can already ask for (`policy require-approval delegate`). The stored list is the pre-authorization |
 | Agent-to-agent messages, or a shared scratchpad | A second channel between models, unbounded in time. One objective down and one answer up is the whole of "controlled communication" for now |
+| (Slice 2) Running the parent again when the first N children have answered | A model would choose N: something about how the queue behaves. A time a person stored answers "why did it go on without the third". Section 15.1 |
+| (Slice 2) Working out the wait deadline at every look, from the agent's configuration | Changing the agent would move the deadline of work that already waits, and every look would read a number out of a JSON document in SQL. Section 15.2 |
+| (Slice 2) One wait deadline for the whole harness, a constant | The right time depends on the specialist, and a constant would change slice 1's behaviour for every agent while decision 11 is open |
+| (Slice 2) A deadline that also stops the child | A run can't be stopped from another process. A child that is running when its parent stops waiting ends under its own limits |
+| (Slice 2) Cancelling below a running task | Its run, or its next one, is about to read those tasks. Left alone, and named in the command's answer |
+| (Slice 2) Cancelling the children of every parent that ends, also one that failed | Decision 12 is open and says they run. Built only for a task that completed without waiting, which could not happen before. Decision 21 |
+| (Slice 2) `agents cancel` cancelling the tree without being asked | A command that existed would do more than it did. `--tree` is typed by the person who means it. Decision 22 |
+| (Slice 2) Two ledger rows for a run counted against two agents | The workspace's budget and `vanthor usage` would count the cost twice, or every reader would have to know which row is the copy |
+| (Slice 2) Counting a delegated run against the specialist's budget only when it has one at that moment | A budget given later would not see what the agent already ran this month, unlike its own runs. The second name is always written |
+| (Slice 2) A share of the payer's budget reserved for each child when it is delegated | A reservation with no run: nothing settles it and no time limit expires it. Not needed for safety, since every run reserves under the lock. Section 15.6 |
+| (Slice 2) A new column on `agent_tasks` for the deadline | Changes the row every read-only store selects. The deadline belongs to the delegation, and its row is read by three statements |
+| (Slice 2) Exit 1 for every start while a delegated task waits for a disabled agent | The tasks of a disabled agent are not due and say nothing. An exit code that is 1 for a switch a person turned teaches them to ignore it. Section 15.5 |
 
 ## Decisions for the founder
 
@@ -833,6 +1191,63 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
     tasks therefore ends at 10. **Recommendation:** keep the shared count. If real work
     needs more, raise `MAX_CHAIN_TASKS`: do not give delegations a count of their own again.
 
+Decisions 19 to 26 are from slice 2 (section 15). Three of them change something slice 1
+did (19, 23, 24), and say how to turn it back.
+
+19. **One run may queue 3 children** (was 1: decision 5 named this bound as the first to
+    move). Built: `MAX_DELEGATIONS_PER_RUN = 3`. The bounds per task (4), per tree (8) and
+    per chain (10) and the depth (2) are as they were, so one queued task leads to no more
+    work than before, only sooner. **Recommendation:** keep 3. To turn it back, set the
+    constant to 1: nothing else depends on it.
+20. **A deadline for waiting is stored per agent, and is off unless a person sets it**
+    (decision 11, which stays open). Built: `--wait-at-most 30m` (1 minute to 7 days).
+    The moment is worked out by the store when a child is queued, written on the child's
+    row and never changed: not by a retry, a cancel or a later change of the agent. It
+    counts from the delegation. Past it the parent is run again and is shown the child as
+    not finished. Without the option an agent waits for ever, as in slice 1.
+    **Recommendation:** keep it opt-in until delegation has been tried with a real model.
+    If waiting for ever turns out to be the usual accident, give `agents create
+    --delegate-to` a default of a day. Not a constant for everyone: the right time depends
+    on the specialist.
+21. **What happens below a task that ends** (decision 12, which stays open). Built: a task
+    that *completes* without waiting any longer takes its still queued children with it,
+    in the same write (new: it could not complete with open children before). A task that
+    *fails* leaves its children, as decision 12 says. **Recommendation:** now cancel the
+    queued children of a task that failed for good as well, as decision 12 already
+    recommended. The walk exists and is tested, and the change is one condition in
+    `finish`. I did not make it because the decision is yours and it changes what slice 1
+    does. Tell me and it is a small commit.
+22. **`agents cancel` cancels a tree only when asked** (`--tree`). Built: without the flag
+    the command does what it did and says what it left. With it, every queued task below
+    is cancelled in one write, a running task is not stopped, and nothing below a running
+    task is touched. **Recommendation:** keep the flag. A command that already exists
+    should not start doing more by itself.
+23. **A delegated run is counted against two budgets, and a specialist with its own budget
+    can be delegated to** (changes slice 1: decision 3 recommended it for this slice).
+    Built: the payer is unchanged (the agent the tree began with). The agent that runs the
+    work is the second name on the ledger row, and the run needs room in both budgets.
+    `target_budget` is no longer a reason to refuse. **Recommendation:** keep it. It is
+    the only choice in which neither budget a person stored is ignored. To turn it back,
+    restore the refusal in `_why_not` and in `_billed`: the column can stay.
+24. **A task that waits for a switch a person turned does not make a start exit with 1**
+    (changes slice 1: issue #71). Built: an agent above a delegated task, or its payer, is
+    disabled: the task waits, is listed under `held`, and the exit code is not 1 for it. A
+    payer or a specialist with no room in its budget still exits 1, as an agent over its
+    own budget does (ADR-0020). **Recommendation:** keep it. Say if a monitor of yours
+    relies on exit 1 for this, and it is one line back.
+25. **A share of the budget per child is not built.** Planned in section 2 as a
+    reservation made when a child is delegated. Deferred: it would be a reservation with no
+    run to settle or expire it, and safety does not need it (section 15.6).
+    **Recommendation:** build a cost limit per *tree* instead (`--tree-budget` on the
+    delegating agent, checked by the reservation against the ledger rows of that tree). It
+    answers the question a person actually has: what can one queued task cost at most.
+26. **Try delegation with a real model before slice 3** (decision 16 recommended it before
+    this slice, and it was not done here: this session has the mock provider only). Slice 2
+    adds two things only a real model can show: whether it uses several calls sensibly, and
+    what it does when it is shown a child with `answer: none`. **Recommendation:** one
+    afternoon with the Anthropic provider and two agents, before verification is built on
+    top of both.
+
 ## Consequences
 
 - A person can register a lead and a specialist, queue one task, walk away, and find one
@@ -857,6 +1272,26 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
   a rule can name it. `vanthor tools` does not list it: it is not a tool of `vanthor run`.
 - The mock provider learned two fixed rules, for tests and demonstrations only.
 - Nothing has been tried with a real model.
+
+From slice 2 (section 15):
+
+- One run can hand work to up to three agents, and its task is run again when all of them
+  are over or, where a person stored a deadline, when that has passed.
+- `AgentConfig` gains `wait_at_most_seconds`. An agent without it is written exactly as
+  before, so its hash still matches its audit records.
+- The database gains two columns (migration 12). Read-only commands read a version 11
+  database as it is.
+- A task that completes while children of it are still queued cancels them. A start's
+  summary lists them (`abandoned`).
+- `agents cancel` has `--tree`. Without it, it also says what it left queued.
+- An agent with a budget of its own can be delegated to. Its budget then also counts the
+  work it does for others, and `agents show` shows that spending.
+- `run-due --json` gains `held`: delegated tasks that wait for a disabled agent. A start
+  no longer exits with 1 for those.
+- `agents tree --json` and `agents task --json` gain `wait_until`.
+- The mock provider hands over each part of "Ask A to ... and also ask B to ..." in one
+  turn, and quotes every delegated answer it is shown, where it quoted the first.
+- Still nothing has been tried with a real model.
 
 ## Security implications
 
@@ -904,3 +1339,33 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
 - **A specialist's operator-written `description` is shown to other agents' models**, as
   part of the tool's description. It is configuration, like instructions, and should hold
   nothing private.
+
+From slice 2 (section 15):
+
+- **Three children per run do not enlarge what one queued task can cause.** The bounds per
+  task, per tree and per chain are unchanged and are still counted from stored rows. An
+  injected run can fill its tree in one run instead of three.
+- **A model chooses nothing new.** The tool's arguments are still a name and a text. How
+  long a task waits is stored with the agent by a person, and the moment is worked out by
+  the store. A test reads both signatures.
+- **A deadline can't be moved.** Nothing in `src/` updates or deletes a delegation's row.
+  A retry, a cancel, a prune and a change of the agent leave it as written.
+- **A deadline shows a parent less, never more.** Past it the parent's run sees a child's
+  status and its own earlier request, and no answer. An unfinished child's partial work is
+  never shown.
+- **A parent that stops waiting can leave a child running**, on the paying agent's budget,
+  with an answer nobody reads. Its queued children are cancelled when it completes. A
+  running one ends under its own limits.
+- **Cancelling a tree is a person's command only.** The worker has no flag for it, and
+  cancels below a task only in the write that completes that task, with a record per task
+  in the same transaction.
+- **A delegated run is now held to more budgets than before, never fewer.** The payer's,
+  as in slice 1, and the running agent's own. Both are checked in the reservation's one
+  transaction. Lifting the refusal for a specialist with a budget does not let any run
+  spend past a limit a person stored.
+- **A specialist's budget can be used up by other agents' work**, since that work now
+  counts against it. That is a way for one agent's (possibly injected) runs to make another
+  agent wait, within the lists a person stored. The payer's budget bounds how much.
+- **Exit 0 is no longer "every due task started".** A delegated task that waits for a
+  disabled agent is reported under `held` and not as a failure. A monitor that relied on
+  exit 1 for that must read `held`.
