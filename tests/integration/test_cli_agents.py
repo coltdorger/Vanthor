@@ -334,7 +334,10 @@ def test_every_claim_and_every_decision_of_a_background_run_is_audited():
     assert allowed["execution_id"] == finished["execution_id"] != ""
     assert finished["data"]["status"] == "completed"
     # No objective and no answer in the log.
-    assert "Calculate" not in json.dumps(records) and "425" not in json.dumps(records)
+    # Neither the objective nor the answer is in the log. Digests are left
+    # out of the check: random hex can contain "425" by chance.
+    text = json.dumps(_without_digests(records))
+    assert "Calculate" not in text and "425" not in text
     assert "OK:" in ok("audit", "verify")
 
 
@@ -781,3 +784,16 @@ def test_ctrl_c_ends_the_task_reports_it_and_stops_the_worker(monkeypatch):
     assert task(second)["run_count"] == 0
     types = [record["type"] for record in audit()]
     assert types[-3:] == ["task.claimed", "run.cancelled", "task.finished"]
+
+
+def _without_digests(value: object) -> object:
+    """``value`` with every hash, HMAC and SHA-256 field removed."""
+    if isinstance(value, dict):
+        return {
+            key: _without_digests(item)
+            for key, item in value.items()
+            if not (key.endswith("hash") or "sha256" in key or "hmac" in key)
+        }
+    if isinstance(value, list):
+        return [_without_digests(item) for item in value]
+    return value
