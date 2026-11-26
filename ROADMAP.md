@@ -101,4 +101,4 @@ usage is always recorded. From slice 3 (ADR-0019): whether argument
 validation after the policy decision is acceptable for hosted plugins, a real sandbox for the
 child, Windows process trees, whether `in_process` should survive, and resource limits.
 
-**Agent:** Claude Code. Slice 3 is on `feat/v04-plugin-host`, stacked on slice 2. Pushed, no pull request opened or merged.
+**Agent:** Claude Code. Slices 1 to 3 are merged into `milestone/v0.4` (PRs #54, #56, #58), and go to `main` together. Slice 4 starts with the HTTP API. Deferred review findings: #55, #57, #59.
