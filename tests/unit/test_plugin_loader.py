@@ -69,12 +69,14 @@ def test_packages_that_cannot_be_plugins_are_reported(plugin_factory, tmp_path):
         inspect_module("vanthor_no_such_plugin_package")
     # A single-file module, and a standard-library package with no manifest.
     (plugin_factory.root / "vp_single.py").write_text("x = 1\n", encoding="utf-8")
+    importlib.invalidate_caches()  # see PluginFactory.make
     with pytest.raises(PluginError, match="must be a package directory"):
         inspect_module("vp_single")
     with pytest.raises(PluginError, match=r"has no vanthor-plugin\.json"):
         inspect_module("json")
     # A namespace package: a directory without __init__.py.
     (plugin_factory.root / "vp_namespace").mkdir()
+    importlib.invalidate_caches()  # see PluginFactory.make
     with pytest.raises(PluginError, match="must be a package directory"):
         inspect_module("vp_namespace")
 
