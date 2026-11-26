@@ -3,11 +3,13 @@
 - **Date:** 2026-11-26
 - **Status:** Proposed. Slice 1 is merged into `milestone/v0.5` (PR #61). Slice 2 (scheduling,
   section 10) is implemented on `feat/v05-scheduling`, with the fixes of its review (section
-  10.10). Slice 3 (events, section 11) is implemented on `feat/v05-events`. Nothing under
+  10.10). Slice 3 (events, section 11) is implemented on `feat/v05-events`. Slice 4
+  (operate: pruning, trends and a budget per agent, section 12) is implemented on
+  `feat/v05-operate`, and says what of the plan it deliberately did not build. Nothing under
   "Decisions for the
   founder" is decided: each is built the recommended way where a slice needed an answer, and
   is easy to change.
-- **Deciders:** claude (plan, slices 1 to 3), founder (everything under "Decisions for the
+- **Deciders:** claude (plan, slices 1 to 4), founder (everything under "Decisions for the
   founder")
 
 ## Context
@@ -104,7 +106,7 @@ session.
 | **1. Release-gate core** | Agent registry and stored configuration, persistent identities, a durable task queue with leases and fencing tokens, `agents run-due`, recovery of expired leases, per-agent run history and metrics, the gate test in separate processes | Implemented with this ADR |
 | **2. Scheduling** | Recurring schedules stored per agent (an interval, a daily time) that `run-due` turns into tasks, once per firing (a uniqueness key, so two workers can't both create it). What a missed firing does. `agents work --poll` as a foreground loop. Backoff between attempts. One running task per agent, if wanted. Task deduplication keys for `enqueue` | Implemented: section 10. Decisions 1, 8, 9 and 15 to 22 |
 | **3. Events** | A durable record of each background run's events (`agents log TASK`), so that what happened can be read without having passed `--events-file`. Operator-defined triggers: "when a task of agent A completes, queue this for agent B", stored and audited like an agent | Implemented: section 11. Decisions 10 and 24 to 33 |
-| **4. Per-agent control and memory** | Budgets per agent, policy rules per agent (deferred from ADR-0018), an agent's own stored conversation or notes across tasks, an approval inbox (a call that needs a person waits instead of being declined), retention and pruning of tasks and runs, metrics over time | Not started. Decisions 3, 5, 6 and 11 |
+| **4. Operate** (planned as "per-agent control and memory") | Retention and pruning of tasks, runs and stored events, metrics over time, budgets per agent. Planned and **not built**, each with its reasons: policy rules per agent (nothing is left to build without per-argument rules), an agent's own memory across tasks (deferred, with the form it should take), an approval inbox (deferred to v0.8: it needs a run that can be suspended) | Implemented: section 12. Decisions 3, 5, 6, 11, 31 and 34 to 43 |
 
 Slice 1 was cut to be the smallest thing that passes the gate end to end, and nothing in it has
 to be redone by a later slice. Two things that look optional are in it on purpose: **leases**,
@@ -118,11 +120,11 @@ The nine objectives, mapped:
 |---|---|
 | Agent registry | Slice 1: `agents` table, `vanthor agents create | list | show | update | enable | disable` |
 | Agent configuration | Slice 1: `AgentConfig`, one validated JSON document per agent |
-| Persistent agent identities | Slice 1: an ID that is never reused, in every task, run, event and audit record. Slice 4 adds memory |
+| Persistent agent identities | Slice 1: an ID that is never reused, in every task, run, event and audit record. Memory across tasks is deferred (section 12.5) |
 | Task queues | Slice 1: `agent_tasks`, first in first out, per workspace |
 | Background execution | Slice 1: `agents run-due`. Slice 2: the polling loop, `agents work` |
 | Execution recovery | Slice 1: leases, heartbeats, `recover_expired`, `agents retry` |
-| Agent performance tracking | Slice 1: `agent_runs`, `agents history`, `agents metrics`. Slice 4: trends |
+| Agent performance tracking | Slice 1: `agent_runs`, `agents history`, `agents metrics`. Slice 4: trends by day and week (section 12.2) |
 | Task scheduler | Slice 1: `--not-before` on one task. Slice 2: recurring schedules, `agents schedule` |
 | Internal event system | The existing event bus carries the agent's ID on every event. Slice 3: stored events (`agents log`) and triggers (`agents trigger`), section 11 |
 
@@ -1255,6 +1257,360 @@ of kind `failed` and makes the start exit with 1, but leaves no audit record: it
 was undone, and the record would have been written inside it. It needs a record written
 after the step, like `trigger.skipped`.
 
+### 12. Slice 4: operate
+
+The last slice. Slices 1 to 3 made agents that run. This one is about keeping them running
+for months: removing what is old, seeing whether an agent is getting better or worse, and
+holding one agent to an amount of money. The plan (section 2) listed six things for it. Three
+are built, and three are deliberately not:
+
+| Planned | What happened | Where |
+|---|---|---|
+| Retention and pruning | **Built**: `vanthor agents prune` | 12.1 |
+| Metrics over time | **Built**: `vanthor agents metrics --by day \| week` | 12.2 |
+| Budgets per agent | **Built**: `--budget-day`, `--budget-month` on an agent | 12.3 |
+| Policy rules per agent | **Not built: nothing honest is left to build** without per-argument rules | 12.4 |
+| Agent memory | **Deferred**, with the form it should take | 12.5 |
+| Approval inbox | **Deferred to v0.8** (Mission Control) | 12.6 |
+
+The rule for the cut was the one from slice 1: build what can be built *whole*, and write
+down the rest instead of half-building it. A prune that sometimes removes a running task, or
+a memory that is "mostly" marked as untrusted, is worse than none, because people rely on
+the part that works.
+
+```text
+vanthor agents prune [--older-than AGE] [--events-older-than AGE] [--agent ID]
+                     [--apply] [--yes] [--json]
+vanthor agents metrics [--agent ID] [--by day|week] [--periods N] [--json]
+vanthor agents create | update ID ... [--budget-day AMOUNT] [--budget-month AMOUNT]
+vanthor agents update ID --no-budget
+```
+
+Where the code is:
+
+```text
+memory/retention.py         what a prune is asked and what it answers. No SQL
+memory/sqlite_retention.py  the SQLite adapter: the only module with a DELETE for a task
+cli/prune.py                the command: look, show, ask, then write
+memory/agents.py            bucket_start, AgentTrend, the two budget fields of AgentConfig
+memory/sqlite_agents.py     trends(), and the check of a pruned key in enqueue_once
+memory/usage.py             AgentAllowance, AgentSpending, AGENT_BUDGET_CODE
+memory/sqlite_usage.py      for_agent(), agent_periods(), the agent on every ledger row
+cli/worker.py, cli/main.py  the look before a claim, and the ledger an agent's budget needs
+```
+
+#### 12.1 Pruning
+
+Tasks kept their objective and their answer forever (decision 11), and since slice 3 every
+run also keeps up to a megabyte of events (decision 31). `agents prune` is the first thing
+in VANTHOR that deletes a person's data on purpose, so every choice in it leans the same way:
+towards doing less.
+
+**Two ages, and neither has a default.**
+
+| Option | Removes | Keeps |
+|---|---|---|
+| `--events-older-than 7d` | The stored events of the runs of tasks that ended more than 7 days ago | The task, its answer, its runs and so its metrics |
+| `--older-than 90d` | Tasks that ended more than 90 days ago, with their runs and their events | Everything else |
+
+This is decision 31's recommendation: the log is the large part and the least valuable a
+week later, and the answer is small and is what the work was for. An age is `Nh` or `Nd`,
+at least one hour. There is no default age because there is no right one, and a command
+that deletes should not guess.
+
+**It looks first, and deleting takes two more words.** Without `--apply` the command changes
+nothing: it opens the database for reading only (it cannot write, section 11.7), counts, and
+prints what *would* go. With `--apply` it prints the same counts and asks, on a terminal, or
+needs `--yes` without one. Why both a flag and a question, when other commands only ask: the
+other commands can be undone (`disable`, `update`), and this one can't. Typing `prune` out
+of habit must not be one keypress away from a deletion.
+
+**What it can never remove.** These are held by the statements themselves, not only by the
+code that calls them:
+
+- **A task that is not over.** Only `completed`, `failed` and `cancelled` tasks are chosen,
+  by the moment they ended, and each `DELETE` repeats the status in its own `WHERE`. So
+  even a wrong list of IDs could not remove a queued or running task, its run or its log.
+- **The audit log.** No statement of the prune names it, and the log's own triggers refuse
+  a delete (migrations 4 and 5). What a pruned task was allowed to do stays on record.
+- **The usage ledger.** A budget is computed from it. Removing a run's row would give the
+  money back.
+- **Another workspace's rows.** The scope is in every statement, as everywhere.
+
+**What it keeps back although it is old enough**, and says so with a count:
+
+- *A task whose trigger chain still has a task queued or running.* A chain is bounded by
+  counting its tasks (section 11.4). Removing its old members would lower the count and let
+  a chain grow past its bound.
+- *The newest task of each schedule and of each trigger.* A schedule looks at its last task
+  to decide whether it may queue the next one and to count failures in a row (sections 10.4
+  and 10.10). It tolerates a missing task, but "the last task is gone" and "the last task
+  completed" should not look the same.
+
+**A key stays taken.** `enqueue --dedupe-key K` promises that an agent gets one task per key,
+ever (section 10.8). If pruning freed the key, a script that runs twice a year apart would
+queue the same work twice, and "never twice by accident" is the promise this whole design
+is built around. So a pruned task's key moves to a small table (`agent_pruned_keys`: the
+agent, the key, the task's ID and when), and an enqueue with that key is refused with a
+message that says the task was pruned. **Tradeoff:** that table is never emptied, and a key
+is a label a person chose, so a little of a pruned task remains. Decision 36.
+
+**The audit record is in the same transaction.** Each write of the prune appends one
+`retention.pruned` record before it commits: how many tasks (by status), runs and events
+went, the two cut-off moments, the agent if one was named, how it was confirmed, and who.
+Never an ID's content, an objective or an answer. If the record can't be written, nothing
+is deleted. A large prune is done in several transactions of at most 500 tasks, so that it
+never holds the write lock for long (a worker's heartbeat needs it), and each has its own
+record.
+
+**The cut-off is computed once.** The command works out "90 days ago" one time, before it
+counts, and hands that moment to the count and to the delete. What a person confirmed and
+what is removed are chosen by the same moment, not by two readings of a clock.
+
+**What a prune costs.**
+
+- *An agent's metrics get shorter.* Metrics are added up from the stored runs (section 8).
+  A pruned run is no longer in them: `agents metrics` now says since when it counts
+  (`oldest run`). The alternative is a roll-up table that keeps totals after the rows are
+  gone. Not built: it is a second copy of the truth that has to be kept in step, and the
+  events-only prune already keeps every number. Decision 35.
+- *A failed task can no longer be retried*, and `agents task` and `agents log` no longer
+  find it. The audit log still names it.
+- *The file does not get smaller.* SQLite keeps freed pages and reuses them, so the file
+  stops growing, which is the point. Giving the space back to the disk is `VACUUM`, which
+  rewrites the whole file, needs as much free space again, and locks everyone out while it
+  runs. Not built: decision 38.
+- *Nothing prunes by itself.* The worker never deletes. A stored retention policy that the
+  worker applies is the obvious next step, and it would be standing authority to delete,
+  with nobody watching. Decision 34.
+
+**An older database.** The dry run reads, so it meets databases that were never migrated.
+It needs the tables of slice 3 (events, chains). For a version 7 or 8 database it says so
+and names what brings the file up to date, instead of guessing.
+
+#### 12.2 Trends
+
+`agents metrics` gave one line of totals per agent. A total can't show a change: an agent
+that completed 99 of 100 tasks and then failed its last ten still reads 90%. So:
+
+```text
+vanthor agents metrics --by day --periods 7
+reporter: by day (UTC), the last 7
+  2026-11-20    4 runs  100% completed   avg 1.2s   0.0040 USD
+  2026-11-21    4 runs   50% completed   avg 9.8s   0.0310 USD
+  2026-11-22    no runs
+```
+
+- **A period is a UTC day or a UTC week that starts on Monday**, like every other period
+  here (budgets, schedules: decision 16). `--periods` is 1 to 90, 7 by default.
+- **Each line is the same arithmetic as the total** (`_metrics`, section 8), over the runs
+  that *started* in the period: decimals per currency, unknown cost counted and never
+  treated as zero, abandoned runs counted and not timed, handed-back runs in none of it.
+  A run that started before midnight and ended after is in the day it started.
+- **An empty period is a line.** A gap is information: the machine was off, or the schedule
+  was disabled.
+- **No judgement.** The command does not say "getting worse". With four runs a day, one
+  failure moves the rate by 25 points, and a tool that cries wolf is switched off. It shows
+  the numbers next to each other and leaves the reading to the person. An alert on a trend
+  is a rule someone has to choose, and belongs with notifications (v0.8).
+- **It sees what is stored.** Pruned runs are in no period.
+
+The clock is handed to the store, as everywhere, so the tests choose the day.
+
+#### 12.3 A budget per agent
+
+Until now an agent had a cost limit per *run* (`max_cost`) and shared the workspace's budget
+per day and month with everything else. One agent on `every 15m` could spend the whole
+day's budget by noon and leave nothing for the others. An agent can now have its own:
+
+```text
+vanthor agents update reporter --budget-day 0.50 --budget-month 5
+```
+
+**It is the v0.4 mechanism, not a second one.** The budget of ADR-0018 works by
+*reservation*: a run takes the most it may spend out of the budget before its first model
+call, under the write lock, and settles afterwards. That is what stops two runs that start
+together from both spending the same remainder. An agent's budget needs exactly that
+guarantee, so it is the same function, with one more thing to compare against:
+
+1. Every background run's row in the usage ledger now names its agent (migration 10, one
+   column).
+2. `reserve` adds up what *this agent's* runs of the day and the month count for (spent, or
+   reserved and not settled yet), in the same transaction as the workspace's own check.
+3. The run's cap is the smallest of: its own `max_cost`, what the workspace's budgets have
+   left, and what the agent's budgets have left. The runtime enforces the cap as it always
+   did. Nothing in the runtime changed.
+
+So every rule of the ledger holds for an agent's budget without being written twice: a run
+of unknown cost is charged what it reserved, a run that was killed keeps counting until a
+person releases it, two currencies are never added, a budget of 0 admits only a run that
+can spend nothing, and a day is a UTC day.
+
+**An amount has no currency of its own.** It is in the price table's currency, like the
+agent's `max_cost`. A run is only started if every model that may answer it has a price:
+a budget that can't be evaluated admits nothing.
+
+**It only narrows.** An agent's budget can't raise what the workspace allows: both are
+checked and the smaller wins. And it can't be changed by anything but `agents create` and
+`agents update`, which ask, and write the amounts to the audit log with the change.
+
+**An agent that has nothing left waits. It does not fail.** Before a task is claimed, the
+worker looks at the agent's budget. If it has no room, the worker says so, passes over that
+agent's tasks for this start, and goes on with the other agents. The tasks stay queued, and
+run when the day (or the month) is over, or when a person raises the budget. Why not let
+the reservation refuse it, as the workspace budget does: that path hands the task back and
+counts the hand-backs, and after eight (about 21 hours) the task is `failed`. Right for a
+workspace's daily budget, wrong for a monthly budget that ran out on the 20th. The look is
+only a courtesy, though. The reservation is still what decides, under the lock: of two
+workers that both saw room, the second is refused there, with the new error code
+`agent_budget`. Such a run did nothing, so it is handed back like one the workspace's budget
+refused (`HAND_BACK_CODES` has four members now), and it does not end the start for the
+other agents, as `workspace_budget` does.
+
+**The start exits with 1** when an agent was passed over for its budget, like every other
+case of "something that was due did not start" (decisions 14 and 33). Decision 39.
+
+**What it does not do.**
+
+- It does not count runs at the terminal. `vanthor run` has no agent's budget, because it
+  is not a registered agent's run.
+- Spending from before migration 10 is not attributed to any agent. A budget set today
+  counts from the first run after the upgrade.
+- It does not change decision 5. A background run on a hosted provider can still be started
+  with no cost limit at all. Requiring one is the founder's to say, and is one `if` once it
+  is said.
+
+`agents show` prints what the agent's budgets hold today and this month.
+
+#### 12.4 Policy rules per agent: what is left is not a slice
+
+ADR-0018 deferred "rules per agent" to this milestone. Looking at what such a rule could say
+today, with the policy as it is (a tool is allowed, needs approval, or has no rule and is
+denied):
+
+| A rule per agent that... | Already there as |
+|---|---|
+| denies a tool the workspace allows | The agent's `tools` list. A tool that is not named is not shown to the run at all |
+| makes an allowed tool need approval | In the background, approval means declined unless it is in `preapproved`. So this is the same as leaving the tool out |
+| approves a tool that needs approval | `preapproved`, with the tool's origin |
+| allows a tool the workspace denies | Must never exist: an agent can only narrow |
+
+Every row is covered, and the one that is not must not be built. The rule that would add
+something is one about a call's *arguments* ("this agent may write only under `reports/`").
+That is decision 4 and ADR-0018's open item, it is a new kind of policy and not a new place
+to store the old kind, and it deserves its own ADR when the first tool with dangerous
+arguments exists (v0.7). Decision 42.
+
+#### 12.5 Agent memory: deferred, and the form it should take
+
+Every task still starts with an empty conversation (decision 6). Memory would be the
+feature that makes "persistent identity" more than an ID, so it is worth saying exactly why
+it is not in this slice.
+
+**What memory is, in this design's terms:** the first channel from one run's *output* into
+another run's *input* with no person in between. Slices 1 to 3 each refused to open that
+channel (a trigger passes nothing on: decision 24). It is not forbidden. But it changes a
+sentence SECURITY.md can say today: "nothing a model wrote reaches a later run".
+
+**The risk that is new.** A prompt injection today lasts one run. A document with hostile
+text can make one task misbehave, inside that agent's tools and limits, and the next task
+starts clean. With memory, whatever the injected run *wrote into its answer* is in front of
+every later run of that agent, until someone clears it. One bad input becomes a standing
+one. Marking the remembered text as untrusted data is necessary and is not sufficient: it
+is the same defence as for retrieved knowledge, and how well a real model respects that
+marking has never been measured here. Everything so far was tried with the mock provider
+only (section 11.6).
+
+**What I could build safely, and why I still did not.** The conditions were: opt-in,
+bounded, redacted, marked as untrusted, and inspectable and clearable by a person. A form
+that meets all five exists:
+
+- `agents update ID --remember N` (0 by default, at most 5): a run is shown the answers of
+  the agent's last N *completed* tasks.
+- They are the stored answers, which are already cleaned of secrets (decision 30), each cut
+  to a size, inside the delimiters v0.3 uses for retrieved knowledge, after the objective
+  and counted against the context budget's cap for reference data.
+- The model gets **no tool** to write memory. What is remembered is what was answered. A
+  notes tool would let a model choose its own future instructions.
+- `agents memory show ID` prints exactly the text the next run would be given, and `agents
+  memory clear ID` stores a moment before which nothing is remembered, as an audited change
+  of the agent. Pruning a task removes it from memory too.
+- It requires `--one-at-a-time` (decision 9), so that what a run remembers does not depend
+  on which of two workers finished first.
+
+It is not built for three reasons, in this order. *The decision is the founder's* (6), and
+unlike a default that can be flipped later, this one changes what the system promises.
+*It has not been evaluated*: the injection corpus in `tests/security/evaluation/` would
+need cases that plant text in an answer and look for it steering a later run, and that
+result only means something with a real model. *And it is delegation's little sibling.*
+v0.6 has to answer "what may one agent's output do to another agent's run" (decision 24).
+An agent's output reaching its own later run is the same question with one agent, and
+answering it twice, differently, is the likely outcome of answering it now. Decision 40.
+
+#### 12.6 The approval inbox: deferred to v0.8
+
+Today a tool call that needs approval in a background run is declined unless the tool was
+approved beforehand (decision 3). An inbox would let the call *wait*: the run stops, a
+person answers later with a command, and the run goes on.
+
+That needs a run that can be suspended and resumed, and the runtime can't do that:
+
+- **A run is one coroutine in one process.** Its state (the conversation so far, the
+  counters, what was spent) is in memory. `run-due` exits when its tasks are over. To wait
+  for a person, the whole state would have to be stored and loaded again: a new persistent
+  form of an execution, with its own migration and its own rule for what a later version
+  does with a half-run from an older one.
+- **A lease ends.** A claim can't be extended past the agent's time limit plus a minute
+  (section 5), on purpose. A task that waits a day for an answer needs a state that is
+  neither `queued` nor `running` (`waiting`), which every statement of the queue, the
+  schedules ("not behind its own unfinished task") and the triggers would have to learn.
+- **The budget reservation ends too**, and a reservation that outlives its run is counted
+  as abandoned (ADR-0018).
+- **The question goes stale.** The person approves a call as it was asked. Between the
+  question and the answer the policy, the agent's tools or the plugin's code may have
+  changed. Resuming has to check all of it again, and say what it does if the answer is no
+  longer allowed.
+- **Where is the inbox read?** A command (`agents approvals`) works. But the reason to want
+  an inbox is to be *told*, and that is Mission Control (v0.8).
+
+A cheap imitation exists and I decided against it: fail the task with a note "would have
+needed approval for tool X", and let a person approve the tool and `retry`. That is exactly
+what happens today (the declined call is in `agents log` and in the audit log as
+`approval.declined`, `non_interactive`), and calling it an inbox would promise that the run
+continues where it stopped, when in fact it starts again from the beginning. Decision 41.
+
+#### 12.7 The schema: migration 10, and how a version 9 database is read
+
+Migration 10 adds one column (`usage_runs.agent_id`, default `''`), one index on it, and one
+table (`agent_pruned_keys`). Nothing that existed changes its meaning.
+
+Section 11.7 left a question for whoever writes migration 10: how does a store that only
+looks read a version 9 database? **As it is, with the newest statements.** The read-only
+stores (agents, tasks, runs, schedules, triggers, the run log) select nothing that
+migration 10 added: the new column is on the ledger, which they don't read, and the new
+table is only read by an enqueue, which writes. So for them version 9 and version 10 are
+the same file. `readable_version` accepts 7, 8, 9 and 10, and uses the newest statements
+for 9 and 10. The test that failed until this was decided now says so. The two places that
+do need the new column check for it: the budget lines of `agents show` treat a database
+below version 10 as "nothing attributed to this agent yet", which is true of it.
+
+The rule from 11.7 still stands for migration 11: if it changes what a column *means*,
+reading as it is stops being safe.
+
+#### 12.8 What was tested, and what was not
+
+Unit tests with a clock that is handed in (`tests/unit/test_retention.py`,
+`tests/unit/test_agent_trends.py`, `tests/unit/test_agent_budget.py`), the commands
+in-process (`tests/integration/test_cli_operate.py`), and structure and one end-to-end
+check through the real CLI in separate processes (`tests/security/test_operate_gate.py`):
+a prune that leaves the audit chain valid and a queued task alone, and an agent held by its
+own budget while another agent runs.
+
+Not shown: a prune of a database of realistic size (how long 500 tasks with a megabyte of
+events each hold the write lock was not measured), a prune racing a worker in separate
+processes (the unit tests order the two by hand), and anything with a real model or real
+prices.
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -1293,6 +1649,18 @@ after the step, like `trigger.skipped`.
 | Firing triggers in the worker's look, like schedules | Needs a marker of handled endings, and leaves a follow-up owed if a worker dies in between. Section 11.4 |
 | A trigger as an event-bus subscriber in the worker | Only fires while that worker lives, and not for a task recovery failed. The queue is where every ending passes |
 | Refusing a cycle of triggers when it is stored | Refuses rules that are cycles only on paper. The depth bound ends every loop, loudly. Decision 26 |
+| A prune that deletes when it is typed, with a `--dry-run` to look | The safe behaviour has to be the one that needs no flag. Section 12.1 |
+| A default retention age | There is no right one, and a command that deletes should not guess |
+| `ON DELETE CASCADE` from a task to its runs and events | One statement instead of three, and a delete nobody wrote down: a later table that points at a task would be emptied by a prune that never heard of it |
+| Marking a pruned task as removed instead of deleting the row | Keeps the key and the counts for free, and keeps the row, which is what retention is supposed to remove. Only the key is kept |
+| Pruning automatically in the worker | Standing authority to delete, with nobody watching. Decision 34 |
+| A roll-up table of metrics that survives a prune | A second copy of the truth to keep in step. The events-only prune keeps every number. Decision 35 |
+| Trends computed in SQL (`GROUP BY date(started_at)`) | Costs are decimals stored as text, and two currencies are never added: the same reason as section 8 |
+| A second ledger for agent budgets, or a sum over `agent_runs` | `agent_runs` knows a run's cost only when it has ended, so two runs that start together would both see the same remainder. The reservation exists for exactly this. Section 12.3 |
+| Letting the reservation alone hold an agent to its budget | Works, and fails the task after eight hand-backs. A monthly budget needs a task to wait longer than 21 hours |
+| A wrapper object around the ledger that adds the agent | It would have to pass `settle` through, and "only the runtime reserves and settles" is a test. The store is bound to the agent instead |
+| Agent memory as a tool the model calls to write notes | A model choosing its own later instructions. Section 12.5 |
+| An "approval inbox" that fails the task and lets a person retry it | That is what happens today, and it restarts the run instead of continuing it. Section 12.6 |
 
 ## Decisions for the founder
 
@@ -1467,6 +1835,73 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
     deliberate loop ("poll until done, at most three times") becomes a pattern, that exit
     code is noise and needs an opt-out per trigger.
 
+34. **How a prune is started (slice 4). Yours to decide.** Built: only by a person, with
+    `vanthor agents prune`. It looks by default, deletes only with `--apply` and a
+    confirmation, has no default age, and takes ages from one hour up. The worker never
+    deletes. Options: (a) as built; (b) a stored retention policy per workspace that
+    `run-due` applies ("events 7 days, tasks 90"), confirmed and audited when it is stored;
+    (c) (b) per agent. **Recommendation:** (a) until you have typed the same prune three
+    times, then (b). A stored policy is standing authority to delete, so it should come
+    after you know which ages you actually use. Until then a line in the same crontab that
+    starts `run-due` does it: `vanthor agents prune --events-older-than 7d --apply --yes`.
+35. **A pruned run is no longer in the metrics.** Built: totals and trends count the runs
+    that are stored, and `agents metrics` says since when. `--events-older-than` removes
+    only the logs and keeps every number. Option: a roll-up table that keeps an agent's
+    totals per month after the rows are gone. **Recommendation:** not now. Prune events
+    early and tasks late, and the numbers stay for as long as the tasks do.
+36. **A pruned task's dedupe key stays taken.** Built: the key moves to `agent_pruned_keys`
+    and an enqueue with it is refused, with a message that names the pruned task. Options:
+    (a) as built; (b) the key is free again, and the preview says how many keys a prune
+    frees. **Recommendation:** (a). "Never twice by accident" is the promise, and (b) makes
+    a prune the one way to break it. The cost is a table that only grows, by a few dozen
+    bytes per pruned task that had a key.
+37. **What a prune keeps back.** Built: a task whose trigger chain still has a task queued
+    or running, and the newest task of each schedule and of each trigger, stay however old
+    they are, and the output counts them. The usage ledger and the audit log are never
+    pruned. **Recommendation:** keep it. Retention for the ledger and the audit log are
+    separate questions (ADR-0018's audit retention decision): a budget is computed from the
+    one and the other is the record that a prune happened.
+38. **The file is not made smaller.** Built: a prune frees pages inside the file, which
+    SQLite reuses, so the file stops growing and does not shrink. Option: `agents prune
+    --compact`, which runs `VACUUM`. **Recommendation:** not until the size of the file is
+    a problem you have. `VACUUM` rewrites the whole database, needs that much free disk
+    again, and holds every worker off while it runs. If it is built, it is a command of its
+    own with its own question, not a flag on the prune.
+39. **A budget per agent. Yours to decide.** Built: `--budget-day` and `--budget-month` on
+    an agent, in the price table's currency, enforced by the same reservation as the
+    workspace's budget, and only ever narrowing it. An agent with nothing left is passed
+    over and its tasks wait (they are not failed), and that start exits with 1. Options to
+    weigh: (a) as built; (b) exit 0 for an agent that is over its own budget, because a
+    limit you set is doing its job (the argument for 1: cron's mail is how you learn that
+    the report did not run); (c) a budget per week, or per task. **Recommendation:** (a).
+    If the mail becomes noise, (b) is one line. Note what this does *not* do: it does not
+    require a budget. Decision 5 is unchanged and still open.
+40. **Agent memory: not built. Yours to decide.** Section 12.5 has the reasons and the
+    form: the answers of the agent's last N completed tasks (N at most 5, 0 by default), as
+    delimited untrusted reference data, cleaned and cut, with no tool for the model to write
+    to it, `agents memory show` and `clear`, and only for an agent that runs one task at a
+    time. Options: (a) not in v0.5 (built: nothing); (b) build that form now; (c) a notes
+    tool the model writes with. **Recommendation:** (a) for the release, (b) as the first
+    thing of v0.6, decided together with decision 24 (what one agent's output may do to
+    another's run), and after the evaluation corpus has a "poisoned answer" case tried
+    against a real model. Never (c) without per-argument policy.
+41. **The approval inbox: deferred to v0.8.** Section 12.6. It needs a run that can be
+    stored half-way and resumed, a `waiting` state every part of the queue understands, and
+    a rule for an answer that arrives after the policy changed. **Recommendation:** build it
+    with Mission Control, where there is also somewhere to be told that a question is
+    waiting. Until then decision 3 stands: a stored list per agent, and everything else
+    declined and recorded.
+42. **Policy rules per agent: nothing was added.** Section 12.4: an agent's `tools` and
+    `preapproved` already are its rules, a rule that widens must not exist, and the rule
+    that would add something is about a call's arguments (decision 4, and ADR-0018's open
+    item). **Recommendation:** close this item for v0.5 and write the per-argument ADR with
+    the first tool that needs it (v0.7).
+43. **What a trend shows.** Built: UTC days or UTC weeks from Monday, up to 90 periods,
+    empty periods shown, and no verdict ("worse", "better") and no alert. **Recommendation:**
+    keep it plain. If you want to be told when an agent's rate drops, that is a threshold
+    you choose per agent, and it belongs with notifications (v0.8). The time zone follows
+    decision 16.
+
 ## Consequences
 
 - A person can register an agent, queue work, walk away, and find the answers later. The
@@ -1525,6 +1960,26 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
 - Slice 3: the summary's JSON has two more keys (`triggered`, `trigger_notices`), each task
   entry has `events_stored`, and `agents task --json` has `trigger`, `source_task`,
   `chain_root` and `chain_depth`.
+- Slice 4: the database gains a table, a column and an index (migration 10). A slice 3
+  database is upgraded in place by the first command that writes, and is read as it is by
+  one that only looks (section 12.7).
+- Slice 4: for the first time something a person stored can be deleted. A pruned task is
+  gone from `agents task`, `agents log`, `agents history` and the metrics, can't be retried,
+  and is still named in the audit log.
+- Slice 4: an agent's configuration has two more fields (`budget_day`, `budget_month`). As
+  with `one_at_a_time` in slice 2, an agent stored before reads back with both unset, and
+  the hash of its configuration in a new audit record differs from the one in its old
+  records although nobody changed it.
+- Slice 4: every background run that uses the ledger writes its agent's ID into its ledger
+  row, and an agent with a budget makes the worker open the ledger even in a workspace with
+  no budget of its own. Each look of the worker at such an agent is one more short read.
+- Slice 4: `HAND_BACK_CODES` has a fourth member (`agent_budget`), and `run-due` can exit
+  with 1 because an agent was passed over for its budget. The summary names it
+  (`over_budget`).
+- Slice 4: `agents metrics --json` has `oldest_run_at`, and with `--by` a `periods` list
+  per agent. `agents show --json` has `budget`.
+- Slice 4: "persistent agent identities" stays partly open at the end of v0.5: an agent has
+  an identity, a history and a budget, and no memory.
 
 ## Security implications
 
@@ -1590,3 +2045,22 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
   trigger without a record, as they can an agent or a schedule.
 - **Only the worker that holds a task writes its log**, by the lease token. The token still
   never leaves the worker process and the database.
+- **A prune is the first deletion, and it is a person's** (slice 4). Only `cli/prune.py`
+  calls it, only `memory/sqlite_retention.py` has a `DELETE` for a task, a run or an event,
+  and nothing below `cli/` imports either. No tool, plugin or provider can reach it, and
+  the worker has no flag for it.
+- **A prune can't remove evidence of itself or of what ran.** The audit log is not touched
+  (its triggers would refuse it), every prune appends a `retention.pruned` record with
+  counts in the transaction that deletes, and the usage ledger keeps every run. What a
+  prune does remove is the *content*: someone who wants to hide what an agent was asked can
+  prune it, and the log will say that they did and when.
+- **A prune removes what was stored, not what was copied.** A backup of the database, an
+  `--events-file` and the mail cron sent still hold it. And freed pages inside the SQLite
+  file can hold the old bytes until they are reused: this is retention, not secure erasure.
+- **An agent's budget is a limit on honest use**, like the workspace's (ADR-0018). The
+  ledger is a local file, and someone who can write it can change what was spent. A model
+  can't: nothing below `cli/` can change an agent, and the runtime can only reserve and
+  settle.
+- **Still no channel from a run's output into a later run's input.** Memory is not built
+  (section 12.5). The stored answer and the stored log are read by people, through
+  `terminal_safe`, and by nothing else.
