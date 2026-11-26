@@ -53,7 +53,7 @@ import secrets
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol, TextIO
 
@@ -71,10 +71,11 @@ from vanthor.cli.interrupt import (
 from vanthor.config.settings import Settings
 from vanthor.context.builder import DEFAULT_SYSTEM_PROMPT, ContextBuilder
 from vanthor.core.errors import StorageError
-from vanthor.gateway.accounting import PriceTable
+from vanthor.gateway.accounting import PriceTable, format_money
 from vanthor.gateway.provider import ModelProvider
 from vanthor.memory import AuditLog, Retriever
 from vanthor.memory.agents import (
+    AGENT_BUDGET_CODE,
     BUDGET_CODE,
     BUILTIN_ORIGIN,
     COMPLETED,
@@ -100,7 +101,7 @@ from vanthor.memory.schedules import ScheduleStore
 from vanthor.memory.sqlite_agents import SQLiteAgentStore, has_agent_tables
 from vanthor.memory.sqlite_schedules import SQLiteScheduleStore
 from vanthor.memory.store import Scope
-from vanthor.memory.usage import SpendingLedger
+from vanthor.memory.usage import AgentAllowance, AgentSpending, SpendingLedger
 from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink, terminal_safe
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import CancellationToken, Execution, ExecutionLimits
@@ -147,6 +148,12 @@ class RunUnavailable(Exception):
     """A task's run can't be set up. Nothing was claimed and nothing ran."""
 
 
+class AgentOverBudget(RunUnavailable):
+    """The agent's own budget has no room now (ADR-0020, slice 4). Nothing
+    was claimed: the agent's tasks wait for the day or the month to end, or
+    for a person to raise the budget. Nothing is wrong with the agent."""
+
+
 @dataclass(frozen=True)
 class RunParts:
     """Everything one run needs that the ``run`` command already knows how
@@ -176,7 +183,13 @@ StopReason = Callable[[], str | None]
 
 
 class OpenRun(Protocol):
-    def __call__(self, settings: Settings, err: TextIO, *, announce: bool) -> RunParts: ...
+    """``agent_budget``: the agent this run is for has a budget of its own,
+    so the run needs the spending ledger and a price for every model that
+    may answer it, whether or not the workspace has a budget."""
+
+    def __call__(
+        self, settings: Settings, err: TextIO, *, announce: bool, agent_budget: bool = False
+    ) -> RunParts: ...
 
 
 class BackgroundApprover:
@@ -391,6 +404,8 @@ class _Report:
     # the triggers that were due and queued nothing.
     triggered: list[dict[str, object]] = field(default_factory=list)
     trigger_notices: list[dict[str, object]] = field(default_factory=list)
+    # The agents that were passed over because their own budget has no room.
+    over_budget: list[dict[str, object]] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     interrupted: bool = False
     # True: nothing more is claimed in this start (``problems`` says why).
@@ -704,7 +719,16 @@ def _work(
         claim: Claim | None = None
         if agent is not None and agent.status == "enabled":
             try:
-                parts = open_run(_agent_settings(settings, agent), err, announce=verbose)
+                parts = _for_agent(
+                    open_run(
+                        _agent_settings(settings, agent),
+                        err,
+                        announce=verbose,
+                        agent_budget=_allowance(agent).limited,
+                    ),
+                    scope,
+                    agent,
+                )
             except RunUnavailable as exc:
                 # Nothing was claimed, so the agent's tasks are still queued,
                 # untouched. The same problem would meet its next task, so
@@ -713,10 +737,19 @@ def _work(
                 # something was not started.
                 security.close_plugin_hosts()
                 skipped.add(agent.id)
-                report.problems.append(
-                    f"task {due.id} of agent {agent.id} was not started and is still queued, "
-                    f"and so are the agent's other tasks: {exc}"
-                )
+                if isinstance(exc, AgentOverBudget):
+                    # Not a fault of the agent: a limit a person set, doing
+                    # what it is for. Its tasks wait. Said all the same, and
+                    # with exit 1: work that was due did not start.
+                    report.over_budget.append({"agent": agent.id, "message": str(exc)})
+                    report.problems.append(
+                        f"agent {agent.id} was passed over and its tasks stay queued: {exc}"
+                    )
+                else:
+                    report.problems.append(
+                        f"task {due.id} of agent {agent.id} was not started and is still "
+                        f"queued, and so are the agent's other tasks: {exc}"
+                    )
                 continue
             try:
                 if interrupted():
@@ -749,6 +782,19 @@ def _work(
                         stop_reason,
                         interrupted,
                     )
+                    if report.tasks and report.tasks[-1].get("error_code") == AGENT_BUDGET_CODE:
+                        # The look above saw room and the reservation, which
+                        # decides, did not: another run of this agent took
+                        # it in between. The task was handed back. The
+                        # agent's next task would be too, so it is passed
+                        # over, and the other agents go on.
+                        skipped.add(agent.id)
+                        report.over_budget.append(
+                            {
+                                "agent": agent.id,
+                                "message": "its budget was used up by another of its runs",
+                            }
+                        )
             finally:
                 # A task's plugin host processes end with the task (ADR-0019).
                 security.close_plugin_hosts()
@@ -759,6 +805,63 @@ def _work(
             if lost_claims > most_lost_claims:
                 report.problems.append("stopped: too many claims were lost to other workers")
                 return
+
+
+def _allowance(agent: AgentRecord) -> AgentAllowance:
+    """Whose runs these are and what the agent may spend, for the ledger."""
+    return AgentAllowance(
+        agent_id=agent.id, day=agent.config.budget_day, month=agent.config.budget_month
+    )
+
+
+def _for_agent(parts: RunParts, scope: Scope, agent: AgentRecord) -> RunParts:
+    """``parts`` with a ledger that records the run under the agent's name
+    and holds it to the agent's own budget (ADR-0020, slice 4).
+
+    Before anything is claimed, the agent's budget is looked at. With no
+    room, :class:`AgentOverBudget`: the agent is passed over and its tasks
+    wait, instead of each being claimed, refused by the reservation and
+    handed back until it fails. The look decides nothing else. A run that
+    is claimed still reserves under the write lock, and that is what holds
+    two workers that looked at the same moment.
+
+    Fails closed: an agent with a budget and no ledger that can enforce it
+    is not run.
+    """
+    allowance, ledger = _allowance(agent), parts.spending
+    if not isinstance(ledger, AgentSpending):
+        if allowance.limited:
+            raise RunUnavailable(
+                f"agent {agent.id} has a spending budget, and the usage ledger that would "
+                "enforce it is not available"
+            )
+        return parts
+    if allowance.limited:
+        try:
+            periods = ledger.agent_periods(scope, allowance, currency=parts.prices.currency)
+        except StorageError as exc:
+            raise RunUnavailable(
+                f"the budget of agent {agent.id} can't be read: {exc.message}"
+            ) from exc
+        for period in periods:
+            if period.other_currencies:
+                raise AgentOverBudget(
+                    f"its {period.period} budget is counted in {period.currency}, and its runs "
+                    f"of {period.key} (UTC) were counted in "
+                    f"{', '.join(period.other_currencies)}: two currencies can't be added"
+                )
+            if period.available < 0 or (period.available == 0 and period.amount > 0):
+                held = (
+                    f", {format_money(period.reserved)} reserved by runs that have not finished"
+                    if period.reserved
+                    else ""
+                )
+                raise AgentOverBudget(
+                    f"its {period.period} budget of {format_money(period.amount)} "
+                    f"{period.currency} has nothing left for {period.key} (UTC): "
+                    f"{format_money(period.spent)} spent{held}"
+                )
+    return replace(parts, spending=ledger.for_agent(allowance))
 
 
 def _agent_settings(settings: Settings, agent: AgentRecord) -> Settings:
@@ -1155,6 +1258,7 @@ def _summarize(
             "schedule_notices": report.notices,
             "triggered": report.triggered,
             "trigger_notices": report.trigger_notices,
+            "over_budget": report.over_budget,
             "problems": report.problems,
             "interrupted": report.interrupted,
         }

@@ -84,8 +84,22 @@ message. Don't open a public issue. Include reproduction steps and the affected 
   messages of background runs are in the database, readable by whoever can read the file.
   Redaction removes the secrets it knows: a secret nobody mapped, one shorter than 8
   characters, or one a tool transformed (encoded, reversed, split) is stored as it came.
-  Private data that is not a secret is stored. There is no way to prune the log yet
-  (slice 4).
+  Private data that is not a secret is stored. `vanthor agents prune` removes it by age
+  (ADR-0020, section 12.1), and only when a person runs it: nothing is removed by itself.
+- **A prune deletes for good, and frees no disk space.** There is no undo and no backup is
+  made: copy the database first if you might want the rows. SQLite reuses the freed pages
+  but the file does not shrink, and without `secure_delete` the removed text can remain in
+  the file's free pages until they are overwritten. Do not treat a prune as erasure.
+  A pruned task's dedupe key, which a person chose, stays in `agent_pruned_keys`, and the
+  audit log still names the task's ID. A prune never removes an audit record or a ledger
+  row, and never a task that is queued or running.
+- **An agent's budget is not a floor under the workspace's.** It only narrows. It counts
+  what the ledger attributes to the agent since migration 10, in UTC days and months, and
+  like every budget here it is only as good as the price table. A run admitted with a tiny
+  remainder fails with `budget_exhausted` instead of waiting.
+- **An agent still has no memory, on purpose.** Nothing a model wrote reaches a later run
+  without a person in between. Memory would end that, turning one injected input into a
+  standing one. It is deferred until it is decided and evaluated (ADR-0020, section 12.5).
 - **A task's objective is stored as it was typed.** The event log holds the objective with
   known secrets removed, and `agent_tasks.objective` holds the text itself: it is what the
   model is given. Don't paste a secret into an objective.

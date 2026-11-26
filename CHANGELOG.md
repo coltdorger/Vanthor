@@ -8,6 +8,43 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Added
 
+- **v0.5 slice 4: operate** (ADR-0020, section 12, with the reasoning, what was deliberately
+  not built, and ten more decisions for the founder).
+  - **Pruning.** `vanthor agents prune [--older-than AGE] [--events-older-than AGE]
+    [--agent ID] [--apply] [--yes] [--json]`. `--events-older-than 7d` removes the stored
+    events of tasks that ended more than 7 days ago and keeps the tasks, their answers and
+    their metrics. `--older-than 90d` removes the tasks themselves, with their runs and
+    events. An age is `Nh` or `Nd`, at least one hour, and there is no default.
+  - **It looks first.** Without `--apply` nothing changes: the database is opened for
+    reading only and the command prints what would go. With `--apply` it asks, or needs
+    `--yes` where there is no terminal.
+  - **What a prune can't remove:** a queued or running task (every `DELETE` repeats the
+    status in its own `WHERE`), the audit log, the usage ledger, another workspace's rows.
+    It keeps back a task whose trigger chain is still alive and the tasks a schedule or a
+    trigger still points at, and counts them. A pruned task's `--dedupe-key` stays taken
+    (`agent_pruned_keys`). Each write appends one `retention.pruned` audit record in the
+    same transaction, at most 500 tasks per transaction. The worker never prunes.
+  - **Trends.** `vanthor agents metrics --by day | week [--periods N]`: runs, completed
+    rate, average duration and cost per UTC day or week (Monday), 7 periods by default, at
+    most 90. An empty period is a line. No verdict is printed. `agents metrics` also says
+    since when it counts (`oldest run`, `oldest_run_at` in JSON), because pruned runs are
+    no longer in it.
+  - **A budget per agent.** `--budget-day` and `--budget-month` on `agents create` and
+    `agents update`, `update --no-budget` to remove both. The v0.4 reservation, with the
+    agent's own spending as one more thing to compare, in the same transaction: it can only
+    narrow what the workspace allows. An agent with nothing left is passed over before a
+    claim, its tasks stay queued, and the start exits with 1. A reservation refused for
+    the agent's budget has the new code `agent_budget` and is handed back. `agents show`
+    prints what the budgets hold. A budget needs a price for every model that may answer.
+  - Migration 10 (`usage_runs.agent_id` and its index, `agent_pruned_keys`). One audit
+    event type (`retention.pruned`). An agent's audit record carries its budgets.
+    `run-due --json` and `work --json` have `over_budget`.
+  - A read-only store reads a version 9 database as it is (the question ADR-0020,
+    section 11.7 left for migration 10): nothing those stores select was added.
+  - **Not built, on purpose:** agent memory (deferred, with the form it should take),
+    the approval inbox (deferred to v0.8), policy rules per agent (nothing is left to build
+    without per-argument rules).
+
 - **v0.5 slice 3: events** (ADR-0020, section 11, with the reasoning and ten more decisions
   for the founder).
   - **A stored event log per background run.** `vanthor agents log TASK [--run N] [--json]`

@@ -646,6 +646,30 @@ vanthor agents run-due         (cli/worker.py: started by cron, Task Scheduler o
   ends at 3 follow-ups deep and 10 tasks, a unique index allows one task per trigger and
   source task, and an agent can't trigger itself. A bound that is reached is an audit record
   and an error of that start.
+- **A prune is its own store, and the only code that deletes a task** (slice 4).
+  `memory/retention.py` says what a prune is asked and answers, and
+  `memory/sqlite_retention.py` holds every `DELETE` for tasks, runs and stored events. Each
+  repeats `status IN ('completed', 'failed', 'cancelled')` in its own `WHERE`, so a wrong
+  list of IDs still can't remove unfinished work. No statement names the audit log or the
+  usage ledger. A write removes at most 500 tasks, each in a savepoint, and appends one
+  `retention.pruned` record before it commits. A pruned task's dedupe key moves to
+  `agent_pruned_keys`, which `enqueue_once` reads: a key is never free again. Only
+  `cli/prune.py` opens this store, read-only unless `--apply`, and it computes the cut-off
+  moment once for the count and the delete. The worker does not import it.
+- **Trends are the totals, cut by period** (slice 4). `trends()` reads the runs since the
+  first period's start once and hands each period's runs to the function that computes the
+  totals, so a line of a trend and the total can't disagree about what a completed run or
+  an unknown cost is. `bucket_start` is a pure function of a moment: a UTC day, or a UTC
+  week from Monday.
+- **An agent's budget is the workspace's reservation with one more comparison** (slice 4).
+  Every ledger row of a background run names its agent. `SQLiteUsageStore.for_agent`
+  returns the same store bound to an `AgentAllowance`, and its `reserve` adds up that
+  agent's day and month inside the transaction that checks the workspace's budgets. The
+  run's cap is the smallest of the three. The runtime is unchanged: it still only calls
+  `reserve` and `settle` on the ledger it was handed. The worker looks at the agent's
+  budget *before* a claim and passes over an agent with nothing left, so its tasks wait
+  instead of being handed back until they fail. The look is a courtesy: the reservation,
+  under the write lock, is what decides (`AgentBudgetExceeded`, code `agent_budget`).
 - **`agents work` is `run-due` in a loop.** Each look is a whole start, so nothing is cached
   between tasks that a person could have changed. It waits in half-second pieces, asking the
   stop file before each, and ends on the stop file (exit 1) or Ctrl-C (exit 130). It holds no

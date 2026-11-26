@@ -1292,9 +1292,10 @@ Where the code is:
 memory/retention.py         what a prune is asked and what it answers. No SQL
 memory/sqlite_retention.py  the SQLite adapter: the only module with a DELETE for a task
 cli/prune.py                the command: look, show, ask, then write
-memory/agents.py            bucket_start, AgentTrend, the two budget fields of AgentConfig
+memory/agents.py            bucket_start, AgentTrend, the two budget fields of AgentConfig,
+                            AGENT_BUDGET_CODE
 memory/sqlite_agents.py     trends(), and the check of a pruned key in enqueue_once
-memory/usage.py             AgentAllowance, AgentSpending, AGENT_BUDGET_CODE
+memory/usage.py             AgentAllowance, AgentSpending
 memory/sqlite_usage.py      for_agent(), agent_periods(), the agent on every ledger row
 cli/worker.py, cli/main.py  the look before a claim, and the ledger an agent's budget needs
 ```
@@ -1342,10 +1343,19 @@ code that calls them:
 - *A task whose trigger chain still has a task queued or running.* A chain is bounded by
   counting its tasks (section 11.4). Removing its old members would lower the count and let
   a chain grow past its bound.
-- *The newest task of each schedule and of each trigger.* A schedule looks at its last task
-  to decide whether it may queue the next one and to count failures in a row (sections 10.4
-  and 10.10). It tolerates a missing task, but "the last task is gone" and "the last task
-  completed" should not look the same.
+- *The tasks a schedule or a trigger still points at.* A schedule names its last task, to
+  decide whether it may queue the next one, and the last task it *counted*, for the failures
+  in a row (sections 10.4 and 10.10). A trigger names the last task it queued. A schedule
+  tolerates a missing task, but "the last task is gone" and "the last task completed" should
+  not look the same. So up to two old tasks per schedule and one per trigger stay.
+
+One edge is left open and is written down here instead of being hidden. A trigger fires once
+per source task because the task it queued is a row that says so (section 11.4). If that
+follow-up task is pruned and a person then *retries* the very old source task, and it ends
+the same way again, the trigger fires again. It takes a deliberate `retry` of a task older
+than the prune age, and what it produces is one more bounded chain, so it is documented and
+not prevented. Preventing it means a tombstone per firing, a second table that never
+empties, for a case that needs a person's hand.
 
 **A key stays taken.** `enqueue --dedupe-key K` promises that an agent gets one task per key,
 ever (section 10.8). If pruning freed the key, a script that runs twice a year apart would
@@ -1379,7 +1389,8 @@ what is removed are chosen by the same moment, not by two readings of a clock.
 - *The file does not get smaller.* SQLite keeps freed pages and reuses them, so the file
   stops growing, which is the point. Giving the space back to the disk is `VACUUM`, which
   rewrites the whole file, needs as much free space again, and locks everyone out while it
-  runs. Not built: decision 38.
+  runs. Not built: decision 38. For the same reason a prune is **not erasure**: the removed
+  text can stay in the file's free pages until SQLite reuses them (SECURITY.md).
 - *Nothing prunes by itself.* The worker never deletes. A stored retention policy that the
   worker applies is the obvious next step, and it would be standing authority to delete,
   with nobody watching. Decision 34.
@@ -1466,6 +1477,14 @@ workers that both saw room, the second is refused there, with the new error code
 `agent_budget`. Such a run did nothing, so it is handed back like one the workspace's budget
 refused (`HAND_BACK_CODES` has four members now), and it does not end the start for the
 other agents, as `workspace_budget` does.
+
+**A wart it inherits: the last crumb of a budget.** A budget by reservation admits a run as
+long as *something* is left, and caps the run at what is left. An agent with 0.50 a day
+that has spent 0.499 is admitted with a cap of 0.001, cannot pay for one model call, and
+its task ends `failed` with `budget_exhausted`, not queued. The workspace's budget has
+behaved like this since v0.4. The fix is a floor ("don't start with less than X left"), and
+X is a guess about what a call costs that VANTHOR can't make for a person. It is said here
+so that a failed task at the very end of a budget is not a surprise.
 
 **The start exits with 1** when an agent was passed over for its budget, like every other
 case of "something that was due did not start" (decisions 14 and 33). Decision 39.
@@ -1856,7 +1875,8 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
     a prune the one way to break it. The cost is a table that only grows, by a few dozen
     bytes per pruned task that had a key.
 37. **What a prune keeps back.** Built: a task whose trigger chain still has a task queued
-    or running, and the newest task of each schedule and of each trigger, stay however old
+    or running, and the tasks a schedule (its last and its last counted) or a trigger still
+    points at, stay however old
     they are, and the output counts them. The usage ledger and the audit log are never
     pruned. **Recommendation:** keep it. Retention for the ledger and the audit log are
     separate questions (ADR-0018's audit retention decision): a budget is computed from the

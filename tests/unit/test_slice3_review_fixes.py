@@ -51,7 +51,11 @@ from vanthor.memory.runlog import (
     stored_data,
 )
 from vanthor.memory.sqlite import LATEST_VERSION, MIGRATIONS
-from vanthor.memory.sqlite_agents import OLDEST_READABLE_VERSION, SQLiteAgentStore
+from vanthor.memory.sqlite_agents import (
+    OLDEST_READABLE_VERSION,
+    READABLE_VERSIONS,
+    SQLiteAgentStore,
+)
 from vanthor.memory.sqlite_runlog import SQLiteRunLog
 from vanthor.memory.sqlite_schedules import SQLiteScheduleStore
 from vanthor.memory.sqlite_triggers import SQLiteTriggerStore
@@ -788,8 +792,15 @@ def test_m3_a_version_no_statement_was_written_for_is_refused_with_what_to_do(db
 
 
 def test_m3_every_version_since_the_agents_tables_has_a_way_to_be_read():
-    """The one who adds migration 10 meets this test: a look at a version 9
+    """The one who adds migration 11 meets this test: a look at a version 10
     database then needs its own statements (or the refusal above, said on
-    purpose). Until this is decided, the versions are exactly these."""
+    purpose). Until this is decided, the versions are exactly these.
+
+    Decided for migration 10 (ADR-0020, section 12.7): a version 9 database
+    is read as it is, with the newest statements. Migration 10 added a
+    column to the usage ledger and a table of pruned keys, and no statement
+    a look uses names either. ``tests/unit/test_retention.py`` shows that a
+    look at a version 9 database gives the rows a migrated one gives."""
     assert OLDEST_READABLE_VERSION == 7
-    assert list(range(OLDEST_READABLE_VERSION, LATEST_VERSION + 1)) == [7, 8, 9]
+    assert list(range(OLDEST_READABLE_VERSION, LATEST_VERSION + 1)) == [7, 8, 9, 10]
+    assert sorted(READABLE_VERSIONS) == [7, 8, 9, 10]

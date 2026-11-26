@@ -15,6 +15,7 @@ from vanthor.core.errors import StorageError
 from vanthor.memory import Scope, SQLiteSecurityStore, SQLiteSessionStore
 from vanthor.memory.agents import (
     ABANDONED,
+    AGENT_BUDGET_CODE,
     BUDGET_CODE,
     CANCELLED_CODE,
     HAND_BACK_CODES,
@@ -133,6 +134,9 @@ def test_an_agent_is_stored_with_its_configuration_and_an_audit_record(store, db
         "status": "enabled",
         "tools": ["calculator"],
         "preapproved": ["calculator"],
+        # Slice 4: what the agent may spend is part of what was decided.
+        "budget_day": None,
+        "budget_month": None,
         "config_sha256": config_hash(created.config.model_dump_json()),
         "confirmation": "preapproved",
     }
@@ -601,12 +605,23 @@ def test_each_passing_cause_hands_a_task_back(store, code):
 def test_the_hand_back_codes_are_the_runtimes_own():
     """memory/ can't import the runtime, so the codes are written out there.
     This is what keeps the two from drifting apart."""
-    from vanthor.core.errors import BudgetExceeded
+    from vanthor.core.errors import AgentBudgetExceeded, BudgetExceeded
     from vanthor.runtime import agent as runtime
 
     assert BudgetExceeded.code == BUDGET_CODE
     assert STOPPED_CODE == runtime.STOPPED
-    assert {BudgetExceeded.code, runtime.STOPPED, "cancelled"} == HAND_BACK_CODES
+    # Slice 4 added the fourth: an agent's own budget refuses a run before
+    # its first model call exactly as the workspace's does, under its own
+    # code, and the runtime ends both the same way (one is a kind of the
+    # other).
+    assert AgentBudgetExceeded.code == AGENT_BUDGET_CODE
+    assert issubclass(AgentBudgetExceeded, BudgetExceeded)
+    assert {
+        BudgetExceeded.code,
+        AgentBudgetExceeded.code,
+        runtime.STOPPED,
+        "cancelled",
+    } == HAND_BACK_CODES
 
 
 def test_a_task_is_handed_back_a_bounded_number_of_times_and_waits_longer_each_time(
@@ -965,8 +980,14 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
         "agent_runs",
         "agent_tasks",
         "agents",
+        # Slice 4 (migration 10): the keys of pruned tasks.
+        "agent_pruned_keys",
     ):
         connection.execute(f"DROP TABLE {table}")
+    # And migration 10's column on the ledger, so that this is a version 6
+    # database and not a newer one with a lower number.
+    connection.execute("DROP INDEX usage_runs_by_agent")
+    connection.execute("ALTER TABLE usage_runs DROP COLUMN agent_id")
     connection.execute("PRAGMA user_version = 6")
     connection.commit()
     connection.close()

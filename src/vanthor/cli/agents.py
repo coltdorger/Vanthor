@@ -38,7 +38,7 @@ from typing import TextIO
 
 from pydantic import ValidationError
 
-from vanthor.cli import runlog, schedules, security, triggers, worker
+from vanthor.cli import prune, runlog, schedules, security, triggers, worker
 from vanthor.cli.approval import confirm
 from vanthor.cli.policy import known_tools, tool_origins
 from vanthor.cli.worker import OpenRun, indented, open_store, read_schedule_store, read_store
@@ -49,13 +49,17 @@ from vanthor.gateway.factory import PROVIDER_NAMES
 from vanthor.memory.agents import (
     BUILTIN_ORIGIN,
     DEDUPE_KEY_PATTERN,
+    DEFAULT_TREND_PERIODS,
     MAX_ATTEMPTS,
     MAX_CHAIN_DEPTH,
     MAX_HAND_BACKS,
+    MAX_TREND_PERIODS,
     TASK_STATUSES,
+    TREND_PERIODS,
     AgentConfig,
     AgentMetrics,
     AgentRecord,
+    AgentTrend,
     RunRecord,
     TaskRecord,
     TaskStatus,
@@ -64,6 +68,8 @@ from vanthor.memory.runlog import InvalidEvent, StoredEvent
 from vanthor.memory.sqlite_agents import SQLiteAgentStore, has_agent_tables
 from vanthor.memory.sqlite_runlog import has_run_log_table
 from vanthor.memory.sqlite_schedules import has_schedule_table
+from vanthor.memory.sqlite_usage import read_agent_periods
+from vanthor.memory.usage import AgentAllowance, PeriodStatus
 from vanthor.observability.events import terminal_safe
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
@@ -99,6 +105,11 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     update.add_argument("--no-tools", action="store_true", help="give the agent no tools")
     update.add_argument(
         "--no-approve", action="store_true", help="withdraw every approval given beforehand"
+    )
+    update.add_argument(
+        "--no-budget",
+        action="store_true",
+        help="remove the agent's own day and month budgets. The workspace's still apply",
     )
     update.add_argument(
         "--several-at-a-time",
@@ -180,10 +191,27 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     history.add_argument("--limit", type=int, default=50, help="how many (default 50)")
     history.add_argument("--json", action="store_true", help="print JSON")
 
-    metrics = actions.add_parser("metrics", help="what each agent's runs add up to")
+    metrics = actions.add_parser(
+        "metrics",
+        help="what each agent's runs add up to, in all or period by period (--by)",
+    )
     metrics.add_argument("--agent", metavar="ID", help="only this agent")
+    metrics.add_argument(
+        "--by",
+        choices=TREND_PERIODS,
+        help="show a trend: one line per UTC day, or per UTC week from Monday, with the "
+        "runs that started in it",
+    )
+    metrics.add_argument(
+        "--periods",
+        type=int,
+        metavar="N",
+        help=f"with --by: how many days or weeks back, 1 to {MAX_TREND_PERIODS} "
+        f"(default {DEFAULT_TREND_PERIODS})",
+    )
     metrics.add_argument("--json", action="store_true", help="print JSON")
 
+    prune.add_parser(actions)
     schedules.add_parser(actions)
     triggers.add_parser(actions)
     worker.add_parser(actions)
@@ -223,6 +251,18 @@ def _add_config_options(parser: argparse.ArgumentParser) -> None:
         "--max-cost", help="cost per run, in the price table's currency (needs prices)"
     )
     parser.add_argument(
+        "--budget-day",
+        metavar="AMOUNT",
+        help="what all runs of this agent may cost together in one UTC day, in the price "
+        "table's currency (needs prices). It only narrows the workspace's budget. An agent "
+        "with nothing left is passed over, and its tasks wait",
+    )
+    parser.add_argument(
+        "--budget-month",
+        metavar="AMOUNT",
+        help="the same, for one UTC month",
+    )
+    parser.add_argument(
         "--max-attempts",
         type=int,
         help=f"attempts per task, 1 to {MAX_ATTEMPTS} (default 1: a task whose run did not "
@@ -257,6 +297,8 @@ def run(
             return schedules.run(args, settings, out, err, stdin)
         if args.action == "trigger":
             return triggers.run(args, settings, out, err, stdin)
+        if args.action == "prune":
+            return prune.run(args, settings, out, err, stdin)
         if args.action == "log":
             return _log(args, settings, out)
         if args.action in {"create", "update"}:
@@ -330,12 +372,19 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
     if args.action == "show":
         found, agent = _agent(settings, args.agent)
         (metrics,) = found.metrics(scope, agent_id=agent.id)
+        budget = _budget_state(settings, agent)
         if args.json:
-            shown = {**_agent_json(agent), "metrics": _metrics_json(metrics)}
+            shown = {
+                **_agent_json(agent),
+                "budget": [_period_json(period) for period in budget],
+                "metrics": _metrics_json(metrics),
+            }
             print(json.dumps(shown, indent=2), file=out)
             return EXIT_OK
         for line in _agent_lines(agent.id, agent.config, agent.status):
             print(terminal_safe(line), file=out)
+        for period in budget:
+            print(terminal_safe(_period_line(period)), file=out)
         for line in _metrics_lines(metrics):
             print(terminal_safe(line), file=out)
         return EXIT_OK
@@ -379,9 +428,30 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
         for run in runs:
             print(terminal_safe(_run_line(run)), file=out)
         return EXIT_OK
+    if args.periods is not None and args.by is None:
+        raise _UsageError("--periods goes with --by day or --by week")
+    periods = DEFAULT_TREND_PERIODS if args.periods is None else args.periods
+    if not 1 <= periods <= MAX_TREND_PERIODS:
+        raise _UsageError(f"--periods must be between 1 and {MAX_TREND_PERIODS}")
     all_metrics = () if store is None else store.metrics(scope, agent_id=args.agent)
     if args.agent is not None and not all_metrics:
         raise StorageError(f"there is no agent {args.agent} for {scope}")
+    if args.by is not None:
+        trends = (
+            ()
+            if store is None
+            else store.trends(scope, by=args.by, periods=periods, agent_id=args.agent)
+        )
+        if args.json:
+            shown_trends = {"by": args.by, "agents": [_trend_json(trend) for trend in trends]}
+            print(json.dumps(shown_trends, indent=2), file=out)
+            return EXIT_OK
+        if not trends:
+            print(terminal_safe(f"No agents for {scope}."), file=out)
+        for trend in trends:
+            for line in _trend_lines(trend):
+                print(terminal_safe(line), file=out)
+        return EXIT_OK
     if args.json:
         shown_metrics = {"agents": [_metrics_json(metrics) for metrics in all_metrics]}
         print(json.dumps(shown_metrics, indent=2), file=out)
@@ -493,6 +563,19 @@ def _config(args: argparse.Namespace, base: AgentConfig) -> AgentConfig:
             changes["max_cost"] = Decimal(args.max_cost)
         except InvalidOperation:
             raise _UsageError("--max-cost must be a number, for example 0.25") from None
+    removing = getattr(args, "no_budget", False)
+    if removing:
+        changes["budget_day"] = changes["budget_month"] = None
+    for option, field in (("budget_day", "--budget-day"), ("budget_month", "--budget-month")):
+        value = getattr(args, option)
+        if value is None:
+            continue
+        if removing:
+            raise _UsageError(f"--no-budget and {field} can't both be given")
+        try:
+            changes[option] = Decimal(value)
+        except InvalidOperation:
+            raise _UsageError(f"{field} must be a number, for example 0.50") from None
     if getattr(args, "no_tools", False):
         changes["tools"] = ()
     elif args.tool:
@@ -582,6 +665,13 @@ def _create_or_update(
         print(
             "  note: a cost limit needs prices. Without VANTHOR_PRICE_TABLE where the worker "
             "runs, every run of this agent ends as cost_unknown after its first model call.",
+            file=err,
+        )
+    if (config.budget_day, config.budget_month) != (None, None) and settings.price_table is None:
+        print(
+            "  note: a budget needs prices. Without VANTHOR_PRICE_TABLE where the worker runs, "
+            "and a price in it for every model that may answer, no task of this agent is "
+            "started.",
             file=err,
         )
     if not creating:
@@ -847,9 +937,65 @@ def _agent_lines(agent_id: str, config: AgentConfig, status: str = "") -> list[s
         "  at once:       "
         + ("one task at a time" if config.one_at_a_time else "as many tasks as there are workers"),
     ]
+    budgets = [
+        f"{format_money(amount)} per UTC {period}"
+        for period, amount in (("day", config.budget_day), ("month", config.budget_month))
+        if amount is not None
+    ]
+    if budgets:
+        lines.append(
+            f"  all its runs:  at most {' and '.join(budgets)}, in the price table's currency"
+        )
     if config.instructions:
         lines.append(f"  instructions:  {config.instructions}")
     return lines
+
+
+def _budget_state(settings: Settings, agent: AgentRecord) -> tuple[PeriodStatus, ...]:
+    """What the agent's own budgets hold now. A look: it creates and migrates
+    nothing, and what decides is the reservation a run makes."""
+    config = agent.config
+    if (config.budget_day, config.budget_month) == (None, None):
+        return ()
+    return read_agent_periods(
+        settings.database_path(),
+        settings.scope(),
+        AgentAllowance(agent_id=agent.id, day=config.budget_day, month=config.budget_month),
+        currency=settings.prices().currency,
+        now=datetime.now(UTC),
+    )
+
+
+def _period_line(period: PeriodStatus) -> str:
+    held = (
+        f", {format_money(period.reserved)} reserved by runs not finished"
+        if period.reserved
+        else ""
+    )
+    other = (
+        f". Runs counted in {', '.join(period.other_currencies)} are not in it, and until "
+        f"that {period.period} is over nothing is admitted"
+        if period.other_currencies
+        else ""
+    )
+    return (
+        f"  {period.period + ' ' + period.key + ':':<14} {format_money(period.spent)} of "
+        f"{format_money(period.amount)} {period.currency} spent{held}, "
+        f"{format_money(max(period.available, Decimal(0)))} left{other}"
+    )
+
+
+def _period_json(period: PeriodStatus) -> dict[str, object]:
+    return {
+        "period": period.period,
+        "key": period.key,
+        "amount": format_money(period.amount),
+        "currency": period.currency,
+        "spent": format_money(period.spent),
+        "reserved": format_money(period.reserved),
+        "available": format_money(period.available),
+        "other_currencies": list(period.other_currencies),
+    }
 
 
 def _approved(tool: str, config: AgentConfig) -> str:
@@ -1025,7 +1171,63 @@ def _metrics_lines(metrics: AgentMetrics) -> list[str]:
         lines.append(f"  known cost:    {known or '0'}{unknown}")
     if metrics.last_run_at is not None:
         lines.append(f"  last run:      {_stamp(metrics.last_run_at)} UTC")
+    if metrics.oldest_run_at is not None:
+        # How far back the figures go: a run that was pruned is not in them.
+        lines.append(f"  oldest run:    {_stamp(metrics.oldest_run_at)} UTC")
     return lines
+
+
+def _trend_lines(trend: AgentTrend) -> list[str]:
+    """One agent's trend: a line per period, the oldest first. An empty
+    period is a line too. No verdict: the numbers stand next to each other."""
+    unit = "day" if trend.by == "day" else "week from Monday"
+    lines = [f"{trend.agent_id}: by {unit} (UTC), the last {len(trend.periods)}"]
+    for period in trend.periods:
+        metrics = period.metrics
+        if not (metrics.runs or metrics.handed_back or metrics.in_progress):
+            lines.append(f"  {period.key}   no runs")
+            continue
+        rate = metrics.success_rate
+        parts = [
+            f"{metrics.runs:>4} run(s)",
+            "   -  completed" if rate is None else f"{rate:>4.0%} completed",
+            "avg    -  "
+            if metrics.average_seconds is None
+            else f"avg {metrics.average_seconds:>6.1f}s",
+        ]
+        known = ", ".join(
+            f"{format_money(amount)} {currency}" for currency, amount in metrics.costs
+        )
+        if known:
+            parts.append(known)
+        if metrics.cost_unknown:
+            parts.append(f"{metrics.cost_unknown} of unknown cost")
+        if metrics.abandoned:
+            parts.append(f"{metrics.abandoned} abandoned")
+        if metrics.handed_back:
+            parts.append(f"{metrics.handed_back} handed back")
+        if metrics.in_progress:
+            parts.append(f"{metrics.in_progress} running")
+        lines.append(f"  {period.key}  " + "   ".join(parts))
+    lines.append("  (runs by the day they started. Runs removed by `agents prune` are not counted)")
+    return lines
+
+
+def _trend_json(trend: AgentTrend) -> dict[str, object]:
+    return {
+        "agent": trend.agent_id,
+        "periods": [
+            {
+                "start": period.key,
+                **{
+                    key: value
+                    for key, value in _metrics_json(period.metrics).items()
+                    if key not in {"agent", "tasks", "oldest_run_at"}
+                },
+            }
+            for period in trend.periods
+        ],
+    }
 
 
 def _metrics_json(metrics: AgentMetrics) -> dict[str, object]:
@@ -1049,4 +1251,5 @@ def _metrics_json(metrics: AgentMetrics) -> dict[str, object]:
         "known_cost": {currency: format_money(amount) for currency, amount in metrics.costs},
         "runs_of_unknown_cost": metrics.cost_unknown,
         "last_run_at": _iso(metrics.last_run_at),
+        "oldest_run_at": _iso(metrics.oldest_run_at),
     }

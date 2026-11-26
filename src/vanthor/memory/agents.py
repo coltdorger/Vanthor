@@ -58,7 +58,7 @@ task that ended goes into the follow-up: not its objective, not its answer.
 from __future__ import annotations
 
 from collections.abc import Collection
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Literal, Protocol, Self, runtime_checkable
 
@@ -100,7 +100,7 @@ LEASE_GRACE_SECONDS = 60.0
 # How long a task that was handed back, or is to be tried again, waits.
 DEFAULT_RETRY_DELAY_SECONDS = 300.0
 # Why a run that ended before its first model call may be handed back
-# without using an attempt: the error codes of the three causes that pass by
+# without using an attempt: the error codes of the causes that pass by
 # themselves. ``workspace_budget``: the budget did not admit the run.
 # ``stopped``: the stop file. ``cancelled``: Ctrl-C, or the caller's
 # cancellation. They are the runtime's codes, written out because memory/
@@ -108,7 +108,12 @@ DEFAULT_RETRY_DELAY_SECONDS = 300.0
 BUDGET_CODE = "workspace_budget"
 STOPPED_CODE = "stopped"
 CANCELLED_CODE = "cancelled"
-HAND_BACK_CODES: frozenset[str] = frozenset({BUDGET_CODE, STOPPED_CODE, CANCELLED_CODE})
+# Slice 4: the agent's own budget did not admit the run. It passes by itself
+# like the workspace's does (the day ends), and it holds only this agent.
+AGENT_BUDGET_CODE = "agent_budget"
+HAND_BACK_CODES: frozenset[str] = frozenset(
+    {BUDGET_CODE, AGENT_BUDGET_CODE, STOPPED_CODE, CANCELLED_CODE}
+)
 # How often one task may be handed back before it is failed instead. Every
 # hand-back is a claim: two audit records and a run row. Without a bound, a
 # task whose run can never start would write those forever. Each hand-back
@@ -119,6 +124,12 @@ MAX_HAND_BACKS = 8
 # printable, like an identifier, with a colon allowed (``report:2026-11-26``).
 DEDUPE_KEY_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$"
 HANDED_BACK_TOO_OFTEN = "handed_back_too_often"
+# Trends (slice 4): how an agent's runs are grouped by time, and how many
+# groups one look may ask for.
+TrendBy = Literal["day", "week"]
+TREND_PERIODS: tuple[TrendBy, ...] = ("day", "week")
+DEFAULT_TREND_PERIODS = 7
+MAX_TREND_PERIODS = 90
 # Where a tool that was approved beforehand came from, when it is not a
 # plugin's. Parentheses can't be part of a plugin's name, so this can never
 # be mistaken for one.
@@ -193,6 +204,12 @@ class AgentConfig(_Frozen):
     # is running, whatever the number of workers. For an agent whose tasks
     # must not overlap (they write the same thing, or will share memory).
     one_at_a_time: bool = False
+    # What all runs of this agent may spend together in one UTC day and one
+    # UTC month, in the currency of the price table (slice 4). None: no
+    # budget of its own. It only narrows: the workspace's budgets still
+    # apply, and the smaller remainder wins.
+    budget_day: Amount | None = None
+    budget_month: Amount | None = None
 
     @model_validator(mode="after")
     def _consistent(self) -> Self:
@@ -446,11 +463,52 @@ class AgentMetrics(_Frozen):
     costs: tuple[tuple[str, Decimal], ...] = ()
     cost_unknown: int = Field(default=0, ge=0)
     last_run_at: datetime | None = None
+    # The start of the oldest run that is counted. Runs a prune removed are
+    # not: this is how far back the figures go.
+    oldest_run_at: datetime | None = None
 
     @property
     def success_rate(self) -> float | None:
         """Completed runs out of the runs that ended, or None with none."""
         return self.completed / self.runs if self.runs else None
+
+
+def bucket_start(moment: datetime, by: TrendBy) -> datetime:
+    """The start of the period ``moment`` falls in: the UTC day, or the UTC
+    week, which begins on Monday.
+
+    UTC for the reason a budget's day is UTC: every process that shares the
+    database agrees on it, and it never has 23 or 25 hours.
+    """
+    day = moment.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    return day if by == "day" else day - timedelta(days=day.weekday())
+
+
+def period_starts(now: datetime, by: TrendBy, periods: int) -> tuple[datetime, ...]:
+    """The starts of the last ``periods`` periods, oldest first. The last
+    one is the period ``now`` is in, which is not over yet."""
+    step = timedelta(days=1 if by == "day" else 7)
+    current = bucket_start(now, by)
+    return tuple(current - step * back for back in range(periods - 1, -1, -1))
+
+
+class TrendPeriod(_Frozen):
+    """One period of an agent's trend: what the runs that *started* in it
+    add up to. ``metrics.tasks`` counts nothing: a task belongs to no period."""
+
+    # ``2026-11-23`` for a day, and for a week the Monday it begins on.
+    key: str
+    start: datetime
+    metrics: AgentMetrics
+
+
+class AgentTrend(_Frozen):
+    """One agent's recorded runs, period by period, oldest first. A period
+    with no run is in it: a gap is something to see."""
+
+    agent_id: str
+    by: TrendBy
+    periods: tuple[TrendPeriod, ...] = ()
 
 
 @runtime_checkable
@@ -654,4 +712,16 @@ class TaskQueue(Protocol):
 
     def metrics(self, scope: Scope, *, agent_id: str | None = None) -> tuple[AgentMetrics, ...]:
         """One line per registered agent (or for the one named)."""
+        ...
+
+    def trends(
+        self,
+        scope: Scope,
+        *,
+        by: TrendBy,
+        periods: int = DEFAULT_TREND_PERIODS,
+        agent_id: str | None = None,
+    ) -> tuple[AgentTrend, ...]:
+        """Each registered agent's runs (or the named one's) over the last
+        ``periods`` UTC days or weeks. Only runs that are still stored."""
         ...
