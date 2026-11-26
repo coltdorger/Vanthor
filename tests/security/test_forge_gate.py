@@ -195,21 +195,33 @@ def _statements() -> dict[str, str]:
 
 def test_the_forge_package_imports_little_and_only_the_cli_imports_it():
     """ADR-0022, decision 17: beside ``agents/``. It does not import the
-    runtime, the tools' registry, the policy, the queue or the settings."""
+    runtime, the tools' registry, the policy, the queue, the store or the
+    settings. Slice 2 added four modules, and each has its own short list:
+    only the module that builds the tools imports anything of ``tools``."""
+    core = {"vanthor.core.errors", "vanthor.memory.forge"}
     allowed = {
-        "vanthor.forge.checkout",
-        "vanthor.core.errors",
-        "vanthor.memory.forge",
+        "__init__.py": {"vanthor.forge.checkout"},
+        "checkout.py": core,
+        "files.py": {"vanthor.memory.forge"},
+        "diff.py": set(),
+        "changeset.py": {"vanthor.forge.diff", "vanthor.forge.files", "vanthor.memory.forge"},
+        "tools.py": {
+            *core,
+            "vanthor.forge",
+            "vanthor.forge.files",
+            "vanthor.memory.proposals",
+            "vanthor.tools.base",
+        },
     }
     files = sorted((SRC / "forge").rglob("*.py"))
-    assert [path.name for path in files] == ["__init__.py", "checkout.py"]
+    assert [path.name for path in files] == sorted(allowed)
     for path in files:
         ours = {
             name
             for name in _imports(path.read_text(encoding="utf-8"))
-            if name.startswith("vanthor") and name.rsplit(".", 1)[0] not in allowed
+            if name.startswith("vanthor") and name.rsplit(".", 1)[0] not in allowed[path.name]
         }
-        assert ours <= allowed, (path.name, sorted(ours - allowed))
+        assert ours <= allowed[path.name], (path.name, sorted(ours - allowed[path.name]))
     for relative, text in _sources().items():
         if relative.split("/")[0] in {"cli", "forge"}:
             continue
@@ -257,9 +269,27 @@ def test_no_tool_and_no_run_has_anything_of_forge():
     )
     options = {option for action in run._actions for option in action.option_strings}
     assert not any("forge" in option or "assign" in option for option in options)
-    # Slice 1 builds no tool at all: nothing in forge/ imports the tools.
+    # Slice 2 builds the file tools and wires them to nothing (decision 7 is
+    # the founder's). One module of forge/ imports anything of the tools,
+    # and only what a tool is made of: never the registry.
     for path in (SRC / "forge").rglob("*.py"):
-        assert "vanthor.tools" not in path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8")
+        named = {name for name in _imports(text) if name.startswith("vanthor.tools")}
+        if path.name == "tools.py":
+            assert named == {
+                "vanthor.tools.base",
+                "vanthor.tools.base.RiskLevel",
+                "vanthor.tools.base.Tool",
+                "vanthor.tools.base.ToolContext",
+            }
+        else:
+            assert named == set(), path.name
+    # No module of src/ imports the module that builds them, and nothing
+    # calls the function that does: no command, no worker, no run.
+    for relative, text in _sources().items():
+        assert not any(name.startswith("vanthor.forge.tools") for name in _imports(text)), relative
+        if relative != "forge/tools.py":
+            assert "file_tools" not in text, relative
 
 
 def test_approving_needs_a_question_or_the_hash_and_binds_the_write_to_what_was_shown():
@@ -435,8 +465,11 @@ def test_who_holds_a_checkout_is_said_the_same_way_three_times():
 
 
 def test_the_checkout_reader_only_reads_and_starts_nothing():
-    """VANTHOR never runs git and never writes under ``.git``."""
-    for path in sorted((SRC / "forge").rglob("*.py")):
+    """VANTHOR never runs git and never writes under ``.git``. This is the
+    pin of the reader of ``.git``. The modules slice 2 added, which read and
+    write files of the checkout itself, are pinned in
+    ``tests/security/test_forge_paths.py``."""
+    for path in (SRC / "forge" / "__init__.py", SRC / "forge" / "checkout.py"):
         text = path.read_text(encoding="utf-8")
         tree = ast.parse(text)
         imported = {name.split(".")[0] for name in _imports(text)}

@@ -1,12 +1,15 @@
 # ADR-0022: v0.7 plan: Forge
 
 - **Date:** 2026-11-26
-- **Status:** Proposed. **Slice 1 is built** (section 15, on `feat/v07-assign`): rows,
-  commands and the requirement gate. Nothing runs from an approval yet. Slices 2 to 4 can
-  be built without a founder decision and are not enabled for anyone by being built.
-  Slices 5 to 7 are **blocked** on the decisions marked "FOUNDER DECISION REQUIRED BEFORE
-  BUILDING" (decisions 1 to 6). Nothing under "Decisions for the founder" is decided.
-  Slice 1 added decisions 23 to 32, each built the recommended way and easy to change.
+- **Status:** Proposed. **Slice 1 is built** (section 15): rows, commands and the
+  requirement gate. **Slice 2 is built** (section 16, on `feat/v07-changeset`): the change
+  set, the path confinement, the diff, the patch export, and the four file tools **built
+  dark**: nothing calls them and no agent can be given one, until the founder confirms
+  decision 7. Its review found nothing High, and the seven findings are fixed (16.11). Nothing runs from an approval yet. Slices 3 and 4 can be built without a
+  founder decision. Slices 5 to 7 are **blocked** on the decisions marked "FOUNDER
+  DECISION REQUIRED BEFORE BUILDING" (decisions 1 to 6). Nothing under "Decisions for the
+  founder" is decided. Slice 1 added decisions 23 to 35 (with its review), slice 2 added
+  36 to 47, each built the recommended way and easy to change.
 - **Deciders:** claude (the plan), founder (everything under "Decisions for the founder")
 
 ## Context
@@ -777,7 +780,7 @@ Two tables, `forge_repos` and `forge_assignments`, two indexes, and no change to
 existing table. **A version 14 database is read as it is** by a store that only looks:
 it has no repository and no assignment, which is true of it, and no statement of the
 queue, of delegation or of proposals names either table. `READABLE_VERSIONS` now includes
-15. Whoever adds migration 16 decides again.
+15. Whoever adds migration 16 decides again. (Slice 2 did: section 16.8, decision 45.)
 
 `forge repo list | show` and `forge assign list | show` open the database for reading
 only and create nothing. A command that changes something looks with the same reading
@@ -942,6 +945,368 @@ both exist, and the reviewer's probes run against the result. Not tested: Window
 (`O_NOFOLLOW` and `O_NONBLOCK` do not exist there and the look before the open is what
 holds), and a real terminal: the wrapping test counts columns the way the command does.
 
+### 16. Slice 2 as built: the change set and the file tools
+
+Built on `feat/v07-changeset`. What exists now, beside slice 1: **four tools that nothing
+calls, a table of what they wrote, and three commands a person types.**
+
+```text
+forge/tools.py   file_tools(store, assignment, ...)    built for ONE approved assignment.
+                 repo_list | repo_read | repo_search    Nothing in src/ calls it (16.1)
+                 repo_write
+                     | every path: spelling -> .git -> unreadable -> protected -> writable
+                     v
+forge/files.py   opens the file without following a link, from directory to directory
+                     |
+                     v
+memory/sqlite_forge.py   record_write: ONE step under the write lock
+                         checks again -> forge_changes row + forge.file.written
+                         -> the file is written.  A failure undoes the step and
+                         leaves forge.refused
+
+vanthor forge changes ID          the rows: which file, when, how many bytes
+vanthor forge show ID             the files, the diff as data, and its SHA-256
+vanthor forge export ID --to FILE [--sha256 HASH]
+                                  the same diff, as a file `git apply` reads
+```
+
+**The honest sentence about this slice:** a model can still write nothing. No command, no
+worker and no run builds the tools, so the only caller of `repo_write` today is a test.
+What the slice delivers is the part that must be right *before* a model is put in front
+of it: where a write may land, what is recorded about it, and what a person is shown.
+
+#### 16.1 Built dark, and what that means exactly
+
+Decision 7 ("a model gets file tools at all") is the founder's, so the tools are built
+and switched on for nobody. That is four separate facts, each held by a test in
+`tests/security/test_forge_paths.py` or `test_forge_gate.py`:
+
+| Fact | Why it holds |
+|---|---|
+| Nothing in `src/` calls `file_tools`, and nothing but tests imports `forge/tools.py` | An AST test over every module. The function exists, the call does not |
+| The four names are in no registry | `vanthor tools` does not list them, with any `VANTHOR_ALLOWED_TOOLS` |
+| No agent can be given one | `agents create --tool repo_write` is refused: the name is not a known tool |
+| No policy rule can name one | `policy allow repo_write` is refused for the same reason. And if the tools were registered tomorrow, the policy is still default-deny, and `repo_write` is a local write that asks for approval |
+
+*The tradeoff.* Building dark means the slice can't be shown end to end: there is no
+command that makes a model write a file. I chose that over a hidden flag
+(`--experimental-file-tools`), because a flag is a way to switch the tools on that the
+founder did not decide. The cost is that the first real use is slice 3, and anything only
+a run can show (how a model copes with the refusals, whether 12,000 characters per read is
+enough) is still unknown.
+
+AGENTS.md §5 still says "The model gets no file or knowledge tool", and that sentence is
+**still true of every command**. The replacement is written beside it and marked
+*pending decision 7*.
+
+#### 16.2 Where the code is
+
+| File | What it holds |
+|---|---|
+| `memory/forge.py` | The pure rules, no file system and no SQL: `why_not_path` (how a path may be spelled), `names_git`, `read_refusal`, `write_refusal`, `UNREADABLE_PATHS`, `MAX_WRITES`, the types `PendingWrite`, `Change`, `WriteAnswer`, and the protocol `Changes` |
+| `forge/files.py` | Opening, reading, listing and writing one file without following a link. The only module that writes into a checkout |
+| `forge/tools.py` | The four tools: arguments, bounds on what a call returns, the text rule, and the refusal records |
+| `forge/diff.py` | A unified diff from two texts, in the format `git apply` reads. `difflib`, no git |
+| `forge/changeset.py` | `assemble`: the rows beside the checkout as it is now. Used by `show` and by `export` |
+| `memory/sqlite_forge.py` | `record_write`, `record_tool_refusal`, `record_export`, `list_changes` |
+| `memory/sqlite.py` | Migration 16 |
+| `cli/forge.py` | `forge changes`, `forge show`, `forge export` |
+
+*Why the tool does not import the store.* `forge` may import `memory`, but only
+`cli/forge.py` may import `memory/sqlite_forge.py` (slice 1's gate: whoever holds the
+store can approve). So `memory/forge.py` has a protocol, `Changes`, with two methods:
+record one write, and record one refusal. The store implements it, the tool is handed it.
+A tool therefore holds something that can't read a row, approve, cancel or name a state,
+and that is checked by the type, not by trust. It is the same shape as the embedder
+between `gateway` and `memory`.
+
+#### 16.3 Confinement: three layers, each a refusal
+
+A path is a text a model wrote. No layer repairs one (`a/../b` is not tidied to `b`): a
+tidied path is a path nobody asked for, and the lesson of ADR-0021 section 18.10 is that
+the repair is where the hole is.
+
+**Layer 1: the spelling** (`why_not_path`, pure). Relative, `/` between the parts, at
+most 240 characters and 16 parts, and each part from `[A-Za-z0-9._-]` (decision 40). That
+one character class is what refuses, without a rule of its own: a NUL, any control
+character, a backslash, a colon (drive letters, NTFS streams), `~` (Windows' short names:
+`GIT~1` is `.git` there), a space, and **every letter outside ASCII**, which is every
+Unicode lookalike (a Cyrillic `а`, a full-width `／`, a division slash `∕`, a zero-width
+joiner, a right-to-left override). Beside it: no `.` or `..` part, no empty part, no part
+ending in a dot, no Windows device name.
+
+**Layer 2: the lists** (`read_refusal`, `write_refusal`, pure). In this order, which is
+the rule section 15.10 set:
+
+1. A part that is `.git` **in any case**, before any pattern is consulted. Reading too.
+2. The unreadable list: the built-in `UNREADABLE_PATHS` and the person's `--unreadable`,
+   in any case (decision 36). Asked about the path and every directory on the way to it:
+   a denied name closes everything below it (16.11, M1).
+3. For a write: the protected list from `Approval.all_protected()`, which is **today's**
+   built-in list and the approval's copy, in any case. An approval stored before a path
+   was added to `PROTECTED_PATHS` is held to it anyway. The same prefix rule: nothing is
+   made below a protected name, and a protected directory's name is not made as a file.
+4. For a write: default-deny. A path no `--writable` pattern lists is not written.
+
+What may not be read may not be written either. Otherwise a refused passage edit ("that
+text occurs 0 times") would be a way to ask what an unreadable file holds.
+
+**Layer 3: the file system** (`forge/files.py`). The first two layers decide about a
+*name*. This one makes sure the name leads where it says:
+
+- The checkout is opened as a directory. Each part of the path is then opened **from the
+  directory before it**, by its one name, with `O_NOFOLLOW` (and `O_DIRECTORY` for the
+  parts on the way). A link at any part is refused where it stands. This is what "never
+  follow symlinks, anywhere along the path" needs: resolving the whole path first and
+  opening it afterwards leaves a moment between the two.
+- What was opened is looked at with `fstat` before a byte moves: a regular file, and one
+  with **one name** (decision 38: a hard link is a second name for a file that may live
+  outside the checkout, and no link is followed to reach it).
+- The resolved path must be inside the resolved checkout. This runs in both modes, and is
+  what refuses a Windows junction, which `lstat` does not call a link.
+- Never VANTHOR's own data directory: `file_tools` refuses to be built for a checkout that
+  holds it or is inside it.
+
+*The Windows guard.* Where a platform can't open relative to a directory
+(`BY_DESCRIPTOR` is False), each part is looked at without following it and then opened,
+as slice 1's reader does. That leaves the moment between the look and the open that the
+descriptor walk closes. The tests run both modes on Linux by switching the flag. **No
+test has run on Windows**, and I say so rather than claim the guard works there.
+
+*Why a write is in place, and not "write a temporary file, then rename".* A rename is
+atomic, which is the usual argument for it. But decision 14 says no tool renames, and a
+source test holds that `forge/` never calls `os.rename`, `os.replace`, `os.remove` or
+`shutil`. More to the point: a rename replaces whatever the name is *at that moment*,
+which is exactly the swap this layer exists to refuse. So an existing file is opened once
+(`O_RDWR | O_NOFOLLOW`), its bytes are compared with what the caller expects, and it is
+truncated and written **through the same descriptor**. The price is that a write which
+fails halfway (a full disk) is not atomic: the old bytes are put back as far as they can
+be, and a file that was being created may stay, short. The change set has no row for it
+(the step was undone) and `git status` shows it. That is stated in SECURITY.md.
+
+#### 16.4 One write
+
+`repo_write(path, expected_sha256, content)` or `(path, expected_sha256, old_text,
+new_text)`. `expected_sha256` is the hash `repo_read` returned for the whole file, or
+`absent` for a file that is to be created. A model can't write a file it has not read.
+
+The tool checks the path, reads the file, compares the hash, builds the new text, checks
+it (below) and hands a `PendingWrite` to the store. **The store checks again**, inside
+its write lock, whatever the tool checked:
+
+| Check | Refused as |
+|---|---|
+| The assignment exists, is `approved`, and its checkout is the tool's | `state` |
+| `write_refusal` against the approval as stored | `git`, `unreadable`, `protected`, `not_writable` |
+| The file's "before" hash is the "after" hash of the path's last row, if it has one | `hash_mismatch` |
+| 200,000 bytes per file, 40 files, 1,000,000 bytes, 400 writes (decision 37) | `bound` |
+
+Then, in one savepoint: the row, the `forge.file.written` record, and `apply()`, which
+writes the file and compares its bytes with the expected ones once more on the descriptor
+it writes through. If `apply` refuses, the row and the record are undone and a
+`forge.refused` record is written after the rollback. So:
+
+- a row never exists without its audit record, or the other way round;
+- a file changed by an editor between the read and the write refuses the write
+  (`hash_mismatch`), and a file changed by an editor between two writes does too, because
+  the row's hash and the disk no longer agree;
+- **the order has a cost.** The file is written before the transaction commits. If the
+  commit itself fails (the disk with the database is full), the file is changed and no
+  row says so. The other order (commit, then write) would leave a row for a write that
+  never happened, which `forge show` would report as "changed outside VANTHOR". I chose
+  the order in which the failure is a file `git status` shows over the one in which the
+  record lies. It is still a hole: a model that reads the file again gets the new hash,
+  and its next write starts a first row whose "before" is the unrecorded text. The diff
+  then shows less than was changed. `git diff` in the checkout shows all of it, and that
+  is the check a person has.
+
+*The text rule* (decision 41). What is written must be valid UTF-8 with no carriage
+return, no control character but newline and tab, no bidirectional control, no zero-width
+or unassigned character: the same test a knowledge proposal passes. The diff is what a
+person approves, and a file that reads differently than it runs ("Trojan Source") must
+not be writable through the tool. It costs something real: **a file with Windows line
+endings can't be edited**, because the result would still hold carriage returns.
+
+*What the store keeps* (decision 42). The first row of a path keeps the file's text from
+before the assignment touched it (`original`), and every row keeps both hashes and the
+size. The text *after* is not stored: it is the file. So the diff is always "before the
+assignment" against "now", and `forge show` can prove "now" is what the last row wrote by
+hashing it.
+
+#### 16.5 Reading, listing, searching
+
+`repo_read` returns at most 12,000 characters of JSON per call (the registry cuts a
+result at 16,000, and a cut in the middle of a file would not say where it stopped), with
+`more` and the next line, and always the hash of the *whole* file. `repo_search` takes a
+literal text, never a pattern, and is bounded in matches, files, directories and bytes.
+`repo_list` shows names, and only names a path could have: a name outside the fixed
+character set is counted (`not_shown`) and never printed, so a file name can't carry text
+to a model. A directory whose whole content is unreadable (`.ssh/`) is not listed and not
+searched.
+
+What these return is **untrusted**: a file of a repository is text somebody else wrote,
+read by a model that (from slice 3) holds a write tool. Section 12 is about that, and
+nothing in this slice lessens it.
+
+#### 16.6 The diff, and "what was shown is what is exported"
+
+`forge/diff.py` makes the diff from two texts with `difflib`. No model writes a diff, and
+no git process makes one. The format is the one `git apply` reads: a `diff --git` line,
+`new file mode 100644` and `/dev/null` for a new file, and `\ No newline at end of file`.
+Lines are split at `\n` only. Python's `str.splitlines` also splits at a form feed, a
+carriage return and U+2028, and a patch that counts lines differently than git does is
+refused by git or, worse, applied somewhere else.
+
+`forge show` and `forge export` call the same function, `assemble`, which trusts nothing:
+
+- every path is asked again against the approval with today's lists;
+- the rows of a path must follow from each other (each "before" is the last "after");
+- the first row's text must have the first row's hash;
+- the file on disk must have the last row's hash.
+
+A file that fails one is a **problem**, named. A change set with a problem has no patch
+hash, `export` refuses it, and `show --json` returns an empty `patch` (a script that
+reads the field must not be handed part of one). One row that can't be read is such a
+problem too: a row nobody can read may name a file nobody was shown.
+
+`show` prints the SHA-256 of the patch with the patch. `export --sha256 HASH` refuses
+unless the patch it is about to write has that hash. So a person can read a diff, and be
+certain the file they then export is that diff, though a model could have written again
+in between. The export's audit record holds the same hash.
+
+`export` writes one new file: `O_CREAT | O_EXCL | O_NOFOLLOW`, so it never overwrites and
+never writes through a link. It refuses a destination inside the checkout (the patch
+would be in its own `git status`) and inside VANTHOR's data directory (decision 44).
+
+*How the diff is printed.* Exactly as slice 1 prints a requirement after its review
+(15.10, M4): through `terminal_safe`, every row behind a gutter (`  | `, or `  : ` where
+a long line goes on), broken by the command at 72 columns so the terminal wraps nothing,
+between a start line that says how many lines follow and an end line, both with a token
+made for that one printing. A model can write `----- END OF CHANGE SET ... -----` into a
+file. It can't know the token, and its line is behind the gutter. The exported file is
+*not* made safe: it holds the bytes, because it is what `git apply` reads. `export` says
+that a model wrote it and that it should be read first.
+
+#### 16.7 Audit records
+
+| Record | Holds |
+|---|---|
+| `forge.file.written` | The assignment, the repository's name, the row's number, created or changed, the size, both hashes of the file, how many files and bytes the change set has now, the task, and an HMAC of the path under the audit key |
+| `forge.patch.exported` | The assignment, the patch's SHA-256, the number of files, the size. Never where the file was written |
+| `forge.refused` | Now also for a tool: `what` (the tool's name), the assignment, the task, and one word of `path`, `git`, `unreadable`, `protected`, `not_writable`, `link`, `outside`, `bound`, `hash_mismatch`, `not_text`, `state`, `invalid`, `write_failed`, `failed` |
+
+Never a path, and never a file's text. The path is a model's text, so it is in the log
+only as a keyed digest: with the key a person can check "was it this path", and without
+it the log names no file. A refusal that says something tried to leave what it was given
+is recorded. "There is no such file" is not: it is an ordinary answer.
+
+#### 16.8 The schema: migration 16, and how a version 15 database is read
+
+One table, `forge_changes`, keyed by workspace, assignment and the row's number. No
+existing table changes. The store has one statement that inserts a row and none that
+updates or deletes one (a source test holds it), and every text column is selected as
+`CAST(... AS BLOB)` and decoded row by row, so one cell that is not UTF-8 is one bad row.
+
+Slice 1 left a decision to whoever adds migration 16 (15.6): **a version 15 database is
+read as it is** by a command that only looks (decision 45). It has assignments and no
+change set, which is true of it: nothing could have written one. `forge changes` and
+`forge show` open the database for reading and migrate nothing. `forge export` writes an
+audit record, so it migrates, like every command that writes.
+
+#### 16.9 What changes for an existing installation
+
+- Three new commands: `forge changes`, `forge show`, `forge export`. For every assignment
+  that exists today they say "nothing was written for it".
+- The database goes to schema version 16 the first time a command writes to it.
+- `vanthor audit list` shows two more fields when a record has them: `what` and `seq`.
+- `vanthor run`, the worker, every registered tool and every agent: unchanged.
+- The database can now hold **source text**: the original of each file an assignment
+  changed. Nothing writes one yet. When something does, a backup of the database is a
+  partial copy of the repository (SECURITY.md).
+
+#### 16.10 What was tested, and what was not
+
+Tested: the confinement as a security gate, about 280 cases
+(`tests/security/test_forge_paths.py`): traversal, absolute paths, NUL and control
+characters, Unicode lookalikes, case variants of `.git` and of protected paths, a
+symlinked file and a symlinked parent directory in both modes, a directory swapped for a
+link between the look and the open, a hard link, a FIFO, the data directory, another
+workspace, and every bound. The store with an injected clock: the row with its record,
+the rollback when the file can't be written or the record can't, a file changed between
+read and write, rows that are not valid. The diff against goldens. The commands in one
+process, including a forged end line and an escape sequence in a file.
+
+By hand, once, on Linux, and **not in any test**: the exported patch against a real
+`git apply --check` and `git apply`, including a new empty file and a file without a
+final newline. No test may run git, so this stays a manual check until CI has a job for
+it.
+
+Not tested, and stated: Windows by me (CI runs the suite there, in the look-then-open
+mode: 16.11). macOS. A file system that ignores case (the
+rules compare in any case where it matters, but two spellings of one *writable* path
+would be two rows for one file). A full disk, except by a handler that raises. Two
+processes writing one assignment at once, beyond what the write lock gives. And nothing
+here has met a model.
+
+#### 16.11 Review fixes (slice 2)
+
+An independent review of `bc58529` found nothing High, one Medium and six Low. All are
+fixed at the rule, each with a regression test (`test_m1_...` to `test_l6_...` in
+`tests/security/test_forge_paths.py`, and two assertions in
+`tests/integration/test_cli_forge_changes.py`).
+
+| Finding | What was wrong | The fix |
+|---|---|---|
+| **M1** | The unreadable list was asked about a path's own name only. `**/.env*` closed `.env.local` and left `.envs/.production/.postgres`, `.env/prod`, `config/.env.d/db` and `deploy/id_rsa.d/key` readable by their full path, though a listing hid them | `taken_away` in `memory/forge.py`: a list that takes away is asked about the path **and every directory on the way to it**. A denied name closes everything below it, for read, search, list and write |
+| **L1** | The same gap for protected paths. With `**/*.py` writable, `pyproject.toml/setup.py` made a directory where the protected file belongs, and `tests/security` could be created as a file | `write_refusal` uses the same rule with `all_protected()`, and a pattern that ends in `/**` also covers the directory's own name |
+| **L2** | `forge export --sha256 ""` exported with no binding (an unset shell variable) | A value that was given binds: anything but the 64 characters of the patch's hash is refused |
+| **L3** | `export` said "a diff against commit BASE: `git apply` in a checkout at that commit applies it". Nothing checks that the checkout was at that commit when the first file was written | The sentence now says what is true: a diff from each file as it was at the assignment's first write of it, approved at commit BASE, and VANTHOR has not checked that the checkout was still there. The rule for slice 3 is below |
+| **L4** | A passage edit counted with `str.count`, which skips overlapping occurrences: three line ends in a run of four were "once", and one of two places was replaced | Occurrences are counted where they start, overlapping ones too |
+| **L5** | `file_tools` compared the data directory with the checkout as text: a link to the checkout, a path with `..` and a relative path passed | Both are resolved in `file_tools`, and a relative data directory is refused |
+| **L6** | `write_file` made missing directories before it compared the expected bytes: a refused replacement left directories behind | Directories are made only for a file that is to be created |
+| Device names | `COM0`, `LPT0` and the superscript-digit names were missing | All that Microsoft lists as reserved are in `_DEVICE_NAMES` (a superscript can't be spelled in a path today: the constant is ahead of the character set) |
+
+*Why M1 was there, for the record.* I had seen half of it: `_closed` in `forge/tools.py`
+hides a directory whose whole content is unreadable from a listing. That was a fix at the
+place where I noticed the symptom. The rule itself, in `read_refusal`, still asked about
+one name. A tool that reads by full path never goes through a listing. The lesson is the
+one this ADR keeps repeating: a rule belongs in the pure function every caller asks, not
+in the caller that happened to show the problem.
+
+*What the prefix rule costs.* A list that takes away now takes away more: a directory
+named `server.key/` or `.env.example/` is closed with everything in it, and a person
+can't open it again (the lists only grow). That is the direction a deny list should fail
+in.
+
+**A rule slice 3 must build (from L3).** The approval stores the commit a person saw.
+Nothing reads the checkout's commit again before the first write, so "the diff is against
+BASE" is an assumption. **The slice that runs an assignment reads the commit again before
+the first write and refuses with `checkout_moved` if it is not the approved one.** Only
+then may `export` say "a diff against commit BASE" again.
+
+**Windows CI (the same commit).** The "Windows smoke test" job failed on `bc58529` with
+24 failed and 102 errors, while Linux passed. I can't run Windows here, so each cause was
+found by reading, and what follows is what the code says, not what I watched:
+
+| What failed | Why | The fix |
+|---|---|---|
+| 102 errors | The fixture that runs each confinement test "by descriptor" and "by look" **asserted** that the platform opens files from a directory. Windows does not (`BY_DESCRIPTOR` is False there), so every "by descriptor" case failed in its setup | That case is skipped where the platform has no `dir_fd`, with that reason. Every such test still runs "by look" on Windows, which is the only way Windows has: the fallback stays tested, on the platform it is for |
+| Hash mismatches, then `KeyError: 'written'` | The tests wrote their files with `Path.write_text`, which turns `\n` into `\r\n` on Windows. The tool then (rightly) refused a write whose expected hash was of the `\n` text | Every fixture writes with `newline="\n"` or as bytes. The production code never opens a file as text: `os.open` with `O_BINARY`, and `open(path, "rb")` for a requirement |
+| A file named with a line end | Windows can't hold the name | The test makes the names the file system takes, and counts those |
+| A POSIX mode | Windows keeps none | The two mode assertions run off Windows only. The inode assertion (written in place) runs everywhere |
+| `Path("/")` as "the root" | Not absolute on Windows | The checkout's own anchor |
+| Three directories, two of them `secrets` and `SECRETS` | One directory where case is ignored | The test counts what is on disk |
+| Links | Whether a link can be made is a privilege on Windows, not a platform fact | Asked once by making one (`LINKS` in `tests/forge_helpers.py`). The link tests run wherever one can be made |
+
+One fix is in the code, not the tests. `forge export` relied on `O_NOFOLLOW` and `O_EXCL`
+to refuse a link as its destination. Windows has no `O_NOFOLLOW`, and creating "a new
+file" at a link that leads nowhere creates the file it points at. `export` now looks first
+(`os.path.islink`) on every platform.
+
+The one test that is skipped on Windows for good is the swap between the look and the
+open: it shows the gap is *closed* where `dir_fd` exists, and on Windows the gap is open
+(SECURITY.md says so). No confinement test that should hold on Windows is skipped.
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -1019,6 +1384,10 @@ the recommended way when their slice is built, and are easy to change.
    inside its checkout". **Recommendation:** approve it when slice 2 is merged: without it
    there is no Forge. The tools are built dark. **Revert:** remove the four tools from
    `forge/` and restore the sentence. Slices 1 and the diff model stay.
+   *Slice 2 as built (section 16.1):* the tools exist and nothing calls them. The sentence
+   in AGENTS.md is unchanged and still true, and its replacement stands beside it marked
+   pending. **This decision is still open, and it is the one thing to answer when slice 2
+   is merged**: until it is, slice 3 may be built and may not be switched on.
 8. **The push is typed by a person every time** (gate 3). **Recommendation:** keep it for
    v0.7. It costs up to four commands per assignment and keeps the token out of the
    worker. **Revert:** a stored flag per repository (`--push with-assignment`) that lets
@@ -1164,6 +1533,86 @@ the recommended way when their slice is built, and are easy to change.
     keep it. **Revert:** `TEXT_COLUMNS` in `cli/forge.py` (a larger number breaks later)
     and `MAX_ASSIGNMENT_TITLE_CHARS` in `memory/forge.py`.
 
+### Added by slice 2: built the recommended way, easy to change
+
+36. **A built-in list of paths no tool reads** (amends section 5, which names the kinds
+    and no list). `UNREADABLE_PATHS` in `memory/forge.py`: `.env*`, `.netrc`, `.npmrc`,
+    `.pypirc`, `.ssh/`, `.aws/`, `.gnupg/`, `id_rsa*` and its siblings, and the key and
+    certificate endings (`.pem`, `.key`, `.p12`, `.pfx`, `.jks`, `.keystore`, `.crt`,
+    `.cer`, `.der`), at any depth and in any case. A person adds with `--unreadable` and
+    can't remove. Unreadable also means not writable, and a directory that is closed as a
+    whole is not listed. It is a list of names, so a secret in `config.yaml` is read: the
+    list is a net, not a scanner. **Recommendation:** keep it, and add to it when a real
+    repository shows a gap. **Revert:** empty the constant: only `--unreadable` then
+    takes away.
+37. **400 writes per assignment, and "1 MB" counts each file once** (amends decision 11).
+    `MAX_WRITES` bounds the rows: without it a run that writes one byte and takes it back
+    adds rows for ever inside the other three bounds. The 1,000,000 bytes are the sum of
+    the *latest* size of each distinct file, so rewriting one file ten times is not ten
+    times its size. The other reading (every write counts) punishes small corrections.
+    **Recommendation:** keep both. **Revert:** `MAX_WRITES` in `memory/forge.py`, and the
+    sum in `SQLiteForgeStore._write`.
+38. **A file with more than one name is not read or written** (adds to section 5). A hard
+    link inside the checkout can be a second name for a file outside it, and writing
+    through it follows no link. The cost: a checkout made with `cp -al`, or a repository
+    that uses hard links on purpose, can't be worked on. **Recommendation:** keep it.
+    **Revert:** the `st_nlink` check in `forge/files.py`.
+39. **A directory a new file needs is created** (adds to decision 14, which allows no
+    delete, rename or move). Without it an assignment can't add a package. Only under a
+    writable pattern, never through a link, and nothing removes one again: an empty
+    directory can stay behind a refused write, and git does not show empty directories.
+    **Recommendation:** keep it. **Revert:** refuse in `_descend` when a part is missing.
+40. **A path a tool takes is ASCII letters, digits, `.`, `_` and `-`, with `/` between**
+    (narrows section 5's "a fixed character set"). It refuses every lookalike without a
+    list of lookalikes. The cost is real: a file named `Résumé.md` or `my file.txt` can't
+    be read, written or even listed by name (it is counted as "not shown").
+    **Recommendation:** keep it for v0.7 and widen it only for a repository that needs
+    it, one character at a time. **Revert:** the pattern `_PATH_PART` in
+    `memory/forge.py`. A wider set needs the lookalike tests rethought, not deleted.
+41. **What is written is text a terminal draws, with Unix line endings** (settles
+    section 5's "text only"). No carriage return, no control or bidirectional character,
+    no zero-width or unassigned one. A file with Windows line endings can therefore not
+    be edited at all. **Recommendation:** keep it: the person approves a diff, and the
+    diff must show what the file is. **Revert:** allow `\r\n` in the check of
+    `forge/tools.py`, and print it visibly in `forge show`.
+42. **The change set keeps the text before, once per file, and never the text after**
+    (settles section 5's "a row"). The diff is "before the assignment" against "the file
+    now, if it still has the last row's hash". The database stays small and can't
+    disagree with the disk unnoticed. The cost comes in slice 4: a diff *per task* or
+    *per fix round* can't be made from this, only the whole diff. **Recommendation:**
+    keep it until slice 4 knows what the reviewer needs. **Revert:** a column for the
+    text after, in a migration.
+43. **Writes are allowed in the state `approved`** (amends section 3, where writing
+    belongs to `working`). Slice 2 has no state that means "running". `WRITABLE_STATES`
+    is one constant, and slice 3, which adds `working`, replaces `approved` in it.
+    **Recommendation:** as built. **Revert:** not applicable until slice 3.
+44. **`forge changes`, `forge show`, `forge export --to FILE [--sha256 HASH]`** (settles
+    section 2's "`forge show`, and `forge export`"). `export` writes only a file that
+    does not exist, never inside the checkout or the data directory, and leaves
+    `forge.patch.exported` with the patch's hash and no location. `--sha256` is optional:
+    a person who just read `show` and types `export` has a small window in which
+    something could write again, and the hash closes it for whoever wants it closed.
+    **Recommendation:** keep it optional while nothing writes without a person watching,
+    and require it in slice 3. **Revert:** `required=True` on the argument.
+45. **A version 15 database is read as it is** (the decision 15.6 left). A store that
+    only looks finds assignments and no change set. **Recommendation:** keep it, and
+    whoever adds migration 17 decides again. **Revert:** remove 15 from
+    `READABLE_VERSIONS` in `memory/sqlite_agents.py`: a look then asks for a migration.
+46. **`repo_write` asks for approval, and a refusal of the confinement is an audit
+    record** (settles section 5's last paragraph). The tool is a local write with
+    `requires_approval`, so a run without a person needs a pre-approval for it, as
+    ADR-0020 decided for every such tool. `forge.refused` holds the tool's name and one
+    word, never the path. The records are how a person sees that a run kept pushing at
+    the edge. They are also rows a run can produce without limit other than its own
+    tool-call bound. **Recommendation:** keep both. **Revert:** `_RECORDED` in
+    `forge/tools.py` (an empty set records none).
+47. **QUESTION FOR SLICE 3: the four tool names must be reserved.** A plugin can declare
+    a tool named `repo_write` today, because the names are in no registry. Nothing
+    confuses the two yet (no run has both). **Recommendation:** the slice that registers
+    the file tools for a run refuses a plugin tool with one of `FILE_TOOLS`' names, as
+    the worker already refuses a plugin tool named `delegate`. **Revert:** not
+    applicable: it is an addition.
+
 ## Consequences
 
 - With slices 1 to 4, a person can approve a requirement and get back a reviewed patch
@@ -1180,7 +1629,7 @@ the recommended way when their slice is built, and are easy to change.
   are untouched by v0.7.
 - Forge under option (a) is slow and suits small assignments. That is written here so that
   nobody is surprised by it in May.
-- Three tables and migration 15. Two rules of AGENTS.md change (the file tools, `urllib`
+- Three tables, in migrations 15 and 16. Two rules of AGENTS.md change (the file tools, `urllib`
   outside `gateway/`), and the layer test gets a row.
 - One assignment costs many runs: a plan, a lead run before and after each coding step, a
   coder run and a check per step, and the same again per fix round. Each rebuilds its
@@ -1214,5 +1663,11 @@ the recommended way when their slice is built, and are easy to change.
   with network access on a CI runner. Both are stated limits, not solved problems.
 - **Merging is outside VANTHOR entirely.** There is no merge call in the pinned list, no
   command, and no state that means "merged by VANTHOR". A test holds the list.
-- Nothing in this plan has been tried with a real model, because nothing in it has been
-  built.
+- **Slice 2: the database can hold source text.** The change set keeps the text a file
+  had before an assignment changed it. A backup of the database is then a partial copy of
+  the repository, and `prune` removes none of it (nothing of Forge is deleted).
+- **Slice 2: confinement was tested on Linux only.** The Windows path through
+  `forge/files.py` has a gap the Linux path does not (a look, then an open), and no test
+  has run there. Forge should not be pointed at a checkout on Windows before one has.
+- Nothing in this plan has been tried with a real model. Slices 1 and 2 are built, and
+  neither involves one.

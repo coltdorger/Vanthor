@@ -52,7 +52,7 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 | `context/` | Memory (initial) | Assembles each model request: system prompt, history, tools, and retrieved knowledge as untrusted reference data. Keeps all of it within a budget | `ContextBuilder`, `ContextBudget`, `fit_to_budget`, `render_reference` |
 | `memory/` | Memory (initial) | Durable conversations and project knowledge, isolated by user and workspace: the storage protocols, their SQLite adapters with schema migrations, deterministic chunking, and retrieval (sections 7 and 8). Also workspace policies and the audit log (section 9), and registered agents with their task queue, run history, schedules, triggers and the stored event log of their runs (section 10), and delegations between agents with proposed knowledge and conflicts (section 11) | `Proposal`, `SQLiteProposalStore`, `find_conflicts`, `Delegations`, `DelegationRecord`, `Authority`, `DelegatedResult`, `SQLiteDelegationStore`, `AgentRegistry`, `TaskQueue`, `AgentConfig`, `TaskRecord`, `Claim`, `RunRecord`, `SQLiteAgentStore`, `ScheduleStore`, `ScheduleSpec`, `ScheduleRecord`, `SQLiteScheduleStore`, `TriggerStore`, `TriggerRecord`, `SQLiteTriggerStore`, `RunLog`, `EventRow`, `StoredEvent`, `stored_data`, `SQLiteRunLog`, `AuditLog`, `AuditEntry`, `AuditRecord`, `PolicyStore`, `SQLiteSecurityStore`, `SessionStore`, `Scope`, `SessionRecord`, `StoredMessage`, `SQLiteSessionStore`, `KnowledgeStore`, `DocumentRecord`, `SQLiteKnowledgeStore`, `chunk_text`, `KnowledgeRetriever`, `RetrievedChunk`, `Embedder` |
 | `agents/` | Agents (initial) | What one agent can do with another: the `delegate` tool, built for one claimed task (section 11). Imports `memory`, `tools` and `core`, and only `cli` imports it | `delegate_tool`, `DelegateArguments`, `DelegationRefused` |
-| `forge/` | Forge (initial) | Engineering assignments (section 12, ADR-0022). So far only the reader of which commit a registered checkout is at, from plain files under `.git`: it opens files for reading, follows no link and never runs git. The types and the store are in `memory/` (`forge.py`, `sqlite_forge.py`), the commands in `cli/forge.py`. Imports `memory` and `core`, and only `cli` imports it | `read_checked_out`, `checkout_root`, `CheckedOut`, `CheckoutError` |
+| `forge/` | Forge (initial) | Engineering assignments (section 12, ADR-0022). `checkout.py` reads which commit a registered checkout is at, from plain files under `.git`, and never runs git. Since slice 2, and called by nothing but `cli/forge.py` and tests: `files.py` (one file of a checkout, opened without following a link), `tools.py` (the four file tools, **built for no agent**: decision 7 is open), `diff.py` (a unified diff with `difflib`), `changeset.py` (the rows beside the checkout as it is). The types, the path rules and the store are in `memory/` (`forge.py`, `sqlite_forge.py`), the commands in `cli/forge.py`. Imports `memory`, `tools` and `core`, and only `cli` imports it | `read_checked_out`, `checkout_root`, `file_tools`, `read_file`, `write_file`, `file_diff`, `patch`, `assemble` |
 | `runtime/` | Core | Execution lifecycle, explicit state machine, bounded loop, limits, cancellation | `AgentRuntime`, `Execution`, `ExecutionState`, `ExecutionLimits`, `CancellationToken` |
 | `observability/` | Sentinel / Command | Structured events and pluggable sinks | `Event`, `EventType`, `EventBus`, `ConsoleSink`, `JsonlSink`, `MemorySink` |
 | `config/` | — | Validated settings from `VANTHOR_*` environment variables | `Settings` |
@@ -60,7 +60,7 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 
 *(planned)* `events/` bus and
 `scheduler/` packages (v0.5: the first agent code lives in `memory/` and `cli/`, see section
-10 and ADR-0020 for why. `agents/` exists since v0.6 and holds only the delegation tool. `forge/` exists since v0.7 slice 1 and holds only the reader of a checkout's `.git`: ADR-0022, section 15), `api/` (v0.2). These get created when their first real
+10 and ADR-0020 for why. `agents/` exists since v0.6 and holds only the delegation tool. `forge/` exists since v0.7 slice 1, with the reader of a checkout's `.git`, and since slice 2 the file tools, the diff and the change set: ADR-0022, sections 15 and 16), `api/` (v0.2). These get created when their first real
 code lands, not before.
 
 ## 3. One execution, step by step
@@ -888,6 +888,46 @@ vanthor forge assign approve ID                                a person         
 - **No git.** Which commit is checked out is read from `HEAD`, a ref file or `packed-refs`,
   through plain directories only.
 
+### 12.1 The change set and the file tools (slice 2, built dark)
+
+```text
+forge/tools.py   file_tools(changes, assignment, ...)   NOTHING in src/ calls it
+    repo_list | repo_read | repo_search | repo_write
+        |  memory/forge.py (pure):  why_not_path -> .git -> unreadable
+        |                           -> all_protected() -> writable (default-deny)
+        v
+forge/files.py   checkout -> part -> part -> file: each opened from the one before,
+                 O_NOFOLLOW, then fstat: a regular file with one name
+        |
+        v
+memory/sqlite_forge.py   record_write, one step under the write lock:
+                 the checks again -> forge_changes row + forge.file.written -> the file
+                 or: the step is undone + forge.refused (a word, never the path)
+
+vanthor forge changes ID | show ID | export ID --to FILE [--sha256 HASH]
+        cli/forge.py -> forge/changeset.py assemble(): rows + the files as they are now
+                     -> forge/diff.py: one patch, and its SHA-256
+```
+
+- **Dark.** The four tools are in no registry and no agent can be given one. The founder
+  decides whether a model gets file tools at all (ADR-0022, decision 7).
+- **A tool holds a protocol, not the store.** `Changes` (in `memory/forge.py`) can record
+  one write and one refusal. It can't read a row, approve or name a state, so "only
+  `cli/forge.py` imports the store" still holds with tools in `forge/`.
+- **Three layers of confinement**, each a refusal and none a repair: how a path is
+  spelled, which lists it is on, and what the file system really has there.
+- **In place, not by rename.** An existing file is opened once, compared with the bytes
+  the caller read, and replaced through the same descriptor. Nothing in `forge/` renames,
+  removes or moves.
+- **The change set** is rows that are inserted and never changed: both hashes of every
+  write, and the text a file had before the assignment, once. The diff is that text
+  against the file now, and only if the file still has the last row's hash.
+- **What was shown is what is exported.** `show` and `export` build the patch with the
+  same function. `show` prints its SHA-256 with it, and `export --sha256` writes nothing
+  else. A file that changed outside VANTHOR is a named problem and nothing is exported.
+- **A diff is untrusted text**, printed as a requirement is: made safe, a gutter on every
+  row, a fresh token in the delimiter lines.
+
 ## 13. Deliberately not built yet
 
 More hosted providers (OpenAI), extended thinking, prompt caching and image input for the Anthropic
@@ -910,7 +950,7 @@ rule that a task does not go on without a verdict, an agent's own tool for propo
 knowledge, proposing the answer of the task a person queued, retention of decided
 proposals, a comparison of answers by meaning, the harness or a model resolving a conflict,
 agent templates, agent-to-agent messages, and delegation from `vanthor run`. From the v0.7 plan
-(ADR-0022): everything behind the requirement gate. The file tools and path confinement, the
-change set and its diff, the planner, coder and reviewer runs, the plan gate, the push and the
+(ADR-0022): everything that runs behind the requirement gate. A run that is given the file
+tools (they are built, and switched on for nobody), the planner, coder and reviewer runs, the plan gate, the push and the
 draft pull request, reading CI results, and `forge repo update`. Each has a home in the
 roadmap, and none of them requires changing the loop's contract.

@@ -170,6 +170,9 @@ def _summary(record: AuditRecord) -> str:
         *("worker", "proposal", "document"),
         # Forge (ADR-0022): the repository, the assignment, the commit, the state it left.
         *("repo", "assignment", "base_commit", "was"),
+        # Slice 2: what was refused (a command or a file tool), and which
+        # write of the change set a record is about.
+        *("what", "seq"),
     )
     for key in keys:
         value = data.get(key)

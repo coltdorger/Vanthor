@@ -102,8 +102,11 @@ src/vanthor/
                   that may import sqlite3), chunking and retrieval
   agents/         what one agent can do with another: the `delegate` tool, built for one
                   claimed task (ADR-0021). The store it calls is in memory/
-  forge/          engineering assignments (ADR-0022). So far one thing: reading which
-                  commit a registered checkout is at, from the plain files under `.git`.
+  forge/          engineering assignments (ADR-0022): reading which commit a registered
+                  checkout is at, from the plain files under `.git`. And, built and
+                  called by nothing yet (slice 2): the file tools of one assignment,
+                  the code that opens a file of a checkout without following a link,
+                  the diff, and the change set as a person is shown it.
                   The types and the store are in memory/, the commands in cli/forge.py
   runtime/        execution record, state machine, the agent loop (Core)
   observability/  structured events and sinks
@@ -131,6 +134,18 @@ from the other (an embedder) is a protocol in `memory`, implemented in `gateway`
 Only `cli` reads files a user names. The model gets no file or knowledge tool.
 The one named addition: `forge/checkout.py` reads the few files under a registered
 checkout's `.git` that say which commit it is at, and only `cli/forge.py` calls it.
+`forge/changeset.py` reads the files a change set names, for `forge show` and `forge export`,
+and only `cli/forge.py` calls it.
+
+> **PENDING founder decision 7 (ADR-0022). Not in force.** "The model gets no file or
+> knowledge tool" above is still the rule, and still true: slice 2 built four file tools
+> (`forge/tools.py`) that nothing calls and no agent can be given. When the founder
+> confirms decision 7, the sentence becomes: *"The model gets no knowledge tool, and no
+> file tool except the four forge tools (`repo_list`, `repo_read`, `repo_search`,
+> `repo_write`): built by the worker for one claimed task of one approved assignment,
+> confined to that assignment's checkout, and never available to `vanthor run`."*
+> Until then: never call `file_tools` from `src/`, never register one of the four names,
+> and never add a flag that does either.
 Only `cli/agents.py` creates or changes an agent and queues, cancels or retries a task, and only
 `cli/worker.py` claims, extends and finishes one (ADR-0020). Only `cli/schedules.py` creates or
 changes a schedule, and only `cli/worker.py` fires one. Only `cli/triggers.py` creates or
@@ -227,8 +242,7 @@ Forge (ADR-0022, slice 1): only a person approves an assignment, and only
 that imports that store or the `forge` package, and the worker, the runtime, every tool and
 `agents/` name nothing of Forge. No tool and no model can approve, cancel, create or change
 an assignment, name a state, or register a repository: never add a tool or an argument for
-any of them. `forge` imports only `memory` and `core` (and `tools`, from the slice that adds
-file tools), and only `cli` imports it. A requirement is written once, by one `INSERT`: no
+any of them. `forge` imports only `memory`, `tools` and `core`, and only `cli` imports it. A requirement is written once, by one `INSERT`: no
 statement changes it, and no statement is handed a status (each names the state it sets
 and the state it leaves). Approving is checked under the write lock against what the
 person was shown (the text's SHA-256, the registration's revision, each agent's revision), `--yes` needs the whole
@@ -254,8 +268,38 @@ link (not in a directory on the way either, and not after the look: `O_NOFOLLOW`
 (`tests/security/test_forge_gate.py`). The bounds and `PROTECTED_PATHS` in
 `memory/forge.py` are constants: a change to one is an ADR. Who holds a checkout is said in
 three places that must agree (`FREE_OF_CHECKOUT`, the store's check, the unique index): a
-slice that adds a state decides whether it holds one. A database at schema version 14 is
-read as it is by a store that only looks: whoever adds migration 16 decides again.
+slice that adds a state decides whether it holds one. A database at schema version 14 or
+15 is read as it is by a store that only looks (migration 16 decided it for 15, ADR-0022
+decision 45): whoever adds migration 17 decides again.
+
+Forge, slice 2 (ADR-0022, section 16): the file tools are **built dark**. `file_tools` is
+called by nothing in `src/`, the four names are in no registry, and a test holds both.
+A path a tool takes is refused, never repaired, in this order: its spelling
+(`why_not_path`: relative, `/` between parts, ASCII letters, digits, `.`, `_`, `-`), a
+`.git` part in any case before any pattern, the unreadable list, then for a write
+`Approval.all_protected()` and last the writable patterns (default-deny). Use
+`read_refusal` and `write_refusal` in `memory/forge.py` and never match a pattern
+yourself: a list that takes away is asked about a path and every directory on the way to
+it (`taken_away`), so a denied name closes what is below it. A rule about paths goes into
+those functions, never into one tool that showed the problem. Only `forge/files.py` opens a file of a checkout: from directory to directory
+with `O_NOFOLLOW`, then `fstat` (a regular file with one name), with the look-then-open
+fallback where a platform has no `dir_fd`. Never resolve a path first and open it
+afterwards, and never write by renaming: `forge/` has no call that removes, renames,
+moves, links or changes a mode, and none that starts anything (a source test reads for
+them). A write is one step of the store (`record_write`): the checks again under the write
+lock, the `forge_changes` row, the `forge.file.written` record and the file, or none of
+them and a `forge.refused` record after the rollback. A tool is handed the protocol
+`Changes`, never the store. Rows of the change set are inserted and never changed, audit
+records hold a keyed digest of a path and never the path, and `UNREADABLE_PATHS`,
+`MAX_WRITES` and the path's character set are constants: a change to one is an ADR.
+`forge show` and `forge export` both go through `assemble`, and neither prints or writes
+a patch for a change set with a problem: never print the patch hash without the patch,
+never let `export` overwrite a file or write into the checkout or the data directory,
+never let it say the patch is against the approved commit before a run checks that the
+checkout is still at it (ADR-0022, section 16.11: slice 3 reads the commit again before
+the first write and refuses with `checkout_moved`), and
+print a diff only as a requirement is printed (`terminal_safe`, a gutter on every row, a
+fresh token).
 
 Don't create empty packages for future subsystems (scheduler, …). Create them when
 the first real code for them lands.
