@@ -114,7 +114,7 @@ def _show(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
     return EXIT_OK
 
 
-def _known_tools(settings: Settings, document: WorkspacePolicy) -> dict[str, bool]:
+def known_tools(settings: Settings, document: WorkspacePolicy) -> dict[str, bool]:
     """Every tool a rule may name here, and whether it asks for approval itself.
 
     Built-in tools, and the tools the workspace's enabled plugins were
@@ -153,7 +153,7 @@ def _change(
     document = security.load_policy(settings).document
     current = document.tools.get(tool)
     if target is not None:
-        known = _known_tools(settings, document)
+        known = known_tools(settings, document)
         if tool not in known:
             # A rule for a tool that doesn't exist here is a typo today and
             # a surprise on the day a plugin registers that name.

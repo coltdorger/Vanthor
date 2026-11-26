@@ -1,0 +1,768 @@
+"""``vanthor agents``: registered agents and their task queue (ADR-0020).
+
+An agent is a stored identity that work can be addressed to: a name, the
+tools it may be shown, what was approved for it beforehand, the model that
+answers it and the limits of each of its runs. A task is an objective in
+that agent's queue. ``vanthor agents run-due`` (:mod:`vanthor.cli.worker`)
+runs the tasks that are due, with nobody at the terminal.
+
+Who can change any of this: a person, with these commands. No tool reads or
+changes an agent or the queue, and model output is never an argument here.
+
+* **Registering an agent authorizes work nobody will watch**, so it is
+  confirmed: typed on a terminal, or ``--yes`` without one. So is changing an
+  agent and enabling a disabled one. Disabling is not asked about.
+* **Every change is written to the audit log** in the same transaction:
+  the agent, its tools, what was approved beforehand, and the hash of its
+  whole configuration.
+* **An agent is never removed.** Its ID is its identity, and its tasks and
+  runs name it. ``disable`` keeps anything of it from being claimed.
+* **Nothing here creates a database except** ``create``.
+
+An answer shown by ``task`` is model output and is printed as untrusted
+text. ``--json`` is the way to get it exactly as it was stored.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
+from typing import TextIO
+
+from pydantic import ValidationError
+
+from vanthor.cli import security, worker
+from vanthor.cli.approval import confirm
+from vanthor.cli.policy import known_tools
+from vanthor.cli.worker import OpenRun, open_store
+from vanthor.config.settings import Settings
+from vanthor.core.errors import ConfigurationError, PluginError, StorageError
+from vanthor.gateway.accounting import format_money
+from vanthor.gateway.factory import PROVIDER_NAMES
+from vanthor.memory.agents import (
+    MAX_ATTEMPTS,
+    TASK_STATUSES,
+    AgentConfig,
+    AgentMetrics,
+    AgentRecord,
+    RunRecord,
+    TaskRecord,
+    TaskStatus,
+)
+from vanthor.memory.sqlite_agents import SQLiteAgentStore, has_agent_tables
+from vanthor.observability.events import terminal_safe
+
+EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
+NOT_REQUIRED = "not_required"
+MAX_OBJECTIVE_SHOWN = 60
+
+
+class _UsageError(Exception):
+    """What was typed can't be used. Nothing was changed."""
+
+
+def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    agents = sub.add_parser(
+        "agents",
+        help="registered agents, their task queue, and the worker that runs due tasks",
+    )
+    actions = agents.add_subparsers(dest="action", required=True)
+
+    listing = actions.add_parser("list", help="the agents of this workspace")
+    listing.add_argument("--json", action="store_true", help="print JSON")
+
+    create = actions.add_parser(
+        "create",
+        help="register an agent (asks first). It gets only the tools named with --tool",
+    )
+    update = actions.add_parser("update", help="change an agent's configuration (asks first)")
+    for parser in (create, update):
+        parser.add_argument("agent", metavar="ID", help="the agent's name: its identity")
+        _add_config_options(parser)
+    update.add_argument("--no-tools", action="store_true", help="give the agent no tools")
+    update.add_argument(
+        "--no-approve", action="store_true", help="withdraw every approval given beforehand"
+    )
+
+    show = actions.add_parser("show", help="one agent: configuration, queue and metrics")
+    show.add_argument("agent", metavar="ID")
+    show.add_argument("--json", action="store_true", help="print JSON")
+
+    enable = actions.add_parser("enable", help="let a disabled agent's tasks run again (asks)")
+    disable = actions.add_parser(
+        "disable", help="keep an agent's tasks from being claimed. They stay queued"
+    )
+    for parser in (enable, disable):
+        parser.add_argument("agent", metavar="ID")
+    for parser in (create, update, enable):
+        parser.add_argument(
+            "--yes",
+            action="store_true",
+            help="confirm without being asked (needed when there is no terminal)",
+        )
+
+    enqueue = actions.add_parser("enqueue", help="put a task in an agent's queue")
+    enqueue.add_argument("agent", metavar="ID")
+    enqueue.add_argument("objective", help="what the agent should accomplish")
+    enqueue.add_argument(
+        "--max-attempts",
+        type=int,
+        metavar="N",
+        help="how many attempts this task may have (default: the agent's). More than 1 says "
+        "that running it again after a failure or a crash is safe",
+    )
+    enqueue.add_argument(
+        "--not-before",
+        metavar="WHEN",
+        help="don't run it before this moment: ISO 8601 with a time zone, "
+        "for example 2026-11-27T06:00:00Z",
+    )
+    enqueue.add_argument("--json", action="store_true", help="print JSON")
+
+    tasks = actions.add_parser("tasks", help="the tasks in the queue, newest first")
+    tasks.add_argument("--agent", metavar="ID", help="only this agent's")
+    tasks.add_argument("--status", choices=TASK_STATUSES, help="only tasks in this status")
+    tasks.add_argument("--limit", type=int, default=50, help="how many (default 50)")
+    tasks.add_argument("--json", action="store_true", help="print JSON")
+
+    task = actions.add_parser("task", help="one task: its state, its answer and its runs")
+    task.add_argument("task", metavar="TASK_ID")
+    task.add_argument("--json", action="store_true", help="print JSON")
+
+    cancel = actions.add_parser("cancel", help="take a queued task out of the queue")
+    cancel.add_argument("task", metavar="TASK_ID")
+    retry = actions.add_parser(
+        "retry",
+        help="put a failed or cancelled task back in the queue, with one more attempt",
+    )
+    retry.add_argument("task", metavar="TASK_ID")
+
+    history = actions.add_parser("history", help="the runs that were attempted, newest first")
+    history.add_argument("--agent", metavar="ID", help="only this agent's")
+    history.add_argument("--limit", type=int, default=50, help="how many (default 50)")
+    history.add_argument("--json", action="store_true", help="print JSON")
+
+    metrics = actions.add_parser("metrics", help="what each agent's runs add up to")
+    metrics.add_argument("--agent", metavar="ID", help="only this agent")
+    metrics.add_argument("--json", action="store_true", help="print JSON")
+
+    worker.add_parser(actions)
+
+
+def _add_config_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--description", help="one line about what the agent is for")
+    parser.add_argument(
+        "--instructions", help="standing instructions, added to the system prompt of every run"
+    )
+    parser.add_argument(
+        "--provider", choices=PROVIDER_NAMES, help="the provider that answers this agent"
+    )
+    parser.add_argument("--model", help="the model that answers this agent")
+    parser.add_argument(
+        "--tool",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="a tool the agent's runs are shown (repeatable). The workspace policy still "
+        "decides every call",
+    )
+    parser.add_argument(
+        "--approve",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="approve EVERY call of this tool by this agent beforehand, whatever its "
+        "arguments (repeatable). In a background run nobody can be asked: a tool that needs "
+        "approval and is not named here is declined",
+    )
+    parser.add_argument("--max-iterations", type=int, help="model calls per run")
+    parser.add_argument("--max-tool-calls", type=int, help="tool calls per run")
+    parser.add_argument("--timeout", type=float, help="seconds per run")
+    parser.add_argument("--max-total-tokens", type=int, help="tokens per run")
+    parser.add_argument(
+        "--max-cost", help="cost per run, in the price table's currency (needs prices)"
+    )
+    parser.add_argument(
+        "--max-attempts",
+        type=int,
+        help=f"attempts per task, 1 to {MAX_ATTEMPTS} (default 1: a task whose run did not "
+        "complete is not run again without a person)",
+    )
+
+
+def run(
+    args: argparse.Namespace,
+    settings: Settings,
+    out: TextIO,
+    err: TextIO,
+    stdin: TextIO,
+    *,
+    open_run: OpenRun,
+    stop_reason: worker.StopReason,
+) -> int:
+    try:
+        if args.action == "run-due":
+            return worker.run_due(
+                args, settings, out, err, open_run=open_run, stop_reason=stop_reason
+            )
+        if args.action in {"create", "update"}:
+            return _create_or_update(args, settings, out, err, stdin)
+        if args.action in {"enable", "disable"}:
+            return _set_status(args, settings, out, err, stdin)
+        if args.action == "enqueue":
+            return _enqueue(args, settings, out)
+        if args.action in {"cancel", "retry"}:
+            return _cancel_or_retry(args, settings, out)
+        return _view(args, settings, out, err)
+    except _UsageError as exc:
+        print(terminal_safe(f"error: {exc}"), file=err)
+        return EXIT_USAGE
+    except (StorageError, PluginError, ConfigurationError) as exc:
+        print(terminal_safe(f"error: {exc.message}"), file=err)
+        return EXIT_FAILED
+
+
+# ---------------------------------------------------------------- reading
+def _store(settings: Settings) -> SQLiteAgentStore | None:
+    """The store, or None when there is nothing to read. Looking must not
+    create or migrate a database."""
+    path = settings.database_path()
+    return open_store(path) if has_agent_tables(path) else None
+
+
+def _agent(settings: Settings, agent_id: str) -> tuple[SQLiteAgentStore, AgentRecord]:
+    store = _store(settings)
+    agent = None if store is None else store.get_agent(settings.scope(), agent_id)
+    if store is None or agent is None:
+        raise StorageError(f"there is no agent {agent_id} for {settings.scope()}")
+    return store, agent
+
+
+def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
+    store, scope = _store(settings), settings.scope()
+    if args.action == "list":
+        agents = () if store is None else store.list_agents(scope)
+        counts = {m.agent_id: m for m in (() if store is None else store.metrics(scope))}
+        if args.json:
+            print(
+                json.dumps({"agents": [_agent_json(agent) for agent in agents]}, indent=2), file=out
+            )
+            return EXIT_OK
+        print(terminal_safe(f"Agents for {scope}:"), file=out)
+        if not agents:
+            print("  (none: `vanthor agents create ID --tool NAME` registers one)", file=out)
+        for agent in agents:
+            queued = dict(counts[agent.id].tasks).get("queued", 0) if agent.id in counts else 0
+            line = (
+                f"  {agent.id:<24} {agent.status:<9} {queued:>4} queued  "
+                f"tools: {', '.join(agent.config.tools) or 'none'}  {agent.config.description}"
+            )
+            print(terminal_safe(line.rstrip()), file=out)
+        return EXIT_OK
+    if args.action == "show":
+        found, agent = _agent(settings, args.agent)
+        (metrics,) = found.metrics(scope, agent_id=agent.id)
+        if args.json:
+            shown = {**_agent_json(agent), "metrics": _metrics_json(metrics)}
+            print(json.dumps(shown, indent=2), file=out)
+            return EXIT_OK
+        for line in _agent_lines(agent.id, agent.config, agent.status):
+            print(terminal_safe(line), file=out)
+        for line in _metrics_lines(metrics):
+            print(terminal_safe(line), file=out)
+        return EXIT_OK
+    if args.action == "task":
+        task = None if store is None else store.get_task(scope, args.task)
+        if store is None or task is None:
+            raise StorageError(f"there is no task {args.task} for {scope}")
+        runs = store.list_runs(scope, task_id=task.id, limit=100)
+        if args.json:
+            shown = {**_task_json(task, full=True), "runs": [_run_json(run) for run in runs]}
+            print(json.dumps(shown, indent=2), file=out)
+            return EXIT_OK
+        _print_task(task, runs, out)
+        return EXIT_OK
+    if not 1 <= getattr(args, "limit", 1) <= 1000:
+        raise _UsageError("--limit must be between 1 and 1000")
+    if args.action == "tasks":
+        status: TaskStatus | None = args.status
+        tasks = (
+            ()
+            if store is None
+            else store.list_tasks(scope, status=status, agent_id=args.agent, limit=args.limit)
+        )
+        if args.json:
+            print(json.dumps({"tasks": [_task_json(task) for task in tasks]}, indent=2), file=out)
+            return EXIT_OK
+        if not tasks:
+            print(terminal_safe(f"No tasks for {scope}."), file=out)
+        for task in tasks:
+            print(terminal_safe(_task_line(task)), file=out)
+        return EXIT_OK
+    if args.action == "history":
+        runs = (
+            () if store is None else store.list_runs(scope, agent_id=args.agent, limit=args.limit)
+        )
+        if args.json:
+            print(json.dumps({"runs": [_run_json(run) for run in runs]}, indent=2), file=out)
+            return EXIT_OK
+        if not runs:
+            print(terminal_safe(f"No runs for {scope}."), file=out)
+        for run in runs:
+            print(terminal_safe(_run_line(run)), file=out)
+        return EXIT_OK
+    all_metrics = () if store is None else store.metrics(scope, agent_id=args.agent)
+    if args.agent is not None and not all_metrics:
+        raise StorageError(f"there is no agent {args.agent} for {scope}")
+    if args.json:
+        shown_metrics = {"agents": [_metrics_json(metrics) for metrics in all_metrics]}
+        print(json.dumps(shown_metrics, indent=2), file=out)
+        return EXIT_OK
+    if not all_metrics:
+        print(terminal_safe(f"No agents for {scope}."), file=out)
+    for metrics in all_metrics:
+        print(terminal_safe(f"{metrics.agent_id}:"), file=out)
+        for line in _metrics_lines(metrics):
+            print(terminal_safe(line), file=out)
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------- changes
+def _config(args: argparse.Namespace, base: AgentConfig) -> AgentConfig:
+    """``base`` with what was typed. An option that was not given keeps its value."""
+    changes: dict[str, object] = {}
+    for option in (
+        "description",
+        "instructions",
+        "provider",
+        "model",
+        "max_iterations",
+        "max_tool_calls",
+        "max_total_tokens",
+        "max_attempts",
+    ):
+        value = getattr(args, option)
+        if value is not None:
+            changes[option] = value
+    if args.timeout is not None:
+        changes["timeout_seconds"] = args.timeout
+    if args.max_cost is not None:
+        try:
+            changes["max_cost"] = Decimal(args.max_cost)
+        except InvalidOperation:
+            raise _UsageError("--max-cost must be a number, for example 0.25") from None
+    if getattr(args, "no_tools", False):
+        changes["tools"] = ()
+    elif args.tool:
+        changes["tools"] = tuple(dict.fromkeys(args.tool))
+    if getattr(args, "no_approve", False):
+        changes["preapproved"] = ()
+    elif args.approve:
+        changes["preapproved"] = tuple(dict.fromkeys(args.approve))
+    try:
+        return AgentConfig.model_validate({**base.model_dump(), **changes})
+    except ValidationError as exc:
+        problems = "; ".join(
+            f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}".lstrip(": ")
+            for error in exc.errors()
+        )
+        raise _UsageError(f"this is not a configuration an agent can have: {problems}") from exc
+
+
+def _confirmed(question: str, args: argparse.Namespace, stdin: TextIO, err: TextIO) -> str | None:
+    """How the change was confirmed, or None (after saying so) when it wasn't."""
+    approved, method = confirm(question, stdin=stdin, err=err, assume_yes=args.yes)
+    if approved:
+        return method
+    reason = (
+        "there is no terminal to ask on: use --yes to confirm"
+        if method == "non_interactive"
+        else "not confirmed"
+    )
+    print(f"Nothing was changed ({reason}).", file=err)
+    return None
+
+
+def _create_or_update(
+    args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
+) -> int:
+    scope, creating = settings.scope(), args.action == "create"
+    existing: AgentRecord | None = None
+    if creating:
+        store = _store(settings)
+        if store is not None and store.get_agent(scope, args.agent) is not None:
+            raise StorageError(
+                f"there already is an agent {args.agent} for {scope}: "
+                f"`vanthor agents update {args.agent}` changes it"
+            )
+        # The limits a run has today, written down: from now on they are the
+        # agent's, whatever the environment of the thing that starts it says.
+        base = AgentConfig(
+            max_iterations=settings.max_iterations,
+            max_tool_calls=settings.max_tool_calls,
+            timeout_seconds=settings.timeout_seconds,
+            max_total_tokens=settings.max_total_tokens,
+            max_cost=settings.max_cost,
+        )
+    else:
+        _found, existing = _agent(settings, args.agent)
+        base = existing.config
+    config = _config(args, base)
+    if existing is not None and config == existing.config:
+        print(
+            terminal_safe(f"Nothing to change: agent {args.agent} is already like that."), file=out
+        )
+        return EXIT_OK
+    known = known_tools(settings, security.load_policy(settings).document)
+    unknown = sorted(set(config.tools) - set(known))
+    if unknown:
+        raise _UsageError(
+            f"{', '.join(unknown)} is not a tool of {scope} (see `vanthor tools`): "
+            "an agent can only be given tools that exist here"
+        )
+    for line in _agent_lines(args.agent, config):
+        print(terminal_safe(line), file=err)
+    if config.max_cost is not None and settings.price_table is None:
+        print(
+            "  note: a cost limit needs prices. Without VANTHOR_PRICE_TABLE where the worker "
+            "runs, every run of this agent ends as cost_unknown after its first model call.",
+            file=err,
+        )
+    question = (
+        f"Register agent {args.agent} for {scope}? Tasks queued for it run with nobody watching."
+        if creating
+        else f"Change agent {args.agent} for {scope} to this?"
+    )
+    method = _confirmed(question, args, stdin, err)
+    if method is None:
+        return EXIT_FAILED
+    target = open_store(settings.database_path())
+    if existing is None:
+        target.create_agent(scope, args.agent, config, actor=security.actor(), confirmation=method)
+        print(terminal_safe(f"Registered agent {args.agent} for {scope}."), file=out)
+        print(
+            terminal_safe(
+                f'  `vanthor agents enqueue {args.agent} "..."` queues a task, and '
+                "`vanthor agents run-due` runs what is due."
+            ),
+            file=out,
+        )
+    else:
+        target.update_agent(
+            scope,
+            args.agent,
+            expected_revision=existing.revision,
+            config=config,
+            actor=security.actor(),
+            confirmation=method,
+        )
+        print(terminal_safe(f"Changed agent {args.agent} for {scope}."), file=out)
+    return EXIT_OK
+
+
+def _set_status(
+    args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
+) -> int:
+    scope = settings.scope()
+    store, agent = _agent(settings, args.agent)
+    wanted = "enabled" if args.action == "enable" else "disabled"
+    if agent.status == wanted:
+        print(terminal_safe(f"Nothing to change: agent {agent.id} is already {wanted}."), file=out)
+        return EXIT_OK
+    method = NOT_REQUIRED
+    if wanted == "enabled":
+        confirmed = _confirmed(
+            f"Enable agent {agent.id} for {scope}? Its queued tasks will run with nobody watching.",
+            args,
+            stdin,
+            err,
+        )
+        if confirmed is None:
+            return EXIT_FAILED
+        method = confirmed
+    store.update_agent(
+        scope,
+        agent.id,
+        expected_revision=agent.revision,
+        status="enabled" if wanted == "enabled" else "disabled",
+        actor=security.actor(),
+        confirmation=method,
+    )
+    after = (
+        "Its queued tasks can be claimed again."
+        if wanted == "enabled"
+        else "Its tasks stay queued and are not claimed. A run that is going on is not "
+        "stopped by this: `vanthor stop` does that."
+    )
+    print(terminal_safe(f"Agent {agent.id} is {wanted}. {after}"), file=out)
+    return EXIT_OK
+
+
+def _enqueue(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
+    scope = settings.scope()
+    store, agent = _agent(settings, args.agent)
+    available: datetime | None = None
+    if args.not_before is not None:
+        try:
+            available = datetime.fromisoformat(args.not_before)
+        except ValueError:
+            available = None
+        if available is None or available.tzinfo is None:
+            raise _UsageError(
+                "--not-before must be a date and time with a time zone, "
+                "for example 2026-11-27T06:00:00Z"
+            )
+    if args.max_attempts is not None and not 1 <= args.max_attempts <= MAX_ATTEMPTS:
+        raise _UsageError(f"--max-attempts must be between 1 and {MAX_ATTEMPTS}")
+    if not args.objective.strip():
+        raise _UsageError("the objective must not be empty")
+    task = store.enqueue(
+        scope,
+        agent.id,
+        args.objective,
+        actor=security.actor(),
+        max_attempts=args.max_attempts,
+        available_at=available,
+    )
+    if args.json:
+        print(json.dumps(_task_json(task, full=True), indent=2), file=out)
+        return EXIT_OK
+    print(terminal_safe(f"Queued task {task.id} for agent {agent.id} ({scope})."), file=out)
+    if agent.status != "enabled":
+        print(
+            terminal_safe(
+                f"  Agent {agent.id} is disabled: the task waits until "
+                f"`vanthor agents enable {agent.id}`."
+            ),
+            file=out,
+        )
+    return EXIT_OK
+
+
+def _cancel_or_retry(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
+    store, scope = _store(settings), settings.scope()
+    if store is None:
+        raise StorageError(f"there is no task {args.task} for {scope}")
+    if args.action == "cancel":
+        task = store.cancel_task(scope, args.task, actor=security.actor())
+        print(terminal_safe(f"Cancelled task {task.id}. It will not run."), file=out)
+    else:
+        task = store.retry_task(scope, args.task, actor=security.actor())
+        print(
+            terminal_safe(
+                f"Task {task.id} is queued again (attempt {task.attempts + 1} of "
+                f"{task.max_attempts})."
+            ),
+            file=out,
+        )
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------- showing
+def _stamp(moment: datetime | None) -> str:
+    return "-" if moment is None else f"{moment.astimezone(UTC):%Y-%m-%d %H:%M:%S}"
+
+
+def _iso(moment: datetime | None) -> str | None:
+    return None if moment is None else moment.astimezone(UTC).isoformat()
+
+
+def _limits_text(config: AgentConfig) -> str:
+    parts = [
+        f"{config.max_iterations} model calls",
+        f"{config.max_tool_calls} tool calls",
+        f"{config.timeout_seconds:g} s",
+    ]
+    if config.max_total_tokens is not None:
+        parts.append(f"{config.max_total_tokens} tokens")
+    if config.max_cost is not None:
+        parts.append(f"cost {format_money(config.max_cost)}")
+    return ", ".join(parts)
+
+
+def _agent_lines(agent_id: str, config: AgentConfig, status: str = "") -> list[str]:
+    lines = [f"Agent {agent_id}" + (f" ({status})" if status else "")]
+    if config.description:
+        lines.append(f"  description:   {config.description}")
+    lines += [
+        f"  provider:      {config.provider or "the worker's (VANTHOR_PROVIDER)"}",
+        f"  model:         {config.model or "the worker's (VANTHOR_MODEL)"}",
+        f"  tools:         {', '.join(config.tools) or 'none'}",
+        "  approved beforehand, every call: "
+        + (", ".join(config.preapproved) or "none (a tool that needs approval is declined)"),
+        f"  each run:      at most {_limits_text(config)}",
+        f"  each task:     at most {config.max_attempts} attempt(s)",
+    ]
+    if config.instructions:
+        lines.append(f"  instructions:  {config.instructions}")
+    return lines
+
+
+def _agent_json(agent: AgentRecord) -> dict[str, object]:
+    return {
+        "id": agent.id,
+        "status": agent.status,
+        "config": agent.config.model_dump(mode="json"),
+        "created_at": _iso(agent.created_at),
+        "updated_at": _iso(agent.updated_at),
+    }
+
+
+def _task_line(task: TaskRecord) -> str:
+    objective = " ".join(task.objective.split())
+    if len(objective) > MAX_OBJECTIVE_SHOWN:
+        objective = objective[: MAX_OBJECTIVE_SHOWN - 3] + "..."
+    detail = f" ({task.error_code})" if task.error_code and task.status != "completed" else ""
+    return (
+        f"{task.id}  {task.agent_id:<16} {task.status + detail:<28} "
+        f"{task.attempts}/{task.max_attempts}  {_stamp(task.updated_at)}  {objective}"
+    )
+
+
+def _task_json(task: TaskRecord, *, full: bool = False) -> dict[str, object]:
+    shown: dict[str, object] = {
+        "id": task.id,
+        "agent": task.agent_id,
+        "status": task.status,
+        "attempts": task.attempts,
+        "max_attempts": task.max_attempts,
+        "run_count": task.runs,
+        "objective": task.objective,
+        "available_at": _iso(task.available_at),
+        "created_at": _iso(task.created_at),
+        "started_at": _iso(task.started_at),
+        "finished_at": _iso(task.finished_at),
+        "worker": task.lease_owner or None,
+        "lease_expires_at": _iso(task.lease_expires_at),
+        "execution_id": task.execution_id or None,
+        "error_code": task.error_code or None,
+    }
+    if full:
+        shown["result"] = task.result
+        shown["error_message"] = task.error_message or None
+    return shown
+
+
+def _print_task(task: TaskRecord, runs: tuple[RunRecord, ...], out: TextIO) -> None:
+    lines = [
+        f"Task {task.id} for agent {task.agent_id}: {task.status}",
+        f"  attempts:   {task.attempts} of {task.max_attempts}",
+        f"  queued:     {_stamp(task.created_at)} UTC",
+    ]
+    if task.status == "queued":
+        lines.append(f"  not before: {_stamp(task.available_at)} UTC")
+    if task.status == "running":
+        lines.append(
+            f"  claimed by: {task.lease_owner}, lease until {_stamp(task.lease_expires_at)} UTC"
+        )
+    if task.finished_at is not None:
+        lines.append(f"  ended:      {_stamp(task.finished_at)} UTC")
+    if task.error_code:
+        lines.append(f"  last error: {task.error_code}: {task.error_message}")
+    for line in lines:
+        print(terminal_safe(line), file=out)
+    print(f"  objective:  {terminal_safe(task.objective, keep='\n\t')}", file=out)
+    if task.result is not None:
+        # Model output: untrusted text on its way to a terminal.
+        print(f"  answer:     {terminal_safe(task.result, keep='\n\t')}", file=out)
+    if runs:
+        print("  runs, newest first:", file=out)
+    for run in runs:
+        print(terminal_safe(f"    {_run_line(run)}"), file=out)
+
+
+def _run_line(run: RunRecord) -> str:
+    seconds = run.seconds
+    took = "-" if seconds is None else f"{seconds:.1f}s"
+    detail = f" ({run.error_code})" if run.error_code else ""
+    counted = "" if run.counted else " [handed back]"
+    return (
+        f"{_stamp(run.started_at)}  {run.task_id} #{run.run}  {run.agent_id:<16} "
+        f"{run.outcome + detail + counted:<32} {took:>8}  {run.model_calls} model, "
+        f"{run.tool_calls} tool  {run.execution_id or '-'}"
+    )
+
+
+def _run_json(run: RunRecord) -> dict[str, object]:
+    return {
+        "task": run.task_id,
+        "run": run.run,
+        "agent": run.agent_id,
+        "worker": run.worker,
+        "started_at": _iso(run.started_at),
+        "finished_at": _iso(run.finished_at),
+        "seconds": run.seconds,
+        "outcome": run.outcome,
+        "counted": run.counted,
+        "execution_id": run.execution_id or None,
+        "error_code": run.error_code or None,
+        "iterations": run.iterations,
+        "tool_calls": run.tool_calls,
+        "model_calls": run.model_calls,
+        "input_tokens": run.input_tokens,
+        "output_tokens": run.output_tokens,
+        "currency": run.currency or None,
+        "cost": None if run.cost is None else format_money(run.cost),
+    }
+
+
+def _metrics_lines(metrics: AgentMetrics) -> list[str]:
+    tasks = ", ".join(f"{count} {status}" for status, count in metrics.tasks if count) or "none"
+    rate = metrics.success_rate
+    lines = [
+        f"  tasks:         {tasks}",
+        f"  runs:          {metrics.runs} ended: {metrics.completed} completed, "
+        f"{metrics.failed} not completed, {metrics.abandoned} abandoned"
+        + (f" ({rate:.0%} completed)" if rate is not None else ""),
+    ]
+    if metrics.handed_back or metrics.in_progress:
+        lines.append(
+            f"                 {metrics.in_progress} running now, {metrics.handed_back} handed "
+            "back before their first model call"
+        )
+    if metrics.average_seconds is not None and metrics.longest_seconds is not None:
+        lines.append(
+            f"  duration:      {metrics.average_seconds:.1f}s on average, "
+            f"{metrics.longest_seconds:.1f}s the longest"
+        )
+    lines.append(
+        f"  usage:         {metrics.model_calls} model calls, {metrics.tool_calls} tool calls, "
+        f"{metrics.input_tokens} input and {metrics.output_tokens} output tokens"
+    )
+    known = ", ".join(f"{format_money(amount)} {currency}" for currency, amount in metrics.costs)
+    if known or metrics.cost_unknown:
+        unknown = (
+            f" ({metrics.cost_unknown} run(s) of unknown cost are not in it)"
+            if metrics.cost_unknown
+            else ""
+        )
+        lines.append(f"  known cost:    {known or '0'}{unknown}")
+    if metrics.last_run_at is not None:
+        lines.append(f"  last run:      {_stamp(metrics.last_run_at)} UTC")
+    return lines
+
+
+def _metrics_json(metrics: AgentMetrics) -> dict[str, object]:
+    return {
+        "agent": metrics.agent_id,
+        "tasks": dict(metrics.tasks),
+        "runs": metrics.runs,
+        "completed": metrics.completed,
+        "not_completed": metrics.failed,
+        "abandoned": metrics.abandoned,
+        "handed_back": metrics.handed_back,
+        "in_progress": metrics.in_progress,
+        "success_rate": metrics.success_rate,
+        "average_seconds": metrics.average_seconds,
+        "longest_seconds": metrics.longest_seconds,
+        "iterations": metrics.iterations,
+        "tool_calls": metrics.tool_calls,
+        "model_calls": metrics.model_calls,
+        "input_tokens": metrics.input_tokens,
+        "output_tokens": metrics.output_tokens,
+        "known_cost": {currency: format_money(amount) for currency, amount in metrics.costs},
+        "runs_of_unknown_cost": metrics.cost_unknown,
+        "last_run_at": _iso(metrics.last_run_at),
+    }

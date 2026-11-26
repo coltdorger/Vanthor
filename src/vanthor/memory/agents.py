@@ -1,0 +1,469 @@
+"""The agent registry and the task queue interface (ADR-0020).
+
+A *run* (``vanthor run``) needs a person at a terminal for as long as it
+lasts. An *agent* is what lets work happen without one: a stored identity
+with its own configuration, a queue of tasks addressed to it, and a record
+of every attempt to carry one out. This module says *what* the registry and
+the queue do and has no SQL in it. The SQLite adapter is
+:mod:`vanthor.memory.sqlite_agents`.
+
+**An agent is configuration a person stored.** Which tools it may be shown,
+which of them were approved beforehand, which model answers it and the limits
+of each of its runs are all in :class:`AgentConfig`. Nothing in it is read
+from a model, and no tool can change it.
+
+**A task is run under a lease.** A worker does not *look for* a task and then
+run it: two workers that start together would both find the same one. It
+*claims* the task under the database's write lock, and the claim carries
+
+* a **lease**: until when the task belongs to this worker. A worker that is
+  alive extends it (:meth:`TaskQueue.heartbeat`). One that died stops
+  extending it, and after it has run out anyone may recover the task
+  (:meth:`TaskQueue.recover_expired`).
+* a **lease token**: a random value written with the claim. Every later
+  write by the worker names it. A worker whose lease was recovered still
+  holds the old token, so its late result is refused instead of overwriting
+  whatever happened to the task since (a "fencing token").
+
+**What "at most once" means here.** Nothing can make a task run *exactly*
+once across a crash: a worker that dies cannot say how far it got. So the
+choice is between running it again (and maybe doing something twice) and not
+running it again (and maybe not doing it). The task says which:
+``max_attempts`` is how many attempts it may have, and it is 1 unless a
+person asked for more. A task that has used its attempts and did not complete
+is ``failed``, visibly, until a person retries it. It is never run a second
+time by accident and never silently dropped.
+
+**An attempt that did nothing is handed back.** A run that ended before it
+made its first model call (the workspace's budget had nothing left, the stop
+file appeared) did no work and had no effect. It does not use up one of the
+task's attempts: the task goes back to the queue, to be tried again later.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal
+from typing import Annotated, Literal, Protocol, Self, runtime_checkable
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
+
+AgentStatus = Literal["enabled", "disabled"]
+# ``queued``: waiting for a worker. ``running``: claimed, under a lease.
+# ``completed``: a run produced an answer. ``failed``: its attempts are used
+# up and none completed. ``cancelled``: a person took it out of the queue.
+TaskStatus = Literal["queued", "running", "completed", "failed", "cancelled"]
+TASK_STATUSES: tuple[TaskStatus, ...] = ("queued", "running", "completed", "failed", "cancelled")
+# A task in one of these is over. Only a person's ``retry`` reopens it.
+FINAL_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
+
+# How an attempt ended. The execution's terminal state, or one of two words
+# for an attempt that has no execution to ask: ``running`` (not ended yet)
+# and ``abandoned`` (its lease ran out: the worker died or lost the task).
+RUNNING = "running"
+ABANDONED = "abandoned"
+COMPLETED = "completed"
+LEASE_EXPIRED = "lease_expired"
+
+MAX_OBJECTIVE_CHARS = 20_000
+MAX_RESULT_CHARS = 100_000
+MAX_ERROR_CHARS = 500
+MAX_INSTRUCTIONS_CHARS = 4_000
+MAX_DESCRIPTION_CHARS = 200
+MAX_AGENT_TOOLS = 64
+MAX_ATTEMPTS = 10
+MIN_LEASE_SECONDS = 5.0
+MAX_LEASE_SECONDS = 3600.0
+DEFAULT_LEASE_SECONDS = 120.0
+# How long after its run's time limit a claim can still be extended. A run
+# ends at its time limit, so a lease that is still being extended after this
+# belongs to a worker that is stuck, and the task is recovered from it.
+LEASE_GRACE_SECONDS = 60.0
+# How long a task that was handed back, or is to be tried again, waits.
+DEFAULT_RETRY_DELAY_SECONDS = 300.0
+
+# The shape of a tool name (``vanthor.tools.base``), written out because
+# memory/ imports nothing but core/.
+TOOL_NAME_PATTERN = r"^[a-z][a-z0-9_]{0,63}$"
+Amount = Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
+ToolName = Annotated[str, Field(pattern=TOOL_NAME_PATTERN)]
+
+
+class _Frozen(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class AgentConfig(_Frozen):
+    """What a person decided about one agent. Stored as one JSON document.
+
+    The limits are the limits of *each run* of the agent. They are stored
+    with the agent, not read from the environment of whatever starts the
+    worker, so a task runs under the same bounds from a terminal, from cron
+    and from Task Scheduler. The numeric bounds are those of the runtime's
+    own ``ExecutionLimits``: a stored agent can't ask for more than a run
+    can be given.
+    """
+
+    description: str = Field(default="", max_length=MAX_DESCRIPTION_CHARS)
+    # Added to the system prompt of every run. Written by the operator: it
+    # is configuration, like the system prompt itself.
+    instructions: str = Field(default="", max_length=MAX_INSTRUCTIONS_CHARS)
+    # None: whatever the worker's environment configures (VANTHOR_PROVIDER,
+    # VANTHOR_MODEL).
+    provider: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_]{0,31}$")
+    model: str | None = Field(default=None, min_length=1, max_length=128)
+    # The tools a run of this agent is shown. Empty means none. It only ever
+    # narrows: every call still gets the workspace policy's decision.
+    tools: tuple[ToolName, ...] = Field(default=(), max_length=MAX_AGENT_TOOLS)
+    # Tools the operator approved beforehand. In a background run nobody can
+    # be asked, so a tool that needs approval runs only if it is named here.
+    preapproved: tuple[ToolName, ...] = Field(default=(), max_length=MAX_AGENT_TOOLS)
+    max_iterations: int = Field(default=8, ge=1, le=100)
+    max_tool_calls: int = Field(default=16, ge=0, le=500)
+    timeout_seconds: float = Field(default=60.0, gt=0, le=3600)
+    max_total_tokens: int | None = Field(default=None, gt=0)
+    max_cost: Amount | None = None
+    # How many attempts a task of this agent gets unless its enqueue says
+    # otherwise. 1: a task whose run did not complete is never run again
+    # without a person.
+    max_attempts: int = Field(default=1, ge=1, le=MAX_ATTEMPTS)
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        if len(set(self.tools)) != len(self.tools):
+            raise ValueError("a tool is named twice")
+        extra = sorted(set(self.preapproved) - set(self.tools))
+        if extra:
+            raise ValueError(
+                f"{', '.join(extra)} is approved beforehand but is not one of the agent's tools"
+            )
+        if len(set(self.preapproved)) != len(self.preapproved):
+            raise ValueError("a tool is approved twice")
+        return self
+
+
+class AgentRecord(_Frozen):
+    """One registered agent. Its ID is its identity and is never reused:
+    an agent can be disabled, and there is no call that removes one."""
+
+    id: str = Field(pattern=IDENTIFIER_PATTERN)
+    scope: Scope
+    status: AgentStatus
+    config: AgentConfig
+    # Replaced on every change. A worker that prepared a run with one
+    # revision claims the task only if the agent still has it.
+    revision: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class TaskRecord(_Frozen):
+    """One task in the queue, in whatever state it is."""
+
+    id: str = Field(pattern=IDENTIFIER_PATTERN)
+    scope: Scope
+    agent_id: str
+    objective: str
+    status: TaskStatus
+    # Attempts that count against ``max_attempts``.
+    attempts: int = Field(ge=0)
+    max_attempts: int = Field(ge=1)
+    # Every claim, counted or handed back. Numbers the task's runs.
+    runs: int = Field(ge=0)
+    # Not claimed before this moment.
+    available_at: datetime
+    created_at: datetime
+    updated_at: datetime
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    lease_owner: str = ""
+    lease_expires_at: datetime | None = None
+    # The last run's execution, answer and error. The answer is model
+    # output: untrusted text, to be shown as data.
+    execution_id: str = ""
+    result: str | None = None
+    error_code: str = ""
+    error_message: str = ""
+
+    def is_due(self, now: datetime) -> bool:
+        return self.status == "queued" and self.available_at <= now
+
+    def lease_expired(self, now: datetime) -> bool:
+        return (
+            self.status == "running"
+            and self.lease_expires_at is not None
+            and self.lease_expires_at <= now
+        )
+
+
+class Claim(_Frozen):
+    """A task this worker now holds, and what it needs to run it."""
+
+    task: TaskRecord
+    agent: AgentRecord
+    # Names this claim in every later write. Never shown and never logged.
+    lease_token: str = Field(min_length=16)
+    # Which of the task's runs this is, from 1.
+    run: int = Field(ge=1)
+
+
+class TaskOutcome(_Frozen):
+    """What a worker reports when a run has ended."""
+
+    # The execution's terminal state (``completed``, ``failed``, ...).
+    state: str = Field(pattern=r"^[a-z_]{1,32}$")
+    execution_id: str = Field(default="", max_length=64)
+    # False when the run ended before its first model call: nothing was
+    # done, and the attempt is handed back instead of counted.
+    attempted: bool = True
+    result: str | None = Field(default=None, max_length=MAX_RESULT_CHARS)
+    error_code: str = Field(default="", max_length=64)
+    error_message: str = Field(default="", max_length=MAX_ERROR_CHARS)
+    iterations: int = Field(default=0, ge=0)
+    tool_calls: int = Field(default=0, ge=0)
+    model_calls: int = Field(default=0, ge=0)
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    currency: str = Field(default="", pattern=r"^([A-Z]{3})?$")
+    # None when the run's cost can't be computed.
+    cost: Amount | None = None
+
+
+class Finished(_Frozen):
+    """The answer to a worker's report."""
+
+    # False: the claim was no longer this worker's (its lease ran out and
+    # the task was recovered, or a person changed the task). Nothing was
+    # written, and the task is whatever it has become since.
+    accepted: bool
+    task: TaskRecord | None = None
+
+
+class RunRecord(_Frozen):
+    """One attempt at one task: a line of an agent's history."""
+
+    task_id: str
+    run: int = Field(ge=1)
+    agent_id: str
+    worker: str
+    started_at: datetime
+    finished_at: datetime | None = None
+    # ``running``, ``abandoned``, or the execution's terminal state.
+    outcome: str
+    # Whether it used up one of the task's attempts.
+    counted: bool = True
+    execution_id: str = ""
+    error_code: str = ""
+    iterations: int = Field(default=0, ge=0)
+    tool_calls: int = Field(default=0, ge=0)
+    model_calls: int = Field(default=0, ge=0)
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    currency: str = ""
+    cost: Amount | None = None
+
+    @property
+    def seconds(self) -> float | None:
+        """How long it took, or None while it has no end."""
+        if self.finished_at is None:
+            return None
+        return max(0.0, (self.finished_at - self.started_at).total_seconds())
+
+
+class Recovered(_Frozen):
+    """A task taken back from a worker whose lease ran out."""
+
+    task: TaskRecord
+    worker: str
+    # True: back in the queue, it has attempts left. False: failed.
+    requeued: bool
+
+
+class AgentMetrics(_Frozen):
+    """What one agent's recorded runs add up to."""
+
+    agent_id: str
+    # Tasks by status, as ``(status, count)`` in the order of TASK_STATUSES.
+    tasks: tuple[tuple[str, int], ...] = ()
+    # Runs that have ended, by how. ``handed_back`` did nothing and are in
+    # none of the others, and in none of the figures below.
+    runs: int = Field(default=0, ge=0)
+    completed: int = Field(default=0, ge=0)
+    failed: int = Field(default=0, ge=0)
+    abandoned: int = Field(default=0, ge=0)
+    handed_back: int = Field(default=0, ge=0)
+    in_progress: int = Field(default=0, ge=0)
+    # Seconds, over the runs that ended and were not abandoned (an abandoned
+    # run has no end of its own, only the moment it was noticed).
+    average_seconds: float | None = None
+    longest_seconds: float | None = None
+    iterations: int = Field(default=0, ge=0)
+    tool_calls: int = Field(default=0, ge=0)
+    model_calls: int = Field(default=0, ge=0)
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    # The known part of the cost, per currency: two currencies are never
+    # added. ``cost_unknown`` runs made model calls whose cost is not known.
+    costs: tuple[tuple[str, Decimal], ...] = ()
+    cost_unknown: int = Field(default=0, ge=0)
+    last_run_at: datetime | None = None
+
+    @property
+    def success_rate(self) -> float | None:
+        """Completed runs out of the runs that ended, or None with none."""
+        return self.completed / self.runs if self.runs else None
+
+
+@runtime_checkable
+class AgentRegistry(Protocol):
+    """Registered agents, isolated by scope. Changed only by a person's
+    commands, and every change is written with its audit record in one
+    transaction.
+
+    Every method raises :class:`~vanthor.core.errors.StorageError` when the
+    storage fails or the change can't be made.
+    """
+
+    def get_agent(self, scope: Scope, agent_id: str) -> AgentRecord | None: ...
+
+    def list_agents(self, scope: Scope) -> tuple[AgentRecord, ...]: ...
+
+    def create_agent(
+        self, scope: Scope, agent_id: str, config: AgentConfig, *, actor: str, confirmation: str
+    ) -> AgentRecord:
+        """Register a new agent, enabled. An ID that exists is an error."""
+        ...
+
+    def update_agent(
+        self,
+        scope: Scope,
+        agent_id: str,
+        *,
+        expected_revision: str,
+        config: AgentConfig | None = None,
+        status: AgentStatus | None = None,
+        actor: str,
+        confirmation: str,
+    ) -> AgentRecord:
+        """Change an agent's configuration or status, if it is still the
+        agent the caller looked at (``expected_revision``)."""
+        ...
+
+
+@runtime_checkable
+class TaskQueue(Protocol):
+    """A durable queue of tasks, isolated by scope.
+
+    Every method raises :class:`~vanthor.core.errors.StorageError` when the
+    storage fails.
+    """
+
+    def enqueue(
+        self,
+        scope: Scope,
+        agent_id: str,
+        objective: str,
+        *,
+        actor: str,
+        max_attempts: int | None = None,
+        available_at: datetime | None = None,
+    ) -> TaskRecord:
+        """Add a task for a registered agent. ``max_attempts`` defaults to
+        the agent's."""
+        ...
+
+    def get_task(self, scope: Scope, task_id: str) -> TaskRecord | None: ...
+
+    def list_tasks(
+        self,
+        scope: Scope,
+        *,
+        status: TaskStatus | None = None,
+        agent_id: str | None = None,
+        limit: int = 50,
+    ) -> tuple[TaskRecord, ...]:
+        """The scope's newest tasks, newest first."""
+        ...
+
+    def next_due(self, scope: Scope, *, agent_id: str | None = None) -> TaskRecord | None:
+        """The task a worker would claim next, changing nothing: the oldest
+        queued task of an enabled agent whose time has come."""
+        ...
+
+    def claim(
+        self,
+        scope: Scope,
+        task_id: str,
+        *,
+        worker: str,
+        agent_revision: str,
+        lease_seconds: float = DEFAULT_LEASE_SECONDS,
+    ) -> Claim | None:
+        """Take a task, if it is still there to take.
+
+        None when the task is no longer queued and due, or its agent is not
+        enabled or is not at ``agent_revision`` any more: whatever the
+        worker prepared was prepared for a different state of the world, so
+        it looks again. The claim and its audit record are one write.
+        """
+        ...
+
+    def heartbeat(
+        self,
+        scope: Scope,
+        task_id: str,
+        lease_token: str,
+        *,
+        lease_seconds: float = DEFAULT_LEASE_SECONDS,
+    ) -> bool:
+        """Extend a claim. False when it is no longer this worker's: the
+        worker must stop working on the task."""
+        ...
+
+    def finish(
+        self,
+        scope: Scope,
+        task_id: str,
+        lease_token: str,
+        outcome: TaskOutcome,
+        *,
+        retry_delay_seconds: float = DEFAULT_RETRY_DELAY_SECONDS,
+    ) -> Finished:
+        """Report how a claimed task's run ended. Written only if the claim
+        is still this worker's."""
+        ...
+
+    def recover_expired(self, scope: Scope) -> tuple[Recovered, ...]:
+        """Take back every task whose lease has run out.
+
+        Its run is recorded as ``abandoned`` and counts as an attempt:
+        nobody knows how far it got. The task returns to the queue if it has
+        attempts left and is ``failed`` otherwise.
+        """
+        ...
+
+    def cancel_task(self, scope: Scope, task_id: str, *, actor: str) -> TaskRecord:
+        """Take a queued task out of the queue. Any other task is an error."""
+        ...
+
+    def retry_task(self, scope: Scope, task_id: str, *, actor: str) -> TaskRecord:
+        """Put a failed or cancelled task back in the queue with one more
+        attempt. A person's decision that running it again is safe."""
+        ...
+
+    def list_runs(
+        self,
+        scope: Scope,
+        *,
+        agent_id: str | None = None,
+        task_id: str | None = None,
+        limit: int = 50,
+    ) -> tuple[RunRecord, ...]:
+        """The scope's newest runs, newest first."""
+        ...
+
+    def metrics(self, scope: Scope, *, agent_id: str | None = None) -> tuple[AgentMetrics, ...]:
+        """One line per registered agent (or for the one named)."""
+        ...

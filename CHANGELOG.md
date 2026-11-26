@@ -6,6 +6,43 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **v0.5 slice 1: persistent agents and background tasks** (ADR-0020, which has the plan for
+  the milestone, the tradeoffs, and fourteen decisions for the founder).
+  - **An agent registry.** `vanthor agents create | list | show | update | enable | disable`.
+    An agent is a stored identity for one user and workspace: the tools its runs are shown
+    (none unless named with `--tool`), the tools approved beforehand (`--approve`), a provider
+    and model, standing instructions, the limits of each run and how many attempts a task gets.
+    Creating, changing and enabling one is confirmed by a person (typed, or `--yes`) and
+    written to the audit log with the hash of its configuration. An ID is never reused and
+    there is no delete.
+  - **A durable task queue.** `vanthor agents enqueue | tasks | task | cancel | retry`. A task
+    is an objective addressed to an agent, optionally `--not-before` a moment. Its answer is
+    stored with it.
+  - **Background execution without a daemon.** `vanthor agents run-due` takes back the tasks of
+    workers that died, runs the tasks that are due one after the other, and exits. It is made
+    to be started by cron or Task Scheduler, asks nothing, opens no listener and starts no
+    process. Exit code 1 when a task it ran did not complete or it could not start one.
+  - **Leases and recovery.** A worker claims a task under the database's write lock, with a
+    lease it keeps extending and a random token every later write names. A dead worker's task
+    is taken back by the next start. A worker that was only slow can't overwrite what happened
+    since. By default a task has one attempt: after a crash it is `failed (lease_expired)`
+    until `vanthor agents retry`, because nobody knows how far the run got. `--max-attempts`
+    opts in to running it again. A run that ended before its first model call is handed back
+    without using an attempt.
+  - **The v0.4 controls apply to background runs.** They are built by the same code as
+    `vanthor run`: workspace policy, plugins, budgets, stop file. Nobody is ever asked: a tool
+    that needs approval runs only if it was approved for that agent beforehand, on a terminal
+    or not. The audit log is always on, and every claim, end and recovery of a task is a
+    record in the same transaction as the change.
+  - **Run history and metrics.** `vanthor agents history` and `vanthor agents metrics`: every
+    attempt, and per agent the runs, completed, abandoned, durations, tokens and known cost.
+  - Migration 7 (`agents`, `agent_tasks`, `agent_runs`). Eight audit event types (`agent.*`,
+    `task.*`), shown by `vanthor audit list` with the agent, task and worker.
+  - Tests: the release gate through the real CLI in separate processes with no terminal, and a
+    real worker process that dies in the middle of a task (`tests/security/test_agent_security.py`).
+
 ### Fixed
 
 - Review fixes for v0.4 slice 3, the plugin host (ADR-0019, section 9, which explains each

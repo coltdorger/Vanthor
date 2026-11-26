@@ -11,7 +11,7 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 | v0.2 | Intelligence gateway | Dec 2026 | Same workflows across multiple providers with no core changes | 🟡 |
 | v0.3 | Persistent memory | Jan 2027 | Resume conversations and retrieve project knowledge across sessions | 🟡 |
 | v0.4 | Extensibility & security | Feb 2027 | Controlled plugins, enforceable permissions across isolated workspaces | 🟡 |
-| v0.5 | Persistent agents | Mar 2027 | A background agent completes bounded tasks without an interactive session | ⬜ |
+| v0.5 | Persistent agents | Mar 2027 | A background agent completes bounded tasks without an interactive session | 🟡 |
 | v0.6 | Multi-agent orchestration | Apr 2027 | Specialized agents collaborate with observable histories | ⬜ |
 | v0.7 | Forge | May 2027 | Approved engineering assignment, from requirements to tested PR | ⬜ |
 | v0.8 | Enterprise & Mission Control | Jun – Jul 2027 | Simulated end-to-end enterprise workflow | ⬜ |
@@ -102,3 +102,33 @@ validation after the policy decision is acceptable for hosted plugins, a real sa
 child, Windows process trees, whether `in_process` should survive, and resource limits.
 
 **Agent:** Claude Code. Slices 1 to 3 are merged into `milestone/v0.4` (PRs #54, #56, #58), and go to `main` together. Slice 4 starts with the HTTP API. Deferred review findings: #55, #57, #59.
+
+## v0.5 Persistent autonomous agents: progress
+
+The plan is [ADR-0020](docs/decisions/0020-v05-plan-persistent-autonomous-agents.md), in four
+slices. Slice 1 (the release-gate core) is implemented on `feat/v05-agents`. The release gate
+has an end-to-end test that runs the real CLI in separate processes with no terminal
+(`tests/security/test_agent_security.py`), with the mock provider, and a second one in which a
+real worker process dies in the middle of a task. Nothing has been tried yet with a real model,
+with cron or with Task Scheduler.
+
+| Objective | Status |
+|---|---|
+| Agent registry (`vanthor agents create \| list \| show \| update \| enable \| disable`) | ✅ slice 1. An ID is never reused and there is no delete |
+| Agent configuration (tools, pre-approved tools, provider and model, instructions, run limits, attempts) | ✅ slice 1. One validated document per agent, every change confirmed and audited |
+| Persistent agent identities | 🟡 slice 1: the ID is in every task, run, event and audit record. An agent's own memory across tasks is slice 4 |
+| Task queues (`agents enqueue \| tasks \| task \| cancel \| retry`) | ✅ slice 1. Durable, first in first out, per workspace |
+| Background execution (`agents run-due`) | ✅ slice 1. A command that runs what is due and exits, for cron or Task Scheduler. No daemon, no listener. A polling loop is slice 2 |
+| Execution recovery | ✅ slice 1. Leases with heartbeats and fencing tokens. One attempt by default: a task whose worker died is `failed` until a person retries it. A run that made no model call is handed back |
+| Agent performance tracking (`agents history`, `agents metrics`) | ✅ slice 1. Per run and per agent. Trends over time are slice 4 |
+| Task scheduler | 🟡 slice 1: `--not-before` on one task. Recurring schedules are slice 2 |
+| Internal event system | 🟡 the event bus carries the agent on every event. Stored events and triggers are slice 3 |
+
+**Waiting on the founder** (ADR-0020, "Decisions for the founder"): how background work is
+started (cron only, a polling loop, a service), the default of one attempt, approvals with
+nobody there (a stored list now, an inbox later), whether a pre-approval is too coarse, whether
+a background run on a hosted provider must have a spending limit, agent memory, always-on audit
+for background runs, missed schedule firings, one task at a time per agent, who may queue a
+task, retention, an `agents/` package, lease defaults, and the worker's exit code.
+
+**Agent:** Claude Code. Slice 1 is on `feat/v05-agents`, waiting for review.
