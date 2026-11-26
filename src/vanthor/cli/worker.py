@@ -109,6 +109,7 @@ from vanthor.memory.delegation import (
     DelegationRecord,
     narrowed_by_tree,
 )
+from vanthor.memory.proposals import proposal_text
 from vanthor.memory.schedules import ScheduleStore
 from vanthor.memory.sqlite_agents import SQLiteAgentStore, has_agent_tables
 from vanthor.memory.sqlite_delegation import SQLiteDelegationStore
@@ -1537,6 +1538,15 @@ def _run_claim(
             outcome = _cleaned(
                 _outcome(execution), execution, redactor(parts.stored_text_secrets())
             )
+            if outcome.result is not None and parts.audit_key:
+                # What the audit log may hold of this answer if the store
+                # proposes it as knowledge (ADR-0021, section 18): a digest
+                # under the audit key, of the text as a proposal holds it.
+                # Worked out here because the key is here, for every
+                # answer: whether one is proposed is the store's decision.
+                outcome = outcome.model_copy(
+                    update={"answer_digest": proposal_digest(parts.audit_key, outcome.result)}
+                )
         except _Unrunnable as exc:
             # Nothing ran. A counted attempt: it would end the same way
             # next time, and a person has to look.
@@ -1627,6 +1637,7 @@ def _run_claim(
     else:
         say(_ending(finished.task, outcome, handed_back=finished.handed_back))
     _report_verification(report, say, entry, task.id, finished)
+    _report_proposal(report, say, entry, task.id, finished)
     _report_below(say, entry, task.id, finished.abandoned, finished.left_running)
     _report_triggers(report, say, finished.fired, finished.trigger_notices)
     if finished.handed_back and outcome.error_code in _HALTING_CODES:
@@ -1681,6 +1692,46 @@ def _report_verification(
             )
             + ". A verdict changes nothing by itself: it is shown beside the answer"
         )
+
+
+def proposal_digest(key: bytes, text: str) -> str:
+    """What an audit record holds of a text that is, or may be, proposed
+    as knowledge: an HMAC under the audit key of the text in the form a
+    proposal stores (``memory.proposals.proposal_text``). The same function
+    for the record of the proposal and for the record of a person's
+    decision, so that the two can be compared while the key is the same."""
+    return arguments_digest(key, {"proposed_knowledge": proposal_text(text)})
+
+
+def _report_proposal(
+    report: _Report,
+    say: Callable[[str], None],
+    entry: dict[str, object],
+    task_id: str,
+    finished: Finished,
+) -> None:
+    """What the end of a task did about proposing its answer as project
+    knowledge (ADR-0021, section 18): the proposal that now waits for a
+    person, or the one that was due and was not stored. IDs and reasons
+    only: never the text."""
+    if finished.proposal:
+        entry["proposal"] = finished.proposal
+        say(
+            f"The answer of task {task_id} is proposed as project knowledge "
+            f"({finished.proposal}). It is not knowledge, and no run is shown it, unless a "
+            f"person accepts it: `vanthor knowledge proposals show {finished.proposal}`"
+        )
+    elif finished.proposal_skipped:
+        entry["proposal_skipped"] = finished.proposal_skipped
+        text = (
+            finished.proposal_note or f"the answer of task {task_id} is not proposed as knowledge"
+        )
+        if finished.proposal_skipped in {"failed", "invalid"}:
+            # Something is wrong with what is stored. The other reasons are
+            # rules doing what they are for, and are said without exit 1.
+            report.problems.append(text)
+        else:
+            say(text[:1].upper() + text[1:] + f" ({finished.proposal_skipped})")
 
 
 class _Unrunnable(Exception):

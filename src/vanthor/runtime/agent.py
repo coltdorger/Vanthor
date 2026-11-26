@@ -361,6 +361,13 @@ class AgentRuntime:
                             }
                         ),
                         **({"to_check": True} if result.to_check else {}),
+                        # That this answer and another were marked as not
+                        # agreeing (section 18): the number and the kind.
+                        **(
+                            {"conflict": result.conflict, "conflict_kind": result.conflict_kind}
+                            if result.conflict
+                            else {}
+                        ),
                     }
                     for result in execution.delegated
                 ],

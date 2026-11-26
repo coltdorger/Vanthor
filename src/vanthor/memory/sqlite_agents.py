@@ -99,6 +99,8 @@ from vanthor.memory.agents import (
 from vanthor.memory.audit import (
     AGENT_CHANGED,
     AGENT_CREATED,
+    KNOWLEDGE_PROPOSAL_SKIPPED,
+    KNOWLEDGE_PROPOSED,
     TASK_CANCELLED,
     TASK_CLAIMED,
     TASK_ENQUEUED,
@@ -111,6 +113,14 @@ from vanthor.memory.audit import (
     AuditEntry,
 )
 from vanthor.memory.delegation import MAX_TREE_TASKS, Authority, DelegationRecord
+from vanthor.memory.knowledge import content_hash
+from vanthor.memory.proposals import (
+    MAX_PENDING_PROPOSALS,
+    PROPOSAL_ACTOR,
+    ProposalSkip,
+    proposal_text,
+    why_not_text,
+)
 from vanthor.memory.sqlite import (
     DEFAULT_BUSY_TIMEOUT_SECONDS,
     LATEST_VERSION,
@@ -218,7 +228,13 @@ OLDEST_READABLE_VERSION = 7
 # look at a version 12 database selects ``'' AS verifies`` and finds no
 # check and no verdict, which is true of such a database. No statement of
 # the queue itself (which task is due, the claim) names either.
-READABLE_VERSIONS: frozenset[int] = frozenset({7, 8, 9, 10, 11, 12, 13})
+# Version 13 is read as it is too (ADR-0021, section 18.6). Migration 14
+# added one table, ``knowledge_proposals``, and changed no column. A look
+# at a version 13 database finds no proposal, which is true of it, and no
+# statement of the queue or of delegation names the table. (The other
+# half of the slice, answers that disagree, needs no schema at all: it is
+# worked out from rows a version 11 database already has.)
+READABLE_VERSIONS: frozenset[int] = frozenset({7, 8, 9, 10, 11, 12, 13, 14})
 # The schema version from which a task can have been delegated.
 DELEGATION_VERSION = 11
 # The schema version from which a delegation can carry a deadline for
@@ -226,6 +242,9 @@ DELEGATION_VERSION = 11
 WAIT_VERSION = 12
 # The schema version from which a task can check another task's answer.
 VERIFY_VERSION = 13
+# The schema version from which a delegated answer can be proposed as
+# project knowledge.
+PROPOSAL_VERSION = 14
 _TASK_COLUMNS_BEFORE_8 = (
     "id, agent_id, objective, status, attempts, max_attempts, runs, available_at, created_at, "
     "updated_at, started_at, finished_at, lease_owner, lease_expires_at, execution_id, result, "
@@ -399,6 +418,26 @@ _SQL_INSERT_CHECK = (
     "INSERT INTO agent_delegations (user_id, workspace_id, task_id, agent_id, parent_task_id, "
     "parent_agent_id, parent_run, root_task_id, depth, payer_agent_id, authority, created_at, "
     "wait_until, verifies, verdict_token) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+# Proposed knowledge (section 18). Whether this exact text was proposed
+# before in this workspace, whatever became of it, how many proposals wait
+# for a person, and the row itself.
+_SQL_PROPOSAL_BY_HASH = (
+    "SELECT id FROM knowledge_proposals WHERE user_id = ? AND workspace_id = ? "
+    "AND content_hash = ? LIMIT 1"
+)
+_SQL_COUNT_PENDING_PROPOSALS = (
+    "SELECT COUNT(*) FROM knowledge_proposals WHERE user_id = ? AND workspace_id = ? "
+    "AND status = 'pending'"
+)
+_SQL_NEXT_PROPOSAL_SEQ = (
+    "SELECT COALESCE(MAX(seq), 0) + 1 FROM knowledge_proposals "
+    "WHERE user_id = ? AND workspace_id = ?"
+)
+_SQL_INSERT_PROPOSAL = (
+    "INSERT INTO knowledge_proposals (user_id, workspace_id, id, task_id, agent_id, "
+    "parent_task_id, parent_agent_id, root_task_id, text, content_hash, char_count, status, "
+    "created_at, seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)"
 )
 _SQL_INSERT_VERDICT = (
     "INSERT INTO agent_verdicts (user_id, workspace_id, task_id, subject_task_id, verdict, "
@@ -1192,6 +1231,21 @@ class SQLiteAgentStore:
                         self._database, connection, scope, task, link, now, marked=bool(mark)
                     )
                 )
+            # Shared context (section 18), in this same write and a step of
+            # its own. Delegated work that completed: its answer is stored
+            # as a proposal for a person, if the agent that asked for the
+            # work is stored that way. A check is never proposed: it is the
+            # harness's question, and its answer is a verdict.
+            proposed = _Proposed()
+            if (
+                link is not None
+                and status == "completed"
+                and not is_check
+                and version >= PROPOSAL_VERSION
+            ):
+                proposed = propose_answer(
+                    self._database, connection, scope, task, link, outcome, now
+                )
             ended = _get_task(connection, scope, task_id)
             # A task that failed because it was handed back too often never
             # ran: every start ended before a first model call (the stop
@@ -1228,6 +1282,9 @@ class SQLiteAgentStore:
                 verification_note=checked.note,
                 verdict=checked.verdict,
                 verdict_parsed=checked.parsed,
+                proposal=proposed.proposal_id,
+                proposal_skipped=proposed.skipped,
+                proposal_note=proposed.note,
             )
 
     def recover_expired(self, scope: Scope) -> tuple[Recovered, ...]:
@@ -2324,6 +2381,178 @@ def _record_verdict(
             note=f"the verdict of task {check.id} could not be stored: {exc.message}",
         )
     return _Checked(verdict=verdict, parsed=parsed)
+
+
+# ---------------------------------------------------------------- proposals
+class _Proposed:
+    """What the end of a task did about proposing its answer as knowledge,
+    for ``Finished``."""
+
+    def __init__(self, *, proposal_id: str = "", skipped: str = "", note: str = "") -> None:
+        self.proposal_id, self.skipped, self.note = proposal_id, skipped, note
+
+
+def new_proposal_id() -> str:
+    return f"kp_{uuid.uuid4().hex[:16]}"
+
+
+def propose_answer(
+    database: SQLiteDatabase,
+    connection: Connection,
+    scope: Scope,
+    child: TaskRecord,
+    link: tuple[object, ...],
+    outcome: TaskOutcome,
+    now: datetime,
+) -> _Proposed:
+    """Store the answer of ``child`` as a proposal for the workspace's
+    project knowledge, inside the write transaction that completed it
+    (ADR-0021, section 18). ``link`` is the child's delegation row
+    (``_SQL_LINK``).
+
+    Nothing a model said decides any of this. Whether there is a proposal
+    is the stored configuration of the agent that asked for the work, read
+    now (``propose_knowledge``). What is proposed is the answer as the
+    worker handed it in (already cleaned of secrets), whole, in the form a
+    document would have. No title, no tag and no summary comes from a
+    model. A proposal is a row no retrieval reads, and no task: nothing
+    waits for it, so a proposal nobody decides holds nothing up.
+
+    A proposal that is due and is not stored leaves a
+    ``knowledge.proposal_skipped`` record with the reason. The step is a
+    savepoint: whatever goes wrong in it is undone and reported, in a
+    record of its own, and the child's ending stays recorded.
+    """
+    key = (scope.user_id, scope.workspace_id)
+    parent_id, asking_id = str(link[0]), str(link[1])
+    try:
+        with database.step(connection):
+            asking = _get_agent(connection, scope, asking_id)
+            if asking is None or not asking.config.propose_knowledge:
+                return _Proposed()
+            text = proposal_text(outcome.result)
+            digest = content_hash(text)
+            why: tuple[ProposalSkip, str] | None = None
+            unusable = why_not_text(text)
+            if not _usable_link(child, link):
+                why = ("invalid", f"the stored delegation of task {child.id} is not valid")
+            elif unusable == "empty":
+                why = ("empty", "there is no text in it")
+            elif unusable == "too_long":
+                why = (
+                    "too_long",
+                    "it is longer than a proposal may be, and a text is not proposed with "
+                    "its end cut off",
+                )
+            elif unusable is not None:
+                why = (unusable, "it holds control characters, so it is not plain text")
+            elif connection.execute(_SQL_PROPOSAL_BY_HASH, (*key, digest)).fetchone() is not None:
+                why = (
+                    "duplicate",
+                    "this exact text was proposed before, and a person is asked about a text once",
+                )
+            elif (
+                int(connection.execute(_SQL_COUNT_PENDING_PROPOSALS, key).fetchone()[0])
+                >= MAX_PENDING_PROPOSALS
+            ):
+                why = (
+                    "queue_full",
+                    f"{MAX_PENDING_PROPOSALS} proposals already wait for a person "
+                    "(`vanthor knowledge proposals list`), and that is as many as may",
+                )
+            if why is not None:
+                reason, note = why
+                append_record(
+                    connection,
+                    scope,
+                    _proposal_skipped(child, parent_id, asking_id, reason, outcome),
+                    now,
+                )
+                return _Proposed(
+                    skipped=reason,
+                    note=f"the answer of task {child.id} is not proposed as knowledge: {note}",
+                )
+            proposal_id = new_proposal_id()
+            root = str(link[3])
+            (seq,) = connection.execute(_SQL_NEXT_PROPOSAL_SEQ, key).fetchone()
+            connection.execute(
+                _SQL_INSERT_PROPOSAL,
+                (
+                    *key,
+                    proposal_id,
+                    child.id,
+                    child.agent_id,
+                    parent_id,
+                    asking_id,
+                    root,
+                    text,
+                    digest,
+                    len(text),
+                    _stamp(now),
+                    int(seq),
+                ),
+            )
+            append_record(
+                connection,
+                scope,
+                AuditEntry(
+                    type=KNOWLEDGE_PROPOSED,
+                    actor=PROPOSAL_ACTOR,
+                    execution_id=outcome.execution_id,
+                    data={
+                        "proposal": proposal_id,
+                        "task": child.id,
+                        "agent": child.agent_id,
+                        "run": child.runs,
+                        "for_task": parent_id,
+                        "for_agent": asking_id,
+                        "root_task": root,
+                        "chars": len(text),
+                        # Under the audit key, worked out by the worker: a
+                        # plain hash of a short answer can be confirmed by
+                        # guessing (ADR-0018). Left out without a key.
+                        **({"text_digest": outcome.answer_digest} if outcome.answer_digest else {}),
+                    },
+                ),
+                now,
+            )
+            return _Proposed(proposal_id=proposal_id)
+    except StorageError as exc:
+        # The step was undone, and with it any record it wrote. That a
+        # proposal was due and is not there is still said, in a step of
+        # its own.
+        _record_alone(
+            database,
+            connection,
+            scope,
+            _proposal_skipped(child, parent_id, asking_id, "failed", outcome),
+            now,
+        )
+        return _Proposed(
+            skipped="failed",
+            note=(
+                f"the answer of task {child.id} could not be proposed as knowledge: {exc.message}"
+            ),
+        )
+
+
+def _proposal_skipped(
+    child: TaskRecord, parent_id: str, asking_id: str, reason: ProposalSkip, outcome: TaskOutcome
+) -> AuditEntry:
+    """The record of a proposal that was due for ``child``'s answer and was
+    not stored. Names and a reason, never the text."""
+    return AuditEntry(
+        type=KNOWLEDGE_PROPOSAL_SKIPPED,
+        actor=PROPOSAL_ACTOR,
+        execution_id=outcome.execution_id,
+        data={
+            "task": child.id,
+            "agent": child.agent_id,
+            "for_task": parent_id,
+            "for_agent": asking_id,
+            "reason": reason,
+        },
+    )
 
 
 # ---------------------------------------------------------------- triggers

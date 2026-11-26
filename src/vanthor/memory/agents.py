@@ -269,6 +269,13 @@ class AgentConfig(_Frozen):
     # is shown beside the answer. None: nothing is checked. A person names
     # it, and no model can: it is no argument of any tool.
     verify_with: AgentId | None = None
+    # Shared context (ADR-0021, slice 4, section 18). True: when a task this
+    # agent delegated completes, the harness stores its answer as a
+    # *proposal* for the workspace's project knowledge. A proposal is
+    # retrieved by nobody: a person accepts or rejects each one
+    # (``vanthor knowledge proposals``). A person sets this, and no model
+    # can: it is no argument of any tool.
+    propose_knowledge: bool = False
 
     @model_serializer(mode="wrap")
     def _document(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
@@ -286,6 +293,10 @@ class AgentConfig(_Frozen):
         # And for an agent with no verifier: one stored by slice 2.
         if self.verify_with is None:
             document.pop("verify_with", None)
+        # And for an agent whose delegated answers are not proposed as
+        # knowledge: one stored by slice 3.
+        if not self.propose_knowledge:
+            document.pop("propose_knowledge", None)
         return document
 
     @model_validator(mode="after")
@@ -414,6 +425,11 @@ class TaskOutcome(_Frozen):
     # the run, as the reservation named it (a delegated run is counted
     # against two). Told to the worker, and not stored with the task.
     refused_agent: str = Field(default="", max_length=64)
+    # What the audit log may hold of the answer where it is proposed as
+    # knowledge (ADR-0021, section 18): a digest under the audit key of the
+    # text as a proposal would store it, worked out by the worker, which
+    # has the key. "": no key, or no answer. Not stored with the task.
+    answer_digest: str = Field(default="", pattern=r"^([0-9a-f]{64})?$")
 
 
 class DedupeKeyPruned(StorageError):
@@ -521,6 +537,13 @@ class Finished(_Frozen):
     # held none that could be read, which is recorded as ``unsure``.
     verdict: str = ""
     verdict_parsed: bool = True
+    # Shared context (ADR-0021, section 18), in the same write. The
+    # proposal the harness stored of this task's answer, for a person to
+    # decide about. Or, not empty: a proposal was due (the delegating agent
+    # asks for them) and was not stored. The reason, and a sentence.
+    proposal: str = ""
+    proposal_skipped: str = ""
+    proposal_note: str = ""
 
 
 class TreeCancelled(_Frozen):

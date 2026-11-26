@@ -28,6 +28,10 @@ Stored text is untrusted on its way to a terminal: every line goes through
 ``terminal_safe``. ``--json`` prints it exactly as stored.
 
 ``list``, ``show``, ``remove`` and ``search`` never create a database.
+
+``knowledge proposals`` is the second way text gets in, and the only one
+for a text a model wrote: :mod:`vanthor.cli.proposals` (ADR-0021, section
+18). It is a person's decision per document too.
 """
 
 from __future__ import annotations
@@ -83,9 +87,15 @@ class Candidate:
     follow_symlinks: bool = False
 
 
-def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+def add_parser(
+    sub: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> argparse._SubParsersAction[argparse.ArgumentParser]:
+    """Adds ``knowledge`` and returns its actions, so that the caller can
+    hang ``knowledge proposals`` (:mod:`vanthor.cli.proposals`) beside them."""
     knowledge = sub.add_parser(
-        "knowledge", help="add, list, show, search and remove stored project knowledge"
+        "knowledge",
+        help="add, list, show, search and remove stored project knowledge, and decide "
+        "about answers agents proposed for it",
     )
     actions = knowledge.add_subparsers(dest="action", required=True)
 
@@ -129,6 +139,7 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     )
     search.add_argument("query")
     search.add_argument("--json", action="store_true", help="print JSON, with the full text")
+    return actions
 
 
 def open_store(path: Path) -> KnowledgeStore:
@@ -420,7 +431,7 @@ def _add(
         else:
             unstored = number + 1
             try:
-                warning = _embed(store, scope, added.record, added.outcome, item.chunks, embedder)
+                warning = embed(store, scope, added.record, added.outcome, item.chunks, embedder)
             except StorageError as exc:
                 # The document is stored. Its embeddings are not.
                 failure = warning = exc.message
@@ -473,7 +484,7 @@ def _print_added(
         )
 
 
-def _embed(
+def embed(
     store: KnowledgeStore,
     scope: Scope,
     record: DocumentRecord,

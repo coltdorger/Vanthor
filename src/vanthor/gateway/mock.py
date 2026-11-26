@@ -203,6 +203,12 @@ def _answer_from_reference(messages: Sequence[Message], objective: str) -> str |
     return None
 
 
+# A conflict, as the harness wrote it on a result's first delimiter line
+# (ADR-0021, section 18). The mock says that it saw the mark and chooses
+# nothing, which is all a fixed rule can do with a disagreement.
+_DELEGATED_CONFLICT = re.compile(r"\| conflict: (\d+) \(([a-z ]+)\)>>>$")
+
+
 def _answer_from_delegated(messages: Sequence[Message]) -> str | None:
     """What the delegated tasks answered, each quoted, in the order they
     are shown, or None without any."""
@@ -224,6 +230,12 @@ def _answer_from_delegated(messages: Sequence[Message]) -> str | None:
             checked = re.search(_DELEGATED_VERDICT.format(number, token), body)
             if checked is not None and answer is not None:
                 said[-1] += f" [checked by agent {checked.group(1)}: {checked.group(2)}]"
+            conflict = _DELEGATED_CONFLICT.search(block.group(0).split("\n", 1)[0])
+            if conflict is not None and answer is not None:
+                said[-1] += (
+                    f" [marked as conflict {conflict.group(1)}: {conflict.group(2)}. "
+                    "I have not chosen between them]"
+                )
         if said:
             return " ".join(said)
     return None

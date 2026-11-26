@@ -329,6 +329,13 @@ class TreeNode(_Frozen):
     verifies: str = ""
     verdict: str = ""
     verdict_parsed: bool = True
+    # Not 0: this task's answer and the answers of the other tasks of the
+    # tree with this number were given to the same request of the same task
+    # and do not agree (section 18, :mod:`vanthor.memory.conflicts`). The
+    # numbers count through the tree. ``conflict_kind`` says how:
+    # ``answers`` or ``verdicts``.
+    conflict: int = Field(default=0, ge=0)
+    conflict_kind: str = ""
 
 
 @runtime_checkable

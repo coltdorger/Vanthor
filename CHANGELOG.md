@@ -76,6 +76,43 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Added
 
+- **v0.6 slice 4: shared context and conflicts** (ADR-0021, section 18, with fifteen more
+  decisions for the founder, 44 to 58). The last slice of v0.6. Tried with the mock provider
+  only.
+  - `vanthor agents create | update --propose-knowledge` has the answers an agent's tasks
+    get back stored as *proposals* of project knowledge, and `agents update
+    --no-propose-knowledge` switches it off. Confirmed and audited like every change to an
+    agent. An agent without the option is stored exactly as before.
+  - **The harness proposes, never a model.** In the write that completes a delegated task.
+    There is no tool and no argument for it. The proposal is the whole answer or nothing: at
+    most 16,000 characters, plain text, at most 50 waiting per workspace, and a text is
+    proposed once whatever was decided. Each answer that was due and not proposed leaves a
+    `knowledge.proposal_skipped` record with the reason.
+  - `vanthor knowledge proposals list | show | accept | reject`. A proposal is shown to no
+    run. `accept` shows the text (marked as written by a model, between delimiter lines
+    with a random token), asks, and stores the document, the decision and the audit record
+    in one transaction, after comparing the text's SHA-256 with what was shown. One
+    proposal per command. Without a terminal, `--yes` needs `--sha256`. The document's
+    source is `proposal:<id>` and its title is the harness's or `--title`. A decision
+    empties the proposal's stored text.
+  - **Conflicts.** Children of one task that were given the same request (the same text,
+    ignoring case and spacing) and whose answers are not the same text are shown to the task
+    next to each other, marked `conflict: N (answers differ)` on a delimiter line. The same
+    answer accepted by one check and rejected by another is marked `verdicts differ`. The
+    harness chooses nothing and stores nothing about it. `agents tree` and `agents task`
+    show the mark, and `agents tree --json` gains `conflicts` and a per-task `conflict`.
+  - New audit record types `knowledge.proposed`, `knowledge.proposal_skipped`,
+    `knowledge.proposal_accepted`, `knowledge.proposal_rejected`. They hold a keyed digest
+    of the text, never the text.
+  - Migration 14 (one table, `knowledge_proposals`). Read-only commands read a version 13
+    database as it is.
+  - Changed for existing setups: conflicting answers are placed next to each other in the
+    message a task is shown, so their order can differ from slice 3. `run-due --json` gains
+    `proposal` and `proposal_skipped` on a task's entry.
+  - Limits, as documented: a person's approval is a check and not a proof. The conflict
+    rule compares characters, so it misses differently worded requests and marks reworded
+    answers. Decided proposals are not pruned.
+
 - **v0.6 slice 3: independent verification** (ADR-0021, section 17, with fourteen more
   decisions for the founder, 29 to 43). Tried with the mock provider only.
   - `vanthor agents create | update --verify-with AGENT` names an agent that checks what

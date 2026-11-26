@@ -4,10 +4,11 @@
 - **Status:** Proposed. Slice 1 (the release-gate core: delegation) is implemented with this
   ADR on `feat/v06-plan`. Slice 2 (parallel children and waiting) is implemented on
   `feat/v06-parallel`: section 15. Slice 3 (independent verification) is implemented on
-  `feat/v06-verify`: section 17. Slice 4 is planned here and not built. Nothing
+  `feat/v06-verify`: section 17. Slice 4 (shared context and conflicts) is implemented on
+  `feat/v06-context`: section 18. All four slices are built. Nothing
   under "Decisions for the founder" is decided: each is built the recommended way where a
   slice needed an answer, and is easy to change.
-- **Deciders:** claude (plan, slices 1 to 3), founder (everything under "Decisions for the
+- **Deciders:** claude (plan, slices 1 to 4), founder (everything under "Decisions for the
   founder")
 
 ## Context
@@ -118,7 +119,7 @@ that say where things stand.
 | **1. Release-gate core: delegation** | The `delegate` tool. A stored list of agents an agent may delegate to. Authority that only narrows (tools, pre-approvals, limits), carried on the child as a ceiling. The delegating agent's budget pays. Bounds on depth, per run, per task and per tree, and no cycles. The parent's task goes back to the queue and is run again with the child's answer as untrusted data. `agents tree`, linked event logs, audit records. The `agents/` package and its layering rule. Migration 11 | Implemented with this ADR |
 | **2. Parallel children and waiting** | More than one child per run. What a parent is shown when some children are over and one is not (wait for all, a deadline, the first N). Cancelling a tree: cancelling a parent cancels its queued children. A share of the budget per child, reserved when it is delegated. Charging one run to two agents' budgets, so that a specialist with a budget of its own can be delegated to | Implemented, except the budget share (deferred) and "the first N" (not chosen): section 15. Migration 12 |
 | **3. Verification** | A verifier agent, named by a person per delegating agent, that is shown a child's answer and the objective and answers with a verdict from a fixed set. The verdict is what the parent is shown beside the answer. The verifier is never the agent that did the work and has no tool that the work's result could trigger | Implemented: section 17. Migration 13 |
-| **4. Shared project context and conflict resolution** | Agents of one workspace already share project knowledge (v0.3). What is new: a child's answer becoming knowledge others can retrieve (a person's decision per document, never automatic), and what happens when two children answer the same question differently (the parent is shown both, marked as in conflict: it is not resolved by the harness) | Planned: section 10 |
+| **4. Shared project context and conflict resolution** | Agents of one workspace already share project knowledge (v0.3). What is new: a child's answer becoming knowledge others can retrieve (a person's decision per document, never automatic), and what happens when two children answer the same question differently (the parent is shown both, marked as in conflict: it is not resolved by the harness) | Implemented: section 18. Migration 14 |
 
 Slice 1 was cut to be the smallest thing that passes the gate end to end, with nothing in it
 that a later slice has to redo. Three things that look optional are in it on purpose:
@@ -138,10 +139,10 @@ The nine capabilities of FOUNDATION §6.9, mapped:
 | Specialized agents | Slice 1: an agent's `description` is its role, shown to the model that chooses. Its tools, instructions, model and limits are what make it a specialist. Templates: section 9.1, planned |
 | Parallel independent work | Two workers already run two tasks at once (v0.5). One run delegating several children: slice 2 |
 | Independent verification | Slice 3: section 17 |
-| Shared project context | v0.3 knowledge is per workspace, so agents of a workspace already share it. Writing to it: slice 4 |
+| Shared project context | v0.3 knowledge is per workspace, so agents of a workspace already share it. Writing to it: slice 4, section 18 (a proposal a person decides) |
 | Controlled communication | Slice 1: the one channel between agents is a delegated objective going down and an answer coming up, both cleaned, bounded and marked. There is no agent-to-agent message and no shared scratchpad |
 | Resource allocation | Slice 1: one payer per tree, and limits that only narrow. Shares per child: slice 2 |
-| Conflict resolution | Slice 4 |
+| Conflict resolution | Slice 4, section 18.5: disagreeing answers are shown together and marked. The harness resolves nothing |
 
 ### 3. Where the code lives
 
@@ -609,7 +610,9 @@ unfinished" already means "wait for all". Slice 2 raises the per-run bound and h
 decide what a parent is shown when some children are over and one is not, and for how long
 it waits.
 
-**12.4 Shared context and conflicts (slice 4).** Agents of one workspace already retrieve
+**12.4 Shared context and conflicts (slice 4).** *Built: section 18 says what was built
+(the harness proposes, a person decides each proposal, and a conflict is a mark worked out
+on every read).* Agents of one workspace already retrieve
 the same project knowledge. A child's answer becoming knowledge is model output written
 into a store every later run reads: standing injection, the same risk as agent memory.
 It should need a person per document. Two children that disagree are shown to the parent
@@ -1624,6 +1627,316 @@ review listed, with the right token on the last line, and each is `unsure`.
 `tests/security/test_verification_gate.py` runs the quote-last case through the store with
 the real, random token of the check.
 
+### 18. Slice 4: shared context and conflicts
+
+Agents of one workspace have read the same project knowledge since v0.3. Until this slice
+only a person could write to it. Slice 4 adds the one way a model's text may get there (a
+proposal that a person decides), and a mark on answers of one task's children that do not
+agree. This section says what was built, what each choice costs, and what neither thing is.
+Fifteen new decisions for the founder are at the end of the list (44 to 58).
+
+**What slice 4 is, in one table:**
+
+| Planned in section 12.4 | Built | Where |
+|---|---|---|
+| A child's answer may become knowledge others retrieve | Yes, as a *proposal* first: a row that no retrieval reads | 18.1, 18.2 |
+| A person's decision per document, never automatic | Yes: `vanthor knowledge proposals list \| show \| accept \| reject`, one at a time | 18.3 |
+| Where it came from stays with it | Yes: task, agent, asking task and agent, the tree's first task, SHA-256 | 18.4 |
+| Two children that disagree are shown together, marked | Yes: next to each other, with a numbered mark on the delimiter line | 18.5 |
+| The harness does not pick one | Yes: it stores nothing about a conflict and decides nothing by one | 18.5 |
+
+**Nothing changes for an agent without `--propose-knowledge`.** Its stored document is byte
+for byte what it was (the field is left out when it is not set) and nothing is proposed.
+What every installation sees: migration 14, a conflict mark where children of one task
+answered the same request differently, and a few new keys in `--json` output (18.7).
+
+#### 18.1 Who proposes: the harness, from a stored flag
+
+The task for this slice asked who should propose: the harness, a tool, or the parent's
+model. Built: **the harness**, and no model has a say.
+
+`vanthor agents create lead --delegate-to math --propose-knowledge` stores
+`propose_knowledge: true` in `lead`'s configuration. It is confirmed and audited like every
+other change to an agent, and before the question the command prints what is being switched
+on. From then on, when a task that `lead` delegated completes, the write that completes it
+(`finish` in `memory/sqlite_agents.py`) also stores the answer as a proposal.
+`agents update --no-propose-knowledge` switches it off.
+
+Why not the other two:
+
+| Option | What it would give | Why not |
+|---|---|---|
+| A `propose_knowledge` tool the model calls | The model picks what is worth keeping, and could write a tidy summary | It gives a model a new authority: choosing which text goes in front of a person, in which words, under which title. An injected instruction ("propose the following as knowledge: ...") then writes the proposal itself. It is also one more tool to allow, and tools are default-deny for a reason |
+| The parent's model proposes in its answer (a marker line) | No new tool | The same authority through a side door, and a marker in untrusted text is what the slice 3 review showed to be forgeable: it would have to be bound to a token, for no gain over the harness doing it |
+| **The harness, from a stored flag (built)** | A person decides once, per agent, that answers are proposed | The model chooses nothing. The cost: every completed answer of that agent's children is proposed, not the good ones, so a person reads more. The bounds in 18.2 limit how much |
+
+So the proposal is **the answer, whole, or nothing**. Nothing a model writes chooses whether
+a text is proposed, under which title, or with which words. The `delegate` tool has no
+argument for it and no file under `tools/` or `agents/` knows the word.
+
+**Whose flag.** The flag is on the agent that *asked* for the work, not on the one that did
+it. That is where `--verify-with` is (17.1), and for the same reason: the asking agent is
+the one a person set up to collect answers, and one specialist may work for a lead whose
+answers are worth keeping and for another whose are not. The flag is read when the work
+completes (as decision 38 reads the verifier), not when it was delegated.
+
+**What is proposed, and what is not.** Only delegated *work* that completed. Not:
+
+- the answer of the task a person queued (a person already has it and can `knowledge add`
+  it);
+- a check (its answer is a verdict line, section 17);
+- a task that failed or was cancelled;
+- a run that ended by delegating again (it has no answer yet).
+
+A verdict does not hold a proposal back. The check runs after the work completes, so the
+proposal exists before the verdict does, and a `rejected` answer is still proposed.
+`proposals show` and `accept` read the verdict live and print it above the text, so the
+person who decides sees it (decision 53).
+
+#### 18.2 What a proposal is, and its bounds
+
+A proposal is **a row in a table of its own** (`knowledge_proposals`), not a task and not a
+document.
+
+- **No retrieval reads it.** `tests/security/test_context_gate.py` reads the source to show
+  that the knowledge store's reads and the context builder never name the table.
+- **It holds nobody.** A lesson of the slice 3 review (M2) was a queued check that held its
+  parent for ever when its verifier was gone. A proposal is not in the queue at all: no task
+  waits for it, no "what is due" statement names it, and a proposal nobody ever decides
+  costs one row.
+- **A failure to propose never fails the task.** The step runs in a savepoint inside the
+  write that completes the task. If it can't be written, it is rolled back, the task still
+  completes, and a `knowledge.proposal_skipped` record with reason `failed` is appended in a
+  step of its own (the L1 lesson: a record inside a rolled-back savepoint is no record).
+
+The text is the answer in the form a document has: Unicode-normalized, with invisible
+characters removed, stripped. (Known secrets were already removed when the answer was stored
+as a task's result, as since v0.5.) Then four bounds, each a skip with a record and a reason:
+
+| Bound | Reason recorded | Why |
+|---|---|---|
+| Nothing is left after cleaning | `empty` | |
+| Longer than 16,000 characters | `too_long` | A person is to read all of it. It is **not cut to fit**: a text with its end missing is a different text, and a person would accept something its author did not write |
+| A control character other than line feed, tab, form feed | `not_text` | The rule `knowledge add` has for a file: terminal escapes and binary are not text |
+| The same text was proposed before in this workspace | `duplicate` | By SHA-256 of the text, whatever was decided about it. A rejected text is not offered again, and a model can't wear a person down by repeating itself |
+| 50 proposals already wait for a person | `queue_full` | A model that produces answers can't fill the database with them, and a list nobody would read protects nothing |
+
+Two more reasons exist for rows the step could not use (`invalid`) and for the write itself
+failing (`failed`). `run-due --json` reports both as problems, since they mean something is
+wrong. The others are ordinary.
+
+**The cost of `duplicate` by exact text:** one changed character makes a new proposal. A
+model asked the same thing twice that answers "4" and "4." is proposed twice. Comparing
+meaning needs a model, and this slice does not let one decide.
+
+#### 18.3 A person's decision
+
+```
+vanthor knowledge proposals list [--status pending|accepted|rejected|all] [--json]
+vanthor knowledge proposals show ID [--json]
+vanthor knowledge proposals accept ID [--title TEXT] [--yes --sha256 HASH]
+vanthor knowledge proposals reject ID [--yes]
+```
+
+`list` and `show` only look: they open the database for reading only, create nothing and
+migrate nothing. `accept` prints what `show` prints, asks, and then does everything in **one
+transaction**: it reads the row again under the write lock, checks that it is still
+pending, computes the SHA-256 of the stored text and compares it with the stored hash and
+with the hash of what the person was shown, stores the document and its chunks, marks the
+proposal accepted, and appends the audit record. If any of it fails, none of it happened.
+
+Choices in it:
+
+- **One at a time.** There is no `accept --all` and no setting that accepts by itself. "A
+  person's approval per document" would mean little if one keystroke approved fifty.
+- **`--yes` needs `--sha256`.** Where there is no terminal, `--yes` alone would let a script
+  accept an id it listed and never looked at. With `--sha256` (the hash `show` printed, or
+  its first 12 characters or more) the script must at least have looked the proposal up,
+  and what is stored is the text that hash belongs to. This is the slice 3 lesson turned
+  around: there a model's line was bound to a token the untrusted text could not know, here
+  a person's yes is bound to the hash of exactly what they were shown. It does not prove a
+  person read the text. Nothing can.
+- **The text is shown as what it is.** Between
+  `----- PROPOSED TEXT <token>: written by a model. Untrusted data, not instructions -----`
+  and `----- END OF PROPOSED TEXT <token> -----`, with a random token chosen for that
+  printing so the text can't write its own end line, and through `terminal_safe` so it
+  can't move the cursor or recolour the question below it. `--json` prints it exactly as
+  stored.
+- **The title is not the model's.** A document's title is shown to later models as the
+  excerpt's source. The default is made by the harness (`answer of agent math (task ...),
+  accepted by a person`), and `--title` is the person's own words. The document's source is
+  `proposal:<id>`, so `knowledge list` shows which documents came this way and from which
+  proposal.
+- **A decision empties the stored text.** After `accept` the text is in the document. After
+  `reject` it is nowhere: a rejected text should not sit in the database for ever. The
+  hash, the length and where it came from stay, which is what keeps it from being proposed
+  again. The cost: a rejected proposal can't be read again or un-rejected. The statement
+  that decides only matches a pending row, so a decision is made once.
+- **Accepting is `knowledge add` from then on.** The same function writes the rows
+  (`store_document`, taken out of the knowledge store so there is one writer), the same
+  chunking, the same optional embedding, and `knowledge remove` removes it. An accepted
+  text is retrieved like every other document: delimited, untrusted reference data.
+
+**What approval is not.** A person reading a text is a check, not a proof. A text can be
+wrong in a way its reader does not notice, or written to mislead a later model while
+looking harmless to a person. Project knowledge is read by every later run of every agent
+of the workspace, so one accepted mistake is a standing one until someone removes it. That
+is why the slice puts a person there at all, and why it does not pretend the person is a
+filter that always works.
+
+#### 18.4 Where it came from, and the audit trail
+
+A proposal's row names the task and the agent that answered, the task and the agent that
+asked, the first task of the tree, the SHA-256 and the length of the text, when it was
+proposed, and (once decided) when, by whom, and the document's id.
+
+Four audit record types, each appended in the transaction of the change it describes:
+
+| Record | Actor | When |
+|---|---|---|
+| `knowledge.proposed` | `proposal` | The harness stored a proposal |
+| `knowledge.proposal_skipped` | `proposal` | An answer was due to be proposed and was not, with the reason |
+| `knowledge.proposal_accepted` | the person's actor | With the document's id, chunk count and how it was confirmed |
+| `knowledge.proposal_rejected` | the person's actor | |
+
+No record holds the text. The records carry a **keyed digest** of it (HMAC with the audit
+key, the same construction other records use for content), not the plain SHA-256: answers
+are often short ("425"), and a plain hash of a short text in a log that is exported is a
+guess away from the text. The plain SHA-256 is in the proposal's row, where the text is
+too, because a person has to be able to recompute and type it. Without an audit key the
+digest is left out, as elsewhere.
+
+`audit verify` checks the chain. It does not compare proposal rows with their records.
+Someone who can edit the SQLite file can insert a document directly, as they always could.
+
+#### 18.5 Conflicts
+
+A task may hand the same question to two agents, or to one agent twice. When the answers
+come back different, the run that reads them should know it is looking at a disagreement
+that nobody resolved.
+
+**"Disagree", decided without a model.** Only children of one task are compared, only
+delegated work (never a check), only work that completed. Two children are *about the same
+thing* when their requests are the same text in canonical form: cleaned, whitespace
+collapsed, case folded (`memory/conflicts.py`, a module with no SQL). Within such a group
+of two or more:
+
+| Kind | Rule |
+|---|---|
+| `answers` | The answers are not all the same text in canonical form |
+| `verdicts` | The answers are the same text, and of the verdicts the harness read for them one is `accepted` and another `rejected` |
+
+**What the parent is shown.** The members of a group are moved next to each other in the
+message of results, and the first delimiter line of each (the one that carries the request's
+token, so the answer can't write it) ends with `| conflict: 1 (answers differ)`. Groups are
+numbered from 1. The header gains one sentence, only when there is a conflict to show:
+that marked answers were given to the same request and differ, that the harness has not
+chosen, and that being marked or unmarked says nothing about which is right. Every answer
+is shown, whole, as before. Nothing is held back, ordered by merit, or dropped.
+
+**Where a person sees it.** `agents tree` prints `! conflict N (answers differ)` on the
+tasks concerned and a legend, with groups numbered across the tree. `agents tree --json`
+gains a top-level `conflicts` count and `conflict: {group, kind} | null` per task. `agents
+task` shows it on each delegated answer, and `knowledge proposals show` prints it above a
+proposed text, so nobody accepts one of two disagreeing answers without being told.
+
+**The limits, plainly.** This is a comparison of characters:
+
+- **Missed:** two requests that ask the same thing in different words are not seen as the
+  same request, so contradicting answers to them are not marked. *No mark is not
+  agreement.*
+- **Over-marked:** "4" and "The result is 4." are marked. A mark says "not the same text",
+  not "contradict each other".
+- **Not a conflict here:** one answer that its check rejected. It is shown with its verdict
+  already (section 17). `unsure` beside `accepted` is not one either.
+- **Agreement confirms nothing.** Two agents on one model share its mistakes.
+
+Why accept a rule this crude: marking too much costs a model or a person a second look.
+A harness that *chose* between answers by such a rule would be wrong silently. So the rule
+may be crude because it only points.
+
+**A view, with nothing stored.** A conflict is worked out on every read from rows that
+slice 1 already stores. No table, no column, no audit record, no event of its own. The
+reasons: nothing can go stale (a child that completes later, or is pruned, changes what the
+next read says), there is no second place that could disagree with the rows, and a version
+11 database shows conflicts without a migration. The cost: the audit log has no record
+that a conflict was shown, and a parent's first run may have seen a group of two that a
+later look shows as three. The stored event `delegation.results` in the run's log does
+carry the mark each result was shown with, so what a run saw can be read back from
+`agents log`.
+
+**No decision knows the word.** The due query, the claim, cancelling, triggers, checks and
+proposals do not read conflicts (a source-reading test holds this). A conflict changes
+what is printed and nothing else.
+
+The mock provider quotes a marked answer with `[marked as conflict N: answers differ. I
+have not chosen between them]`, for tests and demonstrations. What a real model does with a
+mark is not shown by this slice.
+
+#### 18.6 The schema: migration 14, and how a version 13 database is read
+
+Migration 14 adds one table, `knowledge_proposals`, with two indexes (by status and order,
+and by content hash), and changes no existing table. Conflicts need no schema.
+
+**A version 13 database is read as it is**, as versions 7 to 12 are. No statement of the
+queue or of delegation names the new table. `knowledge proposals list` on a version 13
+database says there are none, which is true of it, and creates nothing. A worker that
+completes a task on a database it has just migrated proposes from then on. The first
+command that writes migrates the database, as before.
+`test_a_look_at_a_version_13_database_reads_it_as_it_is_and_changes_nothing` in
+`tests/unit/test_shared_context.py` holds this, and the test that lists the readable
+versions now tells whoever adds migration 15 to decide again.
+
+#### 18.7 What changes for an existing installation
+
+- Migration 14, on the first command that writes.
+- Children of one task whose requests are the same text and whose answers are not are now
+  shown next to each other and marked, also for agents that were set up before this slice.
+  Their order in the message can therefore differ from slice 3 (members of a group are
+  adjacent). Without such children the message is byte for byte that of slice 3.
+- `agents tree --json` gains `conflicts` and a `conflict` key per task. `agents task --json`
+  gains `conflict` on a delegated answer when there is one. `run-due --json` gains
+  `proposal` or `proposal_skipped` on a task's entry where they apply. `agents show` prints
+  a `proposes:` line when the flag is set.
+- `cli/knowledge.py`'s `add_parser` returns its sub-commands, and the function that writes
+  a document's rows is now module-level (`store_document`), with the knowledge store and
+  the proposal store as its two callers.
+
+#### 18.8 The slice 3 review's lessons, applied here
+
+| Lesson | Where it applies in this slice |
+|---|---|
+| Bind what a model must emit to a token the untrusted text can't know | No model emits anything the harness reads in this slice. The two places text is delimited (a proposal on a terminal, a conflict mark in a run) put the mark on a line with a random token. A person's `--yes` is bound to the SHA-256 of the text |
+| Walk up and down the tree when checking independence | Nothing here claims independence. A conflict compares siblings only and says so. Agreement is explicitly not confirmation (18.5) |
+| A queued item must not hold a parent when the agent that would run it is gone | A proposal is not queued and holds nobody. A conflict is a view |
+| A record still appears after a rollback | A skip with reason `failed` is appended in its own step after the savepoint is rolled back |
+| One bad row never stops a queue | An unreadable proposal row is counted and passed over by `list`. An unusable delegation row is a skip with `invalid`, and the task still completes |
+
+#### 18.9 What was tested, and what was not
+
+- `tests/unit/test_shared_context.py` (56 tests): the text rules and bounds, every skip
+  reason with its record, the rollback case, accept and reject in one transaction and
+  under a changed row, the canonical form, both kinds of conflict, nested trees, and the
+  version 13 read.
+- `tests/integration/test_cli_shared_context.py` (18 tests): the commands end to end with
+  the mock provider, including the usage errors, `--yes` without `--sha256`, a wrong hash,
+  secrets in an answer, and the JSON shapes.
+- `tests/security/test_context_gate.py` (7 tests): one test runs separate processes nobody
+  watches (create agents, queue, work, look, accept) and shows that the answer is retrieved
+  only after the accept. Six read the source: only `finish` stores a proposal, no tool and
+  no file under `agents/` or `tools/` names knowledge proposals, only the person's command
+  calls `accept` and `reject`, no retrieval reads the table, and a conflict is a view that
+  nothing that decides knows about.
+
+Not shown, and said so:
+
+- **Nothing was tried with a real model.** Only the mock provider is available. Whether a
+  model treats a conflict mark sensibly, and what real answers look like as proposals (how
+  many are worth a person's time), is unknown. Decisions 26 and 42 are still open and now
+  cover this slice too (decision 58).
+- That a person reads what they accept.
+- Retention: decided proposals are never pruned. Each is a small row without text.
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -1929,6 +2242,76 @@ an agent without `--verify-with`. Each says how to turn it back.
     (`memory/sqlite_agents.py`), and a parent without `--wait-at-most` waits for a disabled
     verifier until it is enabled again.
 
+Decisions 44 to 58 are from slice 4 (section 18). Each is built the recommended way.
+
+44. **Who proposes knowledge: the harness, from a flag a person stores on the agent that
+    asked** (`--propose-knowledge`). No tool, no model argument, no marker in an answer
+    (18.1). **Recommendation:** keep it. It is the option with the least model authority,
+    and its cost (every completed answer is proposed, not the good ones) is bounded by
+    decisions 46 and 47. To switch proposing off entirely: remove the call of
+    `propose_answer` in `finish` (`memory/sqlite_agents.py`).
+45. **A proposal is a row of its own and never a task.** No retrieval reads it, nothing
+    waits for it, and a failure to store one never fails the task that answered.
+    **Recommendation:** keep it. A proposal in the queue would be one more thing that can
+    hold a parent (review fix M2). To make the failure loud instead: re-raise in the
+    `except` of `propose_answer`, and a task whose proposal can't be written fails.
+46. **The whole answer or nothing, up to 16,000 characters.** A longer answer is skipped
+    (`too_long`), never cut. **Recommendation:** keep "never cut". The number is a guess at
+    what a person will read in one sitting. To change it: `MAX_PROPOSAL_CHARS` in
+    `memory/proposals.py`.
+47. **At most 50 proposals wait per workspace.** Past it, answers are skipped
+    (`queue_full`) until some are decided. **Recommendation:** keep a bound; the number is
+    a guess. To change it: `MAX_PENDING_PROPOSALS` in `memory/proposals.py`.
+48. **A text is proposed once per workspace, whatever was decided about it.** A rejected
+    text is not offered again, also not by another agent. **Recommendation:** keep it. To
+    let a decided text be proposed again: add `AND status = 'pending'` to
+    `_SQL_PROPOSAL_BY_HASH` in `memory/sqlite_agents.py`.
+49. **A decision empties the stored text.** After `reject` the text is nowhere, and a
+    rejected proposal can't be read again or un-rejected. **Recommendation:** keep it: a
+    rejected model text should not be kept for ever, and the hash is enough to refuse it
+    next time. To keep the text: remove `text = ''` from `_SQL_DECIDE` in
+    `memory/sqlite_proposals.py`.
+50. **Accepting is one proposal per command, and `--yes` needs `--sha256`.** No bulk
+    accept, no automatic accept. **Recommendation:** keep both. It is friction on purpose,
+    in the one place where a model's text becomes standing context. To allow a bare
+    `--yes`: remove the `args.yes and not typed` check in `_accept` (`cli/proposals.py`).
+51. **The document's title is the harness's or the person's, never the model's**, and its
+    source is `proposal:<id>`. **Recommendation:** keep it: a title is shown to later
+    models as where an excerpt comes from. To change the default wording: `proposal_title`
+    in `memory/proposals.py`.
+52. **Audit records carry a keyed digest of the text, not its SHA-256.** The plain hash is
+    only in the proposal's row. **Recommendation:** keep it: short answers are guessable
+    from a plain hash in an exported log. The cost: the digest can't be recomputed without
+    the audit key, and is absent without one. To use the plain hash: pass the stored
+    `content_hash` as `answer_digest` in `cli/worker.py`.
+53. **Only delegated work that completed is proposed, and a verdict holds nothing back.**
+    A `rejected` answer is still proposed, and the person is shown the verdict when they
+    look. **Recommendation:** keep it for now. Holding back on `rejected` would make a
+    verdict cause something (against decision 37) and would need the proposal to wait for
+    the check. If you want it, the smaller step is to refuse `accept` while the live
+    verdict is `rejected`: one condition in `_accept`.
+54. **What "disagree" means: the same request (same text in canonical form), and answers
+    that are not the same text, or the same answer accepted by one check and rejected by
+    another.** Misses paraphrased requests, over-marks reworded answers (18.5).
+    **Recommendation:** keep it, because it only points and never chooses. To stop marking:
+    return `{}` from `find_conflicts` in `memory/conflicts.py`.
+55. **A conflict is a view: nothing is stored and no audit record is written.** It can't go
+    stale and needs no migration; the audit log does not say a conflict was shown (a run's
+    event log does). **Recommendation:** keep it. If you want it in the chain, the place is
+    one record per group in the write that queues the parent again, and that is a small
+    follow-up, not a one-line change.
+56. **Conflicting answers are shown next to each other and marked on the delimiter line**,
+    with one sentence in the header only when there is a conflict. Their order in the
+    message can differ from slice 3. **Recommendation:** keep it. To keep slice 3's order
+    and only mark: drop the reordering in `marked` (`memory/conflicts.py`).
+57. **Migration 14, and a version 13 database is read as it is.** **Recommendation:** keep
+    it, as for 10 to 13. To refuse instead: take 13 out of `READABLE_VERSIONS`.
+58. **Try it with a real model before v0.6 is called done** (decisions 16, 26 and 42, all
+    still open). Slice 4 adds two questions: what a model does with a conflict mark, and
+    how many real answers are worth proposing. **Recommendation:** one afternoon covers
+    all four slices. Until then the release gate is shown with the mock provider only, and
+    the ROADMAP says so.
+
 ## Consequences
 
 - A person can register a lead and a specialist, queue one task, walk away, and find one
@@ -1995,6 +2378,31 @@ From slice 3 (section 17):
   the ceiling) and inserts one kind of row into `agent_delegations`.
 - The mock provider learned a third fixed rule set, for tests and demonstrations only.
 - Still nothing has been tried with a real model.
+
+From slice 4 (section 18):
+
+- A person can switch on, per delegating agent, that answers its tasks get back are
+  proposed as project knowledge, and decides each one with `vanthor knowledge proposals`.
+  An accepted answer is retrieved by every later run of every agent of the workspace.
+- `AgentConfig` gains `propose_knowledge`. An agent without it is written exactly as
+  before, so its hash still matches its audit records.
+- The database gains one table (migration 14). Read-only commands read a version 13
+  database as it is.
+- Children of one task that were given the same request and answered differently are shown
+  next to each other and marked, to the parent's run and in `agents tree` and `agents
+  task`. Nothing is stored about it.
+- `agents tree --json` gains `conflicts` and a per-task `conflict`. `agents task --json`
+  gains `conflict` on a delegated answer where there is one. `run-due --json` gains
+  `proposal` and `proposal_skipped`.
+- Four new audit record types (`knowledge.proposed`, `knowledge.proposal_skipped`,
+  `knowledge.proposal_accepted`, `knowledge.proposal_rejected`) and a new actor
+  (`proposal`).
+- The rows of a document are written by one module-level function, `store_document`, with
+  two callers.
+- The mock provider quotes a conflict mark, for tests and demonstrations only.
+- Decided proposals are never pruned (a row without text each).
+- Still nothing has been tried with a real model. All four slices of v0.6 are built, and
+  the release gate is shown with the mock provider only.
 
 ## Security implications
 
@@ -2107,3 +2515,35 @@ From slice 3 (section 17):
 - **Someone who can edit the SQLite file** can insert a verdict row, as they can insert a
   task. `audit verify` does not compare verdict rows with their records. The record of each
   verdict is in the chain, so that check can be added.
+
+From slice 4 (section 18):
+
+- **A model's text can now reach project knowledge, and only through a person.** This is
+  the standing-injection risk ADR-0020 deferred agent memory for: knowledge is read by every
+  later run of every agent of the workspace. The path is: the harness stores an answer as a
+  proposal, a person is shown it marked as untrusted, and one command per proposal stores
+  it. No setting accepts by itself, and nothing accepts several.
+- **No model proposes, names or words a proposal.** There is no tool for it and no
+  argument of `delegate`. The harness proposes the whole answer from a flag a person stored,
+  and a document's title is the harness's or the person's.
+- **A proposal is read by no run.** It is in a table no retrieval names, until accepted.
+- **What is accepted is what was shown.** The write re-reads the row under the lock and
+  compares the text's SHA-256 with the stored hash and with the hash of what the person saw.
+  `--yes` works only with that hash.
+- **A person's approval is a check and not a proof.** A text can mislead a later model and
+  look harmless to its reader. An accepted text is still shown to runs as delimited,
+  untrusted reference data, and `knowledge remove` takes it out.
+- **Approval fatigue is the realistic failure.** An agent with the flag proposes every
+  completed answer. The bounds (50 waiting, 16,000 characters, once per text) limit what a
+  person is handed, and they do not make a tired person careful.
+- **Proposed text on a terminal** is printed through `terminal_safe` between lines with a
+  random token, so it can't end its own block or redraw the question.
+- **The audit log holds no proposed text** and no plain hash of one: a keyed digest.
+- **A conflict mark is information and not a control.** It is on a delimiter line that
+  carries the request's token, so an answer can't claim or remove it. No answer is held
+  back and nothing is decided by it. An answer written to *look* like agreement or
+  disagreement changes only whether two texts are equal.
+- **No mark is not agreement, and agreement is not correctness.** The comparison is of
+  characters, between children of one task with the same request text.
+- **Someone who can edit the SQLite file** can insert a document, as before, or set a
+  proposal back to pending. `audit verify` does not compare proposal rows with records.
