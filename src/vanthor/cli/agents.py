@@ -37,7 +37,7 @@ from typing import TextIO
 
 from pydantic import ValidationError
 
-from vanthor.cli import schedules, security, worker
+from vanthor.cli import runlog, schedules, security, triggers, worker
 from vanthor.cli.approval import confirm
 from vanthor.cli.policy import known_tools, tool_origins
 from vanthor.cli.worker import OpenRun, indented, open_schedule_store, open_store
@@ -49,6 +49,7 @@ from vanthor.memory.agents import (
     BUILTIN_ORIGIN,
     DEDUPE_KEY_PATTERN,
     MAX_ATTEMPTS,
+    MAX_CHAIN_DEPTH,
     MAX_HAND_BACKS,
     TASK_STATUSES,
     AgentConfig,
@@ -58,7 +59,9 @@ from vanthor.memory.agents import (
     TaskRecord,
     TaskStatus,
 )
+from vanthor.memory.runlog import InvalidEvent, StoredEvent
 from vanthor.memory.sqlite_agents import SQLiteAgentStore, has_agent_tables
+from vanthor.memory.sqlite_runlog import has_run_log_table
 from vanthor.memory.sqlite_schedules import has_schedule_table
 from vanthor.observability.events import terminal_safe
 
@@ -154,6 +157,15 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     task.add_argument("task", metavar="TASK_ID")
     task.add_argument("--json", action="store_true", help="print JSON")
 
+    log = actions.add_parser(
+        "log",
+        help="what a task's runs did, from their stored events. A log to read, not the "
+        "audit record: secrets were removed and long values cut before it was stored",
+    )
+    log.add_argument("task", metavar="TASK_ID")
+    log.add_argument("--run", type=int, metavar="N", help="only this run of the task")
+    log.add_argument("--json", action="store_true", help="print JSON")
+
     cancel = actions.add_parser("cancel", help="take a queued task out of the queue")
     cancel.add_argument("task", metavar="TASK_ID")
     retry = actions.add_parser(
@@ -172,6 +184,7 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     metrics.add_argument("--json", action="store_true", help="print JSON")
 
     schedules.add_parser(actions)
+    triggers.add_parser(actions)
     worker.add_parser(actions)
 
 
@@ -241,6 +254,10 @@ def run(
             return worker.work(args, settings, out, err, open_run=open_run, stop_reason=stop_reason)
         if args.action == "schedule":
             return schedules.run(args, settings, out, err, stdin)
+        if args.action == "trigger":
+            return triggers.run(args, settings, out, err, stdin)
+        if args.action == "log":
+            return _log(args, settings, out)
         if args.action in {"create", "update"}:
             return _create_or_update(args, settings, out, err, stdin)
         if args.action in {"enable", "disable"}:
@@ -361,6 +378,74 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
         for line in _metrics_lines(metrics):
             print(terminal_safe(line), file=out)
     return EXIT_OK
+
+
+def _log(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
+    """``agents log``: the stored events of a task's runs, oldest first.
+
+    Every line of it is text a model, a tool or a provider had a hand in,
+    stored and now on its way to a terminal: it goes through the same
+    sanitizer and the same continuation mark as a stored answer. A row that
+    can't be read is shown as that, and the rows around it are still shown.
+    """
+    store, scope, path = _store(settings), settings.scope(), settings.database_path()
+    task = None if store is None else store.get_task(scope, args.task)
+    if store is None or task is None:
+        raise StorageError(f"there is no task {args.task} for {scope}")
+    if args.run is not None and not 1 <= args.run <= max(task.runs, 1):
+        raise _UsageError(f"task {task.id} has {task.runs} run(s): --run must be one of them")
+    events = (
+        runlog.open_log(path).list_events(scope, task.id, run=args.run)
+        if has_run_log_table(path)
+        else ()
+    )
+    runs = sorted({event.run for event in events})
+    if args.json:
+        shown = {
+            "task": task.id,
+            "agent": task.agent_id,
+            "status": task.status,
+            "audit_record": False,
+            "runs": [
+                {
+                    "run": run,
+                    "events": [_event_json(event) for event in events if event.run == run],
+                }
+                for run in runs
+            ],
+        }
+        print(json.dumps(shown, indent=2), file=out)
+        return EXIT_OK
+    print(terminal_safe(f"Task {task.id} for agent {task.agent_id}: {task.status}"), file=out)
+    print(
+        "  The stored events of its runs. A log to read, not the audit record (`vanthor audit "
+        "list` is that): secrets were removed and long values were cut before it was stored.",
+        file=out,
+    )
+    if not events:
+        print("  (no stored events)", file=out)
+    for run in runs:
+        print(f"  run {run}:", file=out)
+        for event in (event for event in events if event.run == run):
+            if isinstance(event, InvalidEvent):
+                print(f"    #{event.seq:<4} (a stored row that can't be read)", file=out)
+                continue
+            line = f"{_stamp(event.at)}  {runlog.event_line(event)}"
+            print(f"    {indented(line, _CONTINUATION)}", file=out)
+    return EXIT_OK
+
+
+def _event_json(event: StoredEvent | InvalidEvent) -> dict[str, object]:
+    if isinstance(event, InvalidEvent):
+        return {"seq": event.seq, "valid": False}
+    return {
+        "seq": event.seq,
+        "valid": True,
+        "at": _iso(event.at),
+        "type": event.type,
+        "cut": event.cut,
+        "data": event.data,
+    }
 
 
 # ---------------------------------------------------------------- changes
@@ -775,6 +860,10 @@ def _task_json(task: TaskRecord, *, full: bool = False) -> dict[str, object]:
         "dedupe_key": task.dedupe_key or None,
         "schedule": task.schedule_id or None,
         "scheduled_for": _iso(task.scheduled_for),
+        "trigger": task.trigger_id or None,
+        "source_task": task.source_task_id or None,
+        "chain_root": task.chain_root or None,
+        "chain_depth": task.chain_depth,
     }
     if full:
         shown["result"] = task.result
@@ -791,6 +880,11 @@ def _print_task(task: TaskRecord, runs: tuple[RunRecord, ...], out: TextIO) -> N
     if task.schedule_id:
         lines.append(
             f"  schedule:   {task.schedule_id}, the firing of {_stamp(task.scheduled_for)} UTC"
+        )
+    if task.trigger_id:
+        lines.append(
+            f"  trigger:    {task.trigger_id}, after task {task.source_task_id} (follow-up "
+            f"{task.chain_depth} of at most {MAX_CHAIN_DEPTH} in the chain of {task.chain_root})"
         )
     if task.dedupe_key:
         lines.append(f"  key:        {task.dedupe_key}")

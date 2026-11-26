@@ -93,8 +93,8 @@ src/vanthor/
                   process, both only for a plugin a person enabled
   context/        context assembly: what the model sees, and the context budget
   memory/         durable sessions, project knowledge, workspace policies, the audit log,
-                  budgets and the usage ledger, registered agents, their task queue and
-                  their schedules:
+                  budgets and the usage ledger, registered agents, their task queue,
+                  their schedules and triggers, and the stored event log of their runs:
                   the storage protocols, their SQLite adapters (sqlite.py is the only module
                   that may import sqlite3), chunking and retrieval
   runtime/        execution record, state machine, the agent loop (Core)
@@ -123,8 +123,13 @@ from the other (an embedder) is a protocol in `memory`, implemented in `gateway`
 Only `cli` reads files a user names. The model gets no file or knowledge tool.
 Only `cli/agents.py` creates or changes an agent and queues, cancels or retries a task, and only
 `cli/worker.py` claims, extends and finishes one (ADR-0020). Only `cli/schedules.py` creates or
-changes a schedule, and only `cli/worker.py` fires one. Nothing below `cli` imports the
-agent registry, the queue or the schedules. The worker never asks a person anything and has no
+changes a schedule, and only `cli/worker.py` fires one. Only `cli/triggers.py` creates or
+changes a trigger, and only the queue fires one, in the write that ends a task
+(`memory/sqlite_agents.py`): nothing of that task may go into the follow-up. Only
+`cli/runlog.py` writes a run's stored events, and only through `memory.runlog.stored_data`,
+which cleans a text of secrets before it cuts it. `memory` gets the cleaning function handed
+in: it does not import `security`. Nothing below `cli` imports the
+agent registry, the queue, the schedules, the triggers or the run log. The worker never asks a person anything and has no
 flag that approves a tool: an approval for unattended work is stored with the agent. It starts
 no process and opens no listener, also when it loops (`agents work` is a foreground command,
 not a service).

@@ -49,7 +49,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from types import MappingProxyType
 from typing import Protocol, runtime_checkable
 from urllib.parse import quote, quote_plus
@@ -185,6 +185,23 @@ class EnvironmentSecretBroker:
                 found[name] = SecretValue(value)
         return MappingProxyType(found) if found else NO_SECRETS
 
+    def known_values(self) -> frozenset[str]:
+        """Every value this broker could hand to any tool of its workspace,
+        read from the environment now.
+
+        For redaction only: what a background run stores about itself (its
+        event log, its answer) is cleaned of all of them, also of one no
+        tool happened to be handed in that run. Nothing is told apart here:
+        the caller gets strings to remove and no names.
+        """
+        return frozenset(
+            value
+            for mapping in self._granted.values()
+            for variable in mapping.values()
+            if (value := self._environ.get(variable))
+            and MIN_SECRET_CHARS <= len(value) <= MAX_SECRET_CHARS
+        )
+
     def too_short(
         self, tool: Tool, *, capabilities: frozenset[str], user_id: str, workspace_id: str
     ) -> tuple[str, ...]:
@@ -250,13 +267,23 @@ def redact(text: str, values: Iterable[str]) -> str:
     Longest first, so that a secret that contains another is removed whole.
     Each value is looked for in every form :func:`secret_forms` knows.
     """
+    return redactor(values)(text)
+
+
+def redactor(values: Iterable[str]) -> Callable[[str], str]:
+    """:func:`redact` for one set of values, prepared once: for a caller
+    that cleans many texts of the same secrets."""
     forms: set[str] = set()
     for value in values:
         if value:
             forms |= secret_forms(value)
     if not forms:
-        return text
+        return _unchanged
     # One pass over the text, so that a short secret can't be "found" inside
     # a marker this function has just written.
     pattern = re.compile("|".join(re.escape(form) for form in sorted(forms, key=len, reverse=True)))
-    return pattern.sub(REDACTED, text)
+    return lambda text: pattern.sub(REDACTED, text)
+
+
+def _unchanged(text: str) -> str:
+    return text

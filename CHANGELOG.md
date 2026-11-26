@@ -8,6 +8,31 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Added
 
+- **v0.5 slice 3: events** (ADR-0020, section 11, with the reasoning and ten more decisions
+  for the founder).
+  - **A stored event log per background run.** `vanthor agents log TASK [--run N] [--json]`
+    shows what a run did that nobody watched: every event except the pieces of streamed
+    text, in the words the console uses. It is a log to read, not the audit record: it holds
+    content, has no hash chain, and its rows can be removed later.
+  - **No secret is stored in it.** Every string, key and number of an event is cleaned with
+    the secrets broker's redaction, over every secret of the workspace and the harness's own
+    credentials, and only then cut to size (2,000 characters a value, 8,000 an event, 2,000
+    events and a million characters a run). A log that ends early says so in its last row.
+  - **Triggers.** `vanthor agents trigger add | update | list | show | enable | disable`.
+    "When a task of agent A ends as completed (or failed, or either), queue this fixed
+    objective for agent B." Confirmed and audited like an agent, never deleted. Nothing of
+    the task that ended is passed on: not its objective, its answer or its error.
+  - **A trigger fires in the write that ends the task**, so the ending and the follow-up are
+    one transaction. A chain is bounded: 3 follow-ups deep, 10 per chain, 4 enabled triggers
+    per source agent, one task per trigger and source task (a unique index), and never from
+    an agent to itself. A bound that is reached is recorded (`trigger.skipped`), counted on
+    the trigger, and makes that start exit with 1.
+  - Migration 9 (`agent_triggers`, `agent_run_events`, four columns on `agent_tasks`, two
+    indexes). Three audit event types (`trigger.created`, `trigger.changed`,
+    `trigger.skipped`). A follow-up is a `task.enqueued` record whose actor is `trigger`.
+  - `run-due --json` and `work --json` have `triggered` and `trigger_notices`, and each task
+    entry has `events_stored`. `agents task` shows the trigger and the chain of a follow-up.
+
 - **v0.5 slice 2: scheduling** (ADR-0020, section 10, with the reasoning and eight more
   decisions for the founder).
   - **Recurring schedules.** `vanthor agents schedule add | update | list | show | enable |
@@ -200,6 +225,11 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Changed
 
+- **A background task's stored answer and error message are cleaned of secrets** before they
+  are stored (ADR-0020, decision 30). An answer in which a model repeated a known secret now
+  holds `[secret removed]` in its place. `vanthor run` at a terminal is unchanged.
+- `run-due` and `agents work` can exit with 1 although every task completed: when a trigger
+  chain met its bound, a trigger could not be applied, or a run's log was not stored whole.
 - A hosted plugin tool that raises a `ToolExecutionError` subclass with its own `code` is
   reported as `tool_execution_error` (the message is unchanged). `host_process.interpreter()`
   and `CHILD_ERROR_CODES` are new, and the plugin host's frames may contain non-ASCII UTF-8.

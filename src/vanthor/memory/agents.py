@@ -45,6 +45,14 @@ that can't be loaded, a retrieval that fails) would fail the same way next
 time, so it is a counted attempt. And a hand-back is bounded too: a task
 that was handed back :data:`MAX_HAND_BACKS` times is ``failed``, visibly,
 instead of being claimed forever.
+
+**A task's ending can queue another task, by a rule a person stored**
+(slice 3, :mod:`vanthor.memory.triggers`). The follow-up is queued in the
+transaction that ends the task, so the two can't come apart. What bounds a
+chain of them is carried on every task: how many follow-ups deep it is
+(:data:`MAX_CHAIN_DEPTH`) and which task its chain began with, so that the
+tasks of one chain can be counted (:data:`MAX_CHAIN_TASKS`). Nothing of the
+task that ended goes into the follow-up: not its objective, not its answer.
 """
 
 from __future__ import annotations
@@ -115,6 +123,20 @@ HANDED_BACK_TOO_OFTEN = "handed_back_too_often"
 # plugin's. Parentheses can't be part of a plugin's name, so this can never
 # be mistaken for one.
 BUILTIN_ORIGIN = "(built-in)"
+# Triggers (slice 3): the bounds on what one task's ending can set off.
+# A task a person or a schedule queued is at depth 0. A task a trigger queued
+# is one deeper than the task that set it off, and no trigger fires past this
+# depth. So a chain is at most this many follow-ups long, and a loop of
+# triggers (A sets off B, B sets off A) ends after this many.
+MAX_CHAIN_DEPTH = 3
+# How many triggered tasks one chain may have in all, whatever its shape.
+# The depth bounds a chain's length, and this bounds its width: with several
+# triggers on one agent every ending queues several tasks, and each of those
+# can do the same.
+MAX_CHAIN_TASKS = 10
+# How many enabled triggers may listen to one agent: what one ending can
+# queue at most, and what the transaction that ends a task has to look at.
+MAX_TRIGGERS_PER_SOURCE = 4
 
 # The shape of a tool name (``vanthor.tools.base``), written out because
 # memory/ imports nothing but core/.
@@ -240,6 +262,14 @@ class TaskRecord(_Frozen):
     # The schedule that queued it and the firing it is for, or "" and None.
     schedule_id: str = ""
     scheduled_for: datetime | None = None
+    # The trigger that queued it and the task whose ending set that off, or
+    # "" for a task a person or a schedule queued.
+    trigger_id: str = ""
+    source_task_id: str = ""
+    # The first task of the chain this one is a follow-up in ("" for a task
+    # that is no follow-up), and how many follow-ups deep it is.
+    chain_root: str = ""
+    chain_depth: int = Field(default=0, ge=0)
 
     def is_due(self, now: datetime) -> bool:
         return self.status == "queued" and self.available_at <= now
@@ -295,6 +325,39 @@ class Enqueued(_Frozen):
     created: bool
 
 
+class Fired(_Frozen):
+    """A task that a trigger queued when another task ended."""
+
+    trigger_id: str
+    # The task whose ending set the trigger off.
+    source_task_id: str
+    # The agent the new task is for, and the task.
+    agent_id: str
+    task_id: str
+    # How many follow-ups deep the new task is in its chain, from 1.
+    depth: int = Field(ge=1)
+
+
+# ``failed``: the trigger could not be handled (its stored row is not valid,
+# the database refused the write). ``depth_limit`` and ``chain_limit``: the
+# chain is at one of its bounds. ``target_unavailable``: the agent the task
+# would be for is disabled. Whatever the kind, nothing was queued for it.
+TriggerNoticeKind = Literal["failed", "depth_limit", "chain_limit", "target_unavailable"]
+
+
+class TriggerNotice(_Frozen):
+    """A trigger that was due when a task ended and queued nothing.
+
+    ``message`` is the harness's words and never a stored text, except for
+    the IDs in it.
+    """
+
+    trigger_id: str
+    source_task_id: str
+    kind: TriggerNoticeKind
+    message: str
+
+
 class Finished(_Frozen):
     """The answer to a worker's report."""
 
@@ -305,6 +368,10 @@ class Finished(_Frozen):
     task: TaskRecord | None = None
     # True: the run did nothing and did not use up an attempt.
     handed_back: bool = False
+    # What the task's ending set off, in the same write: the tasks triggers
+    # queued, and the triggers that were due and queued nothing.
+    fired: tuple[Fired, ...] = ()
+    trigger_notices: tuple[TriggerNotice, ...] = ()
 
 
 class RunRecord(_Frozen):
@@ -345,6 +412,10 @@ class Recovered(_Frozen):
     worker: str
     # True: back in the queue, it has attempts left. False: failed.
     requeued: bool
+    # A task that failed here has ended, and its ending sets off triggers
+    # like any other: see :class:`Finished`.
+    fired: tuple[Fired, ...] = ()
+    trigger_notices: tuple[TriggerNotice, ...] = ()
 
 
 class AgentMetrics(_Frozen):
@@ -541,6 +612,12 @@ class TaskQueue(Protocol):
         time (backoff): ``retry_delay_seconds`` after the first attempt,
         twice that after the second, and so on. Whatever made an attempt
         fail is given more time the more often it did.
+
+        A task that ends for good here (``completed`` or ``failed``) sets
+        off the enabled triggers of its agent, in the same write: each one
+        queues one task, or says why not (``Finished.fired``,
+        ``Finished.trigger_notices``). A trigger that can't be handled is a
+        notice, never a reason for the report to fail.
         """
         ...
 
@@ -549,7 +626,8 @@ class TaskQueue(Protocol):
 
         Its run is recorded as ``abandoned`` and counts as an attempt:
         nobody knows how far it got. The task returns to the queue if it has
-        attempts left and is ``failed`` otherwise.
+        attempts left and is ``failed`` otherwise. One that fails has
+        ended, and sets off its agent's triggers as in :meth:`finish`.
         """
         ...
 

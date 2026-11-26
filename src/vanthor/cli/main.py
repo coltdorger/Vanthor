@@ -107,7 +107,7 @@ from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink, termi
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import CancellationToken, Execution
 from vanthor.runtime.state import ExecutionState
-from vanthor.security.secrets import SecretBroker
+from vanthor.security.secrets import EnvironmentSecretBroker
 from vanthor.security.workspace import WorkspacePermissionPolicy
 from vanthor.tools.registry import ToolRegistry
 
@@ -537,6 +537,7 @@ def _open_background_run(settings: Settings, err: TextIO, *, announce: bool) -> 
         broker=broker,
         spending=spending,
         knowledge=retriever,
+        stored_text_secrets=secrets_cli.stored_text_secrets(settings, broker),
     )
 
 
@@ -548,7 +549,11 @@ def _open_security(
     announce: bool,
     always_audit: bool = False,
 ) -> tuple[
-    ToolRegistry, WorkspacePermissionPolicy, AuditLog | None, bytes | None, SecretBroker | None
+    ToolRegistry,
+    WorkspacePermissionPolicy,
+    AuditLog | None,
+    bytes | None,
+    EnvironmentSecretBroker | None,
 ]:
     """The tools, the policy and the audit log of this run's workspace (ADR-0018).
 

@@ -59,7 +59,7 @@ from typing import Protocol, TextIO
 
 from pydantic import ValidationError
 
-from vanthor.cli import security
+from vanthor.cli import runlog, security
 from vanthor.cli.approval import NON_INTERACTIVE, PREAPPROVED
 from vanthor.cli.interrupt import (
     EXIT_INTERRUPTED,
@@ -90,9 +90,11 @@ from vanthor.memory.agents import (
     AgentRecord,
     Claim,
     Finished,
+    Fired,
     TaskOutcome,
     TaskQueue,
     TaskRecord,
+    TriggerNotice,
 )
 from vanthor.memory.schedules import ScheduleStore
 from vanthor.memory.sqlite_agents import SQLiteAgentStore, has_agent_tables
@@ -103,7 +105,7 @@ from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink, termi
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import CancellationToken, Execution, ExecutionLimits
 from vanthor.security.policy import ApprovalRequest, ApprovalResponse, PermissionPolicy
-from vanthor.security.secrets import SecretBroker
+from vanthor.security.secrets import SecretBroker, redactor
 from vanthor.tools.registry import ToolRegistry
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
@@ -162,6 +164,10 @@ class RunParts:
     broker: SecretBroker | None
     spending: SpendingLedger | None
     knowledge: Retriever | None
+    # The strings that must not be in anything this run stores about itself
+    # (its event log, its answer): asked when something is about to be
+    # stored. No default: whoever builds a run has to say.
+    stored_text_secrets: Callable[[], frozenset[str]]
 
 
 # Why nothing may start, or None. Built by ``cli/main.py`` over the stop
@@ -369,6 +375,10 @@ class _Report:
     fired: list[dict[str, object]] = field(default_factory=list)
     # What the look had to say about single schedules (each is a problem too).
     notices: list[dict[str, object]] = field(default_factory=list)
+    # The tasks that triggers queued when a task ended in this start, and
+    # the triggers that were due and queued nothing.
+    triggered: list[dict[str, object]] = field(default_factory=list)
+    trigger_notices: list[dict[str, object]] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     interrupted: bool = False
     # True: nothing more is claimed in this start (``problems`` says why).
@@ -639,6 +649,7 @@ def _work(
             report.recovered.append(
                 {"task": lost.task.id, "agent": lost.task.agent_id, "status": lost.task.status}
             )
+            _report_triggers(report, say, lost.fired, lost.trigger_notices)
         # What the schedules owe becomes tasks before the queue is looked
         # at, so a firing that is due runs in the start that notices it.
         look = schedules.fire_due(scope, agent_id=args.agent)
@@ -802,6 +813,19 @@ def _run_claim(
         events.add(ConsoleSink(err))
     if args.events_file:
         events.add(JsonlSink(args.events_file))
+    # What the run publishes is also stored, cleaned of secrets, for
+    # `vanthor agents log`. Always: nobody is watching this run.
+    stored: runlog.RunLogSink | None = None
+    log_problem: str | None = None
+    try:
+        stored = runlog.RunLogSink(
+            runlog.open_log(settings.database_path()), scope, claim, parts.stored_text_secrets
+        )
+        events.add(stored)
+    except StorageError as exc:
+        # The task is claimed, and a log is not worth a task: it runs, and
+        # the start says that this run left no log.
+        log_problem = f"no events of task {task.id} are stored: {exc.message}"
     token = CancellationToken()
     keeper = LeaseKeeper(queue, scope, claim, token, lease_seconds=args.lease_seconds)
     handler = InterruptHandler(token, err, announce=verbose)
@@ -848,7 +872,11 @@ def _run_claim(
                 tools=frozenset(config.tools) & known,
                 cancel=token,
             )
-            outcome = _outcome(execution)
+            # The answer and the error message are stored with the task, so
+            # they are cleaned like the log is, and before they are cut.
+            outcome = _cleaned(
+                _outcome(execution), execution, redactor(parts.stored_text_secrets())
+            )
         except Exception as exc:
             # The runtime does not raise for a run that failed. Whatever this
             # is, the task must not be left to wait for its lease: it is
@@ -858,6 +886,9 @@ def _run_claim(
                 error_code="worker_error",
                 error_message=f"the worker failed while running the task ({type(exc).__name__})",
             )
+        # While the claim is still this worker's: the log's writes name it.
+        if stored is not None:
+            log_problem = stored.close()
         finished, problem, late_interrupt = _record_outcome(
             queue, scope, claim, outcome, keeper, args.retry_delay, say
         )
@@ -871,7 +902,16 @@ def _run_claim(
         "state": outcome.state,
         "error_code": outcome.error_code or None,
         "recorded": finished is not None and finished.accepted,
+        "events_stored": log_problem is None,
     }
+    if stored is not None and stored.left_out:
+        say(
+            f"The stored event log of task {task.id} is cut: {stored.left_out} event(s) past "
+            "the bound of one run's log were not stored"
+        )
+    if log_problem is not None and (finished is None or finished.accepted):
+        # Not for a claim that was lost: its log was refused with it.
+        report.problems.append(log_problem)
     if finished is None:
         # The run ended and nothing could be written about it. The task is
         # still claimed. Nothing else is started: the database that refused
@@ -898,6 +938,7 @@ def _run_claim(
     entry["status"] = finished.task.status
     report.tasks.append(entry)
     say(_ending(finished.task, outcome, handed_back=finished.handed_back))
+    _report_triggers(report, say, finished.fired, finished.trigger_notices)
     if finished.handed_back and outcome.error_code in _HALTING_CODES:
         # The budget has no room, or the stop file is there. The next task
         # would be claimed only to be handed back as well.
@@ -906,6 +947,46 @@ def _run_claim(
             f"stopped after task {task.id} was handed back ({outcome.error_code}): "
             "nothing else was claimed"
         )
+
+
+def _report_triggers(
+    report: _Report,
+    say: Callable[[str], None],
+    fired: Iterable[Fired],
+    notices: Iterable[TriggerNotice],
+) -> None:
+    """Say what a task's ending set off. A follow-up that was queued is run
+    by this same start if it has room (``--max-tasks``). A trigger that was
+    due and queued nothing is a problem, so that the start exits with 1,
+    unless a person's own switch is why: a disabled agent is not news."""
+    for follow_up in fired:
+        say(
+            f"Trigger {follow_up.trigger_id} queued task {follow_up.task_id} for agent "
+            f"{follow_up.agent_id}, after task {follow_up.source_task_id} (follow-up "
+            f"{follow_up.depth} in its chain)"
+        )
+        report.triggered.append(
+            {
+                "trigger": follow_up.trigger_id,
+                "task": follow_up.task_id,
+                "agent": follow_up.agent_id,
+                "after": follow_up.source_task_id,
+                "depth": follow_up.depth,
+            }
+        )
+    for notice in notices:
+        report.trigger_notices.append(
+            {
+                "trigger": notice.trigger_id,
+                "after": notice.source_task_id,
+                "kind": notice.kind,
+                "message": notice.message,
+            }
+        )
+        if notice.kind == "target_unavailable":
+            say(notice.message)
+        else:
+            report.problems.append(notice.message)
 
 
 def _record_outcome(
@@ -964,6 +1045,22 @@ def _record_outcome(
                 f"The outcome of task {claim.task.id} could not be recorded ({exc.message}): "
                 f"trying again in {pause:g} s"
             )
+
+
+def _cleaned(
+    outcome: TaskOutcome, execution: Execution, clean: Callable[[str], str]
+) -> TaskOutcome:
+    """``outcome`` with no secret in the two texts it stores. Each is taken
+    whole from the execution again, cleaned, and only then cut to size: a
+    text that was cut first could end in the first half of a secret."""
+    changes: dict[str, object] = {}
+    if outcome.result is not None and execution.result is not None:
+        changes["result"] = clean(execution.result)[:MAX_RESULT_CHARS]
+    if outcome.error_message:
+        changes["error_message"] = clean(execution.error_message or outcome.error_message)[
+            :MAX_ERROR_CHARS
+        ]
+    return outcome.model_copy(update=changes)
 
 
 def _outcome(execution: Execution) -> TaskOutcome:
@@ -1036,6 +1133,8 @@ def _summarize(
             "recovered": report.recovered,
             "fired": report.fired,
             "schedule_notices": report.notices,
+            "triggered": report.triggered,
+            "trigger_notices": report.trigger_notices,
             "problems": report.problems,
             "interrupted": report.interrupted,
         }
@@ -1054,6 +1153,12 @@ def _summarize(
         for task in report.tasks:
             code = f" ({task['error_code']})" if task["error_code"] else ""
             line = f"{task['task']}  {task['agent']}  {task['state']}{code} -> {task['status']}"
+            print(terminal_safe(line), file=out)
+        for queued in report.triggered:
+            line = (
+                f"{queued['task']}  {queued['agent']}  queued by trigger {queued['trigger']} "
+                f"after {queued['after']}"
+            )
             print(terminal_safe(line), file=out)
     for problem in report.problems:
         print(indented(f"error: {problem}", "       "), file=err)

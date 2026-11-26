@@ -1,7 +1,7 @@
 """The SQLite agent registry and task queue (ADR-0020).
 
 Agents, their tasks and every attempt at one, in the same file as sessions,
-knowledge, policies, the audit log and the usage ledger (migrations 7 and 8
+knowledge, policies, the audit log and the usage ledger (migrations 7 to 9
 in :mod:`vanthor.memory.sqlite`). The connection rules are that module's: one
 connection per operation, explicit transactions, bound parameters only, the
 scope in every key and every statement.
@@ -19,6 +19,12 @@ What is specific to this store:
   transaction by the function that extends the chain for a policy change.
   A task can't be claimed, finished, recovered, cancelled or retried without
   one, because a failed insert rolls the whole change back.
+* **A task that ends sets off its agent's triggers in the same write**
+  (slice 3, :func:`fire_triggers`). Each trigger is a step of its own in
+  that transaction: one that can't be handled is undone and reported, and
+  never keeps the task's ending from being recorded. The bounds on a chain
+  of triggers are checked here, under the write lock, from what the task
+  that ended carries.
 * **Rows are untrusted when read back.** A stored agent configuration that
   does not validate is a storage error, never a default: the default might
   allow what the stored one did not.
@@ -53,9 +59,12 @@ from vanthor.memory.agents import (
     LEASE_EXPIRED,
     LEASE_GRACE_SECONDS,
     MAX_ATTEMPTS,
+    MAX_CHAIN_DEPTH,
+    MAX_CHAIN_TASKS,
     MAX_HAND_BACKS,
     MAX_LEASE_SECONDS,
     MAX_OBJECTIVE_CHARS,
+    MAX_TRIGGERS_PER_SOURCE,
     MIN_LEASE_SECONDS,
     RUNNING,
     TASK_STATUSES,
@@ -66,11 +75,14 @@ from vanthor.memory.agents import (
     Claim,
     Enqueued,
     Finished,
+    Fired,
     Recovered,
     RunRecord,
     TaskOutcome,
     TaskRecord,
     TaskStatus,
+    TriggerNotice,
+    TriggerNoticeKind,
 )
 from vanthor.memory.audit import (
     AGENT_CHANGED,
@@ -81,15 +93,21 @@ from vanthor.memory.audit import (
     TASK_FINISHED,
     TASK_LEASE_EXPIRED,
     TASK_REQUEUED,
+    TRIGGER_SKIPPED,
     AuditEntry,
 )
 from vanthor.memory.sqlite import DEFAULT_BUSY_TIMEOUT_SECONDS, Connection, SQLiteDatabase
 from vanthor.memory.sqlite_security import append_record
 from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
+from vanthor.memory.triggers import TriggerRecord
 
 # Who the audit log names for what a worker did to a task. Like ``runtime``,
 # it is the harness speaking, not a person.
 WORKER_ACTOR = "worker"
+# Who the audit log names for a task a trigger queued, and for a trigger that
+# queued nothing. A person stored the trigger (that is its own record), and
+# the trigger queued the task.
+TRIGGER_ACTOR = "trigger"
 WORKER_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$"
 MAX_LIST_LIMIT = 1000
 MAX_RETRY_DELAY_SECONDS = 7 * 24 * 3600.0
@@ -117,7 +135,8 @@ _SQL_UPDATE_AGENT = (
 _SQL_TASK_COLUMNS = (
     "id, agent_id, objective, status, attempts, max_attempts, runs, available_at, created_at, "
     "updated_at, started_at, finished_at, lease_owner, lease_expires_at, execution_id, result, "
-    "error_code, error_message, hand_backs, dedupe_key, schedule_id, scheduled_for"
+    "error_code, error_message, hand_backs, dedupe_key, schedule_id, scheduled_for, "
+    "trigger_id, source_task_id, chain_root, chain_depth"
 )
 _SQL_GET_TASK = (
     f"SELECT {_SQL_TASK_COLUMNS} FROM agent_tasks "  # noqa: S608 - constants only
@@ -156,8 +175,9 @@ _SQL_NEXT_QUEUE_SEQ = (
 _SQL_INSERT_TASK = (
     "INSERT INTO agent_tasks (user_id, workspace_id, id, agent_id, objective, status, "
     "queue_seq, attempts, max_attempts, runs, available_at, created_at, updated_at, "
-    "dedupe_key, schedule_id, scheduled_for) "
-    "VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, ?, 0, ?, ?, ?, ?, ?, ?)"
+    "dedupe_key, schedule_id, scheduled_for, trigger_id, source_task_id, chain_root, "
+    "chain_depth) "
+    "VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 _SQL_TASK_BY_KEY = (
     "SELECT id FROM agent_tasks "
@@ -232,6 +252,36 @@ _SQL_ALL_RUNS = (
     f"SELECT {_SQL_RUN_COLUMNS} FROM agent_runs "  # noqa: S608 - constants only
     "WHERE user_id = ? AND workspace_id = ? AND (? IS NULL OR agent_id = ?) "
     "ORDER BY rowid"
+)
+
+# Triggers (slice 3). The columns of a stored trigger, in the order
+# :func:`trigger_record` reads them: shared with the trigger store, which is
+# the only thing that writes one.
+TRIGGER_COLUMNS = (
+    "id, source_agent_id, on_status, target_agent_id, objective, status, max_attempts, fired, "
+    "skipped, last_fired_at, last_task_id, revision, created_at, updated_at"
+)
+# The enabled triggers an ending of this agent's task sets off, in a fixed
+# order, and never more than a bounded number of them.
+_SQL_TRIGGERS_FOR = (
+    f"SELECT {TRIGGER_COLUMNS} FROM agent_triggers "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND source_agent_id = ? AND status = 'enabled' "
+    "AND on_status IN (?, 'any') ORDER BY id LIMIT ?"
+)
+_SQL_TASK_OF_TRIGGER = (
+    "SELECT id FROM agent_tasks "
+    "WHERE user_id = ? AND workspace_id = ? AND trigger_id = ? AND source_task_id = ?"
+)
+_SQL_COUNT_CHAIN = (
+    "SELECT COUNT(*) FROM agent_tasks WHERE user_id = ? AND workspace_id = ? AND chain_root = ?"
+)
+_SQL_TRIGGER_FIRED = (
+    "UPDATE agent_triggers SET fired = fired + 1, last_fired_at = ?, last_task_id = ?, "
+    "updated_at = ? WHERE user_id = ? AND workspace_id = ? AND id = ?"
+)
+_SQL_TRIGGER_SKIPPED = (
+    "UPDATE agent_triggers SET skipped = skipped + 1, updated_at = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND id = ?"
 )
 
 
@@ -720,10 +770,16 @@ class SQLiteAgentStore:
                 ),
                 now,
             )
+            ended = _get_task(connection, scope, task_id)
+            # The ending and what it sets off are one write: a follow-up
+            # can't exist without the ending it follows, or the other way.
+            fired, notices = fire_triggers(self._database, connection, scope, ended, now)
             return Finished(
                 accepted=True,
-                task=_get_task(connection, scope, task_id),
+                task=ended,
                 handed_back=handed_back,
+                fired=fired,
+                trigger_notices=notices,
             )
 
     def recover_expired(self, scope: Scope) -> tuple[Recovered, ...]:
@@ -795,8 +851,16 @@ class SQLiteAgentStore:
                 )
                 after = _get_task(connection, scope, task.id)
                 if after is not None:
+                    # A task that failed here has ended like any other.
+                    fired, notices = fire_triggers(self._database, connection, scope, after, now)
                     recovered.append(
-                        Recovered(task=after, worker=task.lease_owner, requeued=requeue)
+                        Recovered(
+                            task=after,
+                            worker=task.lease_owner,
+                            requeued=requeue,
+                            fired=fired,
+                            trigger_notices=notices,
+                        )
                     )
         return tuple(recovered)
 
@@ -935,13 +999,24 @@ def insert_task(
     schedule_id: str = "",
     scheduled_for: datetime | None = None,
     missed: int = 0,
+    trigger_id: str = "",
+    source: TaskRecord | None = None,
 ) -> str:
     """Add a queued task and its audit record, inside the caller's write
     transaction. The one place a task row is created, whoever queues it: a
-    person (``enqueue``) or a schedule's firing. Returns the task's ID."""
+    person (``enqueue``), a schedule's firing or a trigger. Returns the
+    task's ID.
+
+    ``source`` is the task whose ending a trigger answers. The new task is
+    one deeper in that task's chain, and the chain's first task is carried
+    on: both are worked out here, from the stored row, so no caller can
+    hand in a depth of its own."""
     key = (scope.user_id, scope.workspace_id)
     task_id = f"tsk_{uuid.uuid4().hex[:16]}"
     attempts = agent.config.max_attempts if max_attempts is None else max_attempts
+    chained = bool(trigger_id) and source is not None
+    root = (source.chain_root or source.id) if chained and source is not None else ""
+    depth = source.chain_depth + 1 if chained and source is not None else 0
     (sequence,) = connection.execute(_SQL_NEXT_QUEUE_SEQ, key).fetchone()
     connection.execute(
         _SQL_INSERT_TASK,
@@ -958,6 +1033,10 @@ def insert_task(
             dedupe_key,
             schedule_id,
             None if scheduled_for is None else _stamp(scheduled_for),
+            trigger_id if chained else "",
+            source.id if chained and source is not None else "",
+            root,
+            depth,
         ),
     )
     # The task and the agent, never the objective: the log is forever, and a
@@ -971,8 +1050,178 @@ def insert_task(
             "scheduled_for": _stamp(scheduled_for),
             "missed": missed,
         }
+    if chained and source is not None:
+        data |= {"trigger": trigger_id, "source_task": source.id, "depth": depth}
     append_record(connection, scope, AuditEntry(type=TASK_ENQUEUED, actor=actor, data=data), now)
     return task_id
+
+
+# ---------------------------------------------------------------- triggers
+def fire_triggers(
+    database: SQLiteDatabase,
+    connection: Connection,
+    scope: Scope,
+    ended: TaskRecord | None,
+    now: datetime,
+) -> tuple[tuple[Fired, ...], tuple[TriggerNotice, ...]]:
+    """Apply the agent's enabled triggers to a task that has just ended,
+    inside the write transaction that ended it.
+
+    A task that is ``completed`` or ``failed`` has ended. One that went back
+    to the queue has not, and one a person cancelled never sets anything
+    off. For each trigger that matches, one task is queued for its agent, or
+    nothing is and a ``trigger.skipped`` record says why:
+
+    * the chain is as deep as it may be, or has as many tasks as it may;
+    * the agent the task would be for is disabled or gone.
+
+    A trigger that already queued a task for this source task (the task
+    failed, a person retried it, it ended again) is passed over without a
+    word: it happened.
+
+    Each trigger is a step of its own (a savepoint). What goes wrong with
+    one is undone for that one and comes back as a notice. The ending is
+    recorded whatever a trigger does.
+    """
+    if ended is None or ended.status not in {"completed", "failed"}:
+        return (), ()
+    key = (scope.user_id, scope.workspace_id)
+    fired: list[Fired] = []
+    notices: list[TriggerNotice] = []
+    rows = connection.execute(
+        _SQL_TRIGGERS_FOR, (*key, ended.agent_id, ended.status, MAX_TRIGGERS_PER_SOURCE)
+    ).fetchall()
+    for row in rows:
+        trigger_id = str(row[0])[:64]
+        try:
+            with database.step(connection):
+                trigger = trigger_record(scope, row)
+                already = connection.execute(
+                    _SQL_TASK_OF_TRIGGER, (*key, trigger.id, ended.id)
+                ).fetchone()
+                if already is not None:
+                    continue
+                depth = ended.chain_depth + 1
+                root = ended.chain_root or ended.id
+                target = _get_agent(connection, scope, trigger.target_agent_id)
+                why: tuple[TriggerNoticeKind, str] | None = None
+                if depth > MAX_CHAIN_DEPTH:
+                    why = (
+                        "depth_limit",
+                        f"task {ended.id} is already {ended.chain_depth} follow-up(s) deep in "
+                        f"its chain, and a chain is at most {MAX_CHAIN_DEPTH} deep",
+                    )
+                elif (
+                    int(connection.execute(_SQL_COUNT_CHAIN, (*key, root)).fetchone()[0])
+                    >= MAX_CHAIN_TASKS
+                ):
+                    why = (
+                        "chain_limit",
+                        f"the chain that began with task {root} already has {MAX_CHAIN_TASKS} "
+                        "triggered tasks, and that is as many as one chain may have",
+                    )
+                elif target is None or target.status != "enabled":
+                    why = (
+                        "target_unavailable",
+                        f"agent {trigger.target_agent_id} is disabled, and a trigger queues "
+                        "nothing behind a switch that is off",
+                    )
+                if why is not None or target is None:
+                    kind, reason = why or ("target_unavailable", "its agent is gone")
+                    connection.execute(_SQL_TRIGGER_SKIPPED, (_stamp(now), *key, trigger.id))
+                    append_record(
+                        connection,
+                        scope,
+                        AuditEntry(
+                            type=TRIGGER_SKIPPED,
+                            actor=TRIGGER_ACTOR,
+                            data={
+                                "trigger": trigger.id,
+                                "source_task": ended.id,
+                                "agent": trigger.target_agent_id,
+                                "reason": kind,
+                                "depth": depth,
+                            },
+                        ),
+                        now,
+                    )
+                    notices.append(
+                        TriggerNotice(
+                            trigger_id=trigger.id,
+                            source_task_id=ended.id,
+                            kind=kind,
+                            message=(
+                                f"trigger {trigger.id} queued nothing after task {ended.id}: "
+                                f"{reason}"
+                            ),
+                        )
+                    )
+                    continue
+                # The objective is the trigger's own, as a person stored it.
+                # Nothing of the task that ended goes into it.
+                task_id = insert_task(
+                    connection,
+                    scope,
+                    target,
+                    trigger.objective,
+                    now=now,
+                    actor=TRIGGER_ACTOR,
+                    max_attempts=trigger.max_attempts,
+                    trigger_id=trigger.id,
+                    source=ended,
+                )
+                connection.execute(
+                    _SQL_TRIGGER_FIRED, (_stamp(now), task_id, _stamp(now), *key, trigger.id)
+                )
+                fired.append(
+                    Fired(
+                        trigger_id=trigger.id,
+                        source_task_id=ended.id,
+                        agent_id=target.id,
+                        task_id=task_id,
+                        depth=depth,
+                    )
+                )
+        except StorageError as exc:
+            notices.append(
+                TriggerNotice(
+                    trigger_id=trigger_id,
+                    source_task_id=ended.id,
+                    kind="failed",
+                    message=(
+                        f"trigger {trigger_id} could not be applied after task {ended.id} and "
+                        f"queued nothing: {exc.message}. `vanthor agents trigger disable "
+                        f"{trigger_id}` keeps it from being tried"
+                    ),
+                )
+            )
+    return tuple(fired), tuple(notices)
+
+
+def trigger_record(scope: Scope, row: tuple[object, ...]) -> TriggerRecord:
+    """A stored row as a trigger. One that does not validate is a storage
+    error, never a guess at what was meant."""
+    what = f"the stored trigger {str(row[0])[:64]}"
+    try:
+        return TriggerRecord(
+            id=str(row[0]),
+            scope=scope,
+            source_agent_id=str(row[1]),
+            on=row[2],  # type: ignore[arg-type]  # validated by the model
+            target_agent_id=str(row[3]),
+            objective=str(row[4]),
+            status=row[5],  # type: ignore[arg-type]
+            max_attempts=row[6],  # type: ignore[arg-type]
+            fired=row[7],  # type: ignore[arg-type]
+            skipped=row[8],  # type: ignore[arg-type]
+            last_fired_at=_optional_moment(row[9], what),
+            last_task_id=str(row[10]),
+            revision=str(row[11]),
+            created_at=_moment(row[12], what),
+            updated_at=_moment(row[13], what),
+        )
+    except ValidationError as exc:
+        raise StorageError(f"{what} is not valid and can't be used") from exc
 
 
 # ---------------------------------------------------------------- checks
@@ -1099,6 +1348,10 @@ def _task_record(scope: Scope, row: tuple[object, ...]) -> TaskRecord:
             dedupe_key=str(row[19]),
             schedule_id=str(row[20]),
             scheduled_for=_optional_moment(row[21], what),
+            trigger_id=str(row[22]),
+            source_task_id=str(row[23]),
+            chain_root=str(row[24]),
+            chain_depth=row[25],  # type: ignore[arg-type]
         )
     except ValidationError as exc:
         raise StorageError(f"{what} is not valid and can't be used") from exc

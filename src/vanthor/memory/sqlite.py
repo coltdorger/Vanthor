@@ -449,6 +449,87 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 8",
         ),
     ),
+    Migration(
+        # Events (ADR-0020, slice 3). Two things. ``agent_run_events`` is a
+        # run's stored event log: what the run published, after secrets were
+        # removed and long values were cut. It is a log to read, not the
+        # audit record, and unlike that one its rows can be removed later
+        # (retention is slice 4). ``agent_triggers`` is a rule a person
+        # stored: "when a task of this agent ends like this, queue that task
+        # for that agent". The four new task columns say which trigger and
+        # which task a task came from and how far down its chain it is, and
+        # the unique index makes "one task per trigger per source task" true
+        # whatever the code does.
+        version=9,
+        name="run event logs and triggers",
+        statements=(
+            """
+            CREATE TABLE agent_triggers (
+                user_id         TEXT    NOT NULL,
+                workspace_id    TEXT    NOT NULL,
+                id              TEXT    NOT NULL,
+                source_agent_id TEXT    NOT NULL,
+                on_status       TEXT    NOT NULL CHECK (
+                    on_status IN ('completed', 'failed', 'any')
+                ),
+                target_agent_id TEXT    NOT NULL,
+                objective       TEXT    NOT NULL,
+                status          TEXT    NOT NULL CHECK (status IN ('enabled', 'disabled')),
+                max_attempts    INTEGER,
+                fired           INTEGER NOT NULL DEFAULT 0 CHECK (fired >= 0),
+                skipped         INTEGER NOT NULL DEFAULT 0 CHECK (skipped >= 0),
+                last_fired_at   TEXT,
+                last_task_id    TEXT    NOT NULL DEFAULT '',
+                revision        TEXT    NOT NULL,
+                created_at      TEXT    NOT NULL,
+                updated_at      TEXT    NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, id),
+                FOREIGN KEY (user_id, workspace_id, source_agent_id)
+                    REFERENCES agents (user_id, workspace_id, id),
+                FOREIGN KEY (user_id, workspace_id, target_agent_id)
+                    REFERENCES agents (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE INDEX agent_triggers_by_source
+                ON agent_triggers (user_id, workspace_id, source_agent_id, status)
+            """,
+            "ALTER TABLE agent_tasks ADD COLUMN trigger_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE agent_tasks ADD COLUMN source_task_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE agent_tasks ADD COLUMN chain_root TEXT NOT NULL DEFAULT ''",
+            """
+            ALTER TABLE agent_tasks ADD COLUMN chain_depth INTEGER NOT NULL DEFAULT 0
+                CHECK (chain_depth >= 0)
+            """,
+            """
+            CREATE UNIQUE INDEX agent_tasks_one_per_trigger
+                ON agent_tasks (user_id, workspace_id, trigger_id, source_task_id)
+                WHERE trigger_id != ''
+            """,
+            """
+            CREATE INDEX agent_tasks_by_chain
+                ON agent_tasks (user_id, workspace_id, chain_root)
+                WHERE chain_root != ''
+            """,
+            """
+            CREATE TABLE agent_run_events (
+                user_id      TEXT    NOT NULL,
+                workspace_id TEXT    NOT NULL,
+                task_id      TEXT    NOT NULL,
+                run          INTEGER NOT NULL CHECK (run >= 1),
+                seq          INTEGER NOT NULL CHECK (seq >= 0),
+                at           TEXT    NOT NULL,
+                type         TEXT    NOT NULL,
+                data         TEXT    NOT NULL,
+                cut          INTEGER NOT NULL DEFAULT 0 CHECK (cut IN (0, 1)),
+                PRIMARY KEY (user_id, workspace_id, task_id, run, seq),
+                FOREIGN KEY (user_id, workspace_id, task_id, run)
+                    REFERENCES agent_runs (user_id, workspace_id, task_id, run)
+            )
+            """,
+            "PRAGMA user_version = 9",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 
