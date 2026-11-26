@@ -737,6 +737,82 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 14",
         ),
     ),
+    Migration(
+        # v0.7 slice 1 (ADR-0022): repositories a person registered and the
+        # assignments on them.
+        # * forge_repos: one row per name. ``path`` is the dedicated
+        #   checkout, ``config`` what may be written there and which agents
+        #   work on it. A row is never deleted (assignments name it):
+        #   ``status`` says whether it is registered.
+        # * forge_assignments: one row per assignment. ``requirement`` is a
+        #   person's text and is written once, by the insert: no statement
+        #   changes it. ``approval`` is written once, by the write that
+        #   approves: the base commit and the registration as it was then.
+        #   ``checkout`` is the path the assignment holds from then on.
+        # * ``status`` has no CHECK in either table: the later slices add
+        #   states, and SQLite can't change a CHECK without rebuilding the
+        #   table. The store reads a status it does not know as a row that
+        #   is not valid.
+        # * forge_one_assignment_per_checkout: SQLite itself refuses a
+        #   second assignment that holds the same directory, in whatever
+        #   workspace. It is the one statement here that is not scoped, on
+        #   purpose: two agents writing in one directory overwrite each
+        #   other whoever they belong to.
+        # Nothing existing changes. A store that only looks reads a version
+        # 14 database with the statements of before and finds no repository
+        # and no assignment (sqlite_agents.READABLE_VERSIONS).
+        version=15,
+        name="forge: registered repositories and assignments",
+        statements=(
+            """
+            CREATE TABLE forge_repos (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                name         TEXT NOT NULL,
+                status       TEXT NOT NULL,
+                path         TEXT NOT NULL,
+                config       TEXT NOT NULL,
+                revision     TEXT NOT NULL,
+                created_at   TEXT NOT NULL,
+                updated_at   TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, name)
+            )
+            """,
+            """
+            CREATE TABLE forge_assignments (
+                user_id            TEXT    NOT NULL,
+                workspace_id       TEXT    NOT NULL,
+                id                 TEXT    NOT NULL,
+                repo               TEXT    NOT NULL,
+                title              TEXT    NOT NULL,
+                requirement        TEXT    NOT NULL,
+                requirement_sha256 TEXT    NOT NULL,
+                status             TEXT    NOT NULL,
+                config             TEXT    NOT NULL,
+                approval           TEXT    NOT NULL DEFAULT '',
+                checkout           TEXT    NOT NULL DEFAULT '',
+                created_at         TEXT    NOT NULL,
+                created_by         TEXT    NOT NULL DEFAULT '',
+                approved_at        TEXT,
+                approved_by        TEXT    NOT NULL DEFAULT '',
+                cancelled_at       TEXT,
+                cancelled_by       TEXT    NOT NULL DEFAULT '',
+                seq                INTEGER NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE INDEX forge_assignments_by_status
+                ON forge_assignments (user_id, workspace_id, status, seq)
+            """,
+            """
+            CREATE UNIQUE INDEX forge_one_assignment_per_checkout
+                ON forge_assignments (checkout)
+                WHERE status NOT IN ('draft', 'cancelled')
+            """,
+            "PRAGMA user_version = 15",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

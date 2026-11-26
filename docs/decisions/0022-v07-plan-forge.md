@@ -1,10 +1,12 @@
 # ADR-0022: v0.7 plan: Forge
 
 - **Date:** 2026-11-26
-- **Status:** Proposed. **A plan only: nothing in it is built.** Slices 1 to 4 can be built
-  without a founder decision and are not enabled for anyone by being built. Slices 5 to 7
-  are **blocked** on the decisions marked "FOUNDER DECISION REQUIRED BEFORE BUILDING"
-  (decisions 1 to 6). Nothing under "Decisions for the founder" is decided.
+- **Status:** Proposed. **Slice 1 is built** (section 15, on `feat/v07-assign`): rows,
+  commands and the requirement gate. Nothing runs from an approval yet. Slices 2 to 4 can
+  be built without a founder decision and are not enabled for anyone by being built.
+  Slices 5 to 7 are **blocked** on the decisions marked "FOUNDER DECISION REQUIRED BEFORE
+  BUILDING" (decisions 1 to 6). Nothing under "Decisions for the founder" is decided.
+  Slice 1 added decisions 23 to 32, each built the recommended way and easy to change.
 - **Deciders:** claude (the plan), founder (everything under "Decisions for the founder")
 
 ## Context
@@ -161,7 +163,7 @@ thing that moves it forward between stages.
 | Field | Who sets it |
 |---|---|
 | The repository (a registered name) | A person |
-| The title and the requirement text (at most 8,000 characters, from a file a person names) | A person. Stored as written. The audit record holds a keyed digest, as for a schedule's objective |
+| The title and the requirement text (at most 8,000 characters, from a file a person names) | A person. Stored as written (amended by decision 27: line endings and blank edges are normalized, and a text with characters a terminal does not draw is refused). The audit record holds a keyed digest, as for a schedule's objective |
 | The base commit | The harness, at approval: read from the checkout's `.git` files (section 4) |
 | The planner, the coder and the reviewer (three registered agents) | A person, at `repo add` or `assign create` |
 | Writable paths, protected paths, the bounds | The repository's registration, copied to the assignment at approval. A later change of the registration can only narrow a running assignment |
@@ -192,7 +194,8 @@ any state ──cancel──► cancelled          a run that failed ──► f
   uncommitted work, and AGENTS.md §1 forbids exactly that for development agents too.
 - **VANTHOR reads two things from `.git`**, as plain files, in `cli/` only: which commit is
   checked out (`HEAD`, a ref file or `packed-refs`). That is the base commit. It writes
-  nothing there, and no tool can read or write under `.git/`.
+  nothing there, and no tool can read or write under `.git/`. (Amended by decision 24: the
+  reader is `forge/checkout.py`, and only `cli/forge.py` calls it.)
 - **VANTHOR never commits locally.** The checkout's files change; its git state does not.
   The commit is made on GitHub from the change set (section 7). After a merge the person
   resets the checkout (`git checkout -- . && git pull`), or removes the worktree.
@@ -564,13 +567,260 @@ tests/security/   test_forge_paths.py (confinement), test_forge_gate.py (who may
                   an assignment, no merge, the pinned list of GitHub calls)
 ```
 
-- **Migration 15**, three tables, no change to an existing one. AGENTS.md says "whoever
+- **Migration 15**, three tables, no change to an existing one. (Amended by decision 26:
+  migration 15 has the two tables slice 1 uses. The change set's table comes with slice 2,
+  in a migration of its own.) AGENTS.md says "whoever
   adds migration 15 decides again" about how an older database is read by a command that
   only looks: slice 1 decides it, and I expect "version 14 is read as it is", as before.
 - **The layer test gets a rule for `forge`**, and the two sentences of AGENTS.md and
   SECURITY.md about file tools are rewritten in the slice that adds the tools (decision 7).
 - `urllib` in `forge/` is new outside `gateway/`. The pin on the host and on the calls is
   what replaces "only adapters talk to the network".
+
+### 15. Slice 1 as built: assignments and the requirement gate
+
+Built on `feat/v07-assign`. What exists now is **rows and a person's commands**. No tool,
+no agent run, no network call, no process, and no file of a checkout is read except the
+few under `.git` that say which commit it is at.
+
+```text
+vanthor forge repo add sandbox --path ../forge-checkout \
+        --writable 'src/**' --writable 'tests/**' \
+        --planner planner --coder coder --reviewer reviewer
+                                          shows what it stores, asks      GATE 0
+                                          forge_repos + forge.repo.registered
+vanthor forge assign create sandbox --title "Add add()" --requirement-file req.md
+                                          a draft. Authorizes nothing
+                                          forge_assignments + forge.assignment.created
+vanthor forge assign show ID              the text as data, and its sha256
+vanthor forge assign approve ID           shows the text, the repository, the commit,
+                                          the agents, the bounds. Asks.   GATE 1
+                                          forge.assignment.approved
+                                          (or forge.refused, with a reason)
+vanthor forge assign cancel ID            any state. Final
+vanthor forge repo list | show | remove, forge assign list
+```
+
+**The honest sentence about this slice:** an approval is stored and nothing acts on it.
+`assign approve` says so on the screen before the question and again after the answer.
+The value of the slice is that the gate, its audit trail and its refusals exist and are
+tested before anything is put behind them.
+
+#### 15.1 Where the code is
+
+| File | What it holds |
+|---|---|
+| `memory/forge.py` | The types and the bounds, no SQL: `ForgeRepo`, `RepoConfig`, `Roles`, `Assignment`, `Approval`, `Bounds`, the states (`TRANSITIONS`), `PROTECTED_PATHS`, the rules for a path pattern, a requirement and a title |
+| `memory/sqlite_forge.py` | `SQLiteForgeStore`: the only statements about the two tables. Every change with its audit record in one transaction |
+| `forge/checkout.py` | Reads which commit a checkout is at, from plain files. The whole `forge/` package in this slice |
+| `cli/forge.py` | Every `vanthor forge` command. The only module that imports the store or the `forge` package |
+| `memory/sqlite.py` | Migration 15 |
+
+`forge/` is at the level of `agents/` (decision 17): it imports `memory` and `core`, and
+only `cli` imports it. The layer test has a row for it, and `tests/security/test_forge_gate.py`
+holds the exact list of what it may import.
+
+*Why the store is in `memory/` and not in `forge/`.* Only `memory/sqlite.py` may import
+`sqlite3`, and every store that keeps tables in the file is built on its `SQLiteDatabase`.
+A store in `forge/` would be a second place that knows how the file is opened. The price
+is that "the forge code" is in three packages. The rule that matters is not where a file
+is but who can call it: `cli/forge.py`, and a test holds that.
+
+#### 15.2 A registration
+
+A row per name: the checkout's absolute path, and one JSON document with the writable
+patterns, the patterns a person added to the protected list, the unreadable patterns and
+the three agents. `repo add` checks, before the question:
+
+- The path is an existing directory, is not itself a symbolic link, and has a `.git`.
+- The commit it is at can be read (section 15.4). A checkout VANTHOR can't read is found
+  at registration, not at the first approval.
+- It does not hold, and is not inside, the directory VANTHOR keeps its database, its
+  audit key and its stop file in.
+- Each pattern is plain (below), and each named agent exists.
+
+**A path pattern is refused, never repaired.** Relative, `/` between parts, each part made
+of letters, digits, `.`, `_`, `-` and `*`, `**` only as a whole part. No `..`, no leading
+`/`, no `\`, no `:`, no part ending in a dot, no Windows device name, nothing under
+`.git`, and not a pattern that means "everything" (`*`, `**`, `**/*`). These are the
+spelling rules of section 5, applied to what a person stores. **Matching a path against a
+pattern is slice 2**: nothing in slice 1 decides whether a file may be written, because
+nothing writes.
+
+*The tradeoff:* the fixed character set means a directory named `c++` or `my files` can't
+be made writable. That is a real limit, chosen because every character added to the set
+is one more thing the confinement code of slice 2 has to be right about.
+
+`repo remove` marks the row removed and never deletes it (decision 28).
+
+#### 15.3 An assignment and its states
+
+Slice 1 has three states, and every move is a person's command:
+
+```text
+draft ──approve──► approved          draft or approved ──cancel──► cancelled (final)
+```
+
+`approved` is where the plan's diagram has `planning`. Section 3's diagram is what the
+later slices build: each adds the states it can move an assignment into (decision 23).
+
+- **The ID is the harness's**: `fa_` and twelve random hexadecimal characters. It becomes
+  part of a branch name in slice 5, and no person and no model chooses that.
+- **The requirement is written once.** One `INSERT` names the column and no `UPDATE`
+  does. To change a requirement, a person cancels the assignment and creates another. A
+  test reads the statements and holds this.
+- **Roles.** A draft may leave roles open (the repository's defaults fill in what it does
+  not name). An approval needs three agents that exist, are enabled and are different
+  (decision 29).
+- **One assignment per checkout**, checked by the store with a readable refusal, and held
+  by SQLite itself with a unique index over the rows that hold a checkout (decision 30).
+- **At most 50 drafts per workspace.** Only a person creates one, so this bounds a script
+  in a loop, not a model.
+
+#### 15.4 Reading `.git` without git
+
+`forge/checkout.py` answers one question: which commit, and which branch names it.
+
+| It reads | For |
+|---|---|
+| `.git` | A directory in a clone. In a worktree, a one-line file: `gitdir: <path>` |
+| `<gitdir>/commondir` | In a worktree: where the shared files of the repository are |
+| `<gitdir>/HEAD` | `ref: refs/heads/<branch>`, or a commit checked out directly |
+| `refs/heads/<branch>` | The branch's commit, when it has a file of its own |
+| `packed-refs` | The branch's commit, when git packed the refs into one file |
+
+What keeps this small thing safe:
+
+- **It opens files for reading only**, each with a bound (4,096 bytes, and 8 MiB for
+  `packed-refs`). A test reads the source and allows one `open`, in mode `rb`.
+- **No link is followed**, for `.git` itself and for each file read.
+- **The only name that comes out of a file is the branch**, and it is held to plain
+  characters before it is used as a path: `ref: refs/heads/../../etc/passwd` is refused.
+- **Nothing read is passed on except a commit and a branch.** A commit is 40 or 64
+  hexadecimal characters. A file that holds anything else is an error that names the
+  file's role and never its content. This matters because the `.git` *file* of a worktree
+  can point anywhere: whatever is at the other end must not reach a terminal or a row.
+
+*What it can't read, and says so:* a branch with no commit yet, a `HEAD` on something
+that is not a branch under `refs/heads/`, a branch with unusual characters, and git's
+newer `reftable` storage. A person then checks out a plainly named branch or a commit.
+
+*The tradeoff:* this is a small reimplementation of something git does, and git's formats
+can grow. I prefer it to the alternatives: a `git rev-parse` needs a process (the hard
+rule), and a git library is a runtime dependency. If it reads wrongly it refuses or shows
+a wrong commit *to a person, before the question*: the approval names the commit, and the
+person can compare it with `git log`.
+
+#### 15.5 The requirement gate
+
+What a person is shown by `assign approve`, on the error stream, before the question:
+the assignment (title, repository, agents, cost limit), the SHA-256 of the requirement,
+the requirement itself, the checkout's path, the writable, protected and unreadable
+patterns, the commit and branch the checkout is at, each agent's tools, the bounds, and
+the sentence that nothing runs from it in this version.
+
+**How the yes is bound to what was shown.** Four things could change between the reading
+and the write, and each is closed differently:
+
+| What could change | How it is caught |
+|---|---|
+| The requirement's text | The command computes the SHA-256 of the text it prints and hands that to the store. Under the write lock the store compares it with the hash of the stored text and with the stored hash. `forge.refused`: `requirement_changed` |
+| The registration (wider paths, another directory) | The command hands over the registration's revision as shown. The store compares it under the lock. `registration_changed` or `repo_removed` |
+| The agents | Looked up under the lock: each exists and is enabled. `agent_unavailable` |
+| The commit the checkout is at | Read before the question and again after the answer. If the two differ: `checkout_moved`, and nothing is approved |
+
+The fourth is weaker than the first three, and that is worth understanding. A database
+transaction can't hold a lock on a directory. Between the second read and the write there
+is still a moment in which the checkout could move. It is the same kind of gap section 5
+names for the file tools, and the same thing makes it unlikely: a checkout only VANTHOR
+works in.
+
+**`--yes` needs `--sha256`**, all 64 characters, which only `assign show` prints, and only
+together with the text. `assign list` prints no hash in either form. So a script can't
+approve a requirement it was never sent. This is the rule knowledge proposals got in
+their review (ADR-0021, section 18.10), applied from the start.
+
+**The requirement is shown as data.** It is a person's text, and section 12 says why that
+is not the same as trusted: it may have been pasted from an issue. It is printed through
+`terminal_safe`, each line behind a gutter (`  | `), between two lines that carry a random
+token chosen for that printing. A line of the text that says
+`----- END OF REQUIREMENT ... -----` or `Assignment fa_...: approved` does not start at the
+margin and does not carry the token. And the text is held to what a terminal draws when it
+is stored and again when it is approved: a bidirectional override or a zero-width
+character would let a text read differently than it is stored, so it is refused, not
+tidied (decision 27).
+
+**No model takes part in any of this**, so the rule "bind anything a model must emit to a
+token the untrusted text can't know" has nothing to bind yet. It applies from slice 3,
+when a planner is shown this text: the delimiters it is shown between must carry a token
+chosen for that run, as the proposal and verdict tokens of v0.6 do.
+
+**A refusal is recorded after the rollback.** The approval's checks and its update run in
+a savepoint. If a check fails, or the write itself fails, the savepoint is undone, and a
+`forge.refused` record with the reason is appended in a step of its own and committed.
+The log then shows that an approval was tried and why it did not happen. If even that
+record can't be written, the refusal still reaches the person. Refusals found before the
+question (a wrong `--sha256`, a role with no agent) are not recorded: nothing was shown
+and no yes was given.
+
+#### 15.6 The schema: migration 15, and how a version 14 database is read
+
+Two tables, `forge_repos` and `forge_assignments`, two indexes, and no change to an
+existing table. **A version 14 database is read as it is** by a store that only looks:
+it has no repository and no assignment, which is true of it, and no statement of the
+queue, of delegation or of proposals names either table. `READABLE_VERSIONS` now includes
+15. Whoever adds migration 16 decides again.
+
+`forge repo list | show` and `forge assign list | show` open the database for reading
+only and create nothing. A command that changes something looks with the same reading
+store for its checks, and opens the store that writes after its question, so a typo, a
+"no" or a refusal leaves an older database at its version.
+
+The status columns have no `CHECK` (decision 31).
+
+#### 15.7 Audit records
+
+| Record | Holds |
+|---|---|
+| `forge.repo.registered` | The name, whether the name was registered before, how many patterns of each kind, the agents' names, how it was confirmed, an HMAC of the registration under the audit key |
+| `forge.repo.removed` | The name |
+| `forge.assignment.created` | The assignment, the repository, the agents' names, the cost limit, the requirement's length, an HMAC of the requirement |
+| `forge.assignment.approved` | The same, and the base commit, the pattern counts, how it was confirmed |
+| `forge.assignment.cancelled` | The assignment, the repository, the state it was in |
+| `forge.refused` | The assignment, and one of: `not_draft`, `requirement_changed`, `requirement_invalid`, `repo_removed`, `registration_changed`, `roles_incomplete`, `agent_unavailable`, `checkout_busy`, `checkout_moved`, `invalid`, `failed` |
+
+Never the requirement's text, never a path, never a pattern, and not the plain SHA-256 of
+the requirement: a short text's plain hash can be guessed by hashing candidates, and the
+plain hash is also the value that approves. `forge.repo.changed` (section 11) is not
+written, because no command changes a registration in place (decision 28). The reasons of
+`forge.refused` are those of this slice. Section 11's (a path outside the root, a bound)
+come with the file tools.
+
+#### 15.8 What changes for an existing installation
+
+- A new command, `vanthor forge`. Nothing else behaves differently.
+- The database goes to schema version 15 the first time any command writes to it. A
+  VANTHOR from before this slice then refuses the file ("upgrade VANTHOR"), as after
+  every migration.
+- `vanthor audit list` shows four more fields when a record has them: `repo`,
+  `assignment`, `base_commit`, `was`.
+- `vanthor run`, the worker, every tool and every agent: unchanged. A test holds that
+  none of them names anything of Forge.
+
+#### 15.9 What was tested, and what was not
+
+Tested: the `.git` reader against clones, worktrees, packed refs, detached commits, SHA-256
+repositories and every refusal, with files written by hand (no test runs git). The store
+with an injected clock: every refusal of an approval with its record, the rollback when
+the approval's own record fails, the unique index across two workspaces, rows that are
+not valid. The commands in one process, and the gate once through real processes with no
+terminal. The source, for who can reach the store and what its statements can do.
+
+Not tested, and stated: the reader against a repository made by a real `git` in CI (I
+checked it by hand against a real worktree with packed refs, once, on Linux). Windows
+junctions, which are not symbolic links to `lstat`. Two paths that name one directory on
+a file system that ignores case. And nothing here has met a model, because no model is
+involved.
 
 ## Alternatives considered
 
@@ -700,6 +950,71 @@ the recommended way when their slice is built, and are easy to change.
 22. **Cleaning up.** VANTHOR can't delete a branch. **Recommendation:** switch on
     "automatically delete head branches" in the repository's settings. **Revert:** the
     same switch.
+
+### Added by slice 1: built the recommended way, easy to change
+
+23. **An approval stops at `approved` and queues nothing** (amends section 3's diagram,
+    where `approve` leads to `planning` and queues the planner's task). Slice 1 has no
+    planner to queue for. **Recommendation:** keep `approved` as a state of its own. In
+    slice 3 the write that approves also queues the planning task and writes `planning`,
+    and `approved` remains the state of an approval nothing has picked up. The other
+    option was to write `planning` now, which would be a state that claims something is
+    happening. **Revert:** rename the state in `memory/forge.py` and the two statements
+    that name it.
+24. **The `.git` reader is `forge/checkout.py`, called only by `cli/forge.py`** (amends
+    section 4, "in `cli/` only", and section 14). **Recommendation:** keep it there. It
+    can be tested alone, a test pins what it may import, open and call, and "only `cli`
+    imports `forge`" keeps the property section 4 wanted: no tool and no run can reach
+    it. AGENTS.md's "only `cli` reads files a user names" gets this one named addition.
+    **Revert:** move the file to `cli/forge_checkout.py`: one import changes.
+25. **A registration holds no GitHub repository and no token variable yet** (amends
+    section 1's example, section 8 and gate 0, which show `--github` and `--token-env`).
+    Both belong to an external system the founder has not approved (decisions 2 to 4).
+    **Recommendation:** add both columns in the migration of slice 5, when there is a
+    decision to build against. **Revert:** not applicable: it is an addition.
+26. **Migration 15 has two tables, not three** (amends section 14). The change set's
+    table is slice 2's, and its columns depend on choices that slice makes.
+    **Recommendation:** each slice brings its own migration. **Revert:** not applicable.
+27. **A requirement is normalized at its edges and refused if it holds what a terminal
+    does not draw** (amends section 3, "stored as written"). Windows line endings become
+    `\n`, a byte-order mark and blank edges are dropped, and nothing else is changed:
+    no NFKC folding, because these are a person's words. A text with control characters,
+    bidirectional controls, zero-width or other invisible characters is refused at
+    `create` and again at `approve`. **Recommendation:** keep it: a person approves what
+    they read. It costs a requirement with an emoji joined by a zero-width joiner.
+    **Revert:** `why_not_requirement` in `memory/forge.py`.
+28. **A repository is marked removed, never deleted, and there is no `repo update`.** A
+    removed name can be registered again, with a new revision. Changing where agents may
+    write is then two visible steps and two audit records, and an approval that was shown
+    the old registration is refused (`registration_changed`). `remove` and `cancel` ask no
+    question: they only take away, like `schedule disable`. **Recommendation:** keep it
+    for v0.7. **Revert:** add `repo update` (confirmed, `forge.repo.changed`), as agents
+    have.
+29. **An approval needs three different, enabled agents.** A reviewer is never the agent
+    that did the work or asked for it (ADR-0021, section 17), and an agent does not
+    delegate to itself. A draft may leave roles open. **Recommendation:** keep it, so
+    that slice 3 can't be handed an assignment whose roles can't work. **Revert:**
+    `Roles.problem` in `memory/forge.py`.
+30. **One assignment per checkout holds across workspaces**, by a unique index that is
+    not scoped by user and workspace. It is the one statement about Forge that is not,
+    on purpose: two coders in one directory overwrite each other whoever they belong to.
+    A refusal from it says only "in another workspace", never which assignment. It
+    compares stored path text, so it does not hold across two database files, or for two
+    spellings of one directory. **Recommendation:** keep it. **Revert:** add the scope's
+    two columns to the index in a new migration.
+31. **The status columns have no `CHECK`.** SQLite can't change a `CHECK` without
+    rebuilding the table, and slices 3 to 6 add states. The store reads a status it does
+    not know as a row that is not valid: listed as such, never approved, and still
+    cancellable by its ID. **Recommendation:** keep it. The statements name the states
+    they set and leave, and tests hold those. **Revert:** a table rebuild in a migration,
+    once the states are final.
+32. **`--yes --sha256` binds the requirement's text, not the commit.** An approval given
+    without a terminal starts from whatever commit is checked out at that moment, and
+    the record names it. On a terminal the commit is on the screen before the question.
+    **Recommendation:** keep it for slice 1, as section 10 says ("`--yes` needs the
+    requirement's `--sha256`"), and decide in slice 3, when an approval starts work,
+    whether an unattended approval must also name `--base-commit`. **Revert:** one more
+    required option in `cli/forge.py`.
 
 ## Consequences
 

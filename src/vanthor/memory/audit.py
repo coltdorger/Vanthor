@@ -131,6 +131,18 @@ KNOWLEDGE_PROPOSED = "knowledge.proposed"
 KNOWLEDGE_PROPOSAL_SKIPPED = "knowledge.proposal_skipped"
 KNOWLEDGE_PROPOSAL_ACCEPTED = "knowledge.proposal_accepted"
 KNOWLEDGE_PROPOSAL_REJECTED = "knowledge.proposal_rejected"
+# v0.7: Forge (ADR-0022, slice 1). Registering a repository and every move
+# of an assignment is a person's decision, recorded in the write that makes
+# it: names, IDs, a commit, counts, and keyed digests. Never a requirement's
+# text and never a path. An approval the store refused under its write lock
+# says so with a reason from a fixed set, after what it had written was
+# undone.
+FORGE_REPO_REGISTERED = "forge.repo.registered"
+FORGE_REPO_REMOVED = "forge.repo.removed"
+FORGE_ASSIGNMENT_CREATED = "forge.assignment.created"
+FORGE_ASSIGNMENT_APPROVED = "forge.assignment.approved"
+FORGE_ASSIGNMENT_CANCELLED = "forge.assignment.cancelled"
+FORGE_REFUSED = "forge.refused"
 
 
 class _Frozen(BaseModel):

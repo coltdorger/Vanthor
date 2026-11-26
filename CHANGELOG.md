@@ -101,6 +101,42 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Added
 
+- **v0.7 slice 1: assignments and the requirement gate** (ADR-0022, section 15, with ten
+  more decisions for the founder, 23 to 32). The first slice of "Forge". **Rows and a
+  person's commands only: an approval is stored and nothing runs from it.** No tool, no
+  agent run, no network, no process.
+  - `vanthor forge repo add | list | show | remove` registers a dedicated checkout: the
+    directory, the path patterns that may ever be written there (`--writable`, none by
+    default), patterns added to the built-in protected list (`--protected`), patterns no
+    agent may read (`--unreadable`), and the planner, coder and reviewer. `add` shows what
+    it stores and asks. A pattern is refused, never repaired: no `..`, no absolute path,
+    nothing under `.git`, not "everything".
+  - `vanthor forge assign create | list | show | approve | cancel`. A requirement comes
+    from a file you name (at most 8,000 characters, only what a terminal draws) and is
+    written once. `approve` shows the requirement as data, the repository, the commit the
+    checkout is at, the agents and the bounds, and asks. Without a terminal it needs
+    `--yes` and all 64 characters of `--sha256`, which only `show` prints, with the text.
+  - The approval is checked under the write lock against what was shown: the hash of the
+    text, the revision of the registration, the agents, and that no other assignment holds
+    the checkout (also held by a unique index, across workspaces). The commit is read
+    again after the answer. A refused approval undoes its step and leaves a `forge.refused`
+    record with one of eleven reasons.
+  - **VANTHOR never runs git.** `forge/checkout.py` reads which commit a checkout is at
+    from `HEAD`, a ref file or `packed-refs`, in a clone or a worktree: read-only, with a
+    bound on each file, following no link, and passing on nothing but a commit and a
+    branch name.
+  - Audit records `forge.repo.registered | removed`, `forge.assignment.created | approved |
+    cancelled` and `forge.refused`, each in the transaction of its change: names, a commit,
+    counts and keyed digests. Never a requirement's text, a path or a pattern. `vanthor
+    audit list` shows `repo`, `assignment`, `base_commit` and `was`.
+  - Migration 15: `forge_repos` and `forge_assignments`. Nothing existing changes, and a
+    command that only looks reads a version 14 database as it is.
+  - A new package `forge/`, which only `cli` imports. The types and the store are in
+    `memory/forge.py` and `memory/sqlite_forge.py`, and only `cli/forge.py` reaches them:
+    the worker, the runtime and every tool name nothing of Forge.
+  - Not built, on purpose: the file tools, the change set, any agent run, the plan gate,
+    GitHub (`--github` and `--token-env` are not options yet), and running code.
+
 - **v0.6 slice 4: shared context and conflicts** (ADR-0021, section 18, with fifteen more
   decisions for the founder, 44 to 58). The last slice of v0.6. Tried with the mock provider
   only.

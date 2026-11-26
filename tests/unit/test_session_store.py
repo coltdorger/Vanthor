@@ -452,8 +452,12 @@ def test_a_new_database_is_at_the_latest_version(store, db):
     # their runs (migration 9, ADR-0020 slice 3), and the keys of pruned tasks
     # (migration 10, ADR-0020 slice 4), and delegated tasks (migration 11,
     # ADR-0021), and the verdicts of checks (migration 13, ADR-0021, section 17),
-    # and the proposals of knowledge (migration 14, ADR-0021, section 18).
+    # and the proposals of knowledge (migration 14, ADR-0021, section 18),
+    # and registered repositories with their assignments (migration 15,
+    # ADR-0022, slice 1).
     assert tables == {
+        "forge_repos",
+        "forge_assignments",
         "knowledge_proposals",
         "agent_delegations",
         "agent_verdicts",
