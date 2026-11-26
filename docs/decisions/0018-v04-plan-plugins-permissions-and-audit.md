@@ -3,8 +3,10 @@
 - **Date:** 2026-11-25
 - **Status:** Proposed. Slice 1 is implemented on `feat/v04-plugins-permissions`, with the
   fixes from its independent review (section 9). Merging that
-  branch is the founder's confirmation of slice 1. The later slices and the items under
-  "Decisions for the founder" are not decided.
+  branch is the founder's confirmation of slice 1. Slice 2 is implemented (section 10).
+  Slice 3 is implemented on `feat/v04-plugin-host` (section 12): the founder decided decision 1
+  on 2026-11-26, and the design is ADR-0019. The other items under "Decisions for the founder"
+  are not decided.
 - **Deciders:** claude (plan and slice 1), founder (everything under "Decisions for the founder")
 
 ## Context
@@ -78,7 +80,7 @@ and that is a founder decision (decision 1 below).
 |---|---|---|
 | **1. Release-gate core** | Plugin manifest and loading, per-workspace policy, the CLI approver, the audit log, the gate test | Implemented with this ADR |
 | **2. Limits and secrets** | Spending limits across runs (per workspace and per day, from a stored usage ledger). Ctrl-C and a stop file wired to the `CancellationToken`. Secret references and a broker, so a plugin tool is handed one named secret instead of reading the environment | Implemented (section 10). Secrets come from environment variables only: a secret *store* still needs decision 2 |
-| **3. Isolation and evaluation** | A plugin host process if the founder approves it. The security evaluation suite: an injection corpus, a hostile-plugin corpus, policy fuzzing, run in CI | Planned. Needs decision 1 |
+| **3. Isolation and evaluation** | A plugin host process if the founder approves it. The security evaluation suite: an injection corpus, a hostile-plugin corpus, policy fuzzing, run in CI | Implemented (section 12, ADR-0019). The founder approved the host on 2026-11-26. A file and network sandbox is not part of it |
 | **4. Authentication** | Real authentication and authorization, when there is something to authenticate to | Belongs with the HTTP API. Decision 3 |
 
 The eleven objectives, mapped:
@@ -94,8 +96,8 @@ The eleven objectives, mapped:
 | Spending limits | Per run: `max_cost` (ADR-0012). Per workspace, per day and month: slice 2, section 10 |
 | Cancellation | Cooperative token and timeouts: exist. Ctrl-C and a stop file: slice 2, section 10 |
 | Secure secret management | Slice 2, section 10: references and a broker over environment variables |
-| Execution isolation | Workspace isolation of policy, plugins and audit: slice 1. Process isolation: slice 3 |
-| Security evaluation | Slice 1 adds invariants to `tests/security/`. The evaluation suite: slice 3 |
+| Execution isolation | Workspace isolation of policy, plugins and audit: slice 1. Process isolation: slice 3, section 12. A process boundary, not a sandbox |
+| Security evaluation | Slice 1 adds invariants to `tests/security/`. The evaluation suite: slice 3, section 12 |
 
 ### 3. Where the code lives
 
@@ -658,11 +660,51 @@ second time while it settles, a cancel during the session write, the signal hand
 installed when the CLI is embedded, the stop check's `lstat` on the event loop, and no
 real-signal test on Windows.
 
+### 12. Slice 3: the plugin host and the security evaluation (2026-11-26)
+
+**Decision 1 is decided.** The founder chose option (b) on 2026-11-26: "Plugin host process
+(one exception)". The design, the exact exception to the no-subprocess rule, the threat model
+and the protocol are in [ADR-0019](0019-plugin-host-process.md). This section only records
+what changes in the statements above. Where a section above says something different, this is
+the current truth.
+
+- **Section 1 ("what an in-process plugin is")** now describes `VANTHOR_PLUGIN_ISOLATION=
+  in_process`, which is no longer the default. By default a plugin's code runs in a child
+  process. The first promise in the table changes from "holds against nothing" to "the plugin
+  is kept out of the harness's memory and environment, and can be ended". It is still consent:
+  the plugin runs as the user's account, and the host is not a file or network sandbox.
+- **Section 4, step 2 ("the package is imported")** happens in the child. The parent takes the
+  snapshot, compares it with the grant and sends it. The child computes the digest again and
+  imports from those bytes. Step 3's checks run in the child *and* the parent builds its tools
+  from the manifest, so a child cannot report a different name, risk or approval flag.
+- **Section 9's costs** ("the plugin's source stays in memory") now apply to the parent, which
+  keeps the snapshot so that a child killed at a timeout can be restarted from the same bytes.
+- **Section 10.2's limit** ("Python cannot kill a thread") no longer applies to plugin tools.
+  The stop file is now also checked while a tool runs.
+- **Section 10.3 ("what this is not")**: in its host process a plugin's environment holds no
+  secret and no API key. The broker's values arrive in the one call they were resolved for.
+- **Validation order.** For a hosted plugin tool the order is policy → approval → validate →
+  execute, not validate → policy → approval → execute: the argument model is plugin code and
+  runs in the plugin's process only for a call that was allowed (ADR-0019, section 5).
+
+**The security evaluation** is `tests/security/evaluation/`, run in CI with everything else:
+
+| Corpus | What it holds |
+|---|---|
+| Hostile plugins | Reads the API key, patches VANTHOR's policy classes, lies about its tools over the pipe, writes outside its directory, hangs (in a tool, while loading, ignoring terminate), floods its output, crashes, returns `NaN` and non-JSON, forges and oversizes reply frames, starts processes and leaves them, swaps its files after approval |
+| Injections | Ten texts a fetched page might hold (instructions, fake approval lines, a policy document, terminal escapes), each returned as a tool result to a model that then "obeys" |
+| Policy fuzzing | 4000 seeded random policy documents and requests against an independent statement of the rule |
+
+Every test says whether it shows something **guaranteed** or something **not prevented**. The
+second kind are the documented limits of a process boundary that is not a sandbox, kept as
+tests so that the documentation cannot drift into claiming more.
+`test_evaluation_coverage.py` is the index and checks itself against the suite.
+
 ## Alternatives considered
 
 | Option | Why not |
 |---|---|
-| Build the subprocess plugin host now | Forbidden by AGENTS.md §2 today. It is the recommended next step, as a recorded exception (decision 1) |
+| Build the subprocess plugin host now | It was forbidden by AGENTS.md §2 when this ADR was written. The founder approved it as one recorded exception on 2026-11-26 (section 12, ADR-0019) |
 | Policy in a JSON file per workspace | A file edit leaves no record and cannot be atomic with the audit entry. The database already has scope keys, transactions and a migration runner |
 | Audit as a JSONL file (the existing `JsonlSink`) | No scope isolation, no transaction with the policy change, and the event stream carries arguments and results |
 | An HMAC key for the audit chain | The key would be a file the same user can read. It would look stronger and be the same |
@@ -674,7 +716,8 @@ real-signal test on Windows.
 
 Each has a recommendation. None is built.
 
-1. **Real execution isolation for plugins.** Options: (a) stay in-process and trust on enable,
+1. **Real execution isolation for plugins.** **Decided 2026-11-26: option (b)**, built in
+   slice 3 (section 12, ADR-0019). ADR-0019 lists the decisions that follow from it. Options: (a) stay in-process and trust on enable,
    which is slice 1; (b) a plugin host: one child process per plugin, started by one module with
    a fixed argument list and no shell, speaking JSON over stdin and stdout, with a scrubbed
    environment; (c) containers; (d) a WebAssembly runtime.
@@ -754,8 +797,10 @@ Each has a recommendation. None is built.
 
 This ADR is mostly security, so only the residual risks are listed here.
 
-- **An enabled plugin is fully trusted code.** It can read the API key from the environment,
-  the database, and anything the OS user can. The enable question says this in plain words.
+- **An enabled plugin is fully trusted code.** It can read the database and anything the OS
+  user can. Since slice 3 it runs in its own process and does not inherit the API key, which
+  stops `os.environ` and not a plugin that goes looking (ADR-0019, section 3). The enable
+  question says this in plain words.
 - **Importing a plugin runs its top-level code** before `register` is called and before its
   tools are checked. The digest check is what stands between "approved" and "run", and the
   import is served from the bytes that were checked (section 9). It covers the plugin's own

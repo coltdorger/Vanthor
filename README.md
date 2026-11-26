@@ -247,11 +247,18 @@ uv run vanthor audit list                               # who decided what, in o
 uv run vanthor audit verify                             # recompute the hash chain
 ```
 
-- **Enabling a plugin means trusting its code.** It runs inside VANTHOR as you, and Python can't
-  confine it: it can read files, use the network and read your API key. `plugins enable` says so
-  before it asks. What VANTHOR enforces is everything around the code: the plugin registers
-  exactly the tools its manifest declares, the model can reach them only in a workspace where a
-  person enabled the plugin, and only as that workspace's policy allows.
+- **Enabling a plugin means trusting its code.** `plugins enable` says so before it asks. What
+  VANTHOR enforces is everything around the code: the plugin registers exactly the tools its
+  manifest declares, the model can reach them only in a workspace where a person enabled the
+  plugin, and only as that workspace's policy allows.
+- **A plugin runs in a process of its own**
+  ([ADR-0019](docs/decisions/0019-plugin-host-process.md)). It can't reach into VANTHOR's
+  memory, it is not handed your API key or any `VANTHOR_*` setting, and a tool that hangs is
+  ended at its timeout, on Ctrl-C and on `vanthor stop`. **It is not a sandbox:** the plugin
+  still runs as you and can read and write your files and use the network.
+  [SECURITY.md](SECURITY.md) lists what is and is not prevented, and
+  `tests/security/evaluation/` tests both lists. `VANTHOR_PLUGIN_ISOLATION=in_process` runs
+  plugins inside VANTHOR instead, for debugging one.
 - **An approval is for what was on disk.** The grant pins the manifest and every file of the
   plugin's package by SHA-256. If either changes, runs in that workspace stop until you approve
   it again with `plugins enable`.
@@ -304,10 +311,10 @@ vanthor secrets list                                  # names, and whether each 
 - **A plugin gets a secret by name.** Its manifest declares the name, you map it to an
   environment variable for one workspace, and the plugin's tools receive the value at call time
   wrapped so that printing it shows `**********`. The value is not stored, logged, sent to the
-  model or kept in a session. This does not sandbox a plugin: its code could still read the
-  environment itself (see [SECURITY.md](SECURITY.md)).
+  model or kept in a session. The plugin's own process has no secret in its environment: the
+  value arrives with the one call it was resolved for (see [SECURITY.md](SECURITY.md)).
 
-The reasoning, and the plan for the rest of v0.4 (process isolation, a secret store), are in
+The reasoning, and the plan for the rest of v0.4 (a secret store, authentication), are in
 [ADR-0018](docs/decisions/0018-v04-plan-plugins-permissions-and-audit.md).
 
 ### Quality checks (the same ones CI runs)

@@ -207,3 +207,13 @@ def test_usage_recording_and_the_stop_file_are_off_and_beside_the_database_by_de
     assert chosen.record_usage is True and chosen.stop_file_path() == tmp_path / "halt"
     with pytest.raises(ConfigurationError):
         Settings.from_env({"VANTHOR_RECORD_USAGE": "sometimes"})
+
+
+def test_plugins_run_in_a_host_process_unless_the_operator_says_otherwise():
+    # ADR-0019: the default is the isolated one, and the other must be asked for by name.
+    assert Settings.from_env({}).plugin_isolation == "process"
+    chosen = Settings.from_env({"VANTHOR_PLUGIN_ISOLATION": "in_process"})
+    assert chosen.plugin_isolation == "in_process"
+    for value in ("none", "off", "In_Process", "thread"):
+        with pytest.raises(ConfigurationError, match="VANTHOR_PLUGIN_ISOLATION"):
+            Settings.from_env({"VANTHOR_PLUGIN_ISOLATION": value})

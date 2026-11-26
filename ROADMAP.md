@@ -75,7 +75,7 @@ mock provider. Nothing has been verified yet with a real model or a real embeddi
 ## v0.4 Extensibility and security: progress
 
 The plan is [ADR-0018](docs/decisions/0018-v04-plan-plugins-permissions-and-audit.md), in four
-slices. Slice 1 (the release-gate core) and slice 2 (limits, stopping, secrets) are implemented. The release gate has an end-to-end
+slices. Slice 1 (the release-gate core), slice 2 (limits, stopping, secrets) and slice 3 (the plugin host process and the security evaluation, [ADR-0019](docs/decisions/0019-plugin-host-process.md)) are implemented. Slice 4 (authentication) waits for the HTTP API. The release gate has an end-to-end
 test that runs the real CLI in separate processes for two workspaces
 (`tests/security/test_plugin_security.py`), with the mock provider and the in-repo example
 plugin. Nothing has been tried yet with a real model or a third-party plugin.
@@ -89,15 +89,16 @@ plugin. Nothing has been tried yet with a real model or a third-party plugin.
 | Audit logs (per-workspace, append-only, hash-chained, `vanthor audit`) | ✅ slice 1. Tamper-evident, not tamper-proof |
 | Authentication | 🟡 slice 1 records the OS account and claims nothing more. Real authentication needs a founder decision and the API |
 | Spending limits | ✅ slice 2. Per run, per UTC day and per UTC month for a workspace, by reservation (`vanthor budget`, `vanthor usage`). Limits honest use: the ledger is a local file |
-| Cancellation | ✅ slice 2. Ctrl-C ends a run cleanly, a stop file stops every run (`vanthor stop`). A running tool's thread can't be killed without process isolation |
+| Cancellation | ✅ slice 2 and 3. Ctrl-C ends a run cleanly, a stop file stops every run (`vanthor stop`). A plugin's tool is ended with its process, at its timeout, on Ctrl-C and on the stop file. A built-in tool's thread still can't be killed |
 | Secure secret management | 🟡 slice 2: named secret references and a broker over environment variables (`vanthor secrets`), values kept out of events, audit, sessions and context. A secret store (keyring) needs a founder decision |
-| Execution isolation | 🟡 workspaces are isolated (policy, plugins, audit). Plugins run in-process and are trusted code. A plugin host process needs a founder decision (it needs `subprocess`) |
-| Security evaluation | 🟡 invariants in `tests/security/`. The evaluation suite: slice 3 |
+| Execution isolation | 🟡 slice 3: each enabled plugin runs in its own child process (the founder's decision of 2026-11-26, one recorded exception to the no-subprocess rule). A process boundary: no access to the harness's memory, no inherited API key, killable. **Not a sandbox:** files and network are not confined, which needs a further decision (ADR-0019) |
+| Security evaluation | ✅ slice 3: `tests/security/evaluation/`, in CI. Hostile plugins, an injection corpus and policy fuzzing, each test marked as guaranteed or as a documented limit. Mock provider only: nothing has been tried against a real model |
 
-**Waiting on the founder** (ADR-0018, "Decisions for the founder"): process isolation for
-plugins, where secrets live, authentication before the API, whether every run is audited,
+**Waiting on the founder** (ADR-0018, "Decisions for the founder"): where secrets live, authentication before the API, whether every run is audited,
 anchoring the audit log, where plugins may come from, audit retention. From slice 2: UTC or
 local days for budgets, whether a per-run limit should be required with a budget, and whether
-usage is always recorded.
+usage is always recorded. From slice 3 (ADR-0019): whether argument
+validation after the policy decision is acceptable for hosted plugins, a real sandbox for the
+child, Windows process trees, whether `in_process` should survive, and resource limits.
 
-**Agent:** Claude Code. On `feat/v04-plugins-permissions`. Pushed, no pull request opened or merged.
+**Agent:** Claude Code. Slice 3 is on `feat/v04-plugin-host`, stacked on slice 2. Pushed, no pull request opened or merged.

@@ -36,6 +36,36 @@ def plugin_factory(tmp_path, monkeypatch):
     importlib.invalidate_caches()
 
 
+@pytest.fixture(autouse=True)
+def no_plugin_host_outlives_its_test(monkeypatch):
+    """Every plugin host process a test starts is gone when the test is over.
+
+    ADR-0019: a host is ended and reaped when its command ends. This records
+    every child the host module starts during a test, closes whatever the
+    test itself left open (a test that builds a registry by hand has no
+    command to end), and then requires that each child has been reaped: not
+    running, and not a zombie.
+    """
+    from vanthor.plugins import host_process
+
+    started: list[Any] = []
+    real = host_process.subprocess.Popen
+
+    class Recorded(real):  # type: ignore[type-arg,misc,valid-type]
+        def __init__(self, *args: Any, **options: Any) -> None:
+            super().__init__(*args, **options)
+            command = self.args
+            if isinstance(command, list) and str(command[-1]).endswith("host_child.py"):
+                started.append(self)
+
+    monkeypatch.setattr(host_process.subprocess, "Popen", Recorded)
+    yield started
+    host_process.close_all()
+    assert host_process.live_hosts() == ()
+    left = [process.pid for process in started if process.returncode is None]
+    assert left == [], f"plugin host processes were left running or unreaped: {left}"
+
+
 def run(coro: Coroutine[Any, Any, Any]) -> Any:
     return asyncio.run(coro)
 

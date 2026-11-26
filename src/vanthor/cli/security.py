@@ -12,9 +12,12 @@ audit log, all fixed before the model is called.
   the only function in VANTHOR that stores a policy. It is called by the
   ``plugins`` and ``policy`` commands and by nothing else, and it writes the
   audit record in the same transaction.
-* **Plugin code runs only here, and only if approved.** :func:`build_registry`
-  imports the plugins the workspace's policy has enabled, after checking that
-  each is still the plugin that was approved.
+* **Plugin code is started only here, and only if approved.**
+  :func:`build_registry` loads the plugins the workspace's policy has
+  enabled, after checking that each is still the plugin that was approved.
+  By default each runs in a host process of its own (ADR-0019), and this
+  process holds only proxies for its tools. :func:`close_plugin_hosts` ends
+  those processes when the command is over.
 """
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ from __future__ import annotations
 import contextlib
 import getpass
 import hashlib
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,6 +43,7 @@ from vanthor.memory import (
 from vanthor.memory.audit import PLUGIN_REFUSED
 from vanthor.observability.events import terminal_safe
 from vanthor.plugins import PluginCandidate, discover, load, prefix_conflict
+from vanthor.plugins.host_process import close_all, load_hosted
 from vanthor.security.policy import Decision
 from vanthor.security.workspace import (
     PluginGrant,
@@ -198,7 +202,10 @@ class LoadedPlugin:
 
 
 def build_registry(
-    settings: Settings, document: WorkspacePolicy
+    settings: Settings,
+    document: WorkspacePolicy,
+    *,
+    environ: Mapping[str, str] | None = None,
 ) -> tuple[ToolRegistry, tuple[LoadedPlugin, ...]]:
     """The tools that exist in this workspace: built-ins and its enabled plugins.
 
@@ -211,6 +218,13 @@ def build_registry(
     with one they never saw, are both worse than a clear error. The refusal
     is written to the audit log, in the harness's words only: what a
     plugin's exception said is shown to the person and not recorded.
+
+    Each plugin runs in a host process of its own unless
+    ``VANTHOR_PLUGIN_ISOLATION=in_process`` (ADR-0019). ``environ`` is the
+    environment a host process's short allowlist of variables is copied
+    from: the caller passes ``os.environ``, and with none the child gets no
+    variable from this process at all. Whoever calls this also calls
+    :func:`close_plugin_hosts` when the tools are no longer needed.
 
     ``grant_problem`` gives the readable reason for a plugin that changed.
     ``load`` then reads the package once more, compares that reading with the
@@ -234,7 +248,16 @@ def build_registry(
                 raise PluginError(
                     f"{conflict}. Disable one of the two plugins, or make the other unavailable."
                 )
-            tools = load(candidate, grant.config, approved_code_digest=grant.code_digest)
+            if settings.plugin_isolation == "in_process":
+                tools = load(candidate, grant.config, approved_code_digest=grant.code_digest)
+            else:
+                tools = load_hosted(
+                    candidate,
+                    grant.config,
+                    approved_code_digest=grant.code_digest,
+                    capabilities=grant.capabilities,
+                    environ=environ,
+                )
             for tool in tools:
                 try:
                     registry.register(tool)
@@ -245,6 +268,11 @@ def build_registry(
             raise
         loaded.append(LoadedPlugin(name=name, version=candidate.manifest.version, tools=tools))
     return registry, tuple(loaded)
+
+
+def close_plugin_hosts() -> None:
+    """End every plugin host process this process started. Safe to call twice."""
+    close_all()
 
 
 def _record_refusal(settings: Settings, name: str, reason: str) -> None:

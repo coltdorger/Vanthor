@@ -82,17 +82,131 @@ def test_no_os_process_calls_or_attribute_eval():
     assert offenders == []
 
 
+# The one recorded exception to "no subprocess in src/" (ADR-0019, decided by
+# the founder on 2026-11-26): the plugin host starts a child process for an
+# approved plugin. It is one file and one module. Adding a second entry, or a
+# second module to this one, is a new decision for the founder and a new ADR,
+# and test_the_subprocess_exception_is_exactly_one_file fails until this
+# constant, AGENTS.md and the ADR all say the same thing.
+PROCESS_EXCEPTION = {"plugins/host_process.py": {"subprocess"}}
+# Ways to start a process that don't import the subprocess module.
+PROCESS_STARTERS = {
+    "create_subprocess_exec",
+    "create_subprocess_shell",
+    "subprocess_exec",
+    "subprocess_shell",
+    "startfile",
+    "Process",
+}
+
+
+def _forbidden_imports(path: Path) -> set[str]:
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        names: list[str] = []
+        if isinstance(node, ast.Import):
+            names = [a.name.split(".")[0] for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names = [node.module.split(".")[0]]
+            # `from asyncio import subprocess` and `from os import system`.
+            names += [alias.name for alias in node.names]
+        found.update(n for n in names if n in FORBIDDEN_MODULES)
+    return found
+
+
 def test_no_shell_or_unsafe_deserialization_modules():
+    offenders = {}
+    for path in _python_files():
+        name = path.relative_to(SRC).as_posix()
+        extra = _forbidden_imports(path) - PROCESS_EXCEPTION.get(name, set())
+        if extra:
+            offenders[name] = extra
+    assert offenders == {}
+
+
+def test_the_subprocess_exception_is_exactly_one_file():
+    # The allowance itself is pinned: one file, one module.
+    assert {"plugins/host_process.py": {"subprocess"}} == PROCESS_EXCEPTION
+    # It is used (an allowance nobody needs any more must be removed)...
+    importers = {
+        path.relative_to(SRC).as_posix()
+        for path in _python_files()
+        if "subprocess" in _forbidden_imports(path)
+    }
+    assert importers == {"plugins/host_process.py"}
+    # ...and written down where agents and people read the rules.
+    repo = SRC.parents[1]
+    rules = (repo / "AGENTS.md").read_text(encoding="utf-8")
+    assert "src/vanthor/plugins/host_process.py" in rules and "ADR-0019" in rules
+    assert rules.count("host_process.py") == 1
+    adr = repo / "docs" / "decisions" / "0019-plugin-host-process.md"
+    assert "src/vanthor/plugins/host_process.py" in adr.read_text(encoding="utf-8")
+    # The wheel ships nothing else that could start one: experimental/ is
+    # outside src/ (ADR-0015, tests/security/test_experimental_containment.py).
+
+
+def test_nothing_else_in_source_starts_a_process():
+    """No asyncio subprocess, no multiprocessing, no os.startfile, anywhere in
+    src/, the excepted file included: it starts its one child one way."""
     offenders = []
     for path in _python_files():
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            names = []
-            if isinstance(node, ast.Import):
-                names = [a.name.split(".")[0] for a in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                names = [node.module.split(".")[0]]
-            offenders += [f"{path.name}: {n}" for n in names if n in FORBIDDEN_MODULES]
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in PROCESS_STARTERS:
+                offenders.append(f"{path.name}:{node.lineno} .{node.attr}")
+            if isinstance(node, ast.Import | ast.ImportFrom):
+                modules = [a.name for a in node.names] + [getattr(node, "module", None) or ""]
+                if any(m.split(".")[0] == "multiprocessing" for m in modules):
+                    offenders.append(f"{path.name}:{node.lineno} multiprocessing")
     assert offenders == []
+
+
+def test_the_plugin_host_starts_one_process_one_way():
+    """What the excepted file may do with ``subprocess`` is pinned too: one
+    ``Popen`` call, an argument list that begins with this interpreter, no
+    shell, an explicit environment and working directory, and none of the
+    module's convenience functions."""
+    tree = ast.parse((SRC / "plugins" / "host_process.py").read_text(encoding="utf-8"))
+    used = {
+        node.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "subprocess"
+    }
+    assert used == {"Popen", "PIPE", "TimeoutExpired"}
+    # `subprocess` is only ever used as `subprocess.<name>`: never passed
+    # along, aliased or looked up by a computed name.
+    bare = [
+        node for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id == "subprocess"
+    ]
+    attribute_owners = [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+    ]
+    assert all(any(name is owner for owner in attribute_owners) for name in bare)
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "Popen"
+    ]
+    assert len(calls) == 1
+    (call,) = calls
+    keywords = {keyword.arg: keyword.value for keyword in call.keywords}
+    assert "shell" not in keywords and "executable" not in keywords
+    assert {"env", "cwd", "stdin", "stdout", "stderr"} <= set(keywords)
+    (argv,) = call.args
+    assert isinstance(argv, ast.List)
+    program = argv.elts[0]
+    assert isinstance(program, ast.Attribute) and ast.unparse(program) == "sys.executable"
+    # No keyword anywhere in the file asks for a shell.
+    assert not any(isinstance(node, ast.keyword) and node.arg == "shell" for node in ast.walk(tree))
+    # The child's side of the host starts nothing at all.
+    child = (SRC / "plugins" / "host_child.py").read_text(encoding="utf-8")
+    assert "subprocess" not in child
 
 
 def _imported_modules(source: str, module: str, *, is_package: bool = False) -> set[str]:

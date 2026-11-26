@@ -148,6 +148,12 @@ class Settings(BaseModel):
     # *available*. It is not imported until a person enables it in a
     # workspace with `vanthor plugins enable`.
     plugin_modules: tuple[str, ...] = ()
+    # Where an enabled plugin's code runs (ADR-0019). "process": in a child
+    # process of its own, which is the default and what the security
+    # documentation describes. "in_process": inside VANTHOR's own process,
+    # where the plugin can read the provider's API key and a tool that hangs
+    # can't be ended. That mode exists for debugging a plugin and for tests.
+    plugin_isolation: Literal["process", "in_process"] = "process"
     # Whether `vanthor run` records security decisions in the audit log even
     # in a workspace with no stored policy. A workspace that has one (after
     # the first `plugins enable` or `policy` change) is always recorded, and

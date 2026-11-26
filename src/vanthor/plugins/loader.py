@@ -82,7 +82,7 @@ MAX_CODE_FILES = 2000
 MAX_CODE_BYTES = 64 * 1024 * 1024
 # The one directory name that is not hashed. It is also never read: an
 # approved plugin is compiled from its hashed source, so what a cache holds
-# can't reach the process (see :class:`_SnapshotFinder`).
+# can't reach the process (see :class:`SnapshotFinder`).
 _CACHE_DIRECTORY = "__pycache__"
 _READ_CHUNK_BYTES = 1024 * 1024
 # Limits on what a plugin's tool may ask of the harness and of the model's
@@ -222,15 +222,21 @@ def inspect_module(module: str, *, source: str = "VANTHOR_PLUGIN_MODULES") -> Pl
 
 
 @dataclass(frozen=True, slots=True)
-class _Snapshot:
+class Snapshot:
     """One reading of a plugin's package directory."""
 
     directory: Path
     digest: str
     # The bytes of every ``.py`` file, by its path inside the package
-    # (``__init__.py``, ``sub/helper.py``). These are the bytes that were
-    # hashed, and the only bytes an approved plugin is compiled from.
+    # (``__init__.py``, ``sub/helper.py``), and of the manifest. These are
+    # the bytes that were hashed, and the only bytes an approved plugin is
+    # compiled from.
     sources: Mapping[str, bytes]
+    # Every file of the package, hashed or kept: its path and the SHA-256 of
+    # its bytes, sorted. ``digest`` is computed from exactly this list, so a
+    # snapshot that travelled (to the plugin host process, ADR-0019) can be
+    # checked again where it arrives.
+    hashes: tuple[tuple[str, str], ...] = ()
 
 
 def code_digest(directory: Path) -> str:
@@ -249,10 +255,10 @@ def code_digest(directory: Path) -> str:
     This covers the plugin's own package. It can't cover what the package
     imports from elsewhere.
     """
-    return _snapshot(directory).digest
+    return take_snapshot(directory).digest
 
 
-def _snapshot(directory: Path) -> _Snapshot:
+def take_snapshot(directory: Path) -> Snapshot:
     """Read the package at ``directory`` once: hashes of all files, bytes of sources.
 
     Nothing is opened before it has been looked at with ``lstat``: only a
@@ -288,18 +294,61 @@ def _snapshot(directory: Path) -> _Snapshot:
                         f"neither a file nor a directory ({relative})"
                     )
                 budget.add_file(info.st_size)
-                keep = entry.name.endswith(".py")
+                keep = entry.name.endswith(".py") or relative == MANIFEST_FILE_NAME
                 digest, content = _read_regular_file(entry.path, budget, keep=keep)
                 hashes.append((relative, digest))
                 if content is not None:
                     sources[relative] = content
     except OSError as exc:
         raise PluginError(f"the plugin package at {directory} can't be read: {exc}") from exc
+    ordered = tuple(sorted(hashes))
+    return Snapshot(
+        directory=directory,
+        digest=_digest_of(ordered),
+        sources=MappingProxyType(sources),
+        hashes=ordered,
+    )
+
+
+def _digest_of(hashes: Iterable[tuple[str, str]]) -> str:
     outer = hashlib.sha256()
-    for relative, digest in sorted(hashes):
+    for relative, digest in hashes:
         outer.update(f"{relative}\0{digest}\n".encode())
-    return _Snapshot(
-        directory=directory, digest=outer.hexdigest(), sources=MappingProxyType(sources)
+    return outer.hexdigest()
+
+
+def rebuild_snapshot(
+    directory: Path, hashes: Iterable[tuple[str, str]], sources: Mapping[str, bytes]
+) -> Snapshot:
+    """A snapshot put together again from its parts, and checked while doing so.
+
+    The plugin host process (ADR-0019) is sent a snapshot over a pipe and
+    never reads the plugin's code from the disk. It does not take the
+    sender's word for the digest either: the digest is computed here from
+    the file list, and every source must have the hash the list gives it.
+    So the bytes the child compiles are bytes whose digest the child itself
+    has computed, and the caller compares that digest with the approved one
+    (:func:`load_snapshot`).
+    """
+    ordered = tuple(sorted((str(relative), str(digest)) for relative, digest in hashes))
+    listed = dict(ordered)
+    if len(listed) != len(ordered):
+        raise PluginError("the plugin snapshot lists a file twice")
+    for relative, content in sources.items():
+        if listed.get(relative) != hashlib.sha256(content).hexdigest():
+            raise PluginError(
+                "the plugin snapshot holds a file whose bytes are not the ones it lists"
+            )
+    missing = [
+        relative for relative in listed if relative.endswith(".py") and relative not in sources
+    ]
+    if missing:
+        raise PluginError("the plugin snapshot is missing the source of a file it lists")
+    return Snapshot(
+        directory=directory,
+        digest=_digest_of(ordered),
+        sources=MappingProxyType(dict(sources)),
+        hashes=ordered,
     )
 
 
@@ -369,7 +418,7 @@ def _read_regular_file(path: str, budget: _Budget, *, keep: bool) -> tuple[str, 
 
 
 # ---------------------------------------------------------------- importing
-class _SnapshotLoader(importlib.abc.SourceLoader):
+class SnapshotLoader(importlib.abc.SourceLoader):
     """Loads one module of an approved plugin from the bytes that were hashed.
 
     ``get_code`` is overridden so that the only way to a code object is
@@ -377,7 +426,7 @@ class _SnapshotLoader(importlib.abc.SourceLoader):
     look for a ``.pyc`` first and write one afterwards.
     """
 
-    def __init__(self, snapshot: _Snapshot, relative: str) -> None:
+    def __init__(self, snapshot: Snapshot, relative: str) -> None:
         self.snapshot = snapshot
         self._source = snapshot.sources[relative]
         self._filename = os.path.join(os.fspath(snapshot.directory), *relative.split("/"))
@@ -397,7 +446,7 @@ class _SnapshotLoader(importlib.abc.SourceLoader):
         return code
 
 
-class _SnapshotFinder(importlib.abc.MetaPathFinder):
+class SnapshotFinder(importlib.abc.MetaPathFinder):
     """Answers every import of one approved plugin package and its submodules.
 
     It is put first on ``sys.meta_path`` and it never says "not mine" for a
@@ -408,7 +457,7 @@ class _SnapshotFinder(importlib.abc.MetaPathFinder):
     snapshot holds.
     """
 
-    def __init__(self, module: str, snapshot: _Snapshot) -> None:
+    def __init__(self, module: str, snapshot: Snapshot) -> None:
         self.module = module
         self.snapshot = snapshot
 
@@ -426,7 +475,7 @@ class _SnapshotFinder(importlib.abc.MetaPathFinder):
             ("/".join(inner) + ".py", False),
         ):
             if relative in self.snapshot.sources:
-                loader = _SnapshotLoader(self.snapshot, relative)
+                loader = SnapshotLoader(self.snapshot, relative)
                 spec = importlib.machinery.ModuleSpec(
                     fullname, loader, origin=loader.get_filename(fullname), is_package=is_package
                 )
@@ -442,7 +491,7 @@ class _SnapshotFinder(importlib.abc.MetaPathFinder):
         )
 
 
-def _import_from_snapshot(module: str, snapshot: _Snapshot, *, plugin: str) -> ModuleType:
+def _import_from_snapshot(module: str, snapshot: Snapshot, *, plugin: str) -> ModuleType:
     """Import ``module`` from ``snapshot`` and nothing else.
 
     A package that is already in ``sys.modules`` is looked at first:
@@ -466,7 +515,7 @@ def _import_from_snapshot(module: str, snapshot: _Snapshot, *, plugin: str) -> M
                 "process, and not from the files that were checked"
             )
         _forget(module)
-    finder = _SnapshotFinder(module, snapshot)
+    finder = SnapshotFinder(module, snapshot)
     sys.meta_path.insert(0, finder)
     try:
         imported = importlib.import_module(module)
@@ -492,7 +541,7 @@ def _forget(module: str) -> None:
     sys.meta_path[:] = [
         finder
         for finder in sys.meta_path
-        if not (isinstance(finder, _SnapshotFinder) and finder.module == module)
+        if not (isinstance(finder, SnapshotFinder) and finder.module == module)
     ]
     for name in [n for n in sys.modules if n == module or n.startswith(module + ".")]:
         del sys.modules[name]
@@ -500,7 +549,7 @@ def _forget(module: str) -> None:
 
 def _snapshot_digest_of(module: ModuleType) -> str | None:
     loader = getattr(getattr(module, "__spec__", None), "loader", None)
-    return loader.snapshot.digest if isinstance(loader, _SnapshotLoader) else None
+    return loader.snapshot.digest if isinstance(loader, SnapshotLoader) else None
 
 
 def load(
@@ -523,32 +572,65 @@ def load(
     a plugin chose (an exception's message) goes into ``detail``, which a
     person is shown and the audit log is not given.
     """
-    manifest = candidate.manifest
-    name = manifest.name
-    complete = manifest.complete_config(config)
-    snapshot = _snapshot(candidate.directory)
+    return load_snapshot(
+        candidate.module,
+        candidate.manifest,
+        config,
+        approved_snapshot(candidate, approved_code_digest=approved_code_digest),
+        approved_code_digest=approved_code_digest,
+    )
+
+
+def approved_snapshot(candidate: PluginCandidate, *, approved_code_digest: str) -> Snapshot:
+    """Read ``candidate``'s package once and refuse it unless it is the approved one."""
+    snapshot = take_snapshot(candidate.directory)
     if snapshot.digest != approved_code_digest:
         raise PluginError(
-            f"the files of plugin {name} at {candidate.directory} are not the files that "
+            f"the files of plugin {candidate.name} at {candidate.directory} are not the "
+            "files that were approved"
+        )
+    return snapshot
+
+
+def load_snapshot(
+    module_name: str,
+    manifest: PluginManifest,
+    config: Mapping[str, ConfigValue],
+    snapshot: Snapshot,
+    *,
+    approved_code_digest: str,
+) -> tuple[Tool, ...]:
+    """Import a plugin from ``snapshot`` and return its tools, checked and stamped.
+
+    The second half of :func:`load`, and all of what the plugin host process
+    does (ADR-0019): it is handed a snapshot and never the directory. The
+    digest is compared here once more, so no caller can import from a
+    snapshot nobody compared with the approval.
+    """
+    name = manifest.name
+    complete = manifest.complete_config(config)
+    if snapshot.digest != approved_code_digest:
+        raise PluginError(
+            f"the files of plugin {name} at {snapshot.directory} are not the files that "
             "were approved"
         )
     try:
-        module = _import_from_snapshot(candidate.module, snapshot, plugin=name)
+        module = _import_from_snapshot(module_name, snapshot, plugin=name)
     except PluginError:
         raise
     except Exception as exc:
         raise PluginError(
-            f"plugin {name} could not be imported ({type(exc).__name__})", detail=str(exc)
+            failure_sentence("imported", name, type(exc).__name__), detail=str(exc)
         ) from exc
     register = getattr(module, "register", None)
     if not callable(register):
-        raise PluginError(f"plugin {name}: package {candidate.module} has no register() function")
+        raise PluginError(f"plugin {name}: package {module_name} has no register() function")
     try:
         returned = register(PluginSetup(name=name, config=MappingProxyType(dict(complete))))
         tools = list(returned)
     except Exception as exc:
         raise PluginError(
-            f"plugin {name} failed in register() ({type(exc).__name__})", detail=str(exc)
+            failure_sentence("registered", name, type(exc).__name__), detail=str(exc)
         ) from exc
     try:
         return _checked_tools(manifest, tools)
@@ -557,9 +639,26 @@ def load(
     except Exception as exc:
         # An object that looks like a Tool and fails when it is looked at.
         raise PluginError(
-            f"plugin {name}: what register() returned could not be checked ({type(exc).__name__})",
-            detail=str(exc),
+            failure_sentence("checked", name, type(exc).__name__), detail=str(exc)
         ) from exc
+
+
+# What the harness says when a plugin's own code fails while it is loaded, by
+# the step that failed. The only part that is not the harness's is the name
+# of the exception's type. The plugin host (ADR-0019) knows these sentences
+# too: a child process reports a failure in words, and the parent repeats
+# only words it recognizes as its own.
+FAILURE_SENTENCES: Mapping[str, str] = MappingProxyType(
+    {
+        "imported": "plugin {name} could not be imported ({error})",
+        "registered": "plugin {name} failed in register() ({error})",
+        "checked": "plugin {name}: what register() returned could not be checked ({error})",
+    }
+)
+
+
+def failure_sentence(step: str, name: str, error: str) -> str:
+    return FAILURE_SENTENCES[step].format(name=name, error=error)
 
 
 def _checked_tools(manifest: PluginManifest, tools: list[object]) -> tuple[Tool, ...]:

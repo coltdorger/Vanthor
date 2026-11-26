@@ -923,3 +923,54 @@ def test_a_poisoned_cache_does_not_run_in_a_real_run(probe, db):
     finally:
         if hasattr(builtins, "vanthor_cli_poisoned"):
             del builtins.vanthor_cli_poisoned
+
+
+# ---------------------------------------------------------------- the host process
+def test_a_run_uses_a_host_process_and_leaves_none_behind(
+    db, monkeypatch, no_plugin_host_outlives_its_test
+):
+    """ADR-0019: by default a plugin's code runs in a child process, which is
+    gone when the command returns, and never enters this process."""
+    from vanthor.plugins.host_process import live_hosts
+
+    enable()
+    monkeypatch.delitem(sys.modules, EXAMPLE_MODULE, raising=False)
+    code, out, err = cli(*DEMO, "--approve", REMEMBER)
+    assert code == EXIT_OK, err
+    assert "[PLUGIN] Loaded example-notes 0.1.0 (2 tool(s))" in err
+    assert "in_process" not in err
+    (process,) = no_plugin_host_outlives_its_test
+    assert process.returncode is not None and live_hosts() == ()
+    assert EXAMPLE_MODULE not in sys.modules
+    # `vanthor tools` needs the descriptions, which are in the plugin's code:
+    # it asks a host process for them and ends it.
+    code, out, _ = cli("tools")
+    assert code == EXIT_OK and "Count the words and characters of a text." in out
+    assert len(no_plugin_host_outlives_its_test) == 2 and live_hosts() == ()
+    assert EXAMPLE_MODULE not in sys.modules
+
+
+def test_in_process_plugins_are_an_explicit_setting_that_announces_itself(
+    db, monkeypatch, no_plugin_host_outlives_its_test
+):
+    enable()
+    monkeypatch.setenv("VANTHOR_PLUGIN_ISOLATION", "in_process")
+    code, _out, err = cli(*DEMO, "--approve", REMEMBER)
+    assert code == EXIT_OK, err
+    assert "[PLUGIN] VANTHOR_PLUGIN_ISOLATION=in_process: plugin code runs inside" in err
+    assert no_plugin_host_outlives_its_test == []
+    assert EXAMPLE_MODULE in sys.modules
+
+
+def test_a_host_started_for_a_run_that_never_starts_is_still_ended(
+    db, no_plugin_host_outlives_its_test
+):
+    """The plugin is loaded before the rest of a run is checked. When a later
+    check refuses the run, the host that was already started is ended too."""
+    from vanthor.plugins.host_process import live_hosts
+
+    enable()
+    code, _out, err = cli(*DEMO, "--approve", "no_such_tool")
+    assert code == EXIT_USAGE and "--approve names no_such_tool" in err
+    (process,) = no_plugin_host_outlives_its_test
+    assert process.returncode is not None and live_hosts() == ()
