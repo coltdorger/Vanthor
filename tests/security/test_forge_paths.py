@@ -1339,10 +1339,13 @@ def test_without_the_write_flag_there_is_no_write_tool(db, checkout):
     assert REFUSED_CODE == "forge_refused"
 
 
-def test_nothing_in_the_source_builds_the_file_tools():
-    """Only ``cli`` imports ``forge``, and in this version not even ``cli``
-    imports the module that makes the tools: nothing runs an agent with
-    them."""
+def test_one_module_builds_the_file_tools_and_nothing_else_names_them():
+    """Only ``cli`` imports ``forge``. Slice 2 held that nothing at all
+    built the tools. Since slice 3 one module does, ``cli/forge_run.py``,
+    for one claimed task of one assignment and behind a switch that is off
+    by default (``tests/security/test_forge_run_gate.py``). Everything else
+    is as it was: no other module imports the module that makes the tools,
+    names the function, or spells a tool's name."""
     cli_importers = set()
     for path in sorted(SRC.rglob("*.py")):
         relative = path.relative_to(SRC).as_posix()
@@ -1360,7 +1363,7 @@ def test_nothing_in_the_source_builds_the_file_tools():
             assert forge == set(), relative
         if package == "cli" and forge:
             cli_importers.add(relative)
-        if relative == "forge/tools.py":
+        if relative in {"forge/tools.py", "cli/forge_run.py"}:
             continue
         assert not any(name.startswith("vanthor.forge.tools") for name in forge), relative
         for node in ast.walk(parsed):
@@ -1369,4 +1372,4 @@ def test_nothing_in_the_source_builds_the_file_tools():
             assert getattr(node, "attr", None) != "file_tools", relative
             if isinstance(node, ast.Constant) and relative != "memory/forge.py":
                 assert node.value not in FILE_TOOLS, (relative, node.value)
-    assert cli_importers == {"cli/forge.py"}
+    assert cli_importers == {"cli/forge.py", "cli/forge_run.py"}

@@ -281,8 +281,11 @@ def test_schedules_are_changed_by_a_persons_commands_and_fired_by_the_worker_onl
     # The one function that inserts a task row is used by the stores that
     # queue and nothing else: a person's enqueue and a trigger's firing
     # (sqlite_agents), a schedule's firing (sqlite_schedules) and, since
-    # v0.6, a delegation (sqlite_delegation, ADR-0021). There is no fourth
-    # way for a task to come into being.
+    # v0.6, a delegation (sqlite_delegation, ADR-0021). And since v0.7
+    # slice 3 the forge store (sqlite_forge, ADR-0022, section 17): the one
+    # task of a stage, queued in the write in which a person approves a
+    # requirement or a plan. There is no other way for a task to come into
+    # being.
     users = {
         path.relative_to(SRC).as_posix()
         for path in sorted(SRC.rglob("*.py"))
@@ -291,6 +294,7 @@ def test_schedules_are_changed_by_a_persons_commands_and_fired_by_the_worker_onl
     assert users == {
         "memory/sqlite_agents.py",
         "memory/sqlite_delegation.py",
+        "memory/sqlite_forge.py",
         "memory/sqlite_schedules.py",
     }
 

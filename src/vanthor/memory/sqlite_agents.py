@@ -245,7 +245,11 @@ OLDEST_READABLE_VERSION = 7
 # Migration 16 added one table, ``forge_changes``, and changed no column. A
 # look at a version 15 database finds no change set, which is true of it:
 # nothing could write a file before the table existed.
-READABLE_VERSIONS: frozenset[int] = frozenset({7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+# Version 16 is read as it is too (ADR-0022, slice 3, section 17.8).
+# Migration 17 added one table, ``forge_stages``, and changed no column. A
+# look at a version 16 database finds no stage, which is true of it: no
+# approval could queue a task before the table existed.
+READABLE_VERSIONS: frozenset[int] = frozenset({7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17})
 # The schema version from which a task can have been delegated.
 DELEGATION_VERSION = 11
 # The schema version from which a delegation can carry a deadline for
@@ -261,6 +265,9 @@ PROPOSAL_VERSION = 14
 FORGE_VERSION = 15
 # The schema version from which an assignment can have a change set.
 CHANGES_VERSION = 16
+# The schema version from which an assignment can have stages: a planner's
+# task, a plan, a coder's task.
+STAGES_VERSION = 17
 _TASK_COLUMNS_BEFORE_8 = (
     "id, agent_id, objective, status, attempts, max_attempts, runs, available_at, created_at, "
     "updated_at, started_at, finished_at, lease_owner, lease_expires_at, execution_id, result, "

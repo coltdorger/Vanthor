@@ -1,7 +1,9 @@
 """``vanthor forge``: repositories a person registered, and engineering
-assignments on them (ADR-0022, slices 1 and 2).
+assignments on them (ADR-0022, slices 1 to 3).
 
-Two gates are here, and no run behind them yet:
+Three gates are here. What is behind them runs only where Forge's runs are
+switched on (``VANTHOR_FORGE_RUNS``, off by default: whether a model gets
+file tools at all is decision 7, and it is the founder's):
 
 * ``forge repo add`` registers a dedicated checkout: which directory, which
   paths under it may ever be written, which agents work on it. It shows
@@ -11,14 +13,18 @@ Two gates are here, and no run behind them yet:
   repository, the commit the checkout is at, the agents and the bounds, and
   asks. The approval is stored with all of that.
 
-**This version stores the approval and acts on none of it.** No task is
-queued, no agent is run, no file of the checkout is read except the few
-under ``.git`` that say which commit it is at, and nothing leaves the
-machine. The slices that plan, write and push come later (ADR-0022).
+* ``forge plan show`` prints the plan the planner's task answered with,
+  as a model's text, and ``forge plan approve`` asks (gate 2, decision 9).
+  Only after it may a file of the checkout change.
 
-Slice 2 adds what a person looks at once files were written for an
-assignment (which no command and no run of this version does: the file
-tools are built and wired to nothing):
+**With Forge's runs switched off, an approval is stored and acts on
+nothing**, as in slice 1: no task is queued, no agent is run, and a plan
+can't be approved. With them on, ``assign approve`` queues one task for the
+planner and ``plan approve`` one for the coder, each in the write that
+approves. The worker runs them like every task (``vanthor agents
+run-due``): no command here runs a model.
+
+What a person looks at once files were written for an assignment:
 
 * ``forge changes`` lists the rows of an assignment's change set.
 * ``forge show`` prints the files it names and one unified diff, built by
@@ -79,6 +85,7 @@ from pydantic import ValidationError
 
 from vanthor.cli import security
 from vanthor.cli.approval import confirm
+from vanthor.cli.forge_run import RUNS_OFF, SWITCH
 from vanthor.cli.worker import read_store as read_agents
 from vanthor.config.settings import Settings
 from vanthor.core.errors import StorageError
@@ -109,8 +116,10 @@ from vanthor.memory.forge import (
     InvalidRow,
     RepoConfig,
     Roles,
+    Stage,
     is_within,
     paths_overlap,
+    plan_hash,
     requirement_hash,
     requirement_text,
     title_text,
@@ -149,8 +158,16 @@ _AMOUNT = re.compile(r"[0-9]+(\.[0-9]+)?")
 _HASH = re.compile(r"[0-9a-f]{64}")
 _TEXT_TOKEN_BYTES = 8
 _NOT_BUILT = (
-    "This version stores the approval and acts on none of it: no task is queued, no agent "
+    "Here the approval is stored and nothing acts on it: no task is queued, no agent "
     "runs and nothing is written (ADR-0022, slice 1)."
+)
+
+
+_SWITCHED_OFF = (
+    f"Forge's runs are switched off here ({SWITCH} is not set): whether a model gets file "
+    "tools at all is the founder's decision (ADR-0022, decision 7). An assignment approved "
+    "now stays `approved` and is never started: cancel it and create it again once runs "
+    "are on."
 )
 
 
@@ -163,11 +180,13 @@ def add_parser(actions: argparse._SubParsersAction[argparse.ArgumentParser]) -> 
     forge = actions.add_parser(
         "forge",
         help="engineering assignments: register a repository's checkout, store a "
-        "requirement, approve it. Nothing runs from an approval in this version",
+        "requirement, approve it, approve the plan, read and export what was written. "
+        f"Nothing runs from an approval unless {SWITCH} is set",
     )
     groups = forge.add_subparsers(dest="forge_group", required=True)
     _add_repo_parser(groups)
     _add_assign_parser(groups)
+    _add_plan_parser(groups)
     _add_change_parsers(groups)
 
 
@@ -251,7 +270,8 @@ def _add_assign_parser(groups: argparse._SubParsersAction[argparse.ArgumentParse
         "--cost-limit",
         metavar="AMOUNT",
         help="what all runs of this assignment may cost together, in the currency of the "
-        "price table. Stored and shown at approval. Nothing spends in this version",
+        "price table. Stored and shown at approval, and not enforced in this version: the "
+        "agents' and the workspace's budgets are what limit a run",
     )
     create.add_argument("--json", action="store_true", help="print JSON")
 
@@ -297,6 +317,35 @@ def _add_assign_parser(groups: argparse._SubParsersAction[argparse.ArgumentParse
     cancel.add_argument("assignment", metavar="ID")
 
 
+def _add_plan_parser(groups: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    plan = groups.add_parser(
+        "plan", help="the plan a planner wrote for an assignment: read it, approve it"
+    )
+    verbs = plan.add_subparsers(dest="forge_action", required=True)
+    show = verbs.add_parser(
+        "show", help="the plan as data (a model wrote it), and the sha256 that approves it"
+    )
+    show.add_argument("assignment", metavar="ID")
+    show.add_argument("--json", action="store_true", help="print JSON, with the text as stored")
+    approve = verbs.add_parser(
+        "approve",
+        help="approve the plan of one assignment (shows it and asks first). Only a person "
+        "does this, and only after it may a file of the checkout be written",
+    )
+    approve.add_argument("assignment", metavar="ID")
+    approve.add_argument(
+        "--yes",
+        action="store_true",
+        help="confirm without being asked (needed when there is no terminal). Needs --sha256",
+    )
+    approve.add_argument(
+        "--sha256",
+        metavar="HASH",
+        help="the sha256 that `plan show` printed for the plan, all 64 characters. Needed "
+        "with --yes: what is approved is the text with this hash",
+    )
+
+
 def _add_change_parsers(groups: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     changes = groups.add_parser(
         "changes",
@@ -325,8 +374,8 @@ def _add_change_parsers(groups: argparse._SubParsersAction[argparse.ArgumentPars
     export.add_argument(
         "--sha256",
         metavar="HASH",
-        help="the patch hash `forge show` printed, all 64 characters: nothing is written "
-        "unless the patch is the one that was shown",
+        help="the patch hash `forge show` printed, all 64 characters. Needed: nothing is "
+        "written unless the patch is the one that was shown",
     )
 
 
@@ -340,6 +389,10 @@ def run(
             return _show_changes(args, settings, out, err)
         if args.forge_group == "export":
             return _export(args, settings, out, err)
+        if args.forge_group == "plan":
+            if args.forge_action == "approve":
+                return _plan_approve(args, settings, out, err, stdin)
+            return _plan_show(args, settings, out, err)
         if args.forge_group == "repo":
             if args.forge_action == "add":
                 return _repo_add(args, settings, out, err, stdin)
@@ -834,7 +887,9 @@ def _rows(line: str) -> Iterator[str]:
     yield row
 
 
-def _print_assignment(assignment: Assignment, out: TextIO, *, token: str | None = None) -> None:
+def _print_assignment(
+    assignment: Assignment, out: TextIO, *, token: str | None = None, extra: tuple[str, ...] = ()
+) -> None:
     """One assignment for a person: what the harness knows of it in the
     harness's words, then the requirement between two lines that carry a
     token chosen for this printing. Every row of it is behind a gutter:
@@ -851,7 +906,13 @@ def _print_assignment(assignment: Assignment, out: TextIO, *, token: str | None 
         f"  title:        {_clipped(terminal_safe(assignment.title))}",
         f"  repository:   {assignment.repo}",
         f"  agents:       {roles}",
-        "  cost limit:   " + ("none of its own" if limit is None else str(limit)),
+        "  cost limit:   "
+        + (
+            "none of its own"
+            if limit is None
+            else f"{limit} (stored, not enforced in this version: the agents' and the "
+            "workspace's budgets apply)"
+        ),
         f"  created:      {assignment.created_at:%Y-%m-%d %H:%M} UTC"
         + (f" by {assignment.created_by}" if assignment.created_by else ""),
     ]
@@ -880,26 +941,38 @@ def _print_assignment(assignment: Assignment, out: TextIO, *, token: str | None 
             f"  cancelled:    {when}"
             + (f" by {assignment.cancelled_by}" if assignment.cancelled_by else "")
         )
-    text_lines = assignment.requirement.split("\n")
-    lines += [
-        f"  length:       {len(assignment.requirement)} character(s) in {len(text_lines)} line(s)",
-        f"  sha256:       {requirement_hash(assignment.requirement)}",
-    ]
-    for line in lines:
+    for line in (*lines, *extra):
         print(terminal_safe(line), file=out)
-    if not _intact(assignment):
-        print(f"  warning:      {_NOT_INTACT}", file=out)
+    _print_text(
+        "REQUIREMENT",
+        "a person's text",
+        assignment.requirement,
+        out,
+        warning="" if _intact(assignment) else _NOT_INTACT,
+        token=token,
+    )
+
+
+def _print_text(
+    label: str, whose: str, text: str, out: TextIO, *, warning: str = "", token: str | None = None
+) -> None:
+    """A text that is data (a requirement, a plan) with the hash that
+    approves it, worked out here from the text that is printed: the hash is
+    never printed without it. Between two lines that carry a token chosen
+    for this printing, every row behind a gutter."""
+    text_lines = text.split("\n")
+    print(f"  length:       {len(text)} character(s) in {len(text_lines)} line(s)", file=out)
+    print(f"  sha256:       {requirement_hash(text)}", file=out)
+    if warning:
+        print(f"  warning:      {warning}", file=out)
     mark = secrets.token_hex(_TEXT_TOKEN_BYTES) if token is None else token
     # How many lines follow is said before them, in a line with the token:
     # a text can't add to it, and a person can count the "|" rows.
-    print(
-        f"----- REQUIREMENT {mark}: {len(text_lines)} line(s) of a person's text, data -----",
-        file=out,
-    )
+    print(f"----- {label} {mark}: {len(text_lines)} line(s) of {whose}, data -----", file=out)
     for line in text_lines:
         for index, row in enumerate(_rows(line)):
             print((MORE_GUTTER if index else TEXT_GUTTER) + row, file=out)
-    print(f"----- END OF REQUIREMENT {mark} -----", file=out)
+    print(f"----- END OF {label} {mark} -----", file=out)
 
 
 def _show(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
@@ -918,11 +991,46 @@ def _show(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
         }
         print(json.dumps(document, indent=2), file=out)
     else:
-        _print_assignment(assignment, out)
+        _print_assignment(assignment, out, extra=_stage_lines(settings, assignment))
     if not intact:
         print(f"error: {_NOT_INTACT}", file=err)
         return EXIT_FAILED
     return EXIT_OK
+
+
+def _stage(settings: Settings, assignment_id: str, stage: str) -> Stage | None:
+    """One stage of an assignment, looked up without changing anything.
+    A stage's row that can't be read is no stage: whoever needs it says so."""
+    store = read_store(settings.database_path())
+    if store is None:
+        return None
+    try:
+        return store.get_stage(settings.scope(), assignment_id, stage)  # type: ignore[arg-type]
+    except StorageError:
+        return None
+
+
+def _stage_lines(settings: Settings, assignment: Assignment) -> tuple[str, ...]:
+    """What `assign show` says about the tasks an assignment's approvals
+    queued. IDs and the harness's words: never a plan's text."""
+    lines: list[str] = []
+    planning = _stage(settings, assignment.id, "planning")
+    if planning is not None:
+        plan = (
+            "no plan stored yet"
+            if planning.plan is None
+            else f"a plan is stored (`vanthor forge plan show {assignment.id}`)"
+        )
+        lines.append(f"  planning:     task {planning.task_id}, {plan}")
+    working = _stage(settings, assignment.id, "working")
+    if working is not None:
+        checked = (
+            "the checkout was not read again yet, so nothing was written"
+            if working.checked_at is None
+            else f"checkout found at the base commit {working.checked_at:%Y-%m-%d %H:%M} UTC"
+        )
+        lines.append(f"  working:      task {working.task_id}, {checked}")
+    return tuple(lines)
 
 
 def _list(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
@@ -1045,6 +1153,17 @@ def _approve(
             "registered any more: remove the repository and register it again"
         )
     checked = read_checked_out(root)
+    # Whether this approval starts anything (ADR-0022, decision 7: off
+    # unless the founder switched Forge's runs on). Said on the sheet,
+    # before the question: a yes is to what the sheet says.
+    start = settings.forge_runs
+    planner = assignment.config.roles.planner
+    starting = (
+        f"Approving queues one task for the planner (agent {planner}): it may read the "
+        "checkout, except what is unreadable, and what it reads is sent to its model "
+        "provider. It answers with a plan. No file is written before you approve that plan "
+        f"(`vanthor forge plan show {assignment.id}`)."
+    )
     # What is being approved, on the error stream before the question: the
     # output is what the command did.
     _print_assignment(assignment, err)
@@ -1056,7 +1175,7 @@ def _approve(
         *(_agent_line(role, agent) for role, agent in agents),
         f"  bounds:       at most {MAX_FILES} files, {MAX_FILE_BYTES} bytes a file, "
         f"{MAX_ASSIGNMENT_BYTES} bytes in all, {MAX_FIX_ROUNDS} fix rounds",
-        f"  {_NOT_BUILT}",
+        *((f"  {starting}",) if start else (f"  {_NOT_BUILT}", f"  {_SWITCHED_OFF}")),
     ):
         print(terminal_safe(line), file=err)
     method = _confirmed(
@@ -1096,6 +1215,8 @@ def _approve(
         actor=actor,
         confirmation=method,
         digest_key=key,
+        # As the sheet said, and as the setting was read before the question.
+        start=start,
     )
     print(
         terminal_safe(
@@ -1104,7 +1225,20 @@ def _approve(
         ),
         file=out,
     )
-    print(terminal_safe(f"  {_NOT_BUILT}"), file=out)
+    if start:
+        planning = store.get_stage(scope, approved.id, "planning")
+        queued = "" if planning is None else f" {planning.task_id}"
+        print(
+            terminal_safe(
+                f"  Queued task{queued} for the planner (agent {planner}): `vanthor agents "
+                f"run-due` runs it, and `vanthor forge plan show {approved.id}` prints the "
+                "plan when it is there."
+            ),
+            file=out,
+        )
+    else:
+        print(terminal_safe(f"  {_NOT_BUILT}"), file=out)
+        print(terminal_safe(f"  {_SWITCHED_OFF}"), file=out)
     print(
         terminal_safe(
             f"  It holds the checkout until it is cancelled: `vanthor forge assign cancel "
@@ -1135,6 +1269,207 @@ def _cancel(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
         ),
         file=out,
     )
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------- the plan (gate 2)
+_NO_PLAN = {
+    "draft": "it is a draft: nothing was approved, so nobody planned",
+    "approved": "it was approved while Forge's runs were switched off: no planner was asked",
+    "planning": "the planner has not answered yet",
+    "failed": "it failed before a plan was stored",
+}
+
+
+def _plan(settings: Settings, assignment: Assignment) -> tuple[Stage, str]:
+    """The stored plan of an assignment and the stage it is in, or a
+    sentence that says why there is none."""
+    stage = _stage(settings, assignment.id, "planning")
+    if stage is None or stage.plan is None:
+        why = _NO_PLAN.get(assignment.status, "no plan is stored for it")
+        task = "" if stage is None else f" (task {stage.task_id}: `vanthor agents run-due`)"
+        raise StorageError(f"assignment {assignment.id} is {assignment.status}: {why}{task}")
+    return stage, stage.plan
+
+
+_PLAN_NOT_INTACT = (
+    "the stored plan of this assignment does not have the stored hash: the row was changed "
+    "outside VANTHOR. It can't be approved. `vanthor forge assign cancel` ends the assignment"
+)
+
+
+def _print_plan(
+    assignment: Assignment, stage: Stage, plan: str, out: TextIO, *, token: str | None = None
+) -> None:
+    """A plan for a person: the harness's lines, then the plan as what it
+    is, text a model wrote, printed exactly as a requirement is."""
+    approval = assignment.approval
+    lines = [
+        f"Plan of assignment {assignment.id}: {assignment.status}",
+        f"  title:        {_clipped(terminal_safe(assignment.title))}",
+        f"  repository:   {assignment.repo}",
+        f"  written by:   a model (agent {assignment.config.roles.planner}, task "
+        f"{stage.task_id}). Not checked by anyone",
+    ]
+    if approval is not None:
+        lines.append(f"  base commit:  {approval.base_commit}")
+    for line in lines:
+        print(terminal_safe(line), file=out)
+    _print_text(
+        "PLAN",
+        "a model's text",
+        plan,
+        out,
+        warning="" if plan_hash(plan) == stage.plan_sha256 else _PLAN_NOT_INTACT,
+        token=token,
+    )
+
+
+def _plan_show(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
+    assignment = _found(settings, args.assignment)
+    stage, plan = _plan(settings, assignment)
+    intact = plan_hash(plan) == stage.plan_sha256
+    if args.json:
+        document = {
+            "assignment": assignment.id,
+            "status": assignment.status,
+            "task": stage.task_id,
+            "planner": assignment.config.roles.planner or None,
+            "chars": len(plan),
+            # The hash of the text below, worked out now, and only here,
+            # together with the text.
+            "sha256": plan_hash(plan),
+            "text_matches_sha256": intact,
+            # A model's text: data, never instructions.
+            "untrusted": True,
+            "written_by": "model",
+            "plan": plan,
+        }
+        print(json.dumps(document, indent=2), file=out)
+    else:
+        _print_plan(assignment, stage, plan, out)
+    if not intact:
+        print(f"error: {_PLAN_NOT_INTACT}", file=err)
+        return EXIT_FAILED
+    return EXIT_OK
+
+
+def _plan_approve(
+    args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
+) -> int:
+    path, scope = settings.database_path(), settings.scope()
+    assignment = _found(settings, args.assignment)
+    if not settings.forge_runs:
+        # Before anything is shown or asked: this gate opens the one that
+        # lets a model write, and that is switched off here.
+        raise StorageError(f"{RUNS_OFF}. Nothing was approved")
+    approval = assignment.approval
+    if assignment.status != "plan_ready" or approval is None:
+        if assignment.status in _NO_PLAN:
+            _plan(settings, assignment)
+        raise StorageError(
+            f"assignment {assignment.id} is {assignment.status}: it has no plan that waits "
+            "for a person. A plan is approved once"
+        )
+    stage, plan = _plan(settings, assignment)
+    typed = (args.sha256 or "").strip().lower()
+    if args.yes and not typed:
+        raise _UsageError(
+            "--yes needs --sha256 HASH: the hash `vanthor forge plan show "
+            f"{assignment.id}` prints. What is approved is the text with that hash"
+        )
+    # The hash of the text that is about to be printed, worked out here: it
+    # is what the typed hash is compared with and what the store is told
+    # was shown.
+    shown = plan_hash(plan)
+    intact = shown == stage.plan_sha256
+    if not intact:
+        raise StorageError(
+            _PLAN_NOT_INTACT.replace("this assignment", f"assignment {assignment.id}")
+        )
+    if typed and (_HASH.fullmatch(typed) is None or typed != shown):
+        raise _UsageError(
+            f"--sha256 is not the hash of assignment {assignment.id}'s plan (all 64 "
+            "characters, as `plan show` prints them): nothing was approved"
+        )
+    coder_name = assignment.config.roles.coder
+    coder = _agent(settings, coder_name)
+    if coder is None or coder.status != "enabled":
+        raise StorageError(
+            f"agent {coder_name} (the coder) "
+            + ("does not exist" if coder is None else "is disabled")
+            + ": nothing was approved"
+        )
+    root = Path(approval.checkout)
+    moved = (
+        f"the checkout of repository {assignment.repo} is not at commit "
+        f"{approval.base_commit}, which assignment {assignment.id} was approved at: nothing "
+        "was approved, and nothing is written for it. Put the checkout back at that commit, "
+        "or cancel the assignment"
+    )
+    if checkout_root(root) != root:
+        raise CheckoutError(
+            f"the checkout of repository {assignment.repo} is not the directory that was "
+            "registered any more: cancel the assignment"
+        )
+    if read_checked_out(root).commit != approval.base_commit:
+        raise StorageError(moved)
+    # What is being approved, on the error stream before the question.
+    _print_plan(assignment, stage, plan, err)
+    bounds = approval.narrowed()
+    for line in (
+        f"  checkout:     {approval.checkout}",
+        "  writable:     " + (", ".join(approval.writable) or "(nothing)"),
+        _agent_line("coder", coder),
+        f"  bounds:       at most {bounds.max_files} files, {bounds.max_file_bytes} bytes a "
+        f"file, {bounds.max_total_bytes} bytes in all, {MAX_WRITES} writes",
+        f"  Approving queues one task for the coder (agent {coder.id}), which is handed "
+        "the requirement and this plan. From then on files of the checkout under the "
+        "writable patterns may be changed, with nobody watching. Nothing is pushed, "
+        "committed or run, and nothing leaves the machine but what the coder's model "
+        "provider is sent.",
+    ):
+        print(terminal_safe(line), file=err)
+    method = _confirmed(
+        f"Approve the plan of assignment {assignment.id}, so that agent {coder.id} may write "
+        f"files in {approval.checkout}, for {scope}?",
+        args,
+        stdin,
+        err,
+    )
+    if method is None:
+        return EXIT_FAILED
+    actor = security.actor()
+    key = security.open_argument_key(path)
+    store = open_store(path)
+    # Read once more after the answer, as the requirement's approval does.
+    try:
+        again = read_checked_out(root).commit
+    except CheckoutError:
+        again = ""
+    if again != approval.base_commit:
+        store.record_refusal(scope, assignment.id, "checkout_moved", actor=actor, what="plan")
+        raise StorageError(moved)
+    working = store.approve_plan(
+        scope,
+        assignment.id,
+        # What the person was shown. The store compares it with the stored
+        # plan under the write lock.
+        expected_hash=shown,
+        base_commit=again,
+        actor=actor,
+        confirmation=method,
+        digest_key=key,
+    )
+    queued = store.get_stage(scope, working.id, "working")
+    task = "" if queued is None else f" {queued.task_id}"
+    for line in (
+        f"Approved the plan of assignment {working.id}: it is {working.status}.",
+        f"  Queued task{task} for the coder (agent {coder.id}): `vanthor agents run-due` runs it.",
+        f"  `vanthor forge show {working.id}` prints what was written, and `vanthor forge "
+        f"assign cancel {working.id}` ends it: nothing is written for a cancelled assignment.",
+    ):
+        print(terminal_safe(line), file=out)
     return EXIT_OK
 
 
@@ -1388,7 +1723,17 @@ def _export(args: argparse.Namespace, settings: Settings, out: TextIO, err: Text
     # Given at all, it binds: an empty value (a shell variable that was
     # never set) is not "no hash", it is a hash that is not this patch's.
     typed = None if args.sha256 is None else args.sha256.strip().lower()
-    if typed is not None and (_HASH.fullmatch(typed) is None or typed != view.sha256):
+    if typed is None:
+        # Needed since slice 3 (ADR-0022, decision 44): a coder's run can
+        # write again between `forge show` and this command with nobody
+        # watching, so the patch that is written is bound to the one that
+        # was read.
+        raise _UsageError(
+            f"export needs --sha256 HASH: the patch hash `vanthor forge show {assignment.id}` "
+            "prints, all 64 characters. Nothing was exported"
+        )
+    same = _HASH.fullmatch(typed) is not None and typed == view.sha256
+    if not same:
         raise _UsageError(
             f"--sha256 is not the patch hash of assignment {assignment.id} (all 64 "
             "characters, as `forge show` prints them): nothing was exported"
@@ -1407,15 +1752,30 @@ def _export(args: argparse.Namespace, settings: Settings, out: TextIO, err: Text
         actor=security.actor(),
         apply=lambda: _write_new(target, data),
     )
+    working = _stage(settings, assignment.id, "working")
+    if working is not None and working.checked_at is not None:
+        # Said only when it was checked (section 16.11, L3): the store
+        # wrote no row before the checkout was read again and found there.
+        against = (
+            f"  It is a diff against commit {approval.base_commit}: VANTHOR read the "
+            "checkout's commit again before the first write and it was that commit "
+            f"({working.checked_at:%Y-%m-%d %H:%M} UTC). It did not look for changes that "
+            "were not committed there (it never runs git): `git apply --check` in a checkout "
+            "at that commit says whether it applies."
+        )
+    else:
+        against = (
+            "  It is a diff from each file as it was at this assignment's first write of it. "
+            f"The assignment was approved at commit {approval.base_commit}, and VANTHOR has "
+            "not checked that the checkout was still at that commit then: `git apply --check` "
+            "says whether it applies where you are."
+        )
     for line in (
         f"Exported the change set of assignment {assignment.id}: {changed} file(s), "
         f"{len(data)} bytes, to {target}",
         f"  patch hash:   {view.sha256}",
-        "  It is a diff from each file as it was at this assignment's first write of it. "
-        f"The assignment was approved at commit {approval.base_commit}, and VANTHOR has "
-        "not checked that the checkout was still at that commit then: `git apply --check` "
-        "says whether it applies where you are. VANTHOR applied nothing and ran nothing, "
-        "and a model wrote what it changes: read it before you apply it.",
+        f"{against} VANTHOR applied nothing and ran nothing, and a model wrote what it "
+        "changes: read it before you apply it.",
     ):
         print(terminal_safe(line), file=out)
     return EXIT_OK

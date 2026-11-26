@@ -546,7 +546,7 @@ def test_a_write_keeps_the_files_mode_and_names_no_other_file(calls, checkout):
 
 def test_nothing_is_written_for_an_assignment_that_was_cancelled(calls, approved, checkout, db):
     store, assignment = approved
-    assert frozenset({"approved"}) == WRITABLE_STATES
+    assert frozenset({"working"}) == WRITABLE_STATES
     assert write(calls, "src/calc.py", ADDED, CALC)["written"]
     store.cancel(FORGE_SCOPE, assignment.id, actor="os:test")
     result = write(calls, "src/calc.py", CALC, ADDED)
@@ -719,8 +719,8 @@ def test_one_row_that_can_not_be_read_is_one_row_and_stops_only_its_assignment(
 
 # ================================================================ the schema
 def test_migration_16_adds_one_table_and_changes_none():
-    migration = MIGRATIONS[-1]
-    assert migration.version == 16 == LATEST_VERSION == CHANGES_VERSION
+    migration = next(migration for migration in MIGRATIONS if migration.version == 16)
+    assert CHANGES_VERSION == 16 < LATEST_VERSION
     statements = [" ".join(statement.split()) for statement in migration.statements]
     assert [s.split("(")[0].strip() for s in statements] == [
         "CREATE TABLE forge_changes",
@@ -760,7 +760,7 @@ def test_a_look_at_a_version_15_database_finds_no_change_set_and_changes_nothing
         patch_.setattr("vanthor.memory.sqlite.MIGRATIONS", MIGRATIONS[:15])
         patch_.setattr("vanthor.memory.sqlite.LATEST_VERSION", 15)
         patch_.setattr("vanthor.memory.sqlite_agents.LATEST_VERSION", 15)
-        _store, assignment = approved_assignment(db, checkout)
+        _store, assignment = approved_assignment(db, checkout, working=False)
     assert raw(db, "PRAGMA user_version") == [(15,)]
     schema = raw(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name")
     looking = SQLiteForgeStore(db, read_only=True)
@@ -774,11 +774,16 @@ def test_a_look_at_a_version_15_database_finds_no_change_set_and_changes_nothing
     assert raw(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name") == schema
     # The first store that writes brings it up to date, and nothing existing changed.
     writing = SQLiteForgeStore(db)
-    assert raw(db, "PRAGMA user_version") == [(16,)]
+    assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)]
     after = raw(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name")
-    assert [row for row in after if "forge_changes" not in row[1]] == schema
+    assert [
+        row for row in after if "forge_changes" not in row[1] and "forge_stages" not in row[1]
+    ] == schema
     assert writing.list_changes(FORGE_SCOPE, assignment.id) == ()
-    assert write(Calls(writing, found), "src/calc.py", ADDED, CALC)["written"]
+    # Slice 3 (decision 43): an assignment that is `approved` was never
+    # started, and nothing is written for it. (Slice 2 wrote here.)
+    refused_write = write(Calls(writing, found), "src/calc.py", ADDED, CALC)
+    assert "written" not in refused_write and "nothing is written" in refused(refused_write)
 
 
 # ================================================================ the diff

@@ -24,6 +24,7 @@ from vanthor.core.errors import PluginError, StorageError
 from vanthor.memory.agents import BUILTIN_ORIGIN
 from vanthor.memory.audit import POLICY_CHANGED
 from vanthor.memory.delegation import DELEGATE_TOOL
+from vanthor.memory.forge import FILE_TOOLS, WRITE_TOOL
 from vanthor.observability.events import terminal_safe
 from vanthor.plugins import discover
 from vanthor.security.workspace import ToolRule, WorkspacePolicy
@@ -135,6 +136,14 @@ def known_tools(settings: Settings, document: WorkspacePolicy) -> dict[str, bool
     # of an agent that may delegate. It is a tool like any other to the
     # policy, so a rule can name it, and without one it is denied.
     known[DELEGATE_TOOL] = False
+    if settings.forge_runs:
+        # The file tools of an engineering assignment (ADR-0022, slice 3).
+        # Like `delegate` they are in no registry of `vanthor run`: the
+        # worker builds them for one claimed task of one assignment. A
+        # rule or an agent can name one only where Forge's runs are
+        # switched on (VANTHOR_FORGE_RUNS, off by default: decision 7 is
+        # the founder's). Elsewhere the four names are not tools at all.
+        known.update({name: name == WRITE_TOOL for name in FILE_TOOLS})
     if document.plugins:
         available = discover(settings.plugin_modules).plugins
         for name, grant in document.plugins.items():
@@ -152,7 +161,12 @@ def tool_origins(document: WorkspacePolicy) -> dict[str, str]:
     """Where each tool of the workspace comes from: the name of the plugin
     it was enabled with, or ``BUILTIN_ORIGIN``. From the policy alone, like
     :func:`known_tools`, and in the same order of precedence."""
-    origins = dict.fromkeys([*builtin_registry().names(), DELEGATE_TOOL], BUILTIN_ORIGIN)
+    # The file tools of an assignment are the harness's own, like
+    # `delegate`. Naming where a tool comes from grants nothing: whether an
+    # agent can be given one at all is `known_tools`' answer.
+    origins = dict.fromkeys(
+        [*builtin_registry().names(), DELEGATE_TOOL, *FILE_TOOLS], BUILTIN_ORIGIN
+    )
     for name, grant in document.plugins.items():
         origins.update(dict.fromkeys(grant.tools, name))
     return origins

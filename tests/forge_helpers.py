@@ -2,6 +2,13 @@
 (slice 2) an approved assignment on one, with its file tools called the way
 the runtime calls a tool: through a registry.
 
+Since slice 3 a file is written only for an assignment in ``working``
+whose checkout was read again (ADR-0022, decision 43 and section 17), so
+:func:`approved_assignment` takes one all the way there by default, through
+the store's own steps: the approval that queues the planner's task, that
+task completed, the plan stored and approved, the base commit checked.
+``working=False`` stops after the approval, as slice 1 left it.
+
 No test here runs git. Which commit a checkout is at is written in two or
 three small text files, and these helpers write them the way git does.
 """
@@ -17,12 +24,13 @@ from pathlib import Path
 
 from vanthor.forge.tools import file_tools
 from vanthor.memory import Scope
-from vanthor.memory.agents import AgentConfig
+from vanthor.memory.agents import AgentConfig, TaskOutcome
 from vanthor.memory.forge import (
     Assignment,
     AssignmentConfig,
     RepoConfig,
     Roles,
+    plan_hash,
     requirement_hash,
 )
 from vanthor.memory.sqlite_agents import SQLiteAgentStore
@@ -135,8 +143,14 @@ def approved_assignment(
     unreadable: tuple[str, ...] = (),
     scope: Scope = FORGE_SCOPE,
     name: str = "sandbox",
+    working: bool = True,
+    start: bool = False,
 ) -> tuple[SQLiteForgeStore, Assignment]:
-    """A store, and one assignment a person approved on ``checkout``."""
+    """A store, and one assignment a person approved on ``checkout``. With
+    ``working`` (the default) its plan is approved too and its checkout was
+    found at the base commit: the state in which a file may be written.
+    ``start`` without ``working``: stopped in ``planning``, with the
+    planner's task queued."""
     agents = SQLiteAgentStore(db, clock=lambda: FORGE_START)
     for agent in _TEAM:
         if agents.get_agent(scope, agent) is None:
@@ -180,8 +194,56 @@ def approved_assignment(
         base_branch="main",
         actor=FORGE_ACTOR,
         confirmation="interactive",
+        start=working or start,
     )
-    return store, done
+    if not working:
+        return store, done
+    return store, to_working(db, store, done)
+
+
+PLAN = "1. Add add() to src/calc.py.\n2. Test it."
+
+
+def complete_task(db: Path, scope: Scope, task_id: str, result: str | None = PLAN) -> None:
+    """Claim a queued task and end it as completed with ``result``, as the
+    worker does after a run. No model and no run: the queue's own writes."""
+    agents = SQLiteAgentStore(db, clock=lambda: FORGE_START + timedelta(days=1))
+    task = agents.get_task(scope, task_id)
+    assert task is not None
+    agent = agents.get_agent(scope, task.agent_id)
+    assert agent is not None
+    held = agents.claim(scope, task_id, worker="w", agent_revision=agent.revision)
+    assert held is not None
+    done = agents.finish(
+        scope, task_id, held.lease_token, TaskOutcome(state="completed", result=result)
+    )
+    assert done.accepted
+
+
+def to_working(
+    db: Path, store: SQLiteForgeStore, assignment: Assignment, *, commit: str = COMMIT
+) -> Assignment:
+    """Take an assignment in ``planning`` to ``working`` with its base
+    commit checked, through the store's own steps."""
+    scope = assignment.scope
+    planning = store.get_stage(scope, assignment.id, "planning")
+    assert planning is not None
+    complete_task(db, scope, planning.task_id)
+    assert store.settle_stage(scope, assignment.id) == "plan_ready"
+    store.approve_plan(
+        scope,
+        assignment.id,
+        expected_hash=plan_hash(PLAN),
+        base_commit=commit,
+        actor=FORGE_ACTOR,
+        confirmation="interactive",
+    )
+    queued = store.get_stage(scope, assignment.id, "working")
+    assert queued is not None
+    assert store.check_base(scope, assignment.id, task_id=queued.task_id, commit=commit)
+    found = store.get_assignment(scope, assignment.id)
+    assert found is not None and found.status == "working"
+    return found
 
 
 class Calls:

@@ -2,14 +2,19 @@
 
 - **Date:** 2026-11-26
 - **Status:** Proposed. **Slice 1 is built** (section 15): rows, commands and the
-  requirement gate. **Slice 2 is built** (section 16, on `feat/v07-changeset`): the change
-  set, the path confinement, the diff, the patch export, and the four file tools **built
-  dark**: nothing calls them and no agent can be given one, until the founder confirms
-  decision 7. Its review found nothing High, and the seven findings are fixed (16.11). Nothing runs from an approval yet. Slices 3 and 4 can be built without a
-  founder decision. Slices 5 to 7 are **blocked** on the decisions marked "FOUNDER
-  DECISION REQUIRED BEFORE BUILDING" (decisions 1 to 6). Nothing under "Decisions for the
-  founder" is decided. Slice 1 added decisions 23 to 35 (with its review), slice 2 added
-  36 to 47, each built the recommended way and easy to change.
+  requirement gate. **Slice 2 is built** (section 16): the change set, the path
+  confinement, the diff, the patch export and the four file tools. **Slice 3 is built**
+  (section 17, on `feat/v07-dryrun`): the planner, the plan gate, the coder and the look at
+  the checkout before a write, run through the worker with the mock provider only.
+  **Everything slice 3 added is switched off by default** (`VANTHOR_FORGE_RUNS`, 17.1),
+  because decision 7 is still open: with the switch off, nothing runs from an approval, as
+  in slices 1 and 2. Slice 4 can be built without a founder decision. **Decision 1 is
+  decided** (founder, 2026-11-26: tests run on GitHub CI only). Slices 5 to 7 are still
+  **blocked** on decisions 2 to 6, marked "FOUNDER DECISION REQUIRED BEFORE BUILDING".
+  Nothing else under "Decisions for the founder" is decided. Slice 1 added
+  decisions 23 to 35 (with its review), slice 2 added 36 to 47, slice 3 added 48 to 62
+  and settled 23, 32, 34, 43, 44, 45 and 47 as each recommended (48 and 61 are marked for
+  the founder).
 - **Deciders:** claude (the plan), founder (everything under "Decisions for the founder")
 
 ## Context
@@ -133,7 +138,7 @@ four times per assignment. Section 6 says why I still recommend it for v0.7.
 | **3. The dry run** | The planner, the coder and the plan gate, wired through the worker, with the mock provider, against a fixture repository in a temporary directory. Ends at "a change set a person can read and export". This is the gate without its last two words | **No.** Mock provider, no network, no process |
 | **4. Review as verification** | The reviewer is a v0.6 verifier. New: the harness builds what it is shown (the requirement and the diff), and the verdict is stored with the assignment and printed by `forge show` | **No.** An extension of ADR-0021 section 17 that loosens none of its rules |
 | **5. Branch and draft pull request** | A GitHub client on `urllib`, pinned to one host and a short list of calls. `forge push`: commit on `vanthor/<assignment>`, draft pull request. No merge function exists | **BLOCKED: decisions 2, 3 and 4** (a credential, an external system, which repository) |
-| **6. Tested: CI results and fix rounds** | `forge sync` reads the check results of the pushed commit. A failure can be handed to a fix round, at most 3. The pull request body says which commit was tested and how it ended | **BLOCKED: decision 1** (how tests are run), and it needs slice 5 |
+| **6. Tested: CI results and fix rounds** | `forge sync` reads the check results of the pushed commit. A failure can be handed to a fix round, at most 3. The pull request body says which commit was tested and how it ended | **BLOCKED: it needs slice 5** (decisions 2, 3 and 4). Decision 1 (how tests are run) is decided: on GitHub CI only |
 | **7. The real-model trial** | One afternoon: the v0.6 questions that are still open, and the first assignment written by a real model | **BLOCKED: decisions 5 and 6** (source code sent to a model provider, spending) |
 | **Not planned for v0.7: a local test runner** | Options (b), (c) and (d) of section 6 | **BLOCKED: decision 1.** Needs an ADR of its own, as the plugin host did (ADR-0019) |
 
@@ -185,6 +190,9 @@ any state ──cancel──► cancelled          a run that failed ──► f
 - **Agents move it only inside a stage.** `planning → plan_ready` and `working → ready` are
   written when the stage's task completes, by `finish`, like a verdict. No tool and no
   model text can name a state.
+  (As built, section 17.5 and decision 49: by the forge store after the task ended, from
+  the stored rows, not inside `finish`. And `failed` is final but for a cancel: decision
+  53.)
 - **`done` is not a state VANTHOR sets.** `forge sync` reports whether the pull request
   was merged or closed, as something it read. VANTHOR is not the judge of its own work.
 - One assignment at a time per checkout, enforced by the store. Two coders in one
@@ -1307,6 +1315,337 @@ The one test that is skipped on Windows for good is the swap between the look an
 open: it shows the gap is *closed* where `dir_fd` exists, and on Windows the gap is open
 (SECURITY.md says so). No confinement test that should hold on Windows is skipped.
 
+### 17. Slice 3 as built: the dry run
+
+Built on `feat/v07-dryrun`. An approved requirement becomes a plan, a person approves the
+plan, and a coder writes files in the checkout, all through the ordinary worker. It ends
+at "a change set a person can read and export". **Everything in this section is switched
+off by default**, because decision 7 is still the founder's (17.1).
+
+It has been run with the scripted mock provider only. A scripted provider that "writes
+code" proves that the plumbing holds its rules. It says nothing about whether a real model
+can plan or code, and nothing here has met one.
+
+#### 17.1 The switch: `VANTHOR_FORGE_RUNS`, off by default
+
+Decision 7 ("a model gets file tools at all") is open. Slice 2 answered that by building
+the tools and calling them from nowhere. Slice 3 has to call them, so it needs a different
+answer: **one setting, `forge_runs` (`VANTHOR_FORGE_RUNS`), which is `False` unless
+somebody sets it.** It is asked in four places, and with it off each one behaves exactly
+as slices 1 and 2 did:
+
+| Where it is asked | With the switch off (the default) | With it on |
+|---|---|---|
+| `known_tools` in `cli/policy.py` | The four names are not tools: `agents create --tool repo_read` and a policy rule that names one are refused as unknown | An agent can be given them and a rule can name them. `repo_write` asks for approval |
+| `forge assign approve` | The approval is stored, the assignment is `approved`, nothing is queued (slice 1) | The same write also queues the planner's task and writes `planning` |
+| `forge plan approve` | Refused before anything is shown or asked | Gate 2 (17.3) |
+| `forge_run.prepare`, in the worker | A stage's task is not run: it fails with `forge_runs_off`, no model is called, no tool is built | The file tools are built for that one task (17.4) |
+
+*Why a setting and not a stored flag.* I considered three mechanisms. A **stored flag per
+workspace** (like a policy) would need a command that sets it, a question and an audit
+record, which is building the founder's decision as a feature before it is made. A
+**compile-time constant** would be the safest, and would mean that the tests of the flow
+patch a constant in the source, which tests nothing a person could ever reach. A
+**setting** is what VANTHOR already uses for everything an operator switches on for a
+machine (`VANTHOR_ALLOWED_TOOLS`, `VANTHOR_AUDIT`), it has no command a model's text could
+reach, and removing it later is deleting one field. The cost: **it is an environment
+variable, so it is as strong as the environment.** Whoever can set a variable for the
+worker's process can switch Forge's runs on. That is the same person who can already set
+`VANTHOR_ALLOWED_TOOLS`, so it adds no new kind of power, but it is not a founder's
+signature either. It is a way to keep the code dark until the signature exists.
+
+*The switch is not a permission.* With it on, a write still needs all of these, none of
+which the switch gives: the tool among the agent's stored tools, a rule of the workspace's
+policy that allows it, its name in `VANTHOR_ALLOWED_TOOLS`, `repo_write` approved for the
+coder beforehand (`--approve repo_write`, because the worker asks nobody), a registered
+checkout with a writable pattern, an approved requirement and an approved plan. The
+integration tests set every one of them explicitly.
+
+*What I did not change.* AGENTS.md §5 still says "The model gets no file or knowledge
+tool", and the replacement sentence still stands beside it marked **PENDING founder
+decision 7**. With the switch off the sentence is true. With it on, on a machine where
+somebody set it, it is not, and AGENTS.md now says exactly that in the Forge paragraph.
+AGENTS.md's note for slice 3 also said "never add a flag that does" give an agent the file
+tools "until then". This switch is such a flag in the plain reading, and the task for this
+slice asked for one ("behind an explicit opt-in gate"). I built what the task asked and
+say so here: **if the founder reads that note as forbidding even a default-off switch,
+slice 3 must not be merged before decision 7** (decision 48).
+
+#### 17.2 Gate 1 now starts the planner
+
+With the switch on, `forge assign approve` shows what it showed in slice 1 plus one
+sentence ("Approving queues one task for the planner ..."), and the store's `approve`
+is told `start=True`. In **one transaction** it then: checks everything slice 1 checks,
+writes `planning` (a statement that only moves a `draft`), inserts one task for the
+planner through the queue's own `insert_task` (so it has `task.enqueued` like every task),
+inserts the stage's row, and appends `forge.assignment.approved`, which now names the
+task. If any of that fails, all of it is undone and `forge.refused` is written afterwards,
+as before.
+
+The task's objective is the harness's words plus the requirement between two lines that
+carry a **token chosen for that one task** (16 hex characters), with the number of lines
+said in the opening line. A requirement pasted from an issue can contain a line that looks
+like an end line. It can't contain the token, which did not exist when it was written.
+
+The state `approved` is kept, as decision 23 said: it is now the state of an approval
+given while the switch was off. Such an assignment is **never started later** (decision
+54): the commit it was approved at may be days old, and "start an old approval" would be
+a second way to begin work that skips the look at the checkout. A person cancels it and
+creates it again.
+
+#### 17.3 Gate 2: the plan (decision 9)
+
+When the planner's task has completed, its stored answer becomes the plan (17.5), and the
+assignment waits in `plan_ready`.
+
+- `forge plan show ID` prints the plan as **a model's text**: every row through
+  `terminal_safe`, behind the gutter, broken by the command at 72 columns, between two
+  lines that carry a token chosen for that printing, with the number of lines and the full
+  SHA-256, and a warning line in the harness's words that a model wrote it. It is the same
+  function that prints a requirement (`_print_text`), so the two can't drift apart.
+- `forge plan approve ID` prints the same, then the checkout, the writable patterns, the
+  coder and its tools, the bounds, and a sentence that says what the yes starts: files may
+  change **with nobody watching**. `--yes` needs `--sha256` with all 64 characters.
+- The store's `approve_plan` checks under its write lock: the state is `plan_ready`; the
+  stored plan still has the hash it was stored with **and** the hash the person was shown;
+  it is still a text that may be shown; the registration is the one the requirement was
+  approved with; the coder exists and is enabled; and the commit the command line read
+  *after* the answer is the approved one. Then the coder's task, the stage's row, the
+  state `working` and `forge.plan.approved` are one step.
+- A refusal undoes the step and leaves `forge.refused` with `what: plan` and one word:
+  `not_plan_ready`, `plan_changed`, `plan_invalid`, `repo_removed`,
+  `registration_changed`, `agent_unavailable`, `checkout_moved` or `failed`.
+
+*A plan is refused, never repaired.* A planner's answer that is empty, longer than 8,000
+characters (`MAX_PLAN_CHARS`), or that holds a character a terminal does not draw as
+stored (an escape sequence, a bidirectional control, a zero-width character) fails the
+stage: `plan_empty`, `plan_too_long`, `plan_not_shown`. The alternative is to cut or
+clean it. Both are wrong for the same reason: the answer was cleaned of secrets before it
+was stored, and a transformation after that can put a secret's fragments back together or
+make the person approve a text the coder is not given. So nothing transforms it, and a
+person approves exactly the characters the coder's objective then holds. The number 8,000
+is not arbitrary: requirement (8,000) plus plan (8,000) plus the harness's words must fit
+a task's objective (20,000).
+
+*There is no `plan reject` and no second plan.* A person who does not like the plan
+cancels the assignment and creates a new one, with a better requirement. A "plan again"
+command would need a bound on how often, and a rule for which plan is the approved one.
+That is a feature for when a real model has shown how often plans are bad (decision 52).
+
+#### 17.4 The worker runs a stage's task, and only that
+
+All of it is one new module, `cli/forge_run.py`, with two functions the worker calls. The
+worker itself names no state, no table and no tool of Forge (a test reads its source).
+
+`prepare(settings, scope, claim, registry)` is called for every claimed task, before the
+run is built:
+
+1. **Is this task a stage's task?** The store looks the task's ID up in `forge_stages`.
+   Nothing else makes a task a planner's or a coder's: not its objective, not its agent,
+   not an argument. A person can queue a task for the coder with the very words of an
+   assignment's objective, and it is an ordinary task with no file tool (tested).
+2. **The switch** (17.1).
+3. **Is the assignment still in that stage**, approved, with the agent that holds the task
+   being the one the assignment names for the stage? Otherwise `stage_closed`. This is
+   what stops the task of a cancelled or failed assignment.
+4. **Is the registration the one it was approved with?** `repo_removed`,
+   `registration_changed`.
+5. **Does the run's registry already hold a tool with one of the four names?** Then a
+   plugin brought it, and the stage does not run: `tool_name_taken` (17.7).
+6. **For the working stage: read the checkout's commit again** (17.6).
+7. Build the tools with `file_tools` (three that read for the planner, four for the
+   coder) and put them into **that run's** registry.
+
+Every "no" is a `NotRun`: the task fails without a model call, with the error code
+`forge_<reason>`, and a `forge.refused` record with `what: run` names the task.
+
+**A stage's run is shown the file tools and no other tool.** The worker exposes
+`the agent's stored tools ∩ the tools prepare registered`. A planner that was also given
+`calculator` and the right to delegate has, in its planning run, three read tools
+(tested). I chose this over "its usual tools plus the file tools" because the checkout's
+content is untrusted text (section 12), and the fewer things a run that reads it can do,
+the less an instruction hidden in a file can ask for. The cost: the lead/coder split of
+section 9, where the planner delegates coding steps, is not built (decision 50).
+
+**The coder's task is queued directly by `plan approve`**, for the coder, not delegated to
+it by a lead. Section 9 planned a lead that splits the plan into steps and delegates each.
+That needs a run that holds `delegate` *and* reads repository text, and a rule for how the
+coder's authority narrows through the tree. Neither is needed to prove the dry run, and
+both are easier to judge once a real model has written one plan. So a working stage is
+one task: the coder gets the requirement and the approved plan in its objective, both
+framed as data with the task's token.
+
+#### 17.5 Who moves an assignment inside a stage
+
+Section 3 said `planning → plan_ready` and `working → ready` "are written when the stage's
+task completes, by `finish`". **I did not build it inside `finish`**, and this is the
+largest deviation from the plan (decision 49).
+
+What is built: `SQLiteForgeStore.settle_stage(scope, assignment_id)`. The worker calls it
+(through `forge_run.settle_stages`) after a stage's task ended, and at the start of every
+pass for every assignment that is still in a stage. It reads **everything from stored
+rows, under the write lock**: the assignment's state, the stage's row, the task's status
+and its stored answer. Its arguments are an ID and a key for a digest. No caller can pass
+it a state or a result, and no model's text names one.
+
+| The stage's task is | `planning` becomes | `working` becomes | Record |
+|---|---|---|---|
+| queued (also: queued again after a failed attempt) or running | unchanged | unchanged | none |
+| completed | `plan_ready`, the answer stored as the plan, or `failed` if it can't be a plan | `ready` | `forge.plan.ready` / `forge.stage.completed` / `forge.stage.failed` |
+| failed, cancelled, or its row is gone or unreadable | `failed` | `failed` | `forge.stage.failed` with `task_failed`, `task_cancelled`, `task_gone` or `invalid` |
+
+Calling it twice changes nothing: each statement names the state it moves from, and the
+plan is written by a statement that only fills an empty column.
+
+*Why not inside `finish`.* `finish` is the queue's write, in `memory/sqlite_agents.py`.
+Putting the move there would make the queue import Forge's statements and know its
+tables, for every task of every agent, and a mistake in it could fail the finish of a task
+that has nothing to do with Forge. The tradeoff is real and I want it visible: **between
+the task's end and the next worker pass, the assignment still says `planning` although
+its task is over.** Nothing can be written in that window that should not be (a write
+needs `working`, and `ready` only ever takes writes away), and the next `agents run-due`
+closes it. But `forge assign show` does not settle, it only looks, so a person who cancels
+the planner's task with `agents cancel` sees `planning` until a worker ran. One bad
+assignment never stops the others: each is settled by itself, and one that can't be read
+fails by itself.
+
+*`failed` is final, except for a cancel* (decision 53). Section 3's diagram said "a person
+retries". An `agents retry` of the stage's task does queue it again, and the worker then
+refuses it with `stage_closed`, because the assignment is no longer in the stage. A real
+retry needs to decide what happens to files a failed coder already wrote, and that
+belongs with the fix rounds of slice 6. A failed assignment keeps its checkout until a
+person cancels it, and what it wrote can still be read with `forge show`.
+
+#### 17.6 The look at the checkout before the first write (L3 of slice 2)
+
+Slice 2's review found that `export` said "a diff against commit BASE" while nothing had
+checked that the checkout was at BASE when the first file was written. The rule it set is
+built in three places:
+
+- **`plan approve`** reads the commit before the question and again after the answer, and
+  the store compares it under the write lock.
+- **`prepare`**, before *each* run of the working stage: it reads the commit the way slice
+  1 does (plain files under `.git`, read-only, VANTHOR runs no git), and the store's
+  `check_base` compares it with the approval's. Another commit, a checkout that is no
+  longer the registered directory, or a `.git` that can't be read: `checkout_moved`, no
+  model call, no tool. The assignment then fails.
+- **The store refuses every write until the mark is there.** `check_base` writes
+  `checked_at` on the working stage's row, once, with `forge.base.checked`. `record_write`
+  looks for it under the same lock as the write. So even code that built the tools some
+  other way could not write for an assignment whose checkout was never read again. And
+  `WRITABLE_STATES` is now `{"working"}`: decision 43's `approved` is gone from it.
+
+Only when that mark exists does `export` say "a diff against commit BASE".
+
+**What this check is not**, and `export` says the first of these in its own output:
+
+- It reads which **commit** is checked out. It does not look at the working tree. **A file
+  a person edited without committing is not noticed** by this check. (It is noticed later,
+  for a file the coder writes: `repo_write` carries the hash of what was read, and the
+  change set stores the text before. But the patch's "before" is then the edited file, not
+  the file at BASE.) Detecting a dirty tree means reading git's index or hashing every
+  file against git objects, and VANTHOR does neither.
+- It runs when a run **starts**. A commit made while the coder is running is not seen
+  until the next run.
+- The commit ID is read, not verified: VANTHOR does not check that the objects it names
+  exist.
+
+#### 17.7 Reserved names (decision 47) and the required hash (decision 44)
+
+**Decision 47, built in two places.** `plugins enable` refuses a plugin whose manifest
+declares a tool named `repo_list`, `repo_read`, `repo_search` or `repo_write`, whether or
+not the switch is on. That covers every plugin enabled from now on. A plugin enabled
+*before* this version is not looked at again, so the second place is `prepare` (17.4,
+step 5): beside such a tool, the assignment's run gives way. I let the assignment lose
+and not the plugin because failing closed is "nothing is written", and because the worker
+does the same for a plugin tool named `delegate`.
+
+**Decision 44, built.** `forge export` now needs `--sha256` with the hash `forge show`
+printed. Decision 44 kept it optional "while nothing writes without a person watching".
+Since slice 3 a coder's run can write between `show` and `export`, so the hash is what
+makes the exported file the diff the person read. An export without it is a usage error
+and writes nothing.
+
+#### 17.8 The schema: migration 17
+
+One new table and one index. No existing table or column changes.
+
+```sql
+CREATE TABLE forge_stages (
+    user_id, workspace_id, assignment_id, stage,   -- the key
+    task_id       TEXT NOT NULL,                   -- the one task of this stage
+    plan          TEXT,                            -- planning only: the answer, written once
+    plan_sha256   TEXT NOT NULL DEFAULT '',
+    checked_at    TEXT,                            -- working only: 17.6, written once
+    created_at    TEXT NOT NULL,
+    PRIMARY KEY (user_id, workspace_id, assignment_id, stage)
+);
+CREATE UNIQUE INDEX forge_stages_by_task ON forge_stages (user_id, workspace_id, task_id);
+```
+
+- A row is inserted once per stage and never deleted. Its two late columns are each
+  written by a statement that only fills an empty one (a test reads the statements).
+- The states are text in `forge_assignments.status`, which has no `CHECK` on its values,
+  so the new states need no change to that table. Migration 15's unique index ("one
+  assignment per checkout") is untouched: it is defined by the states that are *free* of
+  the checkout (`draft`, `cancelled`), and every new state holds it.
+- The plan is read as `CAST(plan AS BLOB)` and decoded strictly, like every text column
+  that a model could have written.
+- **A version 16 database is read as it is** (decision 60, as 45 asked whoever adds
+  migration 17 to decide). A store that only looks finds assignments and change sets and
+  no stage, which is true of it: no approval could queue a task before the table existed.
+  The first command that writes migrates.
+
+#### 17.9 Audit
+
+| Record | When | Holds |
+|---|---|---|
+| `forge.assignment.approved` | Gate 1 | As before, and `task` when the planner's task was queued |
+| `forge.plan.ready` | The planner's answer became the plan | Assignment, repository, stage, task, the plan's length, an HMAC of the plan |
+| `forge.plan.approved` | Gate 2 | The approval's provenance, the base commit, the coder's task, the length, the HMAC, how it was confirmed |
+| `forge.base.checked` | The first run of the working stage found the checkout at the base commit | Assignment, repository, commit, task |
+| `forge.stage.completed` | The coder's task completed | Assignment, repository, stage, task |
+| `forge.stage.failed` | A stage ended without its result | The same, and one word for why |
+| `forge.refused` | Any "no" above | Assignment, `what` (`approve`, `plan`, `run`, `export`, or a tool's name), one word, the task for a run |
+
+No record holds the plan, the requirement, a path or the plan's plain hash: a keyed digest
+(HMAC) where a person may want to match two records, and a length. Every record is in the
+transaction of the write it describes, and a refusal is written after the refused step was
+undone, in a step of its own.
+
+#### 17.10 What is tested, and what is not
+
+- `tests/integration/test_cli_forge_run.py`: the whole flow through the real command
+  functions and the real worker, with a scripted model per agent and a checkout of plain
+  files in a temporary directory. Requirement approved, planner reads and answers, plan
+  shown and approved, coder reads and writes, `forge changes` / `show` / `export` give the
+  expected diff, and the exported bytes have the hash that was shown. Then the refusals:
+  nothing written before the plan is approved (the planner asks for `repo_write`, and a
+  hand-queued coder task has no tool), a stage's run with only the file tools, a checkout
+  that moved before the plan's approval and before the coder's run, the switch off, the
+  switch turned off after the start, a cancelled assignment, a removed repository, a
+  disabled coder, a write past a bound, answers that can't be plans, a plugin's tool with
+  a reserved name, and one unreadable stage row beside a healthy assignment.
+- `tests/unit/test_forge_run.py`: the store alone, with its clock handed in. Each state
+  move, the rollback and the record of each refusal at gate 2, the plan written once, the
+  mark of 17.6, a version 16 database, and the statements read from the source.
+- `tests/security/test_forge_run_gate.py`: the default of the switch, the four places it
+  is asked, that `prepare` asks it before anything is built, that the worker knows two
+  functions of Forge and nothing else, and that AGENTS.md's sentence is unchanged.
+
+Every test of slice 2 that wrote a file now starts from an assignment that went through
+both gates by the store's own steps (`tests/forge_helpers.py`), because a write needs
+`working`. No test was removed or weakened. The ones whose expectations changed are named
+in the commit message with the reason.
+
+Not tested, and stated: a real model (slice 7). Two workers settling one assignment at
+once, beyond what the write lock and the statements' `WHERE` give. Windows by me (CI runs
+it; the fixtures are written with `newline="\n"`, and nothing new depends on a
+descriptor-only behaviour). And **the assignment's cost limit is still not enforced**
+(decision 61): section 9 planned that a stage is not queued when the assignment's spending
+has reached it. `assign show` now says "stored, not enforced". The agents' own budgets,
+the workspace's budget and the stop file apply to a stage's run as to every run.
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -1336,7 +1675,10 @@ the recommended way when their slice is built, and are easy to change.
 
 ### Blocking
 
-1. **FOUNDER DECISION REQUIRED BEFORE BUILDING: how tests are run** (section 6; blocks
+1. **DECIDED by the founder, 2026-11-26 (23:13 UTC): tests run on GitHub CI only**, which
+   is option (a) below. VANTHOR runs no tests locally and reads the result, so the
+   no-subprocess rule gets no second exception. This no longer blocks slice 6, which still
+   needs slice 5. *As it was asked:* **how tests are run** (section 6; blocked
    slice 6). Options: (a) no local execution, CI runs them and VANTHOR reads the result;
    (b) a second narrow runner process in `src/`; (c) a container or OS sandbox around a
    runner; (d) a plugin that runs them; (e) a person runs them. **Only (a) and (e) leave the
@@ -1388,6 +1730,10 @@ the recommended way when their slice is built, and are easy to change.
    in AGENTS.md is unchanged and still true, and its replacement stands beside it marked
    pending. **This decision is still open, and it is the one thing to answer when slice 2
    is merged**: until it is, slice 3 may be built and may not be switched on.
+   *Slice 3 as built (section 17.1):* one module now calls the tools, for one claimed task
+   of one assignment, and only where `VANTHOR_FORGE_RUNS` is set. It is not set by
+   default. The sentence in AGENTS.md is unchanged. **Still open**, and decision 48 is how
+   the switch itself is put to the founder.
 8. **The push is typed by a person every time** (gate 3). **Recommendation:** keep it for
    v0.7. It costs up to four commands per assignment and keeps the token out of the
    worker. **Revert:** a stored flag per repository (`--push with-assignment`) that lets
@@ -1586,6 +1932,8 @@ the recommended way when their slice is built, and are easy to change.
     belongs to `working`). Slice 2 has no state that means "running". `WRITABLE_STATES`
     is one constant, and slice 3, which adds `working`, replaces `approved` in it.
     **Recommendation:** as built. **Revert:** not applicable until slice 3.
+    *Slice 3:* done. `WRITABLE_STATES` is `{"working"}`, and a write also needs the
+    mark of section 17.6.
 44. **`forge changes`, `forge show`, `forge export --to FILE [--sha256 HASH]`** (settles
     section 2's "`forge show`, and `forge export`"). `export` writes only a file that
     does not exist, never inside the checkout or the data directory, and leaves
@@ -1594,6 +1942,7 @@ the recommended way when their slice is built, and are easy to change.
     something could write again, and the hash closes it for whoever wants it closed.
     **Recommendation:** keep it optional while nothing writes without a person watching,
     and require it in slice 3. **Revert:** `required=True` on the argument.
+    *Slice 3:* required now (decision 58).
 45. **A version 15 database is read as it is** (the decision 15.6 left). A store that
     only looks finds assignments and no change set. **Recommendation:** keep it, and
     whoever adds migration 17 decides again. **Revert:** remove 15 from
@@ -1612,6 +1961,89 @@ the recommended way when their slice is built, and are easy to change.
     the file tools for a run refuses a plugin tool with one of `FILE_TOOLS`' names, as
     the worker already refuses a plugin tool named `delegate`. **Revert:** not
     applicable: it is an addition.
+    *Slice 3:* built in two places (17.7, decision 59).
+
+### Added by slice 3: built the recommended way, easy to change
+
+Numbered on from 47, the last number in use. (The task for this slice said "from 64
+onward", which matches no number in this ADR: I continued the list and say so.)
+
+48. **FOUNDER: Forge's runs are behind one setting, `VANTHOR_FORGE_RUNS`, off by default**
+    (17.1). This is how slice 3 exists while decision 7 is open. It is a default-off
+    switch, and AGENTS.md's note for slice 3 said "never add a flag". The task for this
+    slice asked for an opt-in gate, so it is built, and it is the first thing to look at.
+    **Recommendation:** answer decision 7 first. If yes: keep the switch for one release as
+    a way to turn the feature off on a machine, then decide whether it stays. If no, or
+    not yet: do not merge this branch, or merge it knowing that the only thing between a
+    model and a file tool is an environment variable plus the six other conditions of
+    17.1. **Revert:** delete the field `forge_runs` in `config/settings.py` and the four
+    places that read it (a test lists them), so that nothing can switch the runs on.
+49. **An assignment is moved inside a stage by the forge store, after the task ended, not
+    by the queue's `finish`** (amends section 3). `settle_stage` reads everything from
+    stored rows under the write lock, and the worker calls it. The queue knows nothing of
+    Forge. The cost: until the next worker pass an assignment can say `planning` although
+    its task is over (17.5). **Recommendation:** keep it. **Revert:** call the same
+    statements from `finish` in `memory/sqlite_agents.py`, in the transaction that ends
+    the task.
+50. **The working stage is one task for the coder, queued by `plan approve`. No lead, no
+    delegation** (amends section 9). And a stage's run is shown the file tools and no
+    other tool, whatever else the agent has. **Recommendation:** keep both until a real
+    model has written a plan (slice 7), then decide whether a lead that splits the work is
+    worth a run that both reads repository text and delegates. **Revert:** in
+    `cli/worker.py`, expose the agent's other tools to a stage's run as well.
+51. **The plan is the planner's whole answer, at most 8,000 characters, refused and never
+    repaired** (17.3). An answer that is empty, too long or holds a character a terminal
+    does not draw fails the stage. **Recommendation:** keep it. The bound is tied to the
+    task objective's 20,000 characters. **Revert:** `MAX_PLAN_CHARS` in `memory/forge.py`.
+52. **There is no `plan reject` and no second plan.** A person who does not want the plan
+    cancels the assignment and creates another. **Recommendation:** keep it for the dry
+    run, and add "plan again, at most N times" only when real plans show it is needed.
+    **Revert:** not applicable: it is an addition.
+53. **`failed` is final except for a cancel** (amends section 3's "a person retries").
+    Retrying the stage's task queues it, and the worker refuses it with `stage_closed`.
+    **Recommendation:** keep it until slice 6 decides what a fix round does with files a
+    failed run already wrote. **Revert:** a move `failed → planning|working` in
+    `TRANSITIONS`, with a command of a person's.
+54. **An assignment approved while the switch was off stays `approved` and is never
+    started** (settles decision 23). **Recommendation:** keep it: starting an old approval
+    would begin work at a commit nobody looked at recently. **Revert:** a command that
+    does for an `approved` assignment what `approve(start=True)` does for a draft,
+    including the look at the checkout.
+55. **An unattended approval needs no `--base-commit`** (settles decision 32). `--yes
+    --sha256` still binds the text only. What made 32 a question is answered another way:
+    the commit is read again at the plan's approval and before every run of the coder, and
+    a checkout that moved writes nothing. **Recommendation:** keep it. **Revert:** one
+    more required option in `cli/forge.py`.
+56. **A run does not check the agents' revisions again** (settles decision 34). Gate 1
+    binds the agents as shown. Gate 2 checks that the coder exists and is enabled, and
+    shows its tools as they are then. A person who changes the coder between the plan's
+    approval and the run has changed their own agent, with their own audit record.
+    **Recommendation:** keep it. Stricter would be to store the coder's revision at gate 2
+    and refuse the run on another. **Revert:** a column or a field of the stage's row.
+57. **"A diff against commit BASE" means the commit was BASE when each run started** (the
+    rule L3 set, 17.6). It does not mean the working tree was clean: an uncommitted edit
+    by a person is not detected, and `export` says so. **Recommendation:** accept it for
+    v0.7 and write it in the pull request body in slice 5. Detecting a dirty tree needs
+    git's index or git itself. **Revert:** not applicable.
+58. **`forge export` requires `--sha256`** (settles decision 44, as it recommended).
+    **Revert:** `required` in the check of `cli/forge.py`.
+59. **The four tool names are reserved in two places** (settles decision 47):
+    `plugins enable` refuses a manifest that declares one, and a stage's run does not
+    start beside a tool that already has one. **Recommendation:** keep both. **Revert:**
+    the check in `cli/plugins.py`; the one in `forge_run.prepare` should stay.
+60. **A version 16 database is read as it is** (17.8, the decision 45 handed on).
+    **Recommendation:** keep it. **Revert:** remove 16 from `READABLE_VERSIONS`.
+61. **FOUNDER: the assignment's cost limit is stored and still not enforced.** Section 9
+    planned it. With the mock provider nothing costs anything, so the dry run does not
+    need it, and enforcing it means summing the usage ledger per assignment under the
+    queue's lock. `assign show` and `--help` now say "not enforced". **Recommendation:**
+    build it in slice 4, and in any case before slice 7 spends real money. **Revert:**
+    not applicable.
+62. **Switching the runs off while an assignment is in a stage fails that stage.** Its
+    task is claimed, not run (`forge_runs_off`), and the assignment becomes `failed`. The
+    other choice was to leave the task queued until the switch is on again, which would
+    make a claimed task wait for ever. **Recommendation:** keep it. **Revert:** release
+    the claim in `cli/worker.py` for this one reason.
 
 ## Consequences
 

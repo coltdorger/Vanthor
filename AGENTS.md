@@ -103,11 +103,13 @@ src/vanthor/
   agents/         what one agent can do with another: the `delegate` tool, built for one
                   claimed task (ADR-0021). The store it calls is in memory/
   forge/          engineering assignments (ADR-0022): reading which commit a registered
-                  checkout is at, from the plain files under `.git`. And, built and
-                  called by nothing yet (slice 2): the file tools of one assignment,
-                  the code that opens a file of a checkout without following a link,
-                  the diff, and the change set as a person is shown it.
-                  The types and the store are in memory/, the commands in cli/forge.py
+                  checkout is at, from the plain files under `.git`. The file tools
+                  of one assignment (called only by cli/forge_run.py, and only where
+                  VANTHOR_FORGE_RUNS is set: off by default), the code that opens a
+                  file of a checkout without following a link, the diff, and the
+                  change set as a person is shown it.
+                  The types and the store are in memory/, the commands in cli/forge.py,
+                  what the worker does for an assignment's task in cli/forge_run.py
   runtime/        execution record, state machine, the agent loop (Core)
   observability/  structured events and sinks
   config/         validated settings from VANTHOR_* env vars
@@ -133,21 +135,30 @@ and the plugin host is handed the environment by `cli` and passes on an allowlis
 from the other (an embedder) is a protocol in `memory`, implemented in `gateway`, wired in `cli`.
 Only `cli` reads files a user names. The model gets no file or knowledge tool.
 The one named addition: `forge/checkout.py` reads the few files under a registered
-checkout's `.git` that say which commit it is at, and only `cli/forge.py` calls it.
+checkout's `.git` that say which commit it is at, and only `cli/forge.py` and
+`cli/forge_run.py` call it.
 `forge/changeset.py` reads the files a change set names, for `forge show` and `forge export`,
 and only `cli/forge.py` calls it.
 
 > **PENDING founder decision 7 (ADR-0022). Not in force.** "The model gets no file or
-> knowledge tool" above is still the rule, and still true: slice 2 built four file tools
-> (`forge/tools.py`) that nothing calls and no agent can be given. When the founder
+> knowledge tool" above is still the rule, and it is true wherever `VANTHOR_FORGE_RUNS` is
+> not set, which is the default: slice 2 built four file tools (`forge/tools.py`), and
+> slice 3 built the one module that calls them (`cli/forge_run.py`), which does nothing
+> while that setting is off (ADR-0022, section 17.1). When the founder
 > confirms decision 7, the sentence becomes: *"The model gets no knowledge tool, and no
 > file tool except the four forge tools (`repo_list`, `repo_read`, `repo_search`,
 > `repo_write`): built by the worker for one claimed task of one approved assignment,
 > confined to that assignment's checkout, and never available to `vanthor run`."*
-> Until then: never call `file_tools` from `src/`, never register one of the four names,
-> and never add a flag that does either.
+> Until then: never call `file_tools` from anywhere but `cli/forge_run.py`, never register
+> one of the four names anywhere else, never change the default of `forge_runs`, and never
+> add a second switch, a command or a stored flag that turns it on. (This note used to say
+> "never add a flag that does either". Slice 3 was asked for an opt-in gate and built one
+> setting, off by default: whether that setting may exist before decision 7 is answered is
+> itself put to the founder, ADR-0022 decision 48.)
 Only `cli/agents.py` creates or changes an agent and queues, cancels or retries a task, and only
-`cli/worker.py` claims, extends and finishes one (ADR-0020). Only `cli/schedules.py` creates or
+`cli/worker.py` claims, extends and finishes one (ADR-0020). (One addition, ADR-0022 slice 3:
+a person's approval in `cli/forge.py` queues the one task of an assignment's stage, in the
+store's write that approves, and only where `VANTHOR_FORGE_RUNS` is set.) Only `cli/schedules.py` creates or
 changes a schedule, and only `cli/worker.py` fires one. Only `cli/triggers.py` creates or
 changes a trigger, and only the queue fires one, in the write that ends a task
 (`memory/sqlite_agents.py`): nothing of that task may go into the follow-up. Only
@@ -238,9 +249,10 @@ proposal) may read it. The harness never picks between answers
 (`tests/security/test_context_gate.py`).
 
 Forge (ADR-0022, slice 1): only a person approves an assignment, and only
-`cli/forge.py` reaches the store that does (`memory/sqlite_forge.py`): it is the only module
-that imports that store or the `forge` package, and the worker, the runtime, every tool and
-`agents/` name nothing of Forge. No tool and no model can approve, cancel, create or change
+`cli/forge.py` reaches the store's methods that do (`memory/sqlite_forge.py`). It and
+`cli/forge_run.py` (slice 3, below) are the only modules that import that store or the
+`forge` package, and the runtime, every tool and `agents/` name nothing of Forge. The worker
+names two functions of `cli/forge_run.py` and nothing else of it. No tool and no model can approve, cancel, create or change
 an assignment, name a state, or register a repository: never add a tool or an argument for
 any of them. `forge` imports only `memory`, `tools` and `core`, and only `cli` imports it. A requirement is written once, by one `INSERT`: no
 statement changes it, and no statement is handed a status (each names the state it sets
@@ -270,10 +282,12 @@ link (not in a directory on the way either, and not after the look: `O_NOFOLLOW`
 three places that must agree (`FREE_OF_CHECKOUT`, the store's check, the unique index): a
 slice that adds a state decides whether it holds one. A database at schema version 14 or
 15 is read as it is by a store that only looks (migration 16 decided it for 15, ADR-0022
-decision 45): whoever adds migration 17 decides again.
+decision 45), and so is version 16 (migration 17 added one table, decision 60): whoever
+adds migration 18 decides again.
 
-Forge, slice 2 (ADR-0022, section 16): the file tools are **built dark**. `file_tools` is
-called by nothing in `src/`, the four names are in no registry, and a test holds both.
+Forge, slice 2 (ADR-0022, section 16): the file tools are **off unless switched on**.
+`file_tools` is called by one module in `src/` (`cli/forge_run.py`, slice 3), the four
+names are in no registry of `vanthor run`, and a test holds both.
 A path a tool takes is refused, never repaired, in this order: its spelling
 (`why_not_path`: relative, `/` between parts, ASCII letters, digits, `.`, `_`, `-`), a
 `.git` part in any case before any pattern, the unreadable list, then for a write
@@ -300,6 +314,35 @@ checkout is still at it (ADR-0022, section 16.11: slice 3 reads the commit again
 the first write and refuses with `checkout_moved`), and
 print a diff only as a requirement is printed (`terminal_safe`, a gutter on every row, a
 fresh token).
+
+Forge, slice 3 (ADR-0022, section 17): **everything it added is off unless
+`VANTHOR_FORGE_RUNS` is set, and the default is off** (decision 7 is the founder's). The
+setting is read in four places and nowhere else (`known_tools`, `assign approve`,
+`plan approve`, `forge_run.prepare`): never read it somewhere new, and never let
+`prepare` build, register or mark anything before it asked
+(`tests/security/test_forge_run_gate.py`). The switch is not a permission: a tool still
+needs the agent's stored tools, a policy rule, `VANTHOR_ALLOWED_TOOLS` and, for
+`repo_write`, an approval stored with the agent. A task is a stage's task only because
+`forge_stages` names its ID: never decide it from an objective, an agent or an argument.
+A stage's task is queued only by the write that approves (`approve(start=True)`,
+`approve_plan`), with the queue's own `insert_task`: this is the one place outside
+`cli/agents.py` that queues a task for a person, and it adds no harness-queued kind of
+task. A stage's run is shown the file tools and no other tool (not `delegate`, not a
+plugin's), and no stage runs beside a plugin's tool with one of the four names
+(`tool_name_taken`; `plugins enable` refuses such a manifest). **Before each run of the
+working stage the checkout's commit is read again**, read-only, and `check_base` marks it
+once: `record_write` refuses every write until the mark is there, `WRITABLE_STATES` is
+`{"working"}`, and `export` says "a diff against commit BASE" only with the mark. An
+assignment moves inside a stage only in `SQLiteForgeStore.settle_stage`, which is handed
+an ID and reads the state, the task and its answer from stored rows under the write lock:
+never pass it a status or a result, and never move an assignment from the queue's
+`finish`. A plan is the planner's stored answer, unchanged: refused if it is empty, over
+`MAX_PLAN_CHARS` or not a text a terminal draws as stored, **never cut or cleaned** (it
+was cleaned of secrets before it was stored). It is printed like a requirement
+(`_print_text`), and approved only with the whole `--sha256` that `plan show` prints.
+`failed` and `ready` are final but for a cancel, and an `approved` assignment is never
+started later. A stage row is inserted once and never deleted, and its plan and its mark
+are each written by a statement that only fills an empty column.
 
 Don't create empty packages for future subsystems (scheduler, …). Create them when
 the first real code for them lands.

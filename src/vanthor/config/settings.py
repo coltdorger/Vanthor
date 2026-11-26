@@ -169,6 +169,18 @@ class Settings(BaseModel):
     # starts and every running one ends before its next model or tool call.
     # Unset means a file named STOP next to the database.
     stop_file: Path | None = None
+    # --- Forge (ADR-0022, slice 3). Whether an engineering assignment may
+    # run at all: whether approving one queues a task, whether a plan can be
+    # approved, whether the worker builds the file tools for a stage's task,
+    # and whether an agent or a policy rule can name one of the four file
+    # tools. **Off by default, and it stays off until the founder confirms
+    # decision 7 of ADR-0022** ("a model gets file tools at all"). With it
+    # off every `vanthor forge` command of slices 1 and 2 works as before,
+    # and nothing runs from an approval. Switching it on is not enough for a
+    # write: the tools must also be given to the agent, allowed by the
+    # workspace's policy and named in VANTHOR_ALLOWED_TOOLS, and
+    # `repo_write` approved for the coder beforehand.
+    forge_runs: bool = False
 
     @model_validator(mode="after")
     def _max_cost_needs_prices(self) -> Self:

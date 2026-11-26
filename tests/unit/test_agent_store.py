@@ -993,6 +993,8 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
         "forge_repos",
         # And migration 16 (ADR-0022, slice 2): the change set of an assignment.
         "forge_changes",
+        # And migration 17 (ADR-0022, slice 3): the stages of an assignment.
+        "forge_stages",
     ):
         connection.execute(f"DROP TABLE {table}")
     # And migration 10's column on the ledger, so that this is a version 6

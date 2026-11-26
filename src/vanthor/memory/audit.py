@@ -152,6 +152,20 @@ FORGE_REFUSED = "forge.refused"
 # reason, never the path.
 FORGE_FILE_WRITTEN = "forge.file.written"
 FORGE_PATCH_EXPORTED = "forge.patch.exported"
+# v0.7 slice 3: the dry run. A stage's task is queued by the write that
+# approves (the requirement's approval names it, and ``forge.plan.approved``
+# does for the coder's). What the harness then works out from the stored row
+# of a stage's task is a record each: the plan was stored for a person
+# (``forge.plan.ready``, with a keyed digest of the plan and never its text),
+# the coder's task completed (``forge.stage.completed``), a stage ended
+# without what it was for (``forge.stage.failed``, with one word). And the
+# check that lets a run write: the checkout was read again and is at the
+# approved commit (``forge.base.checked``).
+FORGE_PLAN_READY = "forge.plan.ready"
+FORGE_PLAN_APPROVED = "forge.plan.approved"
+FORGE_STAGE_COMPLETED = "forge.stage.completed"
+FORGE_STAGE_FAILED = "forge.stage.failed"
+FORGE_BASE_CHECKED = "forge.base.checked"
 
 
 class _Frozen(BaseModel):

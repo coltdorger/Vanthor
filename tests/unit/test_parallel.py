@@ -599,7 +599,7 @@ def test_a_look_at_a_version_11_database_reads_it_as_it_is_and_changes_nothing(
     # every look gives the rows it gave before.
     migrated = SQLiteAgentStore(db, clock=clock)
     after = SQLiteDelegationStore(db, clock=clock)
-    assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)] and LATEST_VERSION == 16
+    assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)] and LATEST_VERSION == 17
     assert {
         "due": migrated.next_due(SCOPE),
         "due_lead": migrated.next_due(SCOPE, agent_id="lead"),

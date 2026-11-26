@@ -1,12 +1,13 @@
 """The file tools of one assignment (ADR-0022, section 5 and section 16):
 ``repo_list``, ``repo_read``, ``repo_search`` and ``repo_write``.
 
-**Built dark.** :func:`file_tools` makes the tools for one approved
-assignment, and in this version nothing calls it: no command, no worker,
-no run. The tools are in no registry, no agent can be given one, and no
-policy rule can name one (ADR-0022, decision 7, which is the founder's).
-The slice that runs an assignment builds them for one claimed task, as the
-worker builds ``delegate``.
+**Off unless switched on.** :func:`file_tools` makes the tools for one
+approved assignment, and exactly one module calls it:
+``cli/forge_run.py`` (slice 3), for one claimed task that an approval
+queued, as the worker builds ``delegate``. It does so only where
+``VANTHOR_FORGE_RUNS`` is set, and by default it is not: there the tools
+are in no registry, no agent can be given one, and no policy rule can name
+one (ADR-0022, decision 7, which is the founder's).
 
 What a model chooses with them, and all it chooses: a path, a literal
 text to look for, and the new text of a file. What it does not choose: the
