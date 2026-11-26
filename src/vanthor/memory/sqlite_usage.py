@@ -110,16 +110,28 @@ _SQL_RUNS_SINCE = (
 )
 # One agent's runs of a month: what its own budgets are compared with. Only
 # a database at the version that has the column is asked (migration 10).
-_SQL_AGENT_RUNS_OF_MONTH = (
+# This is the statement for a look at a database from before a row could
+# name a second agent (versions 10 and 11).
+_SQL_AGENT_RUNS_OF_MONTH_BEFORE_12 = (
     f"SELECT {_SQL_RUN_COLUMNS} FROM usage_runs "  # noqa: S608 - constants only
     "WHERE user_id = ? AND workspace_id = ? AND agent_id = ? AND month = ? "
     "ORDER BY started_at, execution_id"
 )
+# The same, with the runs the agent did for another agent's tree (ADR-0021,
+# section 15.4): those carry the paying agent in ``agent_id`` and this one
+# in ``also_agent_id``. A row is counted once per agent it names: no row
+# names one agent twice (the reservation writes '' for a second name that
+# equals the first).
+_SQL_AGENT_RUNS_OF_MONTH = (
+    f"SELECT {_SQL_RUN_COLUMNS} FROM usage_runs "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND (agent_id = ? OR also_agent_id = ?) "
+    "AND month = ? ORDER BY started_at, execution_id"
+)
 _SQL_INSERT_RUN = (
     "INSERT INTO usage_runs (user_id, workspace_id, execution_id, started_at, day, month, "
     "expires_at, status, state, currency, reserved, cost, known_cost, charged, model_calls, "
-    "input_tokens, output_tokens, finished_at, agent_id) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, 'open', '', ?, ?, NULL, '0', '0', 0, 0, 0, NULL, ?)"
+    "input_tokens, output_tokens, finished_at, agent_id, also_agent_id) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, 'open', '', ?, ?, NULL, '0', '0', 0, 0, 0, NULL, ?, ?)"
 )
 _SQL_SETTLE_RUN = (
     "UPDATE usage_runs SET status = ?, state = ?, cost = ?, known_cost = ?, charged = ?, "
@@ -146,6 +158,8 @@ _SQL_MODELS_SINCE = (
 _ZERO = Decimal(0)
 # The schema version from which a ledger row names its agent.
 _AGENT_COLUMN_VERSION = 10
+# The schema version from which a ledger row can name a second agent.
+_ALSO_COLUMN_VERSION = 12
 
 
 def _now() -> datetime:
@@ -186,6 +200,7 @@ class SQLiteUsageStore:
         busy_timeout_seconds: float = DEFAULT_BUSY_TIMEOUT_SECONDS,
         clock: Callable[[], datetime] = _now,
         allowance: AgentAllowance | None = None,
+        also: AgentAllowance | None = None,
     ) -> None:
         self._database = SQLiteDatabase(
             path, busy_timeout_seconds=busy_timeout_seconds, label="usage database"
@@ -194,6 +209,14 @@ class SQLiteUsageStore:
         self._clock = clock
         # Whose runs this store admits: None for a run at the terminal.
         self._allowance = allowance
+        # A second agent the same runs are counted against (delegated work:
+        # the agent that runs it, next to the agent that pays). Never the
+        # same agent twice, and never without a first.
+        self._also = (
+            also
+            if allowance is not None and also is not None and also.agent_id != allowance.agent_id
+            else None
+        )
         self._database.prepare()
 
     @property
@@ -201,7 +224,9 @@ class SQLiteUsageStore:
         return self._database.path
 
     # ================================================================ agents
-    def for_agent(self, allowance: AgentAllowance) -> SQLiteUsageStore:
+    def for_agent(
+        self, allowance: AgentAllowance, *, also: AgentAllowance | None = None
+    ) -> SQLiteUsageStore:
         """This ledger, for the runs of one agent (ADR-0020, slice 4).
 
         A store of the same kind and not a wrapper around this one: the
@@ -213,6 +238,7 @@ class SQLiteUsageStore:
             busy_timeout_seconds=self._busy_timeout,
             clock=self._clock,
             allowance=allowance,
+            also=also,
         )
 
     def agent_periods(
@@ -259,6 +285,20 @@ class SQLiteUsageStore:
                     now,
                     spends_nothing,
                 )
+            also = self._also
+            if also is not None and also.limited:
+                # The second agent's budget, under the same lock, after the
+                # first: it can only lower what the others admitted. A run
+                # counted against two agents needs room in both.
+                cap = _admit_agent(
+                    connection,
+                    scope,
+                    also,
+                    currency,
+                    max_cost if cap is None else cap,
+                    now,
+                    spends_nothing,
+                )
             expires = now + timedelta(seconds=timeout_seconds + RESERVATION_GRACE_SECONDS)
             connection.execute(
                 _SQL_INSERT_RUN,
@@ -272,6 +312,10 @@ class SQLiteUsageStore:
                     currency,
                     None if cap is None else _text(cap),
                     "" if allowance is None else allowance.agent_id,
+                    # Recorded whether or not the second agent has a budget
+                    # today: one it is given tomorrow counts this month's
+                    # runs, as it does for the runs under its own name.
+                    "" if also is None else also.agent_id,
                 ),
             )
         return Reservation(execution_id=execution_id, cap=cap, currency=currency)
@@ -594,12 +638,18 @@ def read_agent_periods(
         return _untouched(allowance, currency, now)
     database = SQLiteDatabase(path, label="usage database", read_only=True)
     with database.transaction(write=False) as connection:
+        version = schema_version(connection)
         if (
-            schema_version(connection) < _AGENT_COLUMN_VERSION
+            version < _AGENT_COLUMN_VERSION
             or connection.execute(_SQL_TABLE_EXISTS, ("usage_runs",)).fetchone() is None
         ):
             return _untouched(allowance, currency, now)
-        return _agent_periods(connection, scope, allowance, currency, now)
+        # A database from before a row could name a second agent has no run
+        # that was counted against two: the statement of before is the
+        # whole truth about it.
+        return _agent_periods(
+            connection, scope, allowance, currency, now, also=version >= _ALSO_COLUMN_VERSION
+        )
 
 
 def _agent_budgets(allowance: AgentAllowance, currency: str, now: datetime) -> list[Budget]:
@@ -619,15 +669,31 @@ def _untouched(allowance: AgentAllowance, currency: str, now: datetime) -> tuple
 
 
 def _agent_periods(
-    connection: Connection, scope: Scope, allowance: AgentAllowance, currency: str, now: datetime
+    connection: Connection,
+    scope: Scope,
+    allowance: AgentAllowance,
+    currency: str,
+    now: datetime,
+    *,
+    also: bool = True,
 ) -> tuple[PeriodStatus, ...]:
+    """``also``: whether the database has the column for a second agent (it
+    has for every store that writes: only a look can be at a version
+    before)."""
     budgets = _agent_budgets(allowance, currency, now)
     if not budgets:
         return ()
-    rows = connection.execute(
-        _SQL_AGENT_RUNS_OF_MONTH,
-        (scope.user_id, scope.workspace_id, allowance.agent_id, month_key(now)),
-    ).fetchall()
+    key = (scope.user_id, scope.workspace_id)
+    rows = (
+        connection.execute(
+            _SQL_AGENT_RUNS_OF_MONTH,
+            (*key, allowance.agent_id, allowance.agent_id, month_key(now)),
+        ).fetchall()
+        if also
+        else connection.execute(
+            _SQL_AGENT_RUNS_OF_MONTH_BEFORE_12, (*key, allowance.agent_id, month_key(now))
+        ).fetchall()
+    )
     month = _runs(rows)
     return tuple(_period_status(budget, month, now) for budget in budgets)
 

@@ -162,7 +162,17 @@ new way to queue a task must join that count, not start one. A task that can't s
 reason of its tree is passed over as a task (`skip_tasks`), never as its agent. Another
 agent's answer reaches a run only through `memory.delegated.prepared` (cleaned, then cut) and
 the context builder's frame, as data. The bounds in `memory/delegation.py` are constants: a
-change to one is an ADR (ADR-0021).
+change to one is an ADR (ADR-0021). A delegation's row is written once: nothing updates or
+deletes one, so nothing can move a wait deadline (`wait_until`) or reset a count
+(`tests/security/test_parallel_gate.py`). How long a task waits is the agent's stored
+configuration (`--wait-at-most`), never a tool argument. Only `cli/agents.py` cancels a tree
+(`cancel_tree`), and the queue cancels below a task by itself only in the write that
+completes it: what is below a task that failed is left (ADR-0021, decision 12). Only
+`cli/worker.py` binds a ledger to a second agent (`for_agent(payer, also=runner)`): a
+delegated run is counted against the agent that pays and the agent that runs it, and a
+second agent can only narrow what a run may spend. A database at schema version 11 is read
+as it is by a store that only looks (`READABLE_VERSIONS`): whoever adds migration 13
+decides again.
 
 Don't create empty packages for future subsystems (scheduler, …). Create them when
 the first real code for them lands.

@@ -58,6 +58,8 @@ from vanthor.memory.agents import (
     MAX_DELEGATES,
     MAX_HAND_BACKS,
     MAX_TREND_PERIODS,
+    MAX_WAIT_SECONDS,
+    MIN_WAIT_SECONDS,
     TASK_STATUSES,
     TREND_PERIODS,
     AgentConfig,
@@ -122,6 +124,12 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
         "--no-delegates",
         action="store_true",
         help="let the agent delegate to nobody any more",
+    )
+    update.add_argument(
+        "--no-wait-limit",
+        action="store_true",
+        help="let the agent's tasks wait for what they delegate until it is over, however "
+        "long. Tasks that are already delegated keep the deadline they were given",
     )
     update.add_argument(
         "--no-approve", action="store_true", help="withdraw every approval given beforehand"
@@ -200,6 +208,13 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
 
     cancel = actions.add_parser("cancel", help="take a queued task out of the queue")
     cancel.add_argument("task", metavar="TASK_ID")
+    cancel.add_argument(
+        "--tree",
+        action="store_true",
+        help="also cancel every queued task below it in its delegation tree, in one write. "
+        "TASK_ID may be over already. A task below that is running is not stopped, and "
+        "nothing below a running task is touched",
+    )
     retry = actions.add_parser(
         "retry",
         help="put a failed or cancelled task back in the queue, with one more attempt",
@@ -280,6 +295,14 @@ def _add_config_options(parser: argparse.ArgumentParser) -> None:
         "the workspace policy decides every call. Delegated work never gets more than this "
         "agent has: the tools and approvals both have, the smaller of every limit, and "
         "this agent's budget",
+    )
+    parser.add_argument(
+        "--wait-at-most",
+        metavar="TIME",
+        help="how long a task of this agent waits for a task it delegated, counted from the "
+        "moment it was delegated: 30m, 2h or 1d (1 minute to 7 days). After that the task "
+        "is run again and is shown that task as not finished. Without it, a task waits "
+        "until everything it delegated is over",
     )
     parser.add_argument("--max-iterations", type=int, help="model calls per run")
     parser.add_argument("--max-tool-calls", type=int, help="tool calls per run")
@@ -457,6 +480,7 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
                         "depth": origin.depth,
                         "root_task": origin.root_task_id,
                         "payer": origin.payer_agent_id,
+                        "wait_until": _iso(origin.wait_until),
                     }
                 ),
                 "delegated": [
@@ -479,6 +503,16 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
                     f"(agent {origin.parent_agent_id}), {origin.depth} of at most "
                     f"{MAX_DELEGATION_DEPTH} deep. Counted against the budget of agent "
                     f"{origin.payer_agent_id}"
+                    + (
+                        ""
+                        if origin.payer_agent_id == task.agent_id
+                        else f", and against agent {task.agent_id}'s own if it has one"
+                    )
+                    + (
+                        ""
+                        if origin.wait_until is None
+                        else f". Waited for until {_stamp(origin.wait_until)} UTC"
+                    )
                 ),
                 file=out,
             )
@@ -607,6 +641,7 @@ def _tree(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
                     "depth": node.depth,
                     "unreadable": node.unreadable,
                     "error_code": node.error_code or None,
+                    "wait_until": _iso(node.wait_until),
                     "created_at": _iso(node.created_at),
                     "finished_at": _iso(node.finished_at),
                 }
@@ -640,6 +675,8 @@ def _tree(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
         by = f"  <- run {node.parent_run} of {node.parent_task_id}" if node.parent_task_id else ""
         if node.unreadable:
             by += "  (its stored delegation can't be read: where it hangs is a guess)"
+        if node.wait_until is not None and node.status in {"queued", "running"}:
+            by += f"  (waited for until {_stamp(node.wait_until)} UTC)"
         marker = "*" if node.task_id == args.task else " "
         return (
             f"{marker} {'  ' * node.depth}{node.task_id}  {node.agent_id or '?'}  {state}  "
@@ -783,6 +820,12 @@ def _config(args: argparse.Namespace, base: AgentConfig) -> AgentConfig:
         changes["delegates"] = ()
     elif args.delegate_to:
         changes["delegates"] = tuple(dict.fromkeys(args.delegate_to))
+    if getattr(args, "no_wait_limit", False):
+        if args.wait_at_most is not None:
+            raise _UsageError("--no-wait-limit and --wait-at-most can't both be given")
+        changes["wait_at_most_seconds"] = None
+    elif args.wait_at_most is not None:
+        changes["wait_at_most_seconds"] = _wait_seconds(args.wait_at_most)
     if getattr(args, "no_tools", False):
         changes["tools"] = ()
     elif args.tool:
@@ -1136,6 +1179,29 @@ def _enqueue(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
     return EXIT_OK
 
 
+_WAIT = re.compile(r"([1-9][0-9]{0,5})([mhd])")
+_WAIT_UNITS = {"m": 60.0, "h": 3600.0, "d": 86400.0}
+
+
+def _wait_seconds(text: str) -> float:
+    """``30m``, ``2h`` or ``1d`` as seconds, within what an agent may have."""
+    match = _WAIT.fullmatch(text.strip())
+    seconds = 0.0 if match is None else int(match.group(1)) * _WAIT_UNITS[match.group(2)]
+    if not MIN_WAIT_SECONDS <= seconds <= MAX_WAIT_SECONDS:
+        raise _UsageError(
+            "--wait-at-most needs a time as a whole number of minutes, hours or days, from "
+            "1m to 7d, for example 30m or 2h"
+        )
+    return seconds
+
+
+def _wait_text(seconds: float) -> str:
+    for unit, size in (("d", 86400.0), ("h", 3600.0), ("m", 60.0)):
+        if seconds >= size and seconds % size == 0:
+            return f"{int(seconds // size)}{unit}"
+    return f"{seconds:g} s"
+
+
 def _cancel_or_retry(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
     reader, scope = _store(settings), settings.scope()
     if reader is None or reader.get_task(scope, args.task) is None:
@@ -1143,9 +1209,53 @@ def _cancel_or_retry(args: argparse.Namespace, settings: Settings, out: TextIO) 
         # in a task's ID changes nothing, not even the schema version.
         raise StorageError(f"there is no task {args.task} for {scope}")
     store = _writer(settings)
-    if args.action == "cancel":
+    if args.action == "cancel" and args.tree:
+        done = store.cancel_tree(scope, args.task, actor=security.actor())
+        task = done.task
+        if done.cancelled:
+            print(
+                terminal_safe(
+                    f"Cancelled {len(done.cancelled)} queued task(s) of the tree below "
+                    f"{task.id}: {', '.join(done.cancelled)}. They will not run."
+                ),
+                file=out,
+            )
+        else:
+            print(
+                terminal_safe(f"Nothing was queued at or below task {task.id}: nothing changed."),
+                file=out,
+            )
+        if done.running:
+            print(
+                terminal_safe(
+                    f"  still running, not stopped, and nothing below them was touched: "
+                    f"{', '.join(done.running)}. `vanthor stop` ends every run before its "
+                    "next step."
+                ),
+                file=out,
+            )
+    elif args.action == "cancel":
         task = store.cancel_task(scope, args.task, actor=security.actor())
         print(terminal_safe(f"Cancelled task {task.id}. It will not run."), file=out)
+        below = [
+            child.task_id
+            for child in worker.read_delegations(settings.database_path()).results_for(
+                scope, task.id
+            )
+            if child.status in {"queued", "running"}
+        ]
+        if below:
+            # As before slice 2, a cancelled task's children are left as
+            # they are (ADR-0021, decision 12). Said, with the way to end
+            # them too.
+            print(
+                terminal_safe(
+                    f"  {len(below)} task(s) it delegated are not over and were left as they "
+                    f"are: {', '.join(below)}. `vanthor agents cancel {task.id} --tree` "
+                    "cancels the queued ones too."
+                ),
+                file=out,
+            )
     else:
         task = store.retry_task(scope, args.task, actor=security.actor())
         print(
@@ -1209,6 +1319,11 @@ def _agent_lines(agent_id: str, config: AgentConfig, status: str = "") -> list[s
         )
     if config.delegates:
         lines.append(f"  may delegate to: {', '.join(config.delegates)}")
+    if config.wait_at_most_seconds is not None:
+        lines.append(
+            f"  waits at most: {_wait_text(config.wait_at_most_seconds)} for a task it "
+            "delegated, then is run again without its answer"
+        )
     if config.instructions:
         lines.append(f"  instructions:  {config.instructions}")
     return lines
@@ -1231,6 +1346,14 @@ def _delegation_lines(settings: Settings, agent_id: str, config: AgentConfig) ->
         f"    at most {MAX_DELEGATIONS_PER_RUN} per run, {MAX_DELEGATIONS_PER_TASK} per task, "
         f"{MAX_DELEGATION_DEPTH} deep and {MAX_TREE_TASKS} tasks in all for one task a person "
         "queued.",
+        (
+            "    a task waits until everything it delegated is over, however long "
+            "(--wait-at-most sets a deadline)."
+            if config.wait_at_most_seconds is None
+            else f"    a task waits at most {_wait_text(config.wait_at_most_seconds)} for each "
+            "task it delegated, and is then run again and shown it as not finished. If it "
+            "completes then, what it delegated and is still queued is cancelled."
+        ),
         "    delegated work is counted against THIS agent's budget, and gets the tools and "
         "approvals both agents have:",
     ]
@@ -1246,7 +1369,10 @@ def _delegation_lines(settings: Settings, agent_id: str, config: AgentConfig) ->
         approved = ", ".join(_approved(tool, usable) for tool in usable.preapproved) or "none"
         note = "" if target.status == "enabled" else "  (disabled: nothing is delegated to it)"
         if (target.config.budget_day, target.config.budget_month) != (None, None):
-            note += "  (has a budget of its own: nothing is delegated to it)"
+            note += (
+                "  (has a budget of its own: delegated work is counted against it as well, "
+                "and needs room in both)"
+            )
         lines.append(
             f"    {name}: tools {', '.join(usable.tools) or 'none'}; approved beforehand: "
             f"{approved}{note}"

@@ -14,6 +14,7 @@ import json
 import os
 import sqlite3
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -229,6 +230,7 @@ def test_a_task_is_delegated_answered_and_finished_with_a_history_to_read(db):
         "depth": 1,
         "root_task": lead,
         "payer": "lead",
+        "wait_until": None,
     }
     # The tree, from either task.
     for asked in (lead, child["task"]):
@@ -393,36 +395,45 @@ def test_delegated_work_is_counted_against_the_delegating_agents_budget(db, tmp_
 
 
 def test_delegated_work_does_not_run_when_it_could_be_held_to_no_budget(db, tmp_path, monkeypatch):
+    """Rewritten for slice 2 (ADR-0021, sections 15.4 and 15.5). A specialist
+    with a budget of its own is no longer refused: its delegated run is
+    counted against both budgets. And a payer that is switched off makes
+    the task wait without the start exiting with 1."""
     prices(tmp_path, monkeypatch)
     team("--tool", "calculator", "--budget-day", "5", "--max-cost", "1")
     lead = enqueue()
     assert run_due("--max-tasks", "1")[0] == EXIT_OK
     (child,) = shown("agents", "task", lead)["delegated"]
-    # The specialist is given a budget of its own after the fact: one run
-    # can't be counted against two, so it is not started.
-    ok("agents", "update", "math", "--budget-day", "1", "--max-cost", "1", "--yes")
-    code, summary, err = run_due()
-    assert code == EXIT_EXECUTION_FAILED and summary["tasks"] == []
-    assert "can't be counted against two budgets" in err
-    assert shown("agents", "task", child["task"])["status"] == "queued"
-    ok("agents", "update", "math", "--no-budget", "--yes")
     # The agent that pays is switched off: its delegated work does not run.
+    # A person turned that switch, so it is said and is not a failure.
     ok("agents", "disable", "lead")
     code, summary, err = run_due()
-    assert code == EXIT_EXECUTION_FAILED and summary["tasks"] == []
-    assert "does not run while an agent it was delegated for is off" in err
+    assert code == EXIT_OK and summary["tasks"] == [] and summary["problems"] == []
+    (held,) = summary["held"]
+    assert (held["task"], held["agent"]) == (child["task"], "math")
+    assert "does not run while an agent it was delegated for is off" in held["message"]
+    assert shown("agents", "task", child["task"])["status"] == "queued"
     ok("agents", "enable", "lead", "--yes")
-    code, summary, _err = run_due()
-    assert code == EXIT_OK
-    assert [t["status"] for t in summary["tasks"]] == ["completed", "completed"]
-    # And nothing is delegated to an agent that has a budget of its own.
+    # The specialist is given a budget of its own after the fact. The task
+    # that is queued for it runs, and is counted against both agents.
     ok("agents", "update", "math", "--budget-day", "1", "--max-cost", "1", "--yes")
-    refused = enqueue()
-    code, summary, _err = run_due()
-    assert [t["status"] for t in summary["tasks"]] == ["completed"]
-    assert len(shown("agents", "tree", refused)["tasks"]) == 1
-    (record,) = [r for r in audit() if r["type"] == "delegation.refused"]
-    assert record["data"]["reason"] == "target_budget" and record["data"]["task"] == refused
+    code, summary, err = run_due()
+    assert code == EXIT_OK, err
+    assert [t["status"] for t in summary["tasks"]] == ["completed", "completed"]
+    execution = shown("agents", "task", child["task"])["execution_id"]
+    assert raw(
+        db, "SELECT agent_id, also_agent_id FROM usage_runs WHERE execution_id = ?", execution
+    ) == [("lead", "math")]
+    # And an agent that has a budget of its own can be delegated to.
+    again = enqueue()
+    code, summary, err = run_due()
+    assert code == EXIT_OK, err
+    assert [t["status"] for t in summary["tasks"]] == ["delegated", "completed", "completed"]
+    assert len(shown("agents", "tree", again)["tasks"]) == 2
+    assert [r for r in audit() if r["type"] == "delegation.refused"] == []
+    # What `math` did for `lead` is in math's own budget too.
+    (day,) = shown("agents", "show", "math")["budget"]
+    assert Decimal(day["spent"]) > 0
 
 
 # ================================================================ untrusted text
@@ -560,12 +571,15 @@ def test_a_child_held_by_its_tree_does_not_hold_its_agents_other_tasks(db):
     (child,) = shown("agents", "task", lead)["delegated"]
     ok("agents", "disable", "lead")
     own = enqueue("math", "Calculate 2 multiplied by 3")
-    code, summary, err = run_due()
-    # Exit 1: work that was due did not start. But the other task ran.
-    assert code == EXIT_EXECUTION_FAILED
-    assert [(t["task"], t["status"]) for t in summary["tasks"]] == [(own, "completed")]
-    assert f"task {child['task']} of agent math was not started and is still queued" in err
-    assert "the agent's other tasks go on" in err
+    code, summary, err = cli("agents", "run-due")
+    # Rewritten for slice 2 (ADR-0021, section 15.5): a task that waits for
+    # a switch a person turned is not a failure of the start, as the tasks
+    # of a disabled agent are not. It is said, and the other task ran.
+    assert code == EXIT_OK, err
+    assert f"{child['task']}  math  waits (not started)" in summary
+    assert "which is switched off" in summary
+    assert "error:" not in err
+    assert f"{own}  math  completed -> completed" in summary
     assert shown("agents", "task", own)["result"] == "The result is 6."
     assert shown("agents", "task", child["task"])["status"] == "queued"
     # Switched on again, the tree goes on.
@@ -593,14 +607,17 @@ def test_a_child_whose_payer_has_no_budget_left_does_not_hold_its_agents_other_t
     assert [(o["agent"], o["task"]) for o in summary["over_budget"]] == [("lead", child["task"])]
     assert f"task {child['task']} of agent math was not started" in err
     assert shown("agents", "task", child["task"])["status"] == "queued"
-    # A specialist given a budget of its own after the fact: the same.
+    # Rewritten for slice 2 (ADR-0021, section 15.4): a specialist given a
+    # budget of its own after the fact is not held any more. With room in
+    # both budgets the child runs, and its parent after it.
     ok("agents", "update", "lead", "--budget-day", "5", "--max-cost", "1", "--yes")
     ok("agents", "update", "math", "--budget-day", "5", "--max-cost", "1", "--yes")
-    other = enqueue("math", "Calculate 3 multiplied by 3")
     code, summary, err = run_due()
-    assert code == EXIT_EXECUTION_FAILED
-    assert [(t["task"], t["status"]) for t in summary["tasks"]] == [(other, "completed")]
-    assert "can't be counted against two budgets" in err
+    assert code == EXIT_OK, err
+    assert [(t["agent"], t["status"]) for t in summary["tasks"]] == [
+        ("math", "completed"),
+        ("lead", "completed"),
+    ]
 
 
 def approving_team() -> str:

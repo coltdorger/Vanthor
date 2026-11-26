@@ -501,6 +501,9 @@ def test_a_claim_and_its_end_are_written_with_their_audit_record():
         "finish",
         "recover_expired",
         "cancel_task",
+        # Slice 2 of v0.6 (ADR-0021, section 15.3): a person's cancel of a
+        # whole tree. One more writer, with a record per task it cancels.
+        "cancel_tree",
         "retry_task",
     }
     # A task row is inserted in one function, and that function appends the

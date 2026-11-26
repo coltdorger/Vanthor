@@ -28,7 +28,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -60,6 +60,7 @@ from vanthor.memory.delegation import (
 from vanthor.memory.sqlite import DEFAULT_BUSY_TIMEOUT_SECONDS, Connection, SQLiteDatabase
 from vanthor.memory.sqlite_agents import (
     DELEGATION_VERSION,
+    WAIT_VERSION,
     _get_agent,
     _get_task,
     _held,
@@ -75,16 +76,24 @@ from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
 
 _SQL_DELEGATION_COLUMNS = (
     "task_id, agent_id, parent_task_id, parent_agent_id, parent_run, root_task_id, depth, "
-    "payer_agent_id, authority, created_at"
+    "payer_agent_id, authority, created_at, wait_until"
 )
-_SQL_GET_DELEGATION = (
-    f"SELECT {_SQL_DELEGATION_COLUMNS} FROM agent_delegations "  # noqa: S608 - constants only
-    "WHERE user_id = ? AND workspace_id = ? AND task_id = ?"
+# The same row from a version 11 database, for a store that only looks:
+# migration 12 added ``wait_until``, and a row from before it has no
+# deadline, which is what NULL says (ADR-0021, section 15.7).
+_DELEGATION_COLUMNS_OF_11 = (
+    "task_id, agent_id, parent_task_id, parent_agent_id, parent_run, root_task_id, depth, "
+    "payer_agent_id, authority, created_at, NULL AS wait_until"
+)
+_DELEGATION_WHERE = "WHERE user_id = ? AND workspace_id = ? AND task_id = ?"
+_SQL_GET_DELEGATION = f"SELECT {_SQL_DELEGATION_COLUMNS} FROM agent_delegations {_DELEGATION_WHERE}"  # noqa: S608 - constants only
+_SQL_GET_DELEGATION_OF_11 = (
+    f"SELECT {_DELEGATION_COLUMNS_OF_11} FROM agent_delegations {_DELEGATION_WHERE}"  # noqa: S608 - constants only
 )
 _SQL_INSERT_DELEGATION = (
     "INSERT INTO agent_delegations (user_id, workspace_id, task_id, agent_id, parent_task_id, "
-    "parent_agent_id, parent_run, root_task_id, depth, payer_agent_id, authority, created_at) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    "parent_agent_id, parent_run, root_task_id, depth, payer_agent_id, authority, created_at, "
+    "wait_until) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 _SQL_COUNT_BY_RUN = (
     "SELECT COUNT(*) FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
@@ -112,14 +121,14 @@ _SQL_COUNT_BY_ROOT = (
 )
 # In the order they were delegated. ``rowid`` and not ``created_at``: two
 # rows can share a timestamp on a coarse clock.
-_SQL_CHILDREN = (
-    f"SELECT {_SQL_DELEGATION_COLUMNS} FROM agent_delegations "  # noqa: S608 - constants only
+_CHILDREN_WHERE = (
     "WHERE user_id = ? AND workspace_id = ? AND parent_task_id = ? ORDER BY rowid LIMIT ?"
 )
-_SQL_TREE = (
-    f"SELECT {_SQL_DELEGATION_COLUMNS} FROM agent_delegations "  # noqa: S608 - constants only
-    "WHERE user_id = ? AND workspace_id = ? AND root_task_id = ? ORDER BY rowid LIMIT ?"
-)
+_TREE_WHERE = "WHERE user_id = ? AND workspace_id = ? AND root_task_id = ? ORDER BY rowid LIMIT ?"
+_SQL_CHILDREN = f"SELECT {_SQL_DELEGATION_COLUMNS} FROM agent_delegations {_CHILDREN_WHERE}"  # noqa: S608 - constants only
+_SQL_CHILDREN_OF_11 = f"SELECT {_DELEGATION_COLUMNS_OF_11} FROM agent_delegations {_CHILDREN_WHERE}"  # noqa: S608 - constants only
+_SQL_TREE = f"SELECT {_SQL_DELEGATION_COLUMNS} FROM agent_delegations {_TREE_WHERE}"  # noqa: S608 - constants only
+_SQL_TREE_OF_11 = f"SELECT {_DELEGATION_COLUMNS_OF_11} FROM agent_delegations {_TREE_WHERE}"  # noqa: S608 - constants only
 # What a tree's view and a parent's next run need of a task. Never the
 # lease token.
 _SQL_TASK_FACTS = (
@@ -192,7 +201,7 @@ class SQLiteDelegationStore:
                     message="this run no longer holds its task, and can delegate nothing",
                 )
             asking = _get_agent(connection, scope, parent.agent_id)
-            above = _get_delegation(connection, scope, parent.id)
+            above = _get_delegation(connection, scope, parent.id, wait=True)
             target = _get_agent(connection, scope, agent_id)
             refusal = _why_not(
                 connection, scope, parent, asking, above, target, agent_id, objective
@@ -229,6 +238,11 @@ class SQLiteDelegationStore:
             depth = 1 if above is None else above.depth + 1
             root = parent.id if above is None else above.root_task_id
             payer = asking.id if above is None else above.payer_agent_id
+            # Until when the asking task waits for this child: from the
+            # asking agent's stored configuration, at this moment, and kept
+            # on the row. No caller hands it in, and nothing changes it.
+            patience = asking.config.wait_at_most_seconds
+            wait_until = None if patience is None else now + timedelta(seconds=patience)
             task_id = insert_task(
                 connection,
                 scope,
@@ -246,6 +260,7 @@ class SQLiteDelegationStore:
                     "payer": payer,
                     "authority_sha256": authority_hash(document),
                     "objective_digest": objective_digest[:128],
+                    **({} if wait_until is None else {"wait_until": _stamp(wait_until)}),
                 },
             )
             connection.execute(
@@ -262,6 +277,7 @@ class SQLiteDelegationStore:
                     payer,
                     document,
                     _stamp(now),
+                    None if wait_until is None else _stamp(wait_until),
                 ),
             )
             return Delegated(
@@ -271,9 +287,15 @@ class SQLiteDelegationStore:
                 depth=depth,
                 message=(
                     f"queued as task {task_id} for agent {target.id}. Its answer is not "
-                    "available in this run. End this run now with a short note: this task "
-                    "is run again when the delegated task is over, and that run is shown "
-                    "the answer"
+                    "available in this run. If there is another piece of work that does "
+                    "not depend on this one, delegate it now. Otherwise end this run with "
+                    "a short note: this task is run again when what it delegated is over"
+                    + (
+                        ""
+                        if wait_until is None
+                        else " (or has been waited for as long as this agent waits)"
+                    )
+                    + ", and that run is shown the answers"
                 ),
             )
 
@@ -282,9 +304,10 @@ class SQLiteDelegationStore:
         """The delegation ``task_id`` came from, or None for a task nobody
         delegated."""
         with self._database.transaction(write=False) as connection:
-            if readable_version(self._database, connection) < DELEGATION_VERSION:
+            version = readable_version(self._database, connection)
+            if version < DELEGATION_VERSION:
                 return None
-            return _get_delegation(connection, scope, task_id)
+            return _get_delegation(connection, scope, task_id, wait=version >= WAIT_VERSION)
 
     def lineage(self, scope: Scope, task_id: str) -> tuple[DelegationRecord, ...]:
         """The delegations above ``task_id``, its own first and then its
@@ -292,17 +315,19 @@ class SQLiteDelegationStore:
         delegated. Raises :class:`StorageError` for a row that can't be
         read: whoever asks this is about to run the task."""
         with self._database.transaction(write=False) as connection:
-            if readable_version(self._database, connection) < DELEGATION_VERSION:
+            version = readable_version(self._database, connection)
+            if version < DELEGATION_VERSION:
                 return ()
+            wait = version >= WAIT_VERSION
             rows: list[DelegationRecord] = []
-            step = _get_delegation(connection, scope, task_id)
+            step = _get_delegation(connection, scope, task_id, wait=wait)
             # One more than a tree can be deep: a stored row that points
             # back up is not followed forever.
             for _ in range(MAX_DELEGATION_DEPTH + 1):
                 if step is None:
                     break
                 rows.append(step)
-                step = _get_delegation(connection, scope, step.parent_task_id)
+                step = _get_delegation(connection, scope, step.parent_task_id, wait=wait)
             return tuple(rows)
 
     def results_for(self, scope: Scope, task_id: str) -> tuple[DelegatedResult, ...]:
@@ -316,10 +341,16 @@ class SQLiteDelegationStore:
         sound."""
         key = (scope.user_id, scope.workspace_id)
         with self._database.transaction(write=False) as connection:
-            if readable_version(self._database, connection) < DELEGATION_VERSION:
+            version = readable_version(self._database, connection)
+            if version < DELEGATION_VERSION:
                 return ()
+            found = (
+                connection.execute(_SQL_CHILDREN, (*key, task_id, _READ_LIMIT))
+                if version >= WAIT_VERSION
+                else connection.execute(_SQL_CHILDREN_OF_11, (*key, task_id, _READ_LIMIT))
+            )
             results: list[DelegatedResult] = []
-            for row in connection.execute(_SQL_CHILDREN, (*key, task_id, _READ_LIMIT)).fetchall():
+            for row in found.fetchall():
                 try:
                     child = _delegation(row)
                 except StorageError:
@@ -370,16 +401,19 @@ class SQLiteDelegationStore:
         the row a person is looking for is likely that one."""
         key = (scope.user_id, scope.workspace_id)
         with self._database.transaction(write=False) as connection:
-            if readable_version(self._database, connection) < DELEGATION_VERSION:
+            version = readable_version(self._database, connection)
+            if version < DELEGATION_VERSION:
                 rows: list[tuple[DelegationRecord, bool]] = []
                 root = task_id
             else:
                 own = connection.execute(_SQL_ROOT_OF, (*key, task_id)).fetchone()
                 root = task_id if own is None else _shown_id(own[0])
-                rows = [
-                    _delegation_for_view(row)
-                    for row in connection.execute(_SQL_TREE, (*key, root, _READ_LIMIT)).fetchall()
-                ]
+                stored = (
+                    connection.execute(_SQL_TREE, (*key, root, _READ_LIMIT))
+                    if version >= WAIT_VERSION
+                    else connection.execute(_SQL_TREE_OF_11, (*key, root, _READ_LIMIT))
+                )
+                rows = [_delegation_for_view(row) for row in stored.fetchall()]
             first = _node(connection, scope, root, None)
             if first is None and not rows:
                 return ()
@@ -393,10 +427,17 @@ class SQLiteDelegationStore:
                     parent_task_id=row.parent_task_id,
                     parent_run=row.parent_run,
                     depth=row.depth,
+                    wait_until=row.wait_until,
                 )
                 nodes.append(node if readable else node.model_copy(update={"unreadable": True}))
+            now = self._clock()
+        # A task waits while a child of it is not over and is still waited
+        # for: the same question the queue asks (``_SQL_NEXT_DUE``).
         open_parents = {
-            node.parent_task_id for node in nodes if node.status in {"queued", "running"}
+            node.parent_task_id
+            for node in nodes
+            if node.status in {"queued", "running"}
+            and (node.wait_until is None or node.wait_until > now)
         }
         return tuple(
             node.model_copy(update={"waiting": True})
@@ -451,7 +492,7 @@ def _why_not(
         if step is None:
             break
         ancestors.add(step.parent_agent_id)
-        step = _get_delegation(connection, scope, step.parent_task_id)
+        step = _get_delegation(connection, scope, step.parent_task_id, wait=True)
     if target.id in ancestors:
         return "cycle", "an agent can't delegate to itself or to an agent it is working for"
     if target.status != "enabled":
@@ -498,16 +539,11 @@ def _why_not(
             f"the work this task is part of already led to {in_chain} more tasks, and that "
             "is as many as it may",
         )
-    if (target.config.budget_day, target.config.budget_month) != (None, None):
-        # A delegated run is counted against the budget of the agent the
-        # tree began with. This agent has a budget of its own, which that
-        # run would not be held to. Refused, instead of quietly ignoring a
-        # limit a person set (ADR-0021, decision 3).
-        return (
-            "target_budget",
-            "that agent has a spending budget of its own, and delegated work can't be counted "
-            "against two budgets yet",
-        )
+    # An agent with a budget of its own was refused here in slice 1
+    # (``target_budget``). Since slice 2 a delegated run is counted against
+    # both: the budget of the agent the tree began with, and the budget of
+    # the agent that runs it (ADR-0021, section 15.4). Both are checked by
+    # the reservation of each run, under the ledger's write lock.
     return None
 
 
@@ -568,10 +604,17 @@ def _delegation_for_view(row: tuple[object, ...]) -> tuple[DelegationRecord, boo
         )
 
 
-def _get_delegation(connection: Connection, scope: Scope, task_id: str) -> DelegationRecord | None:
-    row = connection.execute(
-        _SQL_GET_DELEGATION, (scope.user_id, scope.workspace_id, task_id)
-    ).fetchone()
+def _get_delegation(
+    connection: Connection, scope: Scope, task_id: str, *, wait: bool
+) -> DelegationRecord | None:
+    """``wait``: whether the database has the ``wait_until`` column (it has
+    for every store that writes: only a look can be at a version before)."""
+    key = (scope.user_id, scope.workspace_id, task_id)
+    row = (
+        connection.execute(_SQL_GET_DELEGATION, key).fetchone()
+        if wait
+        else connection.execute(_SQL_GET_DELEGATION_OF_11, key).fetchone()
+    )
     return None if row is None else _delegation(row)
 
 
@@ -589,6 +632,7 @@ def _delegation(row: tuple[object, ...]) -> DelegationRecord:
             payer_agent_id=str(row[7]),
             authority=str(row[8]),
             created_at=_moment(row[9], what),
+            wait_until=_optional_moment(row[10], what),
         )
     except ValidationError as exc:
         raise StorageError(f"{what} is not valid and can't be used") from exc
@@ -615,6 +659,7 @@ def _node(
             error_code=str(facts[5]),
             created_at=_moment(facts[6], what),
             finished_at=_optional_moment(facts[7], what),
+            wait_until=None if row is None else row.wait_until,
         )
     except ValidationError as exc:
         raise StorageError(f"{what} is not valid and can't be used") from exc

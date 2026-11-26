@@ -365,6 +365,9 @@ vanthor agents create lead --tool delegate --tool calculator --delegate-to math
 vanthor agents enqueue lead "Ask math to calculate 17 times 25"
 vanthor agents run-due                     # lead asks, math answers, lead is run again
 vanthor agents tree TASK_ID                # which run asked which agent, and how it ended
+vanthor agents enqueue lead "Ask math to calculate 17 times 25 and also ask writer to calculate 2 plus 2"
+vanthor agents update lead --wait-at-most 30m   # wait half an hour for an answer, not for ever
+vanthor agents cancel TASK_ID --tree       # the task and every queued task below it
 vanthor agents update lead --no-delegates  # it can ask nobody any more
 ```
 
@@ -372,12 +375,15 @@ vanthor agents update lead --no-delegates  # it can ask nobody any more
   and approvals both agents have and the smaller of every limit, and is paid for by the
   agent the tree began with. What you take from an agent afterwards is taken from the work
   still queued on its behalf, and taking an agent off the list fails that work. A run can
-  ask one agent, a task four times, a tree holds at most 8 tasks and is 2 deep, and one
+  ask three agents, a task four times, a tree holds at most 8 tasks and is 2 deep, and one
   queued task leads to at most 10 more, by delegations and triggers together. An agent
   you list can pass work on to the agents in *its* list: `--delegate-to` prints where a
   list leads. A run that asked ends, and its task is run again from the
   beginning once the answer is there: the answer is shown to it as data from another
-  agent, not as instructions. Tried with the mock provider only (ADR-0021).
+  agent, not as instructions. A task waits for everything it asked for, however long,
+  unless its agent has `--wait-at-most`: then it is run again when that time is up and is
+  told what is not finished. An agent with a budget of its own can be asked too: its work
+  for others counts against both budgets. Tried with the mock provider only (ADR-0021).
 
 - **Nobody is asked anything in a background run.** A tool that needs approval is declined,
   unless you approved it for that agent beforehand (`agents create ... --approve TOOL`, which

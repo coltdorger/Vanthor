@@ -990,6 +990,9 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
     # database and not a newer one with a lower number.
     connection.execute("DROP INDEX usage_runs_by_agent")
     connection.execute("ALTER TABLE usage_runs DROP COLUMN agent_id")
+    # And migration 12's (ADR-0021, section 15): the second agent of a row.
+    connection.execute("DROP INDEX usage_runs_by_also_agent")
+    connection.execute("ALTER TABLE usage_runs DROP COLUMN also_agent_id")
     connection.execute("PRAGMA user_version = 6")
     connection.commit()
     connection.close()

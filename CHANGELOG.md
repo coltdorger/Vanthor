@@ -36,7 +36,46 @@ All notable changes to VANTHOR are documented here. The format follows
   - Two tests that searched random hex for three digits (and failed one run in twenty)
     assert on words.
 
+### Changed
+
+- **An agent with a budget of its own can be delegated to** (slice 1 refused it with
+  `target_budget`, and held a queued task whose agent was given a budget afterwards). Its
+  delegated runs are now counted against both budgets. An agent's own budget therefore
+  also counts the work it does for other agents.
+- **A start of the worker no longer exits with 1 for a delegated task that waits because an
+  agent above it, or the agent that pays for it, is switched off.** The task is listed
+  under `held` and said in a line. It still exits with 1 when a budget has no room or an
+  agent above is gone.
+- The mock provider hands over each part of "Ask A to ... and also ask B to ..." in one
+  turn, and quotes every delegated answer it is shown (it quoted the first).
+
 ### Added
+
+- **v0.6 slice 2: parallel children and waiting** (ADR-0021, section 15, with eight more
+  decisions for the founder, 19 to 26). Tested with the mock provider only.
+  - **One run can hand work to several agents.** Up to 3 `delegate` calls in one run
+    (`MAX_DELEGATIONS_PER_RUN`, was 1). The task waits for all of them and its next run is
+    shown every child, in the order they were asked. The bounds per task (4), per tree
+    (8) and per chain (10) are unchanged.
+  - **A deadline for waiting, off unless you set it.** `vanthor agents create | update
+    --wait-at-most 30m` (1m to 7d, `update --no-wait-limit` removes it). The queue works
+    out the moment when a child is delegated and stores it with the child. Past it the
+    asking task is run again and is shown the child as not finished. Nothing moves a
+    stored deadline: not a retry, a cancel or a later change of the agent.
+  - **A task that completes without waiting cancels what it left queued**, in the same
+    write, with a `task.cancelled` record each (`because: parent_completed`). A start's
+    summary lists them (`abandoned`). A task that *failed* leaves its children, as before.
+  - **`vanthor agents cancel TASK --tree`** cancels the task and every queued task below
+    it in its delegation tree in one write. A running task below is not stopped and
+    nothing below it is touched. The task named may be over already. Without `--tree` the
+    command does what it did, and now says what it left queued.
+  - **A delegated run is counted against two budgets.** The agent the tree began with
+    still pays. The agent that ran the work is the second name on the ledger row
+    (`also_agent_id`), and the run needs room in both budgets, checked in one reservation.
+  - `agents tree --json` and `agents task --json` have `wait_until`. `run-due --json` has
+    `held`.
+  - Migration 12: `agent_delegations.wait_until` and `usage_runs.also_agent_id`. A
+    read-only command reads a version 11 database as it is.
 
 - **v0.6 plan and slice 1: delegation** (ADR-0021, with the four slices, the reasoning, what
   is planned and not built, and sixteen decisions for the founder). Tested with the mock

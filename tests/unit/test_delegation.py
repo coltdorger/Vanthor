@@ -428,10 +428,13 @@ def test_a_disabled_agent_and_one_with_its_own_budget_get_nothing(db, agents, st
         actor=ACTOR,
         confirmation="preapproved",
     )
+    # Rewritten for slice 2 (ADR-0021, section 15.4): an agent with a budget
+    # of its own is delegated to. Its run is counted against both budgets
+    # by the ledger's reservation (tests/unit/test_parallel.py).
     answer = ask(store, held)
-    assert answer.reason == "target_budget" and "budget of its own" in answer.message
-    assert [r["reason"] for r in refusals(db)] == ["target_unavailable", "target_budget"]
-    assert [t.agent_id for t in agents.list_tasks(SCOPE)] == ["lead"]
+    assert answer.accepted and answer.reason is None
+    assert [r["reason"] for r in refusals(db)] == ["target_unavailable"]
+    assert sorted(t.agent_id for t in agents.list_tasks(SCOPE)) == ["lead", "math"]
 
 
 @pytest.mark.parametrize("objective", ["", "   \n ", "x" * (MAX_DELEGATED_OBJECTIVE_CHARS + 1)])
@@ -443,22 +446,29 @@ def test_a_delegated_objective_is_bounded(db, agents, store, objective):
 
 # ================================================================ bounds
 def test_one_run_delegates_once_and_one_task_a_bounded_number_of_times(db, agents, store):
-    assert (MAX_DELEGATIONS_PER_RUN, MAX_DELEGATIONS_PER_TASK) == (1, 4)
+    # Rewritten for slice 2 (ADR-0021, section 15.1): one run may queue 3
+    # children, where it was 1. The bound per task is as it was.
+    assert (MAX_DELEGATIONS_PER_RUN, MAX_DELEGATIONS_PER_TASK) == (3, 4)
     held = started(agents)
-    children = []
-    for round_ in range(1, MAX_DELEGATIONS_PER_TASK + 1):
-        first = ask(store, held)
-        assert first.accepted, (round_, first)
-        again = ask(store, held)
-        assert again.reason == "run_limit", round_
-        children.append(first.task_id)
-        # The run ends, its task waits, the child runs, the task is claimed again.
-        assert end(agents, held, result=INTERIM).delegated == 1
-        end(agents, claim_task(agents, first.task_id))
-        held = claim_task(agents, held.task.id)
-        assert held.run == round_ + 1
+    first_run = [ask(store, held) for _ in range(MAX_DELEGATIONS_PER_RUN)]
+    assert all(answer.accepted for answer in first_run), first_run
+    assert ask(store, held).reason == "run_limit"
+    # The run ends, its task waits for all three, they run, it is claimed again.
+    assert end(agents, held, result=INTERIM).delegated == MAX_DELEGATIONS_PER_RUN
+    for number, answer in enumerate(first_run, start=1):
+        assert agents.next_due(SCOPE, agent_id="lead") is None, number
+        end(agents, claim_task(agents, answer.task_id))
+    held = claim_task(agents, held.task.id)
+    assert held.run == 2
+    # One more over the task's runs, and then the task's bound, whatever the run's.
+    assert ask(store, held).accepted
     assert ask(store, held).reason == "task_limit"
-    assert [r["reason"] for r in refusals(db)] == ["run_limit"] * 4 + ["task_limit"]
+    assert end(agents, held, result=INTERIM).delegated == 1
+    (last,) = [r for r in store.results_for(SCOPE, held.task.id) if r.status == "queued"]
+    end(agents, claim_task(agents, last.task_id))
+    held = claim_task(agents, held.task.id)
+    assert ask(store, held).reason == "task_limit"
+    assert [r["reason"] for r in refusals(db)] == ["run_limit", "task_limit", "task_limit"]
     assert len(agents.list_tasks(SCOPE)) == 1 + MAX_DELEGATIONS_PER_TASK
     # The task that can't delegate any more can still answer.
     done = end(agents, held)
@@ -547,7 +557,7 @@ def test_the_tree_bound_is_counted_per_tree(db, agents, store):
         raw(
             db,
             "INSERT INTO agent_delegations VALUES ('local', 'alpha', ?, 'math', ?, 'lead', 9, "
-            "?, 1, 'lead', '{}', ?)",
+            "?, 1, 'lead', '{}', ?, NULL)",
             f"tsk_filler{number}",
             f"tsk_elsewhere{number}",
             root.task.id,
@@ -848,7 +858,7 @@ def test_a_look_at_a_version_10_database_finds_no_delegations_and_changes_nothin
     # The first command that changes something brings it up to date, and the
     # task is the row the look showed.
     migrated = SQLiteAgentStore(db)
-    assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)] and LATEST_VERSION == 11
+    assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)] and LATEST_VERSION == 12
     assert migrated.get_task(SCOPE, task.id) == due
     assert migrated.next_due(SCOPE) == due
 
