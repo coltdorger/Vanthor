@@ -91,7 +91,7 @@ import contextlib
 import hashlib
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
 from re import fullmatch
@@ -146,7 +146,7 @@ from vanthor.security.policy import (
 )
 from vanthor.security.secrets import MIN_SECRET_CHARS, SecretBroker, redact
 from vanthor.tools.base import NO_SECRETS, TOOL_NAME_PATTERN, SecretValue, Tool, ToolContext
-from vanthor.tools.registry import ToolRegistry
+from vanthor.tools.registry import ExecutionOutcome, ToolRegistry
 
 _S = ExecutionState
 
@@ -165,6 +165,8 @@ UNRECORDABLE_PREFIX = "unrecognized:sha256:"
 # The error code of a run that a stop check ended (a stop file, for the CLI).
 STOPPED = "stopped"
 STOP_SOURCE = "stop_file"
+# How often the stop check is asked while a tool is running.
+STOP_POLL_SECONDS = 0.25
 # Added to the size of a request in bytes to bound the input tokens of a
 # model call nobody saw the usage of: room for what a provider adds around
 # the request (a chat template, its own instructions for tool use).
@@ -1229,16 +1231,20 @@ class AgentRuntime:
         # 4. Execute. The last look at the stop check is here, after the
         # wait for a person that step 3 may have been.
         self._check_cancel(execution, cancel, stop=True)
-        outcome = await self._registry.execute(
-            tool,
-            arguments,
-            ToolContext(
-                execution_id=execution.id,
-                tool_call_id=call.id,
-                user_id=execution.user_id,
-                workspace_id=execution.workspace_id,
-                capabilities=decision.capabilities,
-                secrets=self._hand_secrets(execution, call, tool, decision, secret_names),
+        outcome = await self._until_stopped(
+            execution,
+            cancel,
+            self._registry.execute(
+                tool,
+                arguments,
+                ToolContext(
+                    execution_id=execution.id,
+                    tool_call_id=call.id,
+                    user_id=execution.user_id,
+                    workspace_id=execution.workspace_id,
+                    capabilities=decision.capabilities,
+                    secrets=self._hand_secrets(execution, call, tool, decision, secret_names),
+                ),
             ),
         )
         # Before the result goes anywhere at all: no secret this run handed
@@ -1270,6 +1276,38 @@ class AgentRuntime:
             content=content,
             is_error=not outcome.ok,
         )
+
+    async def _until_stopped(
+        self,
+        execution: Execution,
+        cancel: CancellationToken,
+        running: Coroutine[object, object, ExecutionOutcome],
+    ) -> ExecutionOutcome:
+        """Wait for a tool, and keep asking the stop check while waiting.
+
+        Without this a stop file would only be seen when the tool returns,
+        which for a tool that hangs is its whole timeout. When the stop
+        check says stop, the tool's task is cancelled and waited for. A
+        plugin tool's handler ends its host process when it is cancelled
+        (ADR-0019), so the tool is really over when the run says it is. A
+        synchronous in-process tool can only be abandoned, as with Ctrl-C.
+        """
+        if self._stop_check is None:
+            return await running
+        task = asyncio.ensure_future(running)
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=STOP_POLL_SECONDS)
+                if done:
+                    return task.result()
+                self._check_cancel(execution, cancel, stop=True)
+        finally:
+            if not task.done():
+                task.cancel()
+                # wait() returns when the task has ended and raises nothing
+                # of the task's own. A cancellation of this run that arrives
+                # meanwhile still comes through, as it must.
+                await asyncio.wait({task})
 
     # ================================================================ secrets
     def _secret_names(

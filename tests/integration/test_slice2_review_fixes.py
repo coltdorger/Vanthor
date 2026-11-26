@@ -277,6 +277,12 @@ def test_without_a_stop_the_retry_still_happens():
 
 
 # ================================================================ M4: one lost call
+# Long enough for the run to reach its first model call on a slow CI runner
+# (Windows took over 50 ms once, timed out before reserving, and the ledger
+# showed nothing spent). Slow never answers, so only this bounds each test.
+LOST_CALL_TIMEOUT = 0.5
+
+
 class Slow:
     """A provider whose answer never comes."""
 
@@ -337,7 +343,9 @@ def test_one_interrupted_model_call_does_not_take_the_whole_days_budget(ledger):
 def test_a_timed_out_call_is_charged_its_worst_case_too(ledger):
     budget(ledger, "day", "100")
     provider = Slow()
-    h = harness(provider, ledger, prices=CHEAP, limits=ExecutionLimits(timeout_seconds=0.05))
+    h = harness(
+        provider, ledger, prices=CHEAP, limits=ExecutionLimits(timeout_seconds=LOST_CALL_TIMEOUT)
+    )
     assert h.run().state is S.TIMED_OUT
     assert day(ledger)[0] == worst_case(provider.requests[0])
 
@@ -359,7 +367,9 @@ def test_a_worst_case_above_the_reservation_is_charged_as_the_reservation(ledger
     budget(ledger, "day", "100")
     provider = Slow()
     # At a dollar a token the worst case is thousands. The run reserved 100.
-    h = harness(provider, ledger, prices=PAID, limits=ExecutionLimits(timeout_seconds=0.05))
+    h = harness(
+        provider, ledger, prices=PAID, limits=ExecutionLimits(timeout_seconds=LOST_CALL_TIMEOUT)
+    )
     assert h.run().state is S.TIMED_OUT
     assert worst_case(provider.requests[0], "1000000") > D(100)
     assert day(ledger) == (D(100), D(0), D(0))
@@ -368,13 +378,15 @@ def test_a_worst_case_above_the_reservation_is_charged_as_the_reservation(ledger
 def test_a_lost_call_with_no_price_is_still_charged_the_whole_reservation(ledger):
     """Fail closed: where nothing bounds the call, nothing is assumed."""
     budget(ledger, "day", "100")
+    provider = Slow()
     h = harness(
-        Slow(),
+        provider,
         ledger,
         prices=table(("another-model", "1")),
-        limits=ExecutionLimits(timeout_seconds=0.05),
+        limits=ExecutionLimits(timeout_seconds=LOST_CALL_TIMEOUT),
     )
     assert h.run().state is S.TIMED_OUT
+    assert provider.started.is_set(), "the run timed out before its model call"
     assert day(ledger) == (D(100), D(0), D(0))
 
 
@@ -391,7 +403,7 @@ def test_a_router_interrupted_before_any_route_answered_is_bounded_by_its_deares
             ]
         )
 
-    limits = ExecutionLimits(timeout_seconds=0.05, max_provider_retries=0)
+    limits = ExecutionLimits(timeout_seconds=LOST_CALL_TIMEOUT, max_provider_retries=0)
     h = harness(routes(), ledger, prices=table((MODEL, "1"), ("dear", "5")), limits=limits)
     assert h.run().state is S.TIMED_OUT
     spent = day(ledger)[0]

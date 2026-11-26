@@ -124,7 +124,7 @@ def wired(provider: ScriptedMockProvider, **options) -> Harness:
     """A runtime wired the way ``vanthor run`` wires it for this workspace."""
     settings = Settings.from_env(os.environ)
     document = security.load_policy(settings).document
-    registry, _ = security.build_registry(settings, document)
+    registry, _ = security.build_registry(settings, document, environ=os.environ)
     return Harness(
         provider,
         registry=registry,
@@ -172,7 +172,11 @@ def test_release_gate_a_secret_reaches_its_tool_and_nothing_else(leaky, db, tmp_
     assert_no_canary(database_bytes(db), "the database after a resumed run")
 
 
-def test_the_secret_is_never_in_what_the_model_is_sent_or_the_run_keeps(leaky, db, caplog):
+@pytest.mark.parametrize("isolation", ["process", "in_process"])
+def test_the_secret_is_never_in_what_the_model_is_sent_or_the_run_keeps(
+    leaky, db, caplog, monkeypatch, isolation
+):
+    monkeypatch.setenv("VANTHOR_PLUGIN_ISOLATION", isolation)
     provider = leak_script()
     store = SQLiteSecurityStore(db)
     h = wired(provider, audit=store)
@@ -191,7 +195,11 @@ def test_the_secret_is_never_in_what_the_model_is_sent_or_the_run_keeps(leaky, d
     assert_no_canary(recorded, "an event")
     assert_no_canary(repr(h.sink.events) + repr(execution), "a repr")
     assert_no_canary(caplog.text, "a log record")
-    assert "token is ********** / SecretValue('**********') / **********" in caplog.text
+    if isolation == "in_process":
+        # In its host process a plugin's log lines go to the child's stderr,
+        # which the harness caps and shows nobody (ADR-0019). In-process they
+        # reach the harness's own logging, masked.
+        assert "token is ********** / SecretValue('**********') / **********" in caplog.text
     records = store.list_records(SCOPE, limit=100)
     assert_no_canary("\n".join(r.model_dump_json() for r in records), "the audit log")
     # The event that says a secret was handed over names it and nothing more.
@@ -221,7 +229,7 @@ def test_a_secret_one_tool_was_handed_is_removed_from_every_later_result(leaky, 
 
     settings = Settings.from_env(os.environ)
     document = security.load_policy(settings).document
-    plugin_registry, _ = security.build_registry(settings, document)
+    plugin_registry, _ = security.build_registry(settings, document, environ=os.environ)
     seen: list[object] = []
 
     def parrot(args, ctx):
@@ -515,7 +523,9 @@ def _price_file(tmp_path: Path) -> str:
 
 def test_no_tool_exists_for_budgets_secrets_or_stopping(leaky, db):
     settings = Settings.from_env(os.environ)
-    registry, _ = security.build_registry(settings, security.load_policy(settings).document)
+    registry, _ = security.build_registry(
+        settings, security.load_policy(settings).document, environ=os.environ
+    )
     names = set(registry.names()) | set(builtin_registry().names())
     assert names == {"calculator", WORD_COUNT, REMEMBER}
     for name in names:
@@ -600,7 +610,16 @@ def _imports(path: Path) -> set[str]:
 
 
 def test_budgets_are_changed_from_exactly_one_place():
-    assert _calls({"set_budget", "clear_budget", "release"}) == {
+    found = _calls({"set_budget", "clear_budget", "release"})
+    # The plugin host (ADR-0019) releases its own threading locks. It can't
+    # reach a ledger: plugins/ imports only tools/ and core/, and
+    # test_plugins_import_only_tools_and_core holds that.
+    host = (SRC / "plugins" / "host_process.py").read_text(encoding="utf-8")
+    assert host.count(".release()") == host.count("._write.release()") + host.count(
+        "._busy.release()"
+    )
+    found["release"].discard("plugins/host_process.py")
+    assert found == {
         "set_budget": {"cli/budget.py"},
         "clear_budget": {"cli/budget.py"},
         "release": {"cli/budget.py"},
@@ -712,12 +731,14 @@ def test_the_environment_is_read_for_secrets_in_exactly_one_place():
     assert built == ["cli/secrets.py"]
 
 
-def test_a_secret_is_revealed_only_to_redact_it():
-    """Inside the harness ``reveal()`` is called once: by the runtime, to know
-    which strings to remove from tool results."""
-    assert _calls({"reveal"}) == {"reveal": {"runtime/agent.py"}}
-    agent = (SRC / "runtime" / "agent.py").read_text(encoding="utf-8")
-    assert agent.count(".reveal()") == 1
+def test_a_secret_is_revealed_only_to_redact_it_and_to_hand_it_to_the_plugins_process():
+    """Inside the harness ``reveal()`` is called in two places, once each: by
+    the runtime, to know which strings to remove from tool results, and by
+    the plugin host, to write the secrets of one call into the pipe of the
+    process that runs that call's tool (ADR-0019)."""
+    assert _calls({"reveal"}) == {"reveal": {"runtime/agent.py", "plugins/host_process.py"}}
+    for name in ("runtime/agent.py", "plugins/host_process.py"):
+        assert (SRC / name).read_text(encoding="utf-8").count(".reveal()") == 1, name
 
 
 def test_the_stop_file_is_written_by_the_stop_command_only():
@@ -771,7 +792,14 @@ def test_slice_2_added_nothing_that_runs_code_or_stores_objects():
     banned_modules = {"subprocess", "pickle", "marshal", "shelve", "keyring", "ctypes"}
     for path in sorted(SRC.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
-        assert not (_imports(path) & banned_modules), path
+        # Slice 3 added one recorded exception (ADR-0019): the plugin host
+        # may import subprocess. test_security_invariants.py pins it.
+        allowed = (
+            {"subprocess"}
+            if path.relative_to(SRC).as_posix() == "plugins/host_process.py"
+            else set()
+        )
+        assert _imports(path) & banned_modules == allowed, path
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                 assert node.func.id not in banned_calls, path

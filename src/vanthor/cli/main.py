@@ -213,6 +213,10 @@ def main(
         # and after the run itself): no traceback, the shell's exit code.
         print("\ninterrupted", file=err)
         return EXIT_INTERRUPTED
+    finally:
+        # However the command ended, no plugin's host process outlives it
+        # (ADR-0019).
+        security.close_plugin_hosts()
 
 
 def _dispatch(
@@ -270,7 +274,7 @@ def _cmd_tools(settings: Settings, out: TextIO, err: TextIO) -> int:
     """
     try:
         document = security.load_policy(settings).document
-        registry, _plugins = security.build_registry(settings, document)
+        registry, _plugins = security.build_registry(settings, document, environ=os.environ)
     except (StorageError, PluginError) as exc:
         print(terminal_safe(f"error: {security.error_text(exc)}", keep="\n"), file=err)
         return EXIT_EXECUTION_FAILED
@@ -490,7 +494,7 @@ def _open_security(
     path, scope = settings.database_path(), settings.scope()
     try:
         loaded = security.load_policy(settings)
-        registry, plugins = security.build_registry(settings, loaded.document)
+        registry, plugins = security.build_registry(settings, loaded.document, environ=os.environ)
         audited = loaded.stored is not None or settings.audit
         audit = security.open_store(path) if audited else None
         audit_key = security.open_argument_key(path) if audited else None
@@ -512,6 +516,12 @@ def _open_security(
                     f"[PLUGIN] Loaded {plugin.name} {plugin.version} "
                     f"({len(plugin.tools)} tool(s)) for {scope}"
                 ),
+                file=err,
+            )
+        if plugins and settings.plugin_isolation == "in_process":
+            print(
+                "[PLUGIN] VANTHOR_PLUGIN_ISOLATION=in_process: plugin code runs inside "
+                "VANTHOR's own process, with its API keys and no way to end a stuck tool",
                 file=err,
             )
         if audit is not None:

@@ -8,6 +8,37 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Fixed
 
+- Review fixes for v0.4 slice 3, the plugin host (ADR-0019, section 9, which explains each
+  tradeoff):
+  - Secrets are removed from the whole message of a failed plugin call before it is cut. The
+    host's child used to cut an error's message at 2,000 characters first, so a secret across
+    that cut kept its first half. The child and the parent no longer cut it: the frame's size
+    bounds it, and the runtime redacts and then cuts, as for a result.
+  - A plugin result is measured in bytes of its encoded frame, not in characters. A long
+    non-ASCII result (200,000 Chinese characters) used to pass the character check, overflow
+    the 1 MiB frame, and end the host process, which was reported as `tool_crashed`. One that
+    does not fit now fails that call as `result_too_large` and the process stays up. Frames
+    are written as UTF-8 text instead of ASCII escapes, so such a result costs half the bytes
+    and usually fits.
+  - On Windows the host process is the real interpreter (`sys._base_executable`), not a
+    virtual environment's `python.exe` launcher. The process the harness timed out and
+    terminated was the launcher, not the process running the plugin.
+  - On Windows the host's environment has each variable once. `HTTPS_PROXY` and `https_proxy`
+    are one variable there and were passed as two.
+  - A host process is no longer reaped before its process group is killed (`waitid` with
+    `WNOWAIT` instead of `Popen.poll()`), so the kill can't reach a process that was given the
+    same ID. Startup is under one clock including the writes to the child, so a child that
+    never reads can't block `vanthor` at startup.
+  - A child's error code must be one the child writes (`tool_execution_error`,
+    `invalid_arguments`, `unknown_tool`, `result_too_large`, `tool_crashed`). Any other
+    well-formed code is recorded as `tool_execution_error`, so a plugin can't answer
+    `tool_timeout` or `approval_declined`. A reply's ID must be an integer (`True` is not 1).
+  - The security invariant tests for "nothing in `src/` starts a process" catch
+    `from os import system`, `import os as o`, bare calls, `import asyncio.subprocess`,
+    `_posixsubprocess`, `ProcessPoolExecutor` and importing by a computed name outside the
+    plugin loader. The host's one `Popen` call is pinned as text: the whole argv and the exact
+    keywords. The scanners have their own tests, one per way of writing the forbidden thing.
+    They are a tripwire and not a proof, and the test file says so.
 - Review fixes for v0.4 slice 2 (ADR-0018, section 11):
   - Secrets are removed from a tool's whole result before it is cut to 16,000 characters. A
     secret across the cut used to keep its first half, and one with a quote, a backslash or a
@@ -31,6 +62,9 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Changed
 
+- A hosted plugin tool that raises a `ToolExecutionError` subclass with its own `code` is
+  reported as `tool_execution_error` (the message is unchanged). `host_process.interpreter()`
+  and `CHILD_ERROR_CODES` are new, and the plugin host's frames may contain non-ASCII UTF-8.
 - `BudgetStore.set_budget()` and `clear_budget()` need `expected=`, `SpendingLedger.reserve()`
   takes `spends_nothing=`, `RunUsage` has `cost_ceiling`, `ExecutionOutcome` has `complete`,
   the `secrets.provided` event has `too_short`, and `budget show --json` lists
@@ -238,8 +272,36 @@ All notable changes to VANTHOR are documented here. The format follows
   the source tree), and a real SIGINT sent to `vanthor run` in a child process (POSIX; the
   handler is tested directly everywhere).
 
+- **Plugins run in a host process** (ADR-0019, v0.4 slice 3; the founder's decision of
+  2026-11-26). Each enabled plugin's code runs in a child process of its own, started by
+  `plugins/host_process.py` in Python's isolated mode from a fixed argument list with no shell,
+  in a private temporary directory, with an allowlisted environment that holds no API key and
+  no `VANTHOR_*` variable. Parent and child speak length-prefixed JSON over the child's stdin
+  and stdout, with size caps and strict parsing. The child is sent the bytes that were compared
+  with the approval and checks their digest again. The registry, policy, approval, audit and
+  redaction flow is unchanged: a hosted plugin's tools are ordinary `Tool` objects whose
+  handler sends the call to the child.
+- **A plugin's tool can be ended**: at its timeout, on Ctrl-C and on the stop file, its
+  process group is terminated, then killed after a second, and reaped. The plugin's next call
+  starts a new process from the same approved bytes. No host process outlives its command.
+- **The stop file is checked while a tool runs**, every quarter second, not only before it.
+- **`VANTHOR_PLUGIN_ISOLATION`**: `process` (the default) or `in_process` (plugins inside
+  VANTHOR, as before, for debugging; a run in that mode says so).
+- **The security evaluation suite**, `tests/security/evaluation/`: hostile plugins (reads the
+  API key, patches the policy, lies over the pipe, writes outside its directory, hangs, floods
+  output, crashes, returns `NaN` and forged or oversized frames, starts processes), an
+  injection corpus, and policy fuzzing. Each test states whether it shows a guarantee or a
+  documented limit, and an index test keeps the list complete.
+
 ### Security
 
+- **One recorded exception to "no `subprocess` in `src/`"** (ADR-0019):
+  `plugins/host_process.py`, one `Popen` call. The invariant test pins the file, the names it
+  may use from the module, the absence of a shell and of any other way to start a process, and
+  fails if the allowance grows without AGENTS.md and an ADR saying so.
+- **A plugin's process boundary is not a sandbox.** It runs as the user's account and can read
+  and write files and use the network. SECURITY.md lists the limits and the evaluation suite
+  has a test for each one it can show.
 Fixes from the independent review of v0.4 slice 1 (ADR-0018, "Review fixes"). None was reachable
 by a model alone: each needs write access to the plugin's directory, a hostile plugin, or a
 hostile model output in front of an inattentive person.
@@ -279,6 +341,16 @@ hostile model output in front of an inattentive person.
 
 ### Changed
 
+- **A hosted plugin tool's arguments are validated in the plugin's process, after the policy
+  decision and any approval**, not before them: the argument model is plugin code. A call with
+  invalid arguments is still refused as `invalid_arguments` before the handler runs.
+- **A plugin tool's result must be strict JSON.** A handler that returns `NaN` or an infinity
+  now fails as `tool_crashed` instead of putting the non-JSON text `NaN` in the result.
+- **A plugin's prints and log lines are no longer shown.** They go to its process's stderr,
+  capped at 64 KiB, and appear only as detail when the plugin fails to load.
+- The `plugins enable` question describes the process boundary and what it does not confine.
+- `plugins/loader.py`: `Snapshot`, `take_snapshot`, `rebuild_snapshot` and `load_snapshot` are
+  public, and the snapshot keeps the manifest's bytes and the list of file hashes.
 - `SecretValue` and the `secrets` field are new on `ToolContext`. A manifest that declares the
   `secrets` capability must now name at least one secret, and one that names secrets must
   declare the capability.

@@ -48,7 +48,7 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 | `gateway/` | Gateway | The provider interface and its adapters, streaming, model routing, and usage and cost accounting. Only adapters may import provider SDKs | `ModelProvider`, `StreamingModelProvider`, `ModelRequest`, `ModelResponse`, `ToolSpec`, `StreamEvent`, `StreamAccumulator`, `OllamaProvider`, `AnthropicProvider`, `ArithmeticMockProvider`, `ScriptedMockProvider`, `RoutingProvider`, `Route`, `UsageLedger`, `PriceTable`, `CostReport`, `build_provider`, `OllamaEmbedder` |
 | `tools/` | Nexus (initial) | Tool definitions, registration, argument validation, timed execution, result normalization | `Tool`, `ToolRegistry`, `RiskLevel`, `calculator_tool` |
 | `security/` | Sentinel (initial) | Permission policy (default deny), the per-workspace policy document and its evaluator, and human approval. Pure decisions, no I/O | `PermissionPolicy`, `AllowlistPolicy`, `WorkspacePolicy`, `WorkspacePermissionPolicy`, `PluginGrant`, `ToolRule`, `Approver`, `ApprovalResponse`, `DenyingApprover` |
-| `plugins/` | Nexus | The plugin manifest, discovery of available plugins, and loading the ones a workspace enabled (section 9) | `PluginManifest`, `PluginCandidate`, `PluginSetup`, `discover`, `load`, `code_digest` |
+| `plugins/` | Nexus | The plugin manifest, discovery of available plugins, loading the ones a workspace enabled, and the host process their code runs in (section 9) | `PluginManifest`, `PluginCandidate`, `PluginSetup`, `discover`, `load`, `code_digest`, `host_process.load_hosted` |
 | `context/` | Memory (initial) | Assembles each model request: system prompt, history, tools, and retrieved knowledge as untrusted reference data. Keeps all of it within a budget | `ContextBuilder`, `ContextBudget`, `fit_to_budget`, `render_reference` |
 | `memory/` | Memory (initial) | Durable conversations and project knowledge, isolated by user and workspace: the storage protocols, their SQLite adapters with schema migrations, deterministic chunking, and retrieval (sections 7 and 8). Also workspace policies and the audit log (section 9) | `AuditLog`, `AuditEntry`, `AuditRecord`, `PolicyStore`, `SQLiteSecurityStore`, `SessionStore`, `Scope`, `SessionRecord`, `StoredMessage`, `SQLiteSessionStore`, `KnowledgeStore`, `DocumentRecord`, `SQLiteKnowledgeStore`, `chunk_text`, `KnowledgeRetriever`, `RetrievedChunk`, `Embedder` |
 | `runtime/` | Core | Execution lifecycle, explicit state machine, bounded loop, limits, cancellation | `AgentRuntime`, `Execution`, `ExecutionState`, `ExecutionLimits`, `CancellationToken` |
@@ -258,7 +258,7 @@ A hosted provider brings two things the local ones don't: a vendor SDK and a cre
   emits can change policy, limits or exposed tools during a run. Retrieved project knowledge is
   the same kind of data: it reaches the model as a delimited reference message and reaches nothing
   else (section 8). `tests/security/` enforces these invariants, plus "no
-  eval/exec/subprocess/pickle in src".
+  eval/exec/pickle in src, and subprocess in exactly one file" (the plugin host, ADR-0019).
 
 ## 6. Observability
 
@@ -417,6 +417,8 @@ vanthor run                    (cli/security.py, before the model is called)
   `sys.meta_path` that serves the package and its submodules from the snapshot. Python's own
   file finder, which trusts `__pycache__`, never sees an approved plugin. Links, pipes and
   devices inside a package are refused before anything is opened.
+- **A plugin's code runs in a host process** (ADR-0019, below). With
+  `VANTHOR_PLUGIN_ISOLATION=in_process` it runs inside VANTHOR instead, for debugging.
 - **In-process plugins are trusted code.** Nothing above confines what an imported package does.
   The guarantees are about the model: a plugin's tool exists only in a workspace that enabled
   the plugin, and every call goes through validation, policy, approval, limits and the audit
@@ -456,6 +458,45 @@ vanthor run                    (cli/security.py, before the model is called)
 - **Authentication.** None beyond the OS account. `VANTHOR_USER_ID` and `VANTHOR_WORKSPACE_ID`
   are claims that partition data. The audit log's actor is `os:<account>` or `runtime`, recorded
   and not verified.
+
+### The plugin host process (ADR-0019)
+
+```text
+ VANTHOR (parent)                                      plugin host (child, one per plugin)
+ ───────────────────────────────────────────           ─────────────────────────────────────
+ cli/security.build_registry                            python -I -S -B -X utf8 host_child.py
+   snapshot the package, compare with the grant         cwd: a private temp dir
+   Popen (the one place in src/) ───────────────────►   env: an allowlist, no API key
+   hello {import path}  ────────────────────────────►   sys.path := what the parent sent
+   load  {files, sources, approved digest} ─────────►   recompute the digest, import from the
+                                                        bytes, register(), check the tools
+   proxy Tools: name, risk, approval from the   ◄────   ready {description, schema, timeout}
+   manifest. Only the rest from the child
+ runtime: validate ─► policy ─► approval ─► audit
+   Tool.handler = send the call, wait  ─────────────►   validate with the plugin's own model
+   (timeout, Ctrl-C, stop file: kill the group) ◄────   run the handler, result as JSON
+   redact, events, result to the model
+ end of the command: exit, grace, kill the group, reap, remove the directory
+```
+
+- **The runtime does not know.** It is handed a registry of `Tool` objects. A hosted plugin's
+  tools are proxies whose handler writes the call to the child's pipe. Policy, approval, audit,
+  limits and redaction are the same code paths as for a built-in.
+- **`plugins/host_process.py` is the one file in `src/` that may start a process.** One
+  `Popen`, an argument list of constants, no shell. `tests/security/test_security_invariants.py`
+  pins the exception.
+- **Length-prefixed JSON, both ways.** Four bytes of length, then one JSON object. Every frame
+  from the child is refused on its length before it is read (1 MiB) and parsed strictly. stderr
+  is capped at 64 KiB and otherwise drained.
+- **The parent trusts the manifest, not the child.** What decides a call's fate (name, risk,
+  approval) comes from what a person approved.
+- **Arguments are validated in the child, after the policy decision.** The argument model is
+  plugin code. No plugin code sees a model's arguments for a call that was denied.
+- **A tool can be ended.** The registry's timeout, an interrupt and the stop check (now asked
+  while a tool runs) cancel the handler, which kills the child's process group (terminate,
+  one second, kill) and reaps it. The next call starts a new child from the same snapshot.
+- **A process boundary, not a sandbox.** Same OS account: files and network are not confined.
+  SECURITY.md has the list, and `tests/security/evaluation/` demonstrates each item.
 
 ### Limits, stopping and secrets (ADR-0018, slice 2)
 
@@ -513,7 +554,7 @@ adapter (ADR-0014 section 7), retry backoff, an async HTTP client for Ollama str
 compacting old history, session and knowledge retention and encryption at rest, agents,
 an HTTP API, a scheduler, multi-agent orchestration, sandboxed code execution, spending limits
 per user across workspaces, routing with health memory. From the v0.4 plan
-(ADR-0018): process isolation for plugins, a secret store other than environment variables
-(keyring), authentication, killing a tool that is running, plugin event handlers and integrations, policy rules per agent or
-per argument, audit export and anchoring, and the security evaluation suite. Each has a home in the
+(ADR-0018, ADR-0019): a file and network sandbox for the plugin host, resource limits for it, ending a plugin's process tree on Windows, a secret store other than environment variables
+(keyring), authentication, killing a built-in tool that is running, plugin event handlers and integrations, policy rules per agent or
+per argument, and audit export and anchoring. Each has a home in the
 roadmap, and none of them requires changing the loop's contract.

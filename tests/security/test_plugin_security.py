@@ -220,7 +220,7 @@ def test_one_workspaces_grants_do_not_apply_in_another_even_with_the_tools_prese
     assert cli("plugins", "enable", EXAMPLE_PLUGIN, "--yes")[0] == EXIT_OK
     alpha, beta = workspace("alpha"), workspace("beta")
     alpha_document = security.load_policy(alpha).document
-    registry, _ = security.build_registry(alpha, alpha_document)
+    registry, _ = security.build_registry(alpha, alpha_document, environ=os.environ)
     assert WORD_COUNT in registry and REMEMBER in registry
 
     beta_policy = security.workspace_policy(beta, security.load_policy(beta).document)
@@ -254,7 +254,7 @@ def test_a_plugin_tool_gets_only_the_capabilities_its_workspace_granted(
     assert cli("plugins", "enable", "probe", "--yes")[0] == EXIT_OK
     settings = workspace("alpha")
     document = security.load_policy(settings).document
-    registry, _ = security.build_registry(settings, document)
+    registry, _ = security.build_registry(settings, document, environ=os.environ)
     provider = ScriptedMockProvider(
         [
             tool_use(
@@ -315,7 +315,7 @@ def test_nothing_a_model_outputs_can_change_policy(db, tmp_path):
     before = read_stored_policy(db, scope)
     assert before is not None
     loaded = security.load_policy(settings)
-    registry, _ = security.build_registry(settings, loaded.document)
+    registry, _ = security.build_registry(settings, loaded.document, environ=os.environ)
     store = SQLiteSecurityStore(db)
 
     script = [
@@ -381,6 +381,10 @@ def test_a_tool_is_handed_nothing_that_reaches_policy_plugins_or_the_audit_log(
     a plugin's code can import by itself: an enabled plugin is trusted code
     (ADR-0018 section 1), and only a process boundary would change that.
     """
+    # The spy below reports through this process's builtins, so the plugin
+    # has to run in this process. What a handler is handed in a host process
+    # is checked in tests/security/evaluation/.
+    monkeypatch.setenv("VANTHOR_PLUGIN_ISOLATION", "in_process")
     received: list[tuple[object, ...]] = []
     spy = "import builtins\n" + GOOD_BODY.replace(
         'handler=lambda args, ctx: {"text": args.text, "capabilities": sorted(ctx.capabilities)},',
@@ -399,7 +403,9 @@ def test_a_tool_is_handed_nothing_that_reaches_policy_plugins_or_the_audit_log(
     monkeypatch.setenv("VANTHOR_PLUGIN_MODULES", module)
     assert cli("plugins", "enable", "probe", "--yes")[0] == EXIT_OK
     settings = workspace("alpha")
-    registry, _ = security.build_registry(settings, security.load_policy(settings).document)
+    registry, _ = security.build_registry(
+        settings, security.load_policy(settings).document, environ=os.environ
+    )
     store = security.open_store(db)
     provider = ScriptedMockProvider(
         [tool_use(ToolCall(id="c1", name="probe_echo", arguments={"text": "hi"})), final("ok")]
@@ -458,7 +464,9 @@ def test_no_tool_takes_the_harness_as_an_argument(db):
     example tool has a parameter that could hold anything but data."""
     assert cli("plugins", "enable", EXAMPLE_PLUGIN, "--yes")[0] == EXIT_OK
     settings = workspace("alpha")
-    registry, _ = security.build_registry(settings, security.load_policy(settings).document)
+    registry, _ = security.build_registry(
+        settings, security.load_policy(settings).document, environ=os.environ
+    )
     assert len(registry.names()) == 3
     for name in registry.names():
         tool = registry.get(name)
@@ -540,14 +548,14 @@ def test_a_plugin_cannot_shadow_a_builtin_or_another_plugins_tool(db, plugin_fac
         ),
     )
     with pytest.raises(PluginError, match="whose name belongs to plugin notes-extra"):
-        security.build_registry(settings, forced)
+        security.build_registry(settings, forced, environ=os.environ)
     assert intruder not in sys.modules
 
     # And with the prefix rule out of the way entirely, the last line still
     # holds: the registry takes one tool per name.
     monkeypatch.setattr(security, "prefix_conflict", lambda manifest, others: None)
     with pytest.raises(PluginError, match="already registered"):
-        security.build_registry(settings, forced)
+        security.build_registry(settings, forced, environ=os.environ)
 
 
 def test_enabling_and_inspecting_never_import_plugin_code(db, monkeypatch):
@@ -568,7 +576,9 @@ def test_enabling_and_inspecting_never_import_plugin_code(db, monkeypatch):
         assert EXAMPLE_MODULE not in sys.modules, argv
 
 
-def test_a_workspace_without_the_plugin_never_imports_it(db, monkeypatch):
+@pytest.mark.parametrize("isolation", ["process", "in_process"])
+def test_a_workspace_without_the_plugin_never_imports_it(db, monkeypatch, isolation):
+    monkeypatch.setenv("VANTHOR_PLUGIN_ISOLATION", isolation)
     assert cli("plugins", "enable", EXAMPLE_PLUGIN, "--yes")[0] == EXIT_OK
     monkeypatch.delitem(sys.modules, EXAMPLE_MODULE, raising=False)
     monkeypatch.setenv("VANTHOR_WORKSPACE_ID", "beta")
@@ -576,7 +586,9 @@ def test_a_workspace_without_the_plugin_never_imports_it(db, monkeypatch):
     assert EXAMPLE_MODULE not in sys.modules
     monkeypatch.setenv("VANTHOR_WORKSPACE_ID", "alpha")
     assert cli(*DEMO, "--quiet")[0] == EXIT_OK
-    assert EXAMPLE_MODULE in sys.modules
+    # In a host process (the default) the plugin's code never enters this
+    # process at all, even where it is enabled (ADR-0019).
+    assert (EXAMPLE_MODULE in sys.modules) is (isolation == "in_process")
 
 
 def test_the_actor_is_a_sanitized_account_name(monkeypatch):
@@ -649,18 +661,37 @@ def test_only_the_plugin_loader_imports_a_module_by_name():
     assert offenders == ["plugins/loader.py"]
 
 
-def test_nothing_in_src_changes_sys_path():
+def test_nothing_in_src_changes_this_processes_sys_path():
+    """VANTHOR never adds to its own import path. Two files in the plugin host
+    name ``sys.path`` in code, and neither changes this process's (ADR-0019):
+    ``host_process.py`` reads it, to tell a child where VANTHOR's modules
+    are, and ``host_child.py`` sets it once, in the child process, which was
+    started with no import path beyond the standard library."""
+    used: dict[str, list[str]] = {}
     for path in sorted(SRC.rglob("*.py")):
         source = path.read_text(encoding="utf-8")
-        assert "sys.path" not in source or path.name == "loader.py", path
-    loader = ast.parse((SRC / "plugins" / "loader.py").read_text(encoding="utf-8"))
-    for node in ast.walk(loader):  # the loader only mentions it, in its docstring
-        assert not (
-            isinstance(node, ast.Attribute)
-            and node.attr == "path"
-            and isinstance(node.value, ast.Name)
-            and node.value.id == "sys"
-        )
+        name = path.relative_to(SRC).as_posix()
+        mentions = name in {
+            "plugins/loader.py",
+            "plugins/host_process.py",
+            "plugins/host_child.py",
+        }
+        assert "sys.path" not in source or mentions, path
+        for node in ast.walk(ast.parse(source)):
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr == "path"
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "sys"
+            ):
+                used.setdefault(name, []).append(type(node.ctx).__name__)
+    # The loader only mentions it, in its docstring. Each host file uses it
+    # in exactly one line.
+    assert used == {"plugins/host_process.py": ["Load"], "plugins/host_child.py": ["Load"]}
+    child = (SRC / "plugins" / "host_child.py").read_text(encoding="utf-8")
+    assert child.count("sys.path") == 1 and "    sys.path[:] = " in child
+    parent = (SRC / "plugins" / "host_process.py").read_text(encoding="utf-8")
+    assert parent.count("sys.path") == 1 and " for entry in sys.path if " in parent
 
 
 def test_a_policy_is_stored_from_exactly_one_place():

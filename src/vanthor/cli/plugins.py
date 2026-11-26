@@ -30,6 +30,30 @@ from vanthor.tools.base import PLUGIN_NAME_PATTERN, RiskLevel
 EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
 
 
+# What a person is told before they are asked, by where the plugin's code
+# will run (ADR-0019). Neither says "sandbox", because neither is one.
+_ENFORCED = (
+    "The list above is what it declares, not a limit VANTHOR enforces\non its code. "
+    "What VANTHOR does enforce: the model can reach only the tools listed, only\nin "
+    "this workspace, and only as the workspace's policy allows."
+)
+_TRUST = {
+    "process": (
+        "\nEnabling a plugin means trusting its code. It runs in a process of its own, as "
+        "you. That\nkeeps it out of VANTHOR's memory and environment (it is not handed "
+        "your API keys) and\nlets VANTHOR end a tool that hangs. It is not a sandbox: the "
+        "plugin can still do what\nthis account can, reading and writing your files and "
+        "using the network included.\n" + _ENFORCED
+    ),
+    "in_process": (
+        "\nEnabling a plugin means trusting its code. With VANTHOR_PLUGIN_ISOLATION="
+        "in_process it runs\ninside VANTHOR, as you, and can do anything this account "
+        "can: read files, use the network,\nread environment variables (API keys "
+        "included).\n" + _ENFORCED
+    ),
+}
+
+
 def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     plugins = sub.add_parser(
         "plugins", help="list, show, enable and disable plugins for this workspace"
@@ -249,15 +273,7 @@ def _enable(
 
     for line in _describe(candidate):
         print(terminal_safe(line), file=err)
-    print(
-        "\nEnabling a plugin means trusting its code. It runs inside VANTHOR, as you, and "
-        "can do\nanything this account can: read files, use the network, read "
-        "environment variables\n(API keys included). The list above is what it "
-        "declares, not a limit VANTHOR enforces\non its code. What VANTHOR does enforce: "
-        "the model can reach only the tools listed, only\nin this workspace, and only "
-        "as the workspace's policy allows.",
-        file=err,
-    )
+    print(_TRUST[settings.plugin_isolation], file=err)
     # Pinned before the question is asked: the approval is for what was on
     # disk when it was shown, not for what is there a moment later.
     grant = PluginGrant(

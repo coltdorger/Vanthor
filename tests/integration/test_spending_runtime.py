@@ -263,25 +263,42 @@ def test_a_cancelled_and_a_timed_out_run_settle(ledger):
     budget(ledger, "day", "1000")
 
     class Slow:
+        """Never answers, and says when its call has begun."""
+
         name = "mock"
 
+        def __init__(self) -> None:
+            self.started = threading.Event()
+
         async def complete(self, request: ModelRequest) -> ModelResponse:
+            self.started.set()
             await asyncio.sleep(30)
             raise AssertionError("unreachable")
 
+    # The test is about a call that was in flight, so each run must reach its
+    # call first. A 50 ms timeout, or a cancel after 50 ms, sometimes ended a
+    # run on the Windows runner before it had called the model, and then the
+    # cost was rightly known (nothing was sent).
+    slow = Slow()
     timed_out = Harness(
-        Slow(),
-        limits=ExecutionLimits(timeout_seconds=0.05, max_cost=D(7)),
+        slow,
+        limits=ExecutionLimits(timeout_seconds=0.5, max_cost=D(7)),
         prices=PRICES,
         spending=ledger,
     )
     assert timed_out.run().state is S.TIMED_OUT
+    assert slow.started.is_set(), "the run timed out before its model call"
 
-    cancelled = harness(Slow(), ledger, max_cost="9")
+    waiting = Slow()
+    cancelled = harness(waiting, ledger, max_cost="9")
 
     async def scenario() -> None:
         task = asyncio.create_task(cancelled.runtime.run("x"))
-        await asyncio.sleep(0.05)
+        for _ in range(500):
+            if waiting.started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert waiting.started.is_set(), "the run never reached its model call"
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
