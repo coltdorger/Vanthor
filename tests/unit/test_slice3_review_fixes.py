@@ -792,9 +792,16 @@ def test_m3_a_version_no_statement_was_written_for_is_refused_with_what_to_do(db
 
 
 def test_m3_every_version_since_the_agents_tables_has_a_way_to_be_read():
-    """The one who adds migration 11 meets this test: a look at a version 10
+    """The one who adds migration 12 meets this test: a look at a version 11
     database then needs its own statements (or the refusal above, said on
     purpose). Until this is decided, the versions are exactly these.
+
+    Decided for migration 11 (ADR-0021, section 11): a version 10 database
+    is read as it is. Migration 11 added one table and changed no column. A
+    look uses the statement of before that table where today's names it
+    (which task is due), and finds no delegation, which is true of such a
+    database. ``tests/unit/test_delegation.py`` shows that a look at a
+    version 10 database gives the rows a migrated one gives.
 
     Decided for migration 10 (ADR-0020, section 12.7): a version 9 database
     is read as it is, with the newest statements. Migration 10 added a
@@ -802,5 +809,5 @@ def test_m3_every_version_since_the_agents_tables_has_a_way_to_be_read():
     a look uses names either. ``tests/unit/test_retention.py`` shows that a
     look at a version 9 database gives the rows a migrated one gives."""
     assert OLDEST_READABLE_VERSION == 7
-    assert list(range(OLDEST_READABLE_VERSION, LATEST_VERSION + 1)) == [7, 8, 9, 10]
-    assert sorted(READABLE_VERSIONS) == [7, 8, 9, 10]
+    assert list(range(OLDEST_READABLE_VERSION, LATEST_VERSION + 1)) == [7, 8, 9, 10, 11]
+    assert sorted(READABLE_VERSIONS) == [7, 8, 9, 10, 11]

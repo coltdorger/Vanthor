@@ -91,7 +91,7 @@ import contextlib
 import hashlib
 import json
 import re
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from re import fullmatch
@@ -123,6 +123,7 @@ from vanthor.memory.audit import (
     AuditLog,
     arguments_digest,
 )
+from vanthor.memory.delegated import DelegatedResult
 from vanthor.memory.retrieval import Retriever
 from vanthor.memory.store import IDENTIFIER_PATTERN, Scope, SessionRecord, SessionStore
 from vanthor.memory.usage import Reservation, RunRecord, RunUsage, SpendingLedger, UsageLine
@@ -301,9 +302,14 @@ class AgentRuntime:
         tools: frozenset[str] | None = None,
         limits: ExecutionLimits | None = None,
         cancel: CancellationToken | None = None,
+        delegated: Sequence[DelegatedResult] = (),
     ) -> Execution:
         """Run one objective to a terminal state. Never raises for runtime
-        failures; inspect ``execution.state`` and ``execution.error_code``."""
+        failures; inspect ``execution.state`` and ``execution.error_code``.
+
+        ``delegated`` is what other agents answered for this run's task
+        (ADR-0021). The runtime shows it to the model as untrusted data and
+        does nothing else with it: it does not know where it came from."""
         if not objective.strip():
             raise ValueError("objective must not be empty")
         available = frozenset(self._registry.names()) if tools is None else tools
@@ -318,6 +324,7 @@ class AgentRuntime:
             available_tools=available,
             limits=limits or self._limits,
             cost=self._prices.cost_of(()),
+            delegated=tuple(delegated),
         )
         token = cancel or CancellationToken()
         self._emit(
@@ -330,6 +337,22 @@ class AgentRuntime:
             limits=execution.limits.model_dump(mode="json"),
         )
         execution.messages.append(Message.user(objective))
+        if execution.delegated:
+            # Which answers this run is shown, and how much of each: never
+            # the text. `vanthor agents task` prints a child's answer.
+            self._emit(
+                execution,
+                EventType.DELEGATED_RESULTS,
+                results=[
+                    {
+                        "task": result.task_id,
+                        "agent": result.agent_id,
+                        "status": result.status,
+                        "chars": len(result.result or ""),
+                    }
+                    for result in execution.delegated
+                ],
+            )
         self._transition(execution, _S.RUNNING)
 
         # From here until the run has reached its end, an interrupt of the
@@ -799,7 +822,11 @@ class AgentRuntime:
     def _report_trimming(self, execution: Execution, request: ModelRequest) -> None:
         """Say so when the context budget left part of the history out."""
         # The reference message is in the request and not in the conversation.
-        sent = len(request.messages) - (1 if execution.knowledge else 0)
+        sent = (
+            len(request.messages)
+            - (1 if execution.knowledge else 0)
+            - (1 if execution.delegated else 0)
+        )
         dropped = len(execution.messages) - sent
         if dropped > 0 and dropped != execution.context_dropped:
             self._emit(
@@ -816,6 +843,7 @@ class AgentRuntime:
             model=execution.model,
             messages=execution.messages,
             knowledge=execution.knowledge,
+            delegated=execution.delegated,
             tools=[
                 tool.spec()
                 for name in sorted(execution.available_tools)

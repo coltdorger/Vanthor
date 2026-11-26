@@ -562,6 +562,50 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 10",
         ),
     ),
+    Migration(
+        # Delegation (ADR-0021, slice 1). One row per task that another
+        # task's run delegated: which run of which task asked for it, the
+        # first task of its tree, how deep it is, whose budget its runs are
+        # counted against, and the ceiling of what its runs may do. The task
+        # itself is an ordinary row of agent_tasks, and no column of that
+        # table changes: a task with no row here was queued by a person, a
+        # schedule or a trigger, as before.
+        # No foreign key to agent_tasks, on purpose: a prune removes a
+        # finished task (ADR-0020, section 12.1) and this row stays, as the
+        # audit log's records of the same delegation do. It holds no
+        # objective and no answer.
+        version=11,
+        name="delegated tasks",
+        statements=(
+            """
+            CREATE TABLE agent_delegations (
+                user_id         TEXT    NOT NULL,
+                workspace_id    TEXT    NOT NULL,
+                task_id         TEXT    NOT NULL,
+                agent_id        TEXT    NOT NULL,
+                parent_task_id  TEXT    NOT NULL,
+                parent_agent_id TEXT    NOT NULL,
+                parent_run      INTEGER NOT NULL CHECK (parent_run >= 1),
+                root_task_id    TEXT    NOT NULL,
+                depth           INTEGER NOT NULL CHECK (depth >= 1),
+                payer_agent_id  TEXT    NOT NULL,
+                authority       TEXT    NOT NULL,
+                created_at      TEXT    NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, task_id),
+                CHECK (task_id != parent_task_id)
+            )
+            """,
+            """
+            CREATE INDEX agent_delegations_by_parent
+                ON agent_delegations (user_id, workspace_id, parent_task_id)
+            """,
+            """
+            CREATE INDEX agent_delegations_by_root
+                ON agent_delegations (user_id, workspace_id, root_task_id)
+            """,
+            "PRAGMA user_version = 11",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

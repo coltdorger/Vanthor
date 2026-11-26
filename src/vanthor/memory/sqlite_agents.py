@@ -40,7 +40,7 @@ import hmac
 import re
 import secrets
 import uuid
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -183,7 +183,14 @@ OLDEST_READABLE_VERSION = 7
 # column to the usage ledger and a table of pruned keys, and no statement a
 # look uses names either (ADR-0020, section 12.7). Whoever adds migration 11
 # decides again, and a test fails until this says how version 10 is read.
-READABLE_VERSIONS: frozenset[int] = frozenset({7, 8, 9, 10})
+# Version 10 is read as it is too (ADR-0021, section 11): migration 11 added
+# one table, ``agent_delegations``, and changed no column. A look at a
+# version 10 database uses the statements of before that table existed
+# where today's name it (:data:`_SQL_NEXT_DUE_BEFORE_11`), and treats the
+# database as having no delegations, which is true of it.
+READABLE_VERSIONS: frozenset[int] = frozenset({7, 8, 9, 10, 11})
+# The schema version from which a task can have been delegated.
+DELEGATION_VERSION = 11
 _TASK_COLUMNS_BEFORE_8 = (
     "id, agent_id, objective, status, attempts, max_attempts, runs, available_at, created_at, "
     "updated_at, started_at, finished_at, lease_owner, lease_expires_at, execution_id, result, "
@@ -206,12 +213,42 @@ _SQL_GET_TASK_V7 = f"SELECT {_TASK_COLUMNS_V7} FROM agent_tasks {_TASK_WHERE}"  
 _SQL_GET_TASK_V8 = f"SELECT {_TASK_COLUMNS_V8} FROM agent_tasks {_TASK_WHERE}"  # noqa: S608 - constants only
 _SQL_LIST_TASKS_V7 = f"SELECT {_TASK_COLUMNS_V7} FROM agent_tasks {_TASKS_WHERE}"  # noqa: S608 - constants only
 _SQL_LIST_TASKS_V8 = f"SELECT {_TASK_COLUMNS_V8} FROM agent_tasks {_TASKS_WHERE}"  # noqa: S608 - constants only
-_SQL_NEXT_DUE = (
+_SQL_NEXT_DUE_BEFORE_11 = (
     "SELECT id, agent_id FROM agent_tasks "
     "WHERE user_id = ? AND workspace_id = ? AND status = 'queued' AND available_at <= ? "
     "AND (? IS NULL OR agent_id = ?) AND agent_id IN ("
     "SELECT id FROM agents WHERE user_id = ? AND workspace_id = ? AND status = 'enabled') "
     "ORDER BY queue_seq"
+)
+# The same, and not a task that waits for a child (ADR-0021): a task whose
+# run delegated is back in the queue, and is not due while a task it
+# delegated is still queued or running. Nothing wakes it: this is asked
+# again at every look, so there is no moment at which a child has ended and
+# its parent was not told. A child whose row is gone (a prune) holds nobody.
+_SQL_NEXT_DUE = (
+    "SELECT id, agent_id FROM agent_tasks "
+    "WHERE user_id = ? AND workspace_id = ? AND status = 'queued' AND available_at <= ? "
+    "AND (? IS NULL OR agent_id = ?) AND agent_id IN ("
+    "SELECT id FROM agents WHERE user_id = ? AND workspace_id = ? AND status = 'enabled') "
+    "AND id NOT IN ("
+    "SELECT parent_task_id FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
+    "AND task_id IN (SELECT id FROM agent_tasks WHERE user_id = ? AND workspace_id = ? "
+    "AND status IN ('queued', 'running'))) "
+    "ORDER BY queue_seq"
+)
+# Whether a task has a child that is not over. The claim asks this under the
+# write lock: what a look saw may have changed since.
+_SQL_OPEN_CHILD = (
+    "SELECT 1 FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
+    "AND parent_task_id = ? AND task_id IN ("
+    "SELECT id FROM agent_tasks WHERE user_id = ? AND workspace_id = ? "
+    "AND status IN ('queued', 'running')) LIMIT 1"
+)
+# How many tasks one run of a task delegated. A run that delegated and
+# completed does not complete its task: it goes back to the queue.
+_SQL_DELEGATED_BY_RUN = (
+    "SELECT COUNT(*) FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
+    "AND parent_task_id = ? AND parent_run = ?"
 )
 _SQL_EXPIRED_TASKS = (
     "SELECT id FROM agent_tasks "
@@ -644,6 +681,7 @@ class SQLiteAgentStore:
         *,
         agent_id: str | None = None,
         skip_agents: Collection[str] = (),
+        skip_tasks: Collection[str] = (),
     ) -> TaskRecord | None:
         key = (scope.user_id, scope.workspace_id)
         with self._database.transaction(write=False) as connection:
@@ -656,11 +694,22 @@ class SQLiteAgentStore:
                 for row in connection.execute(_SQL_RUNNING_AGENTS, key).fetchall()
                 if _one_at_a_time(connection, scope, str(row[0]))
             }
-            cursor = connection.execute(
-                _SQL_NEXT_DUE, (*key, _stamp(self._clock()), agent_id, agent_id, *key)
-            )
+            if readable_version(self._database, connection) < DELEGATION_VERSION:
+                cursor = connection.execute(
+                    _SQL_NEXT_DUE_BEFORE_11,
+                    (*key, _stamp(self._clock()), agent_id, agent_id, *key),
+                )
+            else:
+                cursor = connection.execute(
+                    _SQL_NEXT_DUE,
+                    (*key, _stamp(self._clock()), agent_id, agent_id, *key, *key, *key),
+                )
             found = next(
-                (str(row[0]) for row in cursor if row[1] not in skip_agents and row[1] not in held),
+                (
+                    str(row[0])
+                    for row in cursor
+                    if row[1] not in skip_agents and row[1] not in held and row[0] not in skip_tasks
+                ),
                 None,
             )
             cursor.close()
@@ -685,6 +734,13 @@ class SQLiteAgentStore:
             now = self._clock()
             task = _get_task(connection, scope, task_id)
             if task is None or not task.is_due(now):
+                return None
+            if (
+                readable_version(self._database, connection) >= DELEGATION_VERSION
+                and connection.execute(_SQL_OPEN_CHILD, (*key, task_id, *key)).fetchone()
+                is not None
+            ):
+                # It waits for a task it delegated (ADR-0021).
                 return None
             agent = _get_agent(connection, scope, task.agent_id)
             if agent is None or agent.status != "enabled" or agent.revision != agent_revision:
@@ -794,7 +850,29 @@ class SQLiteAgentStore:
             error_code, error_message = outcome.error_code, outcome.error_message
             delay = retry_delay_seconds
             status: TaskStatus
-            if completed:
+            # A run that delegated (ADR-0021) and completed has not answered
+            # its task: it asked someone else. The runtime can't suspend a
+            # run, so the run is over and the task is not. It goes back to
+            # the queue, is not due while a child of it is unfinished, and
+            # its next run is shown what the children answered. The attempt
+            # is given back: nothing failed. How often this can happen is
+            # bounded where a delegation is made (MAX_DELEGATIONS_PER_TASK).
+            delegated = (
+                int(
+                    connection.execute(
+                        _SQL_DELEGATED_BY_RUN, (*key, task_id, task.runs)
+                    ).fetchone()[0]
+                )
+                if completed and readable_version(self._database, connection) >= DELEGATION_VERSION
+                else 0
+            )
+            if delegated:
+                status, error_code, error_message = "queued", "", ""
+                attempts, delay = task.attempts - 1, 0.0
+                # The attempt is given back, and the run's row and the audit
+                # record say so: ``counted`` means "used up an attempt".
+                counted = False
+            elif completed:
                 status, error_code, error_message = "completed", "", ""
             elif handed_back and hand_backs >= MAX_HAND_BACKS:
                 # Bounded: a task nobody can start is not claimed forever.
@@ -824,7 +902,9 @@ class SQLiteAgentStore:
                     _stamp(available),
                     None if status == "queued" else _stamp(now),
                     outcome.execution_id,
-                    outcome.result if completed else None,
+                    # What a run said when it delegated is not its task's
+                    # answer, and is not kept as one.
+                    outcome.result if completed and not delegated else None,
                     error_code,
                     error_message,
                     _stamp(now),
@@ -866,6 +946,7 @@ class SQLiteAgentStore:
                         "state": outcome.state,
                         "counted": counted,
                         "status": status,
+                        **({"delegated": delegated} if delegated else {}),
                     },
                 ),
                 now,
@@ -891,6 +972,7 @@ class SQLiteAgentStore:
                 accepted=True,
                 task=ended,
                 handed_back=handed_back,
+                delegated=delegated,
                 fired=fired,
                 trigger_notices=notices,
             )
@@ -1214,6 +1296,8 @@ def insert_task(
     missed: int = 0,
     trigger_id: str = "",
     source: TaskRecord | None = None,
+    delegation: Mapping[str, object] | None = None,
+    delegated_by: TaskRecord | None = None,
 ) -> str:
     """Add a queued task and its audit record, inside the caller's write
     transaction. The one place a task row is created, whoever queues it: a
@@ -1223,13 +1307,26 @@ def insert_task(
     ``source`` is the task whose ending a trigger answers. The new task is
     one deeper in that task's chain, and the chain's first task is carried
     on: both are worked out here, from the stored row, so no caller can
-    hand in a depth of its own."""
+    hand in a depth of its own.
+
+    ``delegation`` is what the audit record of a delegated task says about
+    where it came from (ADR-0021). The store that delegates works it out,
+    under the same write lock, and writes the delegation's own row.
+
+    ``delegated_by`` is the task whose run delegated the new one. The new
+    task is part of that task's chain: it carries the same first task and
+    the same depth (a delegation is not a follow-up, so it is not deeper).
+    So the tasks a trigger queues and the tasks a run delegates are counted
+    in one chain, and neither starts the other's bounds afresh."""
     key = (scope.user_id, scope.workspace_id)
     task_id = f"tsk_{uuid.uuid4().hex[:16]}"
     attempts = agent.config.max_attempts if max_attempts is None else max_attempts
     chained = bool(trigger_id) and source is not None
     root = (source.chain_root or source.id) if chained and source is not None else ""
     depth = source.chain_depth + 1 if chained and source is not None else 0
+    if delegated_by is not None and not chained:
+        root = delegated_by.chain_root or delegated_by.id
+        depth = delegated_by.chain_depth
     (sequence,) = connection.execute(_SQL_NEXT_QUEUE_SEQ, key).fetchone()
     connection.execute(
         _SQL_INSERT_TASK,
@@ -1265,6 +1362,8 @@ def insert_task(
         }
     if chained and source is not None:
         data |= {"trigger": trigger_id, "source_task": source.id, "depth": depth}
+    if delegation:
+        data |= delegation
     append_record(connection, scope, AuditEntry(type=TASK_ENQUEUED, actor=actor, data=data), now)
     return task_id
 
@@ -1332,7 +1431,8 @@ def fire_triggers(
                     why = (
                         "chain_limit",
                         f"the chain that began with task {root} already has {MAX_CHAIN_TASKS} "
-                        "triggered tasks, and that is as many as one chain may have",
+                        "triggered or delegated tasks, and that is as many as one chain may "
+                        "have",
                     )
                 elif target is None or target.status != "enabled":
                     why = (
@@ -1504,6 +1604,9 @@ def _agent_entry(
                 ),
                 "config_sha256": config_hash(document),
                 "confirmation": confirmation,
+                # Who it may hand work to is a decision like its tools
+                # (ADR-0021). Named only when there is someone.
+                **({"delegates": list(config.delegates)} if config.delegates else {}),
             },
         )
     except ValueError as exc:
@@ -1612,8 +1715,17 @@ def _run_record(row: tuple[object, ...]) -> RunRecord:
 def _metrics(agent_id: str, tasks: dict[str, int], runs: list[RunRecord]) -> AgentMetrics:
     """Add up one agent's runs. Amounts are added as decimals, per currency."""
     in_progress = [run for run in runs if run.outcome == RUNNING]
-    handed_back = [run for run in runs if run.outcome != RUNNING and not run.counted]
-    ended = [run for run in runs if run.outcome != RUNNING and run.counted]
+    # A run that completed and was not counted delegated (ADR-0021): its
+    # attempt was given back, and it is a run like any other in every sum
+    # here. A hand-back never completed.
+    ended = [
+        run for run in runs if run.outcome != RUNNING and (run.counted or run.outcome == COMPLETED)
+    ]
+    handed_back = [
+        run
+        for run in runs
+        if run.outcome != RUNNING and not run.counted and run.outcome != COMPLETED
+    ]
     abandoned = [run for run in ended if run.outcome == ABANDONED]
     completed = [run for run in ended if run.outcome == COMPLETED]
     timed = [

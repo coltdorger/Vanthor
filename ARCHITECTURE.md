@@ -50,15 +50,16 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 | `security/` | Sentinel (initial) | Permission policy (default deny), the per-workspace policy document and its evaluator, and human approval. Pure decisions, no I/O | `PermissionPolicy`, `AllowlistPolicy`, `WorkspacePolicy`, `WorkspacePermissionPolicy`, `PluginGrant`, `ToolRule`, `Approver`, `ApprovalResponse`, `DenyingApprover` |
 | `plugins/` | Nexus | The plugin manifest, discovery of available plugins, loading the ones a workspace enabled, and the host process their code runs in (section 9) | `PluginManifest`, `PluginCandidate`, `PluginSetup`, `discover`, `load`, `code_digest`, `host_process.load_hosted` |
 | `context/` | Memory (initial) | Assembles each model request: system prompt, history, tools, and retrieved knowledge as untrusted reference data. Keeps all of it within a budget | `ContextBuilder`, `ContextBudget`, `fit_to_budget`, `render_reference` |
-| `memory/` | Memory (initial) | Durable conversations and project knowledge, isolated by user and workspace: the storage protocols, their SQLite adapters with schema migrations, deterministic chunking, and retrieval (sections 7 and 8). Also workspace policies and the audit log (section 9), and registered agents with their task queue, run history, schedules, triggers and the stored event log of their runs (section 10) | `AgentRegistry`, `TaskQueue`, `AgentConfig`, `TaskRecord`, `Claim`, `RunRecord`, `SQLiteAgentStore`, `ScheduleStore`, `ScheduleSpec`, `ScheduleRecord`, `SQLiteScheduleStore`, `TriggerStore`, `TriggerRecord`, `SQLiteTriggerStore`, `RunLog`, `EventRow`, `StoredEvent`, `stored_data`, `SQLiteRunLog`, `AuditLog`, `AuditEntry`, `AuditRecord`, `PolicyStore`, `SQLiteSecurityStore`, `SessionStore`, `Scope`, `SessionRecord`, `StoredMessage`, `SQLiteSessionStore`, `KnowledgeStore`, `DocumentRecord`, `SQLiteKnowledgeStore`, `chunk_text`, `KnowledgeRetriever`, `RetrievedChunk`, `Embedder` |
+| `memory/` | Memory (initial) | Durable conversations and project knowledge, isolated by user and workspace: the storage protocols, their SQLite adapters with schema migrations, deterministic chunking, and retrieval (sections 7 and 8). Also workspace policies and the audit log (section 9), and registered agents with their task queue, run history, schedules, triggers and the stored event log of their runs (section 10), and delegations between agents (section 11) | `Delegations`, `DelegationRecord`, `Authority`, `DelegatedResult`, `SQLiteDelegationStore`, `AgentRegistry`, `TaskQueue`, `AgentConfig`, `TaskRecord`, `Claim`, `RunRecord`, `SQLiteAgentStore`, `ScheduleStore`, `ScheduleSpec`, `ScheduleRecord`, `SQLiteScheduleStore`, `TriggerStore`, `TriggerRecord`, `SQLiteTriggerStore`, `RunLog`, `EventRow`, `StoredEvent`, `stored_data`, `SQLiteRunLog`, `AuditLog`, `AuditEntry`, `AuditRecord`, `PolicyStore`, `SQLiteSecurityStore`, `SessionStore`, `Scope`, `SessionRecord`, `StoredMessage`, `SQLiteSessionStore`, `KnowledgeStore`, `DocumentRecord`, `SQLiteKnowledgeStore`, `chunk_text`, `KnowledgeRetriever`, `RetrievedChunk`, `Embedder` |
+| `agents/` | Agents (initial) | What one agent can do with another: the `delegate` tool, built for one claimed task (section 11). Imports `memory`, `tools` and `core`, and only `cli` imports it | `delegate_tool`, `DelegateArguments`, `DelegationRefused` |
 | `runtime/` | Core | Execution lifecycle, explicit state machine, bounded loop, limits, cancellation | `AgentRuntime`, `Execution`, `ExecutionState`, `ExecutionLimits`, `CancellationToken` |
 | `observability/` | Sentinel / Command | Structured events and pluggable sinks | `Event`, `EventType`, `EventBus`, `ConsoleSink`, `JsonlSink`, `MemorySink` |
 | `config/` | — | Validated settings from `VANTHOR_*` environment variables | `Settings` |
 | `cli/` | Terminal (initial) | The `vanthor` command and demo scenarios. The only place that reads user files (`knowledge add`), loads plugins, stores a policy and asks a person (`ConsoleApprover`). Also the worker that runs queued tasks and queues what schedules owe (`agents run-due`, `agents work`, section 10) | `main()`, `run_due`, `work`, `LeaseKeeper`, `BackgroundApprover`, `StopRequest`, `RunLogSink` |
 
-*(planned)* `agents/`, `events/` bus and
+*(planned)* `events/` bus and
 `scheduler/` packages (v0.5: the first agent code lives in `memory/` and `cli/`, see section
-10 and ADR-0020 for why), `forge/` (v0.7), `api/` (v0.2). These get created when their first real
+10 and ADR-0020 for why. `agents/` exists since v0.6 and holds only the delegation tool), `forge/` (v0.7), `api/` (v0.2). These get created when their first real
 code lands, not before.
 
 ## 3. One execution, step by step
@@ -688,12 +689,83 @@ vanthor agents run-due         (cli/worker.py: started by cron, Task Scheduler o
   `cli/` and nowhere else. Nothing below `cli/` imports the registry or the queue
   (`tests/security/test_agent_security.py`).
 
-## 11. Deliberately not built yet
+## 11. Delegation between agents (ADR-0021)
+
+```text
+a person, at the CLI
+  vanthor agents create lead --tool delegate --delegate-to math ─► asks ─► agents + audit record
+
+vanthor agents run-due                                  (cli/worker.py)
+  claim lead's task T, run 1
+    the worker builds a `delegate` tool that holds T and its lease token   (agents/delegation.py)
+    the model calls delegate(agent="math", task="...")
+      registry: registered, exposed, granted by the policy, as for any tool
+      memory/sqlite_delegation.py, one write transaction:
+        T still claimed with this token?  math in lead's stored list?  enabled?  not above T?
+        depth, per run, per task, per tree, per chain within bounds?  math without a budget?
+          no  ─► delegation.refused audit record, and the model is told why
+          yes ─► agent_tasks (child C) + agent_delegations (parent, run, root, payer, ceiling)
+                 + task.enqueued audit record, actor `delegation`
+    the run ends ─► finish: the run row is completed, T goes back to `queued`
+  T is not due while C is queued or running
+  claim C: math's configuration narrowed by the stored ceiling and by what lead may do now,
+           paid by the tree's first agent
+  claim T, run 2: a fresh run, shown C's objective and answer as delimited data ─► T completed
+```
+
+- **The model chooses a name, and nothing else.** Which agents exist for it is a list a
+  person stored. What the child may do is computed, not asked for: the tools and
+  pre-approvals both agents have, and the smaller of every limit (`memory.delegation.narrowed`).
+  The ceiling is stored on the delegation and applied when the child runs, so a child of a
+  child can only be narrower still.
+- **The store decides, not the tool.** The tool is a thin adapter: it validates two
+  arguments and calls `Delegations.delegate`. Every check is in one `BEGIN IMMEDIATE`
+  transaction with the insert and the audit record, so two runs can't both take the last
+  place in a tree. The child is inserted by `insert_task`, the queue's one insertion point.
+- **Waiting is a property of the queue, not of a run.** The runtime can't suspend an
+  execution, so the parent's run ends and its task is queued again without using up an
+  attempt. "Not due while a child is unfinished" is a condition in the query that finds due
+  tasks, and is checked again in `claim`. The cost: the second run starts from the
+  beginning and remembers nothing of the first except what it delegated and what came back.
+  ADR-0021, section 8 compares this with a child inside the tool call, a separate
+  continuation task, and waiting for a runtime that can suspend.
+- **One chain for triggers and delegations.** A delegated task carries its parent's
+  `chain_root` and `chain_depth` (`insert_task(delegated_by=...)`), and a delegation into a
+  chain of `MAX_CHAIN_TASKS` tasks is refused. Without this a trigger that answers a
+  delegated task with a task that delegates again starts a new tree and a new chain each
+  time round, and neither bound is ever reached (ADR-0021, section 14).
+- **The ceiling is a snapshot, so it is not used alone.** The worker reads the delegations
+  above a task (`lineage`) and narrows the run by the stored ceiling and by the current
+  configuration of every agent above (`narrowed_by_tree`). An agent above that is switched
+  off makes the task wait. A delegation that was withdrawn fails it. A row that can't be
+  read fails it too, and is shown as `unreadable` by the views.
+- **A task held by its tree is passed over as a task.** `next_due(skip_tasks=...)`: the
+  worker keeps agents it can't set up and single tasks it can't start apart, so one
+  delegated task that waits for its payer does not hold its agent's other work.
+- **An answer from another agent is untrusted data.** It is cleaned of the workspace's
+  secrets and then cut (`memory.delegated.prepared`), and rendered by the context builder in
+  a frame with a per-request nonce that says what it is (`render_delegated`), the request
+  and the answer each between delimiters of their own. It is a
+  message, never part of the system prompt, and the tools, policy and limits of the run that
+  reads it were fixed before it was read.
+- **Budget.** `agent_delegations.payer_agent_id` is the agent the tree began with. The
+  worker binds the ledger to it for every run in the tree.
+- **Histories.** `agents tree` reads `agent_delegations` by its root. A row holds IDs, a
+  keyed digest of the objective and the ceiling: no objective and no answer, so it can
+  outlive a pruned task (shown as `removed`).
+- **Schema.** Migration 11 adds the one table. A read-only store reads a version 10
+  database as it is: the due query without the child condition, and no delegations.
+- **Why a package.** The tool needs `tools` (to be a tool) and `memory` (to reach the
+  queue). `memory` may not import `tools`, and `cli` is wiring. `agents/` sits beside
+  `runtime` and `plugins`, imports neither, and only `cli` imports it
+  (`tests/security/test_security_invariants.py`, `tests/security/test_delegation_gate.py`).
+
+## 12. Deliberately not built yet
 
 More hosted providers (OpenAI), extended thinking, prompt caching and image input for the Anthropic
 adapter (ADR-0014 section 7), retry backoff, an async HTTP client for Ollama streaming, a PostgreSQL store for sessions and knowledge, a vector index (retrieval scans every stored vector), ingestion of PDF, HTML or code, retrieval that uses the conversation as well as the objective, a knowledge tool the model can call, summarizing or
 compacting old history, session and knowledge retention and encryption at rest,
-an HTTP API, multi-agent orchestration, sandboxed code execution, spending limits
+an HTTP API, sandboxed code execution, spending limits
 per user across workspaces, routing with health memory. From the v0.4 plan
 (ADR-0018, ADR-0019): a file and network sandbox for the plugin host, resource limits for it, ending a plugin's process tree on Windows, a secret store other than environment variables
 (keyring), authentication, killing a built-in tool that is running, plugin event handlers and integrations, policy rules per agent or
@@ -702,5 +774,9 @@ local time or with cron syntax, an end date or a maximum number of firings for a
 passing a task's result to the task a trigger queues, a rate limit for triggers, retention
 of stored events, per-agent budgets and policy
 rules, an agent's own memory across tasks, an approval inbox for calls that need a person,
-task retention, and a check of stored agents against the audit log. Each has a home in the
+task retention, and a check of stored agents against the audit log. From the v0.6 plan
+(ADR-0021): more than one delegation per run, a deadline for a waiting parent, cancelling a
+tree, a share of the budget per child, delegating to an agent with a budget of its own,
+verification by another agent, an agent writing to project knowledge, conflict
+resolution, agent templates, agent-to-agent messages, and delegation from `vanthor run`. Each has a home in the
 roadmap, and none of them requires changing the loop's contract.

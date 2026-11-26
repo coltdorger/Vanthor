@@ -104,6 +104,12 @@ TRIGGER_SKIPPED = "trigger.skipped"
 # said here, in the transaction that removes it: counts and the moments it
 # cut at, never an objective or an answer.
 RETENTION_PRUNED = "retention.pruned"
+# v0.6: delegation (ADR-0021). A task that a run delegated is a
+# ``task.enqueued`` record whose actor is ``delegation`` and which names the
+# task and the run that asked, the depth and whose budget pays. A delegation
+# that was asked for and queued nothing says so here, with the reason: a
+# model reaching a bound or naming an agent it may not use is worth knowing.
+DELEGATION_REFUSED = "delegation.refused"
 
 
 class _Frozen(BaseModel):

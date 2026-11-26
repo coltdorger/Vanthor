@@ -94,10 +94,12 @@ src/vanthor/
   context/        context assembly: what the model sees, and the context budget
   memory/         durable sessions, project knowledge, workspace policies, the audit log,
                   budgets and the usage ledger, registered agents, their task queue,
-                  their schedules and triggers, the stored event log of their runs, and
-                  retention (what a prune removes):
+                  their schedules and triggers, the stored event log of their runs,
+                  retention (what a prune removes), and delegations between agents:
                   the storage protocols, their SQLite adapters (sqlite.py is the only module
                   that may import sqlite3), chunking and retrieval
+  agents/         what one agent can do with another: the `delegate` tool, built for one
+                  claimed task (ADR-0021). The store it calls is in memory/
   runtime/        execution record, state machine, the agent loop (Core)
   observability/  structured events and sinks
   config/         validated settings from VANTHOR_* env vars
@@ -108,7 +110,7 @@ tests/unit | integration | security | contract (every provider must pass tests/c
 ```
 
 **Dependency direction** (imports flow downward only):
-`cli → {runtime, plugins} → {context, gateway, tools, security, observability, memory} → core`.
+`cli → {runtime, plugins, agents} → {context, gateway, tools, security, observability, memory} → core`.
 `gateway`, `tools`, `security` and `memory` must never import `runtime`.
 `plugins` imports only `tools` and `core`, and only `cli` imports `plugins`: the runtime is
 handed a registry and never loads code. It does not know whether a tool's handler runs in this
@@ -146,7 +148,23 @@ flag that approves a tool: an approval for unattended work is stored with the ag
 no process and opens no listener, also when it loops (`agents work` is a foreground command,
 not a service).
 
-Don't create empty packages for future subsystems (agents, scheduler, …). Create them when
+`agents` imports only `memory`, `tools` and `core`, and only `cli` imports `agents`. Only
+`cli/agents.py` changes the list of agents an agent may delegate to, and only `cli/worker.py`
+builds a `delegate` tool, for the one task it holds, with that task's lease token. A model
+chooses a name out of the stored list and writes the request: the store decides everything
+else (`memory/sqlite_delegation.py`), in one transaction with its audit record, and a child is
+inserted through `insert_task` like every other task. Delegated work never gets a tool, an
+approval or a limit beyond what both agents have (`memory.delegation.narrowed`), and when it
+runs it is narrowed again by what every agent above it may do then (`narrowed_by_tree`):
+never run a delegated task from its stored ceiling alone. A delegated task is in its parent's
+chain (`insert_task(delegated_by=...)`), so that triggers and delegations share one count: a
+new way to queue a task must join that count, not start one. A task that can't start for a
+reason of its tree is passed over as a task (`skip_tasks`), never as its agent. Another
+agent's answer reaches a run only through `memory.delegated.prepared` (cleaned, then cut) and
+the context builder's frame, as data. The bounds in `memory/delegation.py` are constants: a
+change to one is an ADR (ADR-0021).
+
+Don't create empty packages for future subsystems (scheduler, …). Create them when
 the first real code for them lands.
 
 ## 6. Multi-agent coordination
