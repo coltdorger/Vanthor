@@ -84,6 +84,8 @@ from vanthor.memory.sqlite_agents import (
     _stamp,
     check_objective,
     insert_task,
+    read_task,
+    readable_version,
 )
 from vanthor.memory.sqlite_security import append_record
 from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
@@ -203,6 +205,10 @@ class SQLiteScheduleStore:
 
     Creating the store creates the file (and its directory) if needed and
     brings the schema up to date. It never keeps a connection open.
+
+    ``read_only=True`` is the store of a command that only looks: it creates
+    and migrates nothing, and its writing methods raise (ADR-0020, 11.7).
+    The schedules' table is as slice 2 made it, so it is read as it is.
     """
 
     def __init__(
@@ -211,12 +217,17 @@ class SQLiteScheduleStore:
         *,
         busy_timeout_seconds: float = DEFAULT_BUSY_TIMEOUT_SECONDS,
         clock: Callable[[], datetime] = _now,
+        read_only: bool = False,
     ) -> None:
         self._database = SQLiteDatabase(
-            path, busy_timeout_seconds=busy_timeout_seconds, label="agent database"
+            path,
+            busy_timeout_seconds=busy_timeout_seconds,
+            label="agent database",
+            read_only=read_only,
         )
         self._clock = clock
-        self._database.prepare()
+        if not read_only:
+            self._database.prepare()
 
     @property
     def path(self) -> Path:
@@ -224,12 +235,14 @@ class SQLiteScheduleStore:
 
     def get_schedule(self, scope: Scope, schedule_id: str) -> ScheduleRecord | None:
         with self._database.transaction(write=False) as connection:
+            readable_version(self._database, connection)
             return _get_schedule(connection, scope, schedule_id)
 
     def list_schedules(
         self, scope: Scope, *, agent_id: str | None = None
     ) -> tuple[ScheduleRecord, ...]:
         with self._database.transaction(write=False) as connection:
+            readable_version(self._database, connection)
             rows = connection.execute(
                 _SQL_LIST_SCHEDULES, (scope.user_id, scope.workspace_id, agent_id, agent_id)
             ).fetchall()
@@ -239,6 +252,7 @@ class SQLiteScheduleStore:
         self, scope: Scope, *, agent_id: str | None = None
     ) -> tuple[ScheduleRecord | InvalidSchedule, ...]:
         with self._database.transaction(write=False) as connection:
+            readable_version(self._database, connection)
             rows = connection.execute(
                 _SQL_LIST_SCHEDULES, (scope.user_id, scope.workspace_id, agent_id, agent_id)
             ).fetchall()
@@ -257,6 +271,7 @@ class SQLiteScheduleStore:
         a person is shown before enabling it. Changes nothing, and leaves
         out a row that is not valid (it queues nothing)."""
         with self._database.transaction(write=False) as connection:
+            readable_version(self._database, connection)
             rows = connection.execute(
                 _SQL_LIST_SCHEDULES, (scope.user_id, scope.workspace_id, agent_id, agent_id)
             ).fetchall()
@@ -267,7 +282,7 @@ class SQLiteScheduleStore:
                 if isinstance(stored, ScheduleRecord)
                 and stored.status == "enabled"
                 and stored.next_fire_at <= now
-                and not _unfinished(connection, scope, stored)
+                and not _unfinished(self._database, connection, scope, stored)
             )
 
     def create_schedule(
@@ -474,7 +489,7 @@ class SQLiteScheduleStore:
                             continue
                         if agent is None:  # pragma: no cover - selected with its agent, above
                             continue
-                        if _unfinished(connection, scope, schedule):
+                        if _unfinished(self._database, connection, scope, schedule):
                             # Never behind itself. The moment stays due, and
                             # the firings that go by meanwhile are missed
                             # ones: one task for all of them, once this task
@@ -556,10 +571,14 @@ class SQLiteScheduleStore:
         return Look(firings=tuple(firings), notices=tuple(notices))
 
 
-def _unfinished(connection: Connection, scope: Scope, schedule: ScheduleRecord) -> bool:
+def _unfinished(
+    database: SQLiteDatabase, connection: Connection, scope: Scope, schedule: ScheduleRecord
+) -> bool:
     if not schedule.last_task_id:
         return False
-    previous = _get_task(connection, scope, schedule.last_task_id)
+    # Also asked by a look (``due_now``), which reads the tasks at the
+    # schema version the database has.
+    previous = read_task(database, connection, scope, schedule.last_task_id)
     return previous is not None and previous.status in _UNFINISHED
 
 

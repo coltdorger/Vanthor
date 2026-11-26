@@ -3,10 +3,11 @@
 - **Date:** 2026-11-26
 - **Status:** Proposed. Slice 1 is merged into `milestone/v0.5` (PR #61). Slice 2 (scheduling,
   section 10) is implemented on `feat/v05-scheduling`, with the fixes of its review (section
-  10.10). Nothing under "Decisions for the
+  10.10). Slice 3 (events, section 11) is implemented on `feat/v05-events`. Nothing under
+  "Decisions for the
   founder" is decided: each is built the recommended way where a slice needed an answer, and
   is easy to change.
-- **Deciders:** claude (plan, slices 1 and 2), founder (everything under "Decisions for the
+- **Deciders:** claude (plan, slices 1 to 3), founder (everything under "Decisions for the
   founder")
 
 ## Context
@@ -102,7 +103,7 @@ session.
 |---|---|---|
 | **1. Release-gate core** | Agent registry and stored configuration, persistent identities, a durable task queue with leases and fencing tokens, `agents run-due`, recovery of expired leases, per-agent run history and metrics, the gate test in separate processes | Implemented with this ADR |
 | **2. Scheduling** | Recurring schedules stored per agent (an interval, a daily time) that `run-due` turns into tasks, once per firing (a uniqueness key, so two workers can't both create it). What a missed firing does. `agents work --poll` as a foreground loop. Backoff between attempts. One running task per agent, if wanted. Task deduplication keys for `enqueue` | Implemented: section 10. Decisions 1, 8, 9 and 15 to 22 |
-| **3. Events** | A durable record of each background run's events (`agents log TASK`), so that what happened can be read without having passed `--events-file`. Operator-defined triggers: "when a task of agent A completes, queue this for agent B", stored and audited like an agent | Not started. Touches v0.6, see decision 10 |
+| **3. Events** | A durable record of each background run's events (`agents log TASK`), so that what happened can be read without having passed `--events-file`. Operator-defined triggers: "when a task of agent A completes, queue this for agent B", stored and audited like an agent | Implemented: section 11. Decisions 10 and 24 to 33 |
 | **4. Per-agent control and memory** | Budgets per agent, policy rules per agent (deferred from ADR-0018), an agent's own stored conversation or notes across tasks, an approval inbox (a call that needs a person waits instead of being declined), retention and pruning of tasks and runs, metrics over time | Not started. Decisions 3, 5, 6 and 11 |
 
 Slice 1 was cut to be the smallest thing that passes the gate end to end, and nothing in it has
@@ -123,7 +124,7 @@ The nine objectives, mapped:
 | Execution recovery | Slice 1: leases, heartbeats, `recover_expired`, `agents retry` |
 | Agent performance tracking | Slice 1: `agent_runs`, `agents history`, `agents metrics`. Slice 4: trends |
 | Task scheduler | Slice 1: `--not-before` on one task. Slice 2: recurring schedules, `agents schedule` |
-| Internal event system | The existing event bus carries the agent's ID on every event. Slice 3: stored events and triggers |
+| Internal event system | The existing event bus carries the agent's ID on every event. Slice 3: stored events (`agents log`) and triggers (`agents trigger`), section 11 |
 
 ### 3. Where the code lives
 
@@ -734,7 +735,8 @@ One new table, `agent_schedules`, three new columns on `agent_tasks` (`dedupe_ke
 `schedule_id`, `scheduled_for`) and the two partial unique indexes. Migration 7 is merged now,
 so it is not touched: this is a new migration, and a database from slice 1 is upgraded in
 place by the first `agents` command that opens its store (the worker, a change, or one of
-slice 1's views, which have always opened it). A test builds a real version-7 database with
+slice 1's views, which have always opened it; since section 11.7 a view reads it as it is
+and only a command that writes upgrades it). A test builds a real version-7 database with
 tasks in it and upgrades it. `schedule list` and `schedule show` treat a database without the
 table as having no schedules and change nothing.
 
@@ -848,6 +850,411 @@ decision 23 for the number and what counts.
 its failure was counted does not take the count back if it then completes (the next firing's
 ending decides). The limit of five is a constant, not a setting of the schedule.
 
+### 11. Slice 3: events
+
+Two things, which share a migration and a name and little else:
+
+* **A stored event log.** A run publishes events while it goes on. At a terminal they scroll
+  by. A background run has nobody watching, and until now its events were gone unless someone
+  had thought of `--events-file` beforehand. The worker now stores them, and
+  `vanthor agents log TASK` reads them afterwards.
+* **Triggers.** A stored rule a person writes: "when a task of agent A ends as completed (or
+  failed, or either), queue this objective for agent B".
+
+```text
+vanthor agents log TASK [--run N] [--json]
+
+vanthor agents trigger add ID SOURCE ON TARGET "objective" [--max-attempts N] [--yes]
+vanthor agents trigger update ID [--on ON] [--objective "..."] [--max-attempts N] [--yes]
+vanthor agents trigger list [--agent AGENT] [--json]
+vanthor agents trigger show ID [--json]
+vanthor agents trigger enable ID [--yes]
+vanthor agents trigger disable ID
+```
+
+`ON` is `completed`, `failed` or `any`. Where the code is:
+
+```text
+memory/runlog.py          what is kept of an event (clean, then cut), and the RunLog protocol
+memory/sqlite_runlog.py   the SQLite adapter of the log
+memory/triggers.py        what a trigger is, and the TriggerStore protocol. No SQL
+memory/sqlite_triggers.py the SQLite adapter a person's commands use
+memory/sqlite_agents.py   fire_triggers: firing, next to the ending it is part of
+security/secrets.py       redactor(), and the broker's known_values()
+cli/runlog.py             RunLogSink: where the log and the redaction meet
+cli/triggers.py           the trigger commands
+cli/worker.py, agents.py  the sink on the run's bus, what a start says, `agents log`
+```
+
+#### 11.1 What the stored log is, and what it is not
+
+**It is a log to read. It is not the audit record.** The two are opposites on purpose:
+
+| | Audit log (v0.4) | Stored event log (slice 3) |
+|---|---|---|
+| Answers | What was decided, and by whom | What happened, and what was said |
+| Content | None: digests and names | Yes: objective, tool arguments, tool results, the answer, error messages |
+| Integrity | Append-only, hash-chained, `audit verify` | None. A row can be changed with nothing to show it |
+| Removal | Never | Rows can be removed (the prune of slice 4 will) |
+| Written | In the transaction of the change it records | After the fact, in batches, and a write that fails is not fatal |
+
+So nothing may be concluded from `agents log` about what was *allowed*. The view says so in
+its second line, and its JSON says `"audit_record": false`. A run writes both: the audit log
+has the claim, every policy decision and the end of the same run, and the log's first event
+carries the run's `execution_id`, which is what ties the two together. Why not put the events
+into the audit log? Because the audit log's two promises (no content, never removed) are
+exactly what a readable log must break.
+
+**What is kept.** Every event of the run except `model.delta` (pieces of streamed text: the
+same text arrives whole in `execution.completed`). Each row has the task, the run number, the
+event's sequence number, its time, its type and its data as JSON.
+
+**No secret is stored: cleaned first, cut second, in one function.** The v0.4 broker's
+redaction only ever ran over tool results on their way to the model. That is not enough for
+a log: an event also holds the objective, the arguments a model chose, and error messages of
+providers. So `memory.runlog.stored_data(data, clean)`:
+
+1. applies `clean` to **every string** in the event's data, at any depth, to the **keys**,
+   and to a **number** whose digits it would change (a secret made of digits can travel as a
+   JSON number);
+2. checks the finished JSON text **once more as a whole**. If cleaning would still change
+   it, the event's data is not stored at all (a secret spread over the structure in a way the
+   walk did not see);
+3. only then **cuts**: one string to 2,000 characters, one key to 200, and an event whose
+   JSON is still over 8,000 characters is stored without its data.
+
+The order is the point. A text cut first can end in the first half of a secret, and nothing
+recognises half a secret. Making it one function means no caller can get the order wrong, and
+a test puts a secret across the cut to show it.
+
+`clean` is `security.secrets.redactor(values)`, the broker's own redaction (every form
+`secret_forms` knows: as it is, JSON-escaped once and twice, percent-encoded, `repr`; section
+11.7, L7 has what was added and what is still not caught). The
+values are **every secret the workspace's broker could hand to any tool**
+(`EnvironmentSecretBroker.known_values()`, not only the ones a tool was handed in this run)
+**plus the harness's own credentials** (the reserved provider variables and the configured
+Anthropic key: a provider's error message can quote the key it was called with). They are
+read again each time something is stored, and a value shorter than 8 characters is not
+looked for, as in v0.4.
+
+`memory` may not import `security` (AGENTS.md §5), and which strings are secrets is the
+broker's knowledge. So the store takes the cleaning function as an argument and `cli/runlog.py`
+is the one place the two meet. The alternative, a `security` import in `memory`, would have
+turned the dependency rule around for one function call.
+
+**The same cleaning now covers the stored answer.** A task's answer and error message
+(`agent_tasks.result`, `error_message`, slice 1) were stored as the model wrote them. They are
+now taken whole, cleaned, and then cut to their limits. This changes slice 1's behaviour:
+decision 30.
+
+**The objective itself is not cleaned where it is a task.** The log's first event holds the
+objective cleaned, and `agent_tasks.objective` holds it as a person typed it: that row is
+what the worker gives the model, and a task whose text was changed would be another task. A
+secret pasted into an objective is therefore in the database, in the task's row.
+
+**What redaction can't do.** It removes the values it knows. A secret the broker was never
+told about (pasted into an objective, read from a file by a tool) is text like any other.
+And content that is not a secret but is private (a customer's name in a tool result) is
+stored. The log is as sensitive as the conversation it records: decision 28.
+
+**Size.** One run's log holds at most 2,000 events and 1,000,000 characters. Past either,
+further events are counted and not stored, and the log's own last row (`log.cut`) says how
+many. The store refuses a row past the bound whatever its caller counted. The largest run an
+agent can be given (100 model calls, 500 tool calls) publishes a few thousand events, so
+such a run is cut. An ordinary one is far below either number.
+
+**Only the worker that holds the task writes its log.** A write names the claim's lease
+token and run number and is checked with the function every other write of a worker uses. A
+worker whose lease was taken back writes nothing more, so two workers can't interleave their
+events in one run's log.
+
+**When it writes, and what a failure does.** A sink must never break a run, and a log line
+is not worth a run. Events wait in memory and are written before each step that can take
+long or have an effect (a model call, an authorized tool call), after each tool result, and
+at the end. So a worker that dies leaves the log up to the step it died in, which is the part
+anyone wants to read, without one transaction per event. The log's writes wait at most one
+second for the database (they happen on the run's own time). A write that fails is tried
+again later, after a pause (section 11.7, L1). What could not be written by the end is counted, said in the log's last
+row, reported by the worker (exit 1), and marked in the summary (`"events_stored": false`).
+The task's own outcome is untouched.
+
+**Reading it.** `agents log` prints one line per event in the words the console uses for the
+same event while a run goes on, through the same `render` and `terminal_safe`, with the `| `
+continuation mark on anything that could span lines. A row that can't be read is shown as
+that, and the rows around it are still shown. `--json` gives the stored data as it is.
+
+**Retention.** There is none yet: decision 11 and slice 4. The log makes it more urgent,
+because it is the first table whose rows are large: decision 31.
+
+#### 11.2 What a trigger is
+
+A trigger is five things, all typed by a person and shown before the question:
+
+```text
+ID        its name, never reused
+SOURCE    the agent whose tasks set it off
+ON        completed | failed | any          (a cancelled task never sets anything off)
+TARGET    the agent the follow-up is for     (never SOURCE itself)
+objective a fixed text
+```
+
+and optionally the attempts each of its tasks may have.
+
+**Nothing of the task that ended reaches the follow-up.** Not its objective, not its answer,
+not its error. This is the one design question of the slice, and the answer is the smallest
+one on purpose. A model's output therefore can't choose the next agent, can't choose its
+tools, and can't write a word of what the next model is asked. Everything a prompt injection
+in task A's input could gain from a trigger is the *fact* that B's fixed task gets queued,
+and A completing or failing is something its input could influence anyway.
+
+What that costs: "summarize what A found" can't be written as a trigger. B has to find A's
+result by its own means (a tool that reads where A wrote), under B's own policy. That is
+clumsy, and it is honest: passing A's answer into B's prompt is delegation between agents,
+which is v0.6 and needs its rules (decision 10). If it is ever allowed here, the form is
+known from v0.3's knowledge retrieval: the answer goes in as **delimited, untrusted
+reference data** after the objective, never as part of it, cut to a size, cleaned of secrets
+first, opt-in per trigger and named in the confirmation. Not built: decision 24.
+
+The follow-up's row names the trigger and the task it follows (`agents task` shows them), for
+a person. The next model is shown neither.
+
+**No conditions.** A trigger can't look at the answer ("if it contains ERROR"). That would
+be model output choosing whether work happens. The three endings are the queue's own facts.
+
+**From the moment it is queued, a follow-up is a task like any other**: claimed under a
+lease, run under its *own* agent's tools, pre-approvals and limits, the workspace policy, the
+budget and the stop file. A trigger adds no authority to the target agent. It adds a reason
+for its tasks to exist.
+
+#### 11.3 Confirmation and audit
+
+Storing a trigger widens what runs with nobody watching, like a schedule. So `add`, `update`
+and `enable` are confirmed: typed on a terminal, or `--yes` without one. Before the question
+the command prints the rule, **the target agent's tools and pre-approvals** (that is the
+authority being put behind an automatic start), the bounds of section 11.4, and "passed on:
+nothing". `enable` shows it all again, because the agent may have been given other tools
+since. `disable` is not asked about, works by the ID alone, and works on a stored row that is
+not valid: the off switch must depend on nothing.
+
+Every change writes its audit record in the same transaction: `trigger.created` and
+`trigger.changed`, with the two agents, the ending, the status, how it was confirmed, and an
+HMAC of the objective under the audit key (never the text). A trigger is never removed: the
+tasks it queued name it.
+
+Firing is recorded too. The follow-up's `task.enqueued` record has the actor `trigger` and
+names the trigger, the task it follows and the depth. A trigger that was due and queued
+nothing leaves `trigger.skipped` with the reason, and is counted on the trigger.
+
+Only `cli/triggers.py` creates or changes a trigger, and nothing below `cli/` imports the
+store: no tool, plugin or provider can reach it (`tests/security/test_events_gate.py`).
+
+#### 11.4 When it fires, and what bounds a chain
+
+**A trigger fires in the transaction that ends the task.** Nothing listens and nothing
+polls. `finish` (and `recover_expired`, when it fails a task whose worker died) applies the
+source agent's enabled triggers before it commits. So the ending and the follow-up are one
+write: there is no moment at which the task is over and the follow-up is still owed, and
+therefore no "catching up" to get wrong after a crash. The alternative was a step of the
+worker's look, like the schedules' firing: it would need a marker of which endings were
+already handled, and a worker that died between the ending and the look would leave one
+owed. A trigger applies to tasks that end after it was stored or enabled, never to one that
+ended before: that follows from the same choice.
+
+Each trigger is a savepoint of its own. What goes wrong with one (a stored row that is not
+valid, a database error) is undone for that one, comes back as a notice, and **never stops
+the ending from being recorded** or the other triggers from firing.
+
+A follow-up can set off another trigger, so a chain is counted in three ways, all under the
+queue's write lock:
+
+| Bound | Value | What it stops |
+|---|---|---|
+| **Depth.** Every task carries how many follow-ups deep it is | 3 | A loop: A sets off B, B sets off A |
+| **Size.** Every follow-up carries the task its chain began with, and one chain gets this many follow-ups in all | 10 | A fan-out: each agent sets off several |
+| **Once.** One trigger queues one task for one source task, ever. A unique index holds it | 1 | The same ending counted twice: two workers, or a failed task a person retried that failed again |
+| **Per agent.** Enabled triggers on one source agent, checked when one is stored or enabled | 4 | The width of a fan-out at one step |
+
+One task a person (or a schedule) queues therefore leads to at most 10 more, whatever is
+stored. Why these numbers: section "Decisions for the founder", 25. A trigger from an agent
+to itself is refused outright: that is an automatic retry under another name, and
+`max_attempts` is how a retry is allowed.
+
+**A loop across agents is allowed and ends at the depth bound.** It is not refused when it
+is stored. Finding cycles statically is possible, but "A on failure sets off a cleanup agent
+whose own failure alerts A's owner" is a cycle only on paper, and a check that refuses it
+would be wrong more often than the bound is reached. Instead a bound that is reached is
+**loud**: a `trigger.skipped` record, a count on the trigger, an error line, and exit code 1
+for that start. Decision 26.
+
+**A task that never ran sets nothing off.** A task that was handed back before its first
+model call as often as it may be ends as `failed` with `handed_back_too_often`. No trigger
+fires for it, also not a `failed` or `any` one, and nothing is recorded as skipped (section
+11.7, L3).
+
+**A disabled target agent gets nothing.** The trigger is skipped and recorded
+(`target_unavailable`), said by the worker, and is *not* an error: a person's own switch is
+not news. Unlike a schedule (decision 19), nothing is owed when the agent is enabled again.
+A trigger is about one ending, and that ending is over. Decision 27.
+
+**How often a trigger fires is how often its source's tasks end.** There is no rate limit of
+its own. A source agent on `every 1m` with a trigger makes a task for the target every
+minute. The target's limits and the workspace budget bound each task, and the stop file
+holds them all, but nothing bounds the count per day except the source. That is the same
+open point as a schedule's (no maximum number of firings).
+
+**The stop file.** A start that finds the stop file recovers nothing and claims nothing, so
+no task ends and no trigger fires. One path remains: a run that the stop file ends in the
+middle, after its first model call, has used its attempt, and with none left its task is
+`failed`. A `failed` or `any` trigger then queues its follow-up in that same write. The
+follow-up is queued, not run: the stop file holds it like every other task.
+
+#### 11.5 The schema: migration 9
+
+Two new tables, `agent_triggers` and `agent_run_events`. Four new columns on `agent_tasks`
+(`trigger_id`, `source_task_id`, `chain_root`, `chain_depth`), the unique partial index on
+(`trigger_id`, `source_task_id`) and an index on `chain_root`. A database from slice 2 is
+upgraded in place by the first `agents` command that **changes** something, and a test builds
+a real version-8 database with a task in it and upgrades it. A command that only looks reads
+an older database as it is (section 11.7, M3). `trigger list`, `trigger show` and
+`trigger disable` treat a database without the table as having no triggers and change
+nothing.
+
+#### 11.6 What was tested, and what was not
+
+Unit tests with a clock that is handed in (`tests/unit/test_triggers.py`,
+`tests/unit/test_runlog.py`), the commands in-process (`tests/integration/test_cli_events.py`)
+and the real CLI in separate processes (`tests/security/test_events_gate.py`): a chain of
+three agents completing with the mock provider one process per task, a loop of two triggers
+ending at the bound with exit 1, and a workspace secret and a harness credential that were
+both in front of a run reaching neither the stored log nor the stored answer.
+
+Not shown end to end: **a plugin tool's leaked secret reaching the log through real
+processes.** The mock provider that a separate process can use only ever calls `calculator`,
+so the gate test puts the workspace's secret in a knowledge document that the mock quotes.
+The path from a tool result into an event is covered below that, by the sink's tests with
+the real redactor. And nothing was tried with a real model.
+
+#### 11.7 Review fixes (slice 3)
+
+The review of PR #65 found three things a person would have met and a list of smaller ones.
+The three share a shape: **slice 3 drew a line (no secret is stored, looking changes
+nothing) and one door next to the line was left as it had been.**
+
+**M1. A background run's `--events-file` held the secrets its stored log refused.** The same
+events went to the cleaned log in the database and, raw, to a JSONL file next to it. With a
+provider key in the environment and a document that quotes it, the value was in
+`execution.completed.result` of the file.
+
+- *The events file and the console of a background run are cleaned with the stored log's
+  cleaner.* `cli/runlog.CleanedSink` wraps the `JsonlSink` and the `ConsoleSink` of
+  `run-due` and `work`. It calls `memory.runlog.cleaned_data`, which is `stored_data`'s walk
+  (every string, every key, a number made of a secret's digits, then the whole text once
+  more) **without the cut**: how long a line of a file may be is its reader's business. The
+  console is wrapped too because a background run's stderr is what cron mails.
+- *Where it lives.* `observability` may not import `security` (AGENTS.md section 5), so the
+  sinks stay as they are and the wrapper is in `cli/runlog.py`, the one module where the log
+  and the redaction already meet.
+- *`vanthor run --events-file` is cleaned the same way.* It was cheap (the broker is in
+  scope) and it only removes more than v0.4 did: v0.4 redacted tool results of secrets
+  handed out in that run, and the file now also loses a provider key quoted in an error and
+  a workspace secret in an answer. **Not changed: the console and the printed answer of
+  `vanthor run`.** A person is at that terminal, and the answer they asked for is printed as
+  the model wrote it. Cleaning the progress lines above an uncleaned answer would be a
+  promise the command does not keep.
+- **Tradeoff and limit:** a piece of streamed text (`model.delta`, only with `vanthor run
+  --stream`) is cleaned as the piece it is, so a secret split over two pieces is in the file
+  in two halves. The whole text in `execution.completed` is cleaned. Dropping the pieces
+  from the file would have changed what v0.4's file contains. A background run does not
+  stream.
+
+**M2. A test depended on the environment it ran in.** `test_what_a_background_run_must_never_store`
+removed three of the six reserved variables and compared sets, so it failed wherever
+`CLAUDE_CODE_OAUTH_TOKEN`, `OLLAMA_API_KEY` or `AZURE_OPENAI_API_KEY` was set (an agent's own
+shell). It removes all of `RESERVED_VARIABLES` now, and so do the fixtures of the other tests
+of this slice, in-process and in real processes.
+
+**M3. Commands that only look migrated an older database.** The docstring said looking must
+not migrate, and the store's constructor migrated. `agents list`, `log`, `task` and
+`schedule list` took a database from 8 to 9, and `trigger add` and `enable` did so and then
+failed.
+
+- *A store can be opened for reading only.* `SQLiteAgentStore`, `SQLiteScheduleStore`,
+  `SQLiteTriggerStore` and `SQLiteRunLog` take `read_only=True`. Such a store does not call
+  `prepare()`, opens no write transaction (a method that writes raises), and its connections
+  are told `PRAGMA query_only = ON`, so SQLite itself refuses a statement that changes
+  something. It creates no file.
+- *It reads an older database as it is.* This was the choice to make. Migrations 8 and 9
+  only **added** columns to `agent_tasks`, each with a constant default, and tables. So a
+  reader of a version 7 or 8 database selects that default where the column is not there
+  yet (`'' AS trigger_id`, `0 AS chain_depth`) and gets exactly the row the migration would
+  produce. A test compares the two. That is four more statements, constants like every
+  other, chosen by the schema version read inside the same transaction as the rows.
+- **The alternative** was to refuse: "this database is at version 8, run a command that
+  changes something". It is less code, and it is what the reader still does for a version
+  it has no statements for. I did not choose it as the general answer because it turns
+  every `agents list` after an upgrade of VANTHOR into an error whose fix is "run something
+  that writes", and the nearest such command (`run-due`) runs tasks. **The cost of what I
+  chose:** whoever writes migration 10 has to decide how a version 9 database is read, and
+  a test fails until they do. If a migration ever changes what a column means, reading as
+  it is stops being safe and that version must be refused.
+- *Commands that change something look first and write last.* `trigger add | update |
+  enable`, `schedule add | update | enable`, `agents update | enable | enqueue | cancel |
+  retry` and `run-due --agent` do their usage checks, their lookups, their preview and their
+  question with the reading store, and open the writing store (which migrates) only for the
+  write. A typo, a refusal or a "no" leaves the schema version where it was. Tests hold
+  versions 7 and 8 in place for each read command and each way a change can end early.
+
+**The smaller ones.**
+
+- **L1. A write to the log that failed is not tried again at once.** Each attempt can wait
+  a second for a locked database, and it was made at every write point: a second before
+  every model call and tool call. After a failure the sink now leaves out its write points
+  for 2, 5, 15 and then 30 seconds (longer with each failure in a row), keeps the events in
+  memory, and always tries when the run ends. **Tradeoff:** a worker that dies during a
+  pause leaves a log that ends up to 30 seconds earlier than it could have.
+- **L2. One row the database refuses costs only itself.** A row whose sequence number was
+  already in the log made the whole write fail, stayed among the waiting rows, and so failed
+  every later write: the run kept nothing after it. The insert is `INSERT OR IGNORE` now,
+  the store counts what each statement changed and raises `RowsRefused` **after** the write
+  with the numbers it left out, and the sink counts those as lost. An error raised after a
+  successful write is unusual. The other way to say "these rows are missing" was a new
+  return type for `append`, and the error keeps the rule that a storage problem is never
+  silent.
+- **L3. A task that was handed back too often sets off no trigger.** I agree with the
+  review. Such a task never ran, the usual reasons are a stop file or a budget with no room,
+  and a `failed` trigger would queue its follow-up into that same stop. It is treated like a
+  cancelled task: nothing fires and nothing is recorded as skipped. If a person retries it,
+  its triggers apply to how that run ends.
+- **L4. `agents enable` and `agents update` name what queues work for the agent by itself**
+  before the question: its enabled schedules (those that are due first) and the enabled
+  triggers whose target it is. Giving an agent other tools gives them to every follow-up.
+- **L5. A number JSON can't write is stored as its name.** `NaN` and the infinities became
+  `NaN` and `Infinity` in the stored text and in `agents log --json`, which a strict reader
+  refuses as a whole. They are the strings `"NaN"`, `"Infinity"` and `"-Infinity"` now, when
+  stored and when a row from before is read.
+- **L6. Characters that are printable and draw nothing are spaces on a terminal.** The
+  Braille blank (U+2800) and four Hangul fillers (U+3164, U+115F, U+1160, U+FFA0) pad a line
+  like spaces do, and the rule that shortens a run of spaces did not see them.
+  `terminal_safe` turns each into a space. This list is what was found, not a proof that
+  there is no sixth.
+- **L7. Two more spellings of a secret are removed**: JSON with the hex digits of a
+  `\uXXXX` escape in upper case, and JSON with `/` written `\/`. Both are what other
+  encoders write for the same string, and both cost a plain ASCII secret nothing. **Still
+  not caught**, and listed in SECURITY.md: HTML entities, another Unicode normalization form
+  (NFD for NFC), and a secret of digits that arrives as a number with a decimal point in
+  the middle.
+- **L8.** The last place of a run's log is kept for the event that ends the run, so a log
+  that was cut still says how the run ended. The log's own last row has the time it is
+  written (it had the time of the claim). A run whose claim was lost reports
+  `"events_stored": false`. Two assertions that looked for a digit in an answer compare the
+  whole answer. And this section now says that the raw objective stays in `agent_tasks`
+  (11.1).
+
+**Not changed, for the issue:** a trigger that fails in its own step comes back as a notice
+of kind `failed` and makes the start exit with 1, but leaves no audit record: its savepoint
+was undone, and the record would have been written inside it. It needs a record written
+after the step, like `trigger.skipped`.
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -874,6 +1281,18 @@ ending decides). The limit of five is a constant, not a setting of the schedule.
 | A loop that waits out the stop file | Turns "stop" into "pause", and resumes with nobody deciding to. Section 10.5 |
 | `time.sleep(poll)` in the loop | Deaf to the stop file for the whole interval, and on Windows to Ctrl-C too. Untestable without sleeping |
 | A dedupe key that is free again when its task is over | Then it means "not two in the queue", which is another feature. Section 10.8 |
+| Storing a run's events in the audit log | The audit log holds no content and is never shortened. A readable log has to break both. Section 11.1 |
+| An events file per task on disk | No scope keys, no lease check on who writes, a second place to back up and to prune, and file locking that differs on Windows |
+| Redacting when the log is *read* | The secret would be in the file, in every backup of it, and a secret that is rotated out of the environment could no longer be found. Clean before storing |
+| Cutting long values before cleaning them | A value cut inside a secret keeps its first half, which nothing recognises. Section 11.1 |
+| `memory/` importing `security/` for the redaction | Turns the dependency rule around. The store takes a function instead |
+| One write transaction per event | Hundreds of commits per run on the run's own time. Batches at the steps that matter lose nothing a reader wants |
+| Passing the ended task's answer to the follow-up | Model output writing the next model's request. Delegation is v0.6. Section 11.2, decision 24 |
+| A template in a trigger's objective (`{result}`) | The same, with string formatting on untrusted text on top |
+| A condition on the answer ("if it contains...") | Model output deciding whether work happens |
+| Firing triggers in the worker's look, like schedules | Needs a marker of handled endings, and leaves a follow-up owed if a worker dies in between. Section 11.4 |
+| A trigger as an event-bus subscriber in the worker | Only fires while that worker lives, and not for a task recovery failed. The queue is where every ending passes |
+| Refusing a cycle of triggers when it is stored | Refuses rules that are cycles only on paper. The depth bound ends every loop, loudly. Decision 26 |
 
 ## Decisions for the founder
 
@@ -921,10 +1340,12 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
 10. **Who may queue a task.** Built: only a person, at the command line. An agent queuing work
     for another agent is delegation, which is v0.6 and needs its own rules (who authorized the
     child, whose budget pays). **Recommendation:** keep it to people until v0.6. Slice 3's
-    triggers would be operator-defined rules, not a model's choice.
+    triggers would be operator-defined rules, not a model's choice. *Slice 3 built them that way* (section 11.2): a person
+    stores the rule, the queue applies it, and nothing a model wrote is in the follow-up.
+    The audit actor of such a task is `trigger`, and the record names the rule.
 11. **Retention.** Tasks keep their objective and answer forever, and there is no delete.
     **Recommendation:** a `vanthor agents prune` in slice 4 that removes finished tasks older
-    than a given age, with an audit record. The audit log keeps its own records regardless.
+    than a given age, with an audit record. The audit log keeps its own records regardless. *Slice 3 adds the first large rows* (stored events): decision 31.
 12. **An `agents/` package.** Not created (section 3). **Recommendation:** create it with the
     first code that needs to queue work from below the CLI, and add its line to the layering
     test then.
@@ -986,6 +1407,66 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
     `every 15m` schedule, and someone has to enable it. If that bites, (c) is the next step,
     not a larger constant.
 
+24. **May a trigger pass anything of the ended task on? Yours to decide.** Built: nothing.
+    The follow-up's objective is the fixed text a person stored. Options: (a) nothing
+    (built); (b) the ended task's answer, opt-in per trigger, as delimited untrusted
+    reference data after the objective (as v0.3 does with retrieved knowledge), cleaned of
+    secrets and cut to a size; (c) placeholders in the objective. **Recommendation:** (a) for
+    v0.5, and never (c). (b) is real delegation and belongs to v0.6 with its rules (whose
+    budget, who authorized it). Until then an agent that needs another's result reads it with
+    a tool, under its own policy.
+25. **The bounds of a chain. Yours to decide.** Built as constants: 3 follow-ups deep, 10
+    follow-ups per chain, 4 enabled triggers per source agent, one task per trigger and
+    source task. Why these: the pipelines this is for are two or three steps (collect,
+    check, report), so 3 covers them and a loop of two agents ends after two rounds. 4
+    triggers three levels deep would be 84 tasks, so the size bound of 10 is the one that
+    holds a fan-out, and it is a number a person can still read in `agents tasks`. Options:
+    larger constants, or a setting per workspace. **Recommendation:** keep them until a real
+    pipeline needs a fourth step. A setting is one more thing a stored document can get
+    wrong.
+26. **A loop of triggers: refuse it, or bound it?** Built: an agent can't trigger itself, a
+    loop across agents can be stored, ends at the depth bound, and makes the start that met
+    the bound exit with 1. Options: (a) as built; (b) refuse a cycle at `trigger add`; (c)
+    allow it and warn in the preview. **Recommendation:** (a), and (c) as a small follow-up:
+    the preview could say "this closes a loop: check -> report -> check". Not built.
+27. **A trigger whose target agent is disabled.** Built: skipped, recorded, said, not an
+    error, and nothing is owed later. The schedule rule (decision 19) is the opposite for a
+    disabled agent. **Recommendation:** keep the difference. A schedule is about time, and
+    time was missed. A trigger is about one ending, and replaying old endings when an agent
+    is enabled would start work nobody is thinking of any more.
+28. **What the stored log holds. Yours to decide.** Built: content. The objective, tool
+    arguments, tool results, the answer and error messages, cleaned of every secret the
+    broker and the harness know. Options: (a) content (built); (b) types, times and numbers
+    only, no text; (c) content only for agents that ask for it. **Recommendation:** (a).
+    "What did the tool say" is the question the log exists for, and the task's answer is
+    stored already. But know what it means: the database now holds what your tools returned,
+    redaction knows only the secrets it was told, and there is no prune until slice 4.
+29. **Is the log's integrity worth a digest?** Built: no chain, no digest. A row can be
+    changed with nothing to show it, and the views say it is not the audit record. Option: a
+    SHA-256 of the run's stored rows in the `task.finished` audit record, which `audit
+    verify` could check. **Recommendation:** not now. It would make pruning the log a
+    verification failure unless the check knows about pruning, and the decisions of the run
+    are in the audit log already.
+30. **The stored answer is now cleaned of secrets (changes slice 1).** Built: a task's
+    answer and error message go through the same redaction as the log before they are
+    stored. A model that repeats a secret a tool leaked to it used to have that in
+    `agents task`. **Recommendation:** keep it. The visible effect is `[secret removed]`
+    inside an answer. `vanthor run` at a terminal is unchanged: it prints what the model
+    said.
+31. **Retention is now urgent.** One run's log can be a megabyte. A schedule of `every 15m`
+    whose agent calls a talkative tool can write tens of megabytes a day into the one
+    SQLite file, forever. **Recommendation:** make `agents prune` the first thing of slice
+    4, let it remove a finished task's events before the task itself (`--events-older-than`),
+    and record how many rows it removed, never their content.
+32. **A log that can't be written.** Built: the run goes on, the task's outcome is recorded,
+    and the start exits with 1 and names the task. **Recommendation:** keep it. The
+    alternative (fail the task) would let a busy database undo finished work.
+33. **A bound that was reached makes the start exit with 1.** Built for the depth and size
+    bounds and for a trigger that could not be applied. **Recommendation:** keep it: a rule
+    you stored did not do what it says, and cron's failure mail is how you hear of it. If a
+    deliberate loop ("poll until done, at most three times") becomes a pattern, that exit
+    code is noise and needs an opt-out per trigger.
+
 ## Consequences
 
 - A person can register an agent, queue work, walk away, and find the answers later. The
@@ -1009,7 +1490,7 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
 - Nothing has been tried with a real model, with cron or with Task Scheduler. The gate test
   starts the worker as cron would (a new process, no terminal), but no schedule was installed.
 - Slice 2: the database gains a table, three columns and two indexes (migration 8). A slice 1
-  database is upgraded in place by the first `agents` command that opens its store.
+  database is upgraded in place by the first `agents` command that writes (section 11.7).
 - Slice 2: every start of the worker now opens one more write transaction (the firing step),
   whether or not anything is scheduled. It is short, and it is one more moment at which two
   workers wait for each other.
@@ -1027,6 +1508,23 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
 - Slice 2: the audit log grows by one record per firing more than before (the `task.enqueued`
   a person's enqueue also writes). A schedule of `every 1m` is 1440 tasks and about 5800
   records a day, forever: retention (decision 11) matters sooner with schedules than without.
+- Slice 3: the database gains two tables, four columns and two indexes (migration 9). A
+  slice 2 database is upgraded in place by the first `agents` command that writes (section 11.7).
+- Slice 3: every background run now writes its events to the database: a handful of short
+  write transactions per run, each waiting at most a second. A run that publishes more than
+  2,000 events or a million characters has a log that ends early and says so.
+- Slice 3: the database now holds content it did not hold before (tool arguments and
+  results). Whoever can read the file can read what the tools returned.
+- Slice 3: ending a task takes one more read (the source agent's triggers) inside the write
+  transaction, whether or not there are any.
+- Slice 3: a stored answer can now contain `[secret removed]` where a model repeated a known
+  secret. Answers stored before are not touched.
+- Slice 3: `run-due` and `agents work` can now exit with 1 although every task completed:
+  when a trigger chain met its bound, a trigger could not be applied, or a log was not
+  stored whole. The summary names which (`trigger_notices`, `events_stored`).
+- Slice 3: the summary's JSON has two more keys (`triggered`, `trigger_notices`), each task
+  entry has `events_stored`, and `agents task --json` has `trigger`, `source_task`,
+  `chain_root` and `chain_depth`.
 
 ## Security implications
 
@@ -1069,3 +1567,26 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
   input. It holds the worker's environment (an API key, if a hosted provider is configured)
   in memory for as long as it runs, which `run-due` does not: that is the cost of a loop, and
   a reason to prefer cron for anything long-lived.
+- **The stored event log holds content, and no secret the harness knows** (slice 3). Every
+  string, key and number of an event is cleaned with the broker's redaction before it is
+  stored, over every secret of the workspace and the harness's own credentials, and only then
+  cut. Its limits: a secret nobody mapped is not known, a value shorter than 8 characters is
+  not looked for, and a secret that a tool transforms (base64, reversed, split over two
+  calls) is not recognised, exactly as in v0.4. Private data that is not a secret is stored.
+- **The log proves nothing.** It has no chain and can be edited or pruned. What a run was
+  allowed to do is in the audit log, which the log's views point to.
+- **A stored event is untrusted text twice over**: a model or a tool chose it, and it sat in
+  a file. `agents log` prints it through `render`, `terminal_safe` and the continuation
+  mark, and a row that is not an event is shown as that.
+- **A trigger is standing authority between agents** (slice 3). One confirmation lets every
+  ending of one agent's tasks start a fixed task of another, for as long as it is enabled.
+  What bounds it: the follow-up runs under the target agent's own tools, limits and budget,
+  nothing a model wrote is in it, a chain is at most 3 deep and 10 tasks, and `trigger
+  disable`, `agents disable` and the stop file each hold it. What does not: there is no rate
+  limit beyond the source's own, and no end date.
+- **What an injected prompt can do with a trigger**: make its task complete or fail, and so
+  decide *whether* the fixed follow-up is queued. It can't choose the agent, the tools or a
+  word of the follow-up's objective. Someone who can edit the SQLite file can insert a
+  trigger without a record, as they can an agent or a schedule.
+- **Only the worker that holds a task writes its log**, by the lease token. The token still
+  never leaves the worker process and the database.

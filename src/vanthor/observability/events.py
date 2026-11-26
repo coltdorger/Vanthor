@@ -155,6 +155,11 @@ class ConsoleSink:
 
 
 STREAM_TAG = "[STREAM]"
+# Printable, and blank on the screen: U+2800 BRAILLE PATTERN BLANK, U+3164
+# HANGUL FILLER, U+115F and U+1160 (the Hangul choseong and jungseong
+# fillers) and U+FFA0 HALFWIDTH HANGUL FILLER. ``str.isprintable`` is true
+# for each, so :func:`terminal_safe` names them.
+BLANK_CHARACTERS = frozenset("\u2800\u3164\u115f\u1160\uffa0")
 
 
 def terminal_safe(text: str, *, keep: str = "") -> str:
@@ -169,11 +174,20 @@ def terminal_safe(text: str, *, keep: str = "") -> str:
     (the bidirectional overrides). ``keep`` lists the exceptions a caller
     wants, such as ``"\\n\\t"`` for text that is meant to span lines.
 
+    A few characters are printable and draw nothing: the Braille blank and
+    the Hangul fillers (:data:`BLANK_CHARACTERS`). A run of them pads a line
+    exactly like a run of spaces does, and nothing that shortens runs of
+    spaces would see it. So each becomes a plain space here, which is what
+    it looks like.
+
     This is the one sanitizer for terminal output. Structured sinks (JSONL,
     ``--json``) don't need it: JSON escapes control characters itself, and
     they keep the original text.
     """
-    return "".join(ch if ch in keep or ch.isprintable() else " " for ch in text)
+    return "".join(
+        ch if ch in keep or (ch.isprintable() and ch not in BLANK_CHARACTERS) else " "
+        for ch in text
+    )
 
 
 def render(event: Event) -> str | None:

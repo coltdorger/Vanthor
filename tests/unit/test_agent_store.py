@@ -958,7 +958,14 @@ def test_a_claim_that_cannot_be_recorded_does_not_happen(store, db):
 def test_an_older_database_is_migrated_and_keeps_its_data(db):
     sessions = SQLiteSessionStore(db)
     connection = sqlite3.connect(db)
-    for table in ("agent_schedules", "agent_runs", "agent_tasks", "agents"):
+    for table in (
+        "agent_run_events",
+        "agent_triggers",
+        "agent_schedules",
+        "agent_runs",
+        "agent_tasks",
+        "agents",
+    ):
         connection.execute(f"DROP TABLE {table}")
     connection.execute("PRAGMA user_version = 6")
     connection.commit()

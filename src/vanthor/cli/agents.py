@@ -31,16 +31,17 @@ from __future__ import annotations
 import argparse
 import json
 import re
+from collections.abc import Collection
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import TextIO
 
 from pydantic import ValidationError
 
-from vanthor.cli import schedules, security, worker
+from vanthor.cli import runlog, schedules, security, triggers, worker
 from vanthor.cli.approval import confirm
 from vanthor.cli.policy import known_tools, tool_origins
-from vanthor.cli.worker import OpenRun, indented, open_schedule_store, open_store
+from vanthor.cli.worker import OpenRun, indented, open_store, read_schedule_store, read_store
 from vanthor.config.settings import Settings
 from vanthor.core.errors import ConfigurationError, PluginError, StorageError
 from vanthor.gateway.accounting import format_money
@@ -49,6 +50,7 @@ from vanthor.memory.agents import (
     BUILTIN_ORIGIN,
     DEDUPE_KEY_PATTERN,
     MAX_ATTEMPTS,
+    MAX_CHAIN_DEPTH,
     MAX_HAND_BACKS,
     TASK_STATUSES,
     AgentConfig,
@@ -58,7 +60,9 @@ from vanthor.memory.agents import (
     TaskRecord,
     TaskStatus,
 )
+from vanthor.memory.runlog import InvalidEvent, StoredEvent
 from vanthor.memory.sqlite_agents import SQLiteAgentStore, has_agent_tables
+from vanthor.memory.sqlite_runlog import has_run_log_table
 from vanthor.memory.sqlite_schedules import has_schedule_table
 from vanthor.observability.events import terminal_safe
 
@@ -154,6 +158,15 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     task.add_argument("task", metavar="TASK_ID")
     task.add_argument("--json", action="store_true", help="print JSON")
 
+    log = actions.add_parser(
+        "log",
+        help="what a task's runs did, from their stored events. A log to read, not the "
+        "audit record: secrets were removed and long values cut before it was stored",
+    )
+    log.add_argument("task", metavar="TASK_ID")
+    log.add_argument("--run", type=int, metavar="N", help="only this run of the task")
+    log.add_argument("--json", action="store_true", help="print JSON")
+
     cancel = actions.add_parser("cancel", help="take a queued task out of the queue")
     cancel.add_argument("task", metavar="TASK_ID")
     retry = actions.add_parser(
@@ -172,6 +185,7 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     metrics.add_argument("--json", action="store_true", help="print JSON")
 
     schedules.add_parser(actions)
+    triggers.add_parser(actions)
     worker.add_parser(actions)
 
 
@@ -241,6 +255,10 @@ def run(
             return worker.work(args, settings, out, err, open_run=open_run, stop_reason=stop_reason)
         if args.action == "schedule":
             return schedules.run(args, settings, out, err, stdin)
+        if args.action == "trigger":
+            return triggers.run(args, settings, out, err, stdin)
+        if args.action == "log":
+            return _log(args, settings, out)
         if args.action in {"create", "update"}:
             return _create_or_update(args, settings, out, err, stdin)
         if args.action in {"enable", "disable"}:
@@ -260,10 +278,24 @@ def run(
 
 # ---------------------------------------------------------------- reading
 def _store(settings: Settings) -> SQLiteAgentStore | None:
-    """The store, or None when there is nothing to read. Looking must not
-    create or migrate a database."""
+    """The store to look with, or None when there is nothing to read.
+
+    Looking creates no database and migrates none: this store is opened for
+    reading only, and reads an older database at the schema version it has
+    (ADR-0020, section 11.7). It can't write. A command that changes
+    something looks with this one, says what is wrong with what was typed,
+    asks its question, and only then opens the store that writes
+    (:func:`_writer`), which is what brings an older database up to date.
+    """
     path = settings.database_path()
-    return open_store(path) if has_agent_tables(path) else None
+    return read_store(path) if has_agent_tables(path) else None
+
+
+def _writer(settings: Settings) -> SQLiteAgentStore:
+    """The store a change is written with. Opening it creates the database
+    if there is none and brings an older one up to date, so it is opened
+    after everything that can end the command without a change."""
+    return open_store(settings.database_path())
 
 
 def _agent(settings: Settings, agent_id: str) -> tuple[SQLiteAgentStore, AgentRecord]:
@@ -361,6 +393,74 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
         for line in _metrics_lines(metrics):
             print(terminal_safe(line), file=out)
     return EXIT_OK
+
+
+def _log(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
+    """``agents log``: the stored events of a task's runs, oldest first.
+
+    Every line of it is text a model, a tool or a provider had a hand in,
+    stored and now on its way to a terminal: it goes through the same
+    sanitizer and the same continuation mark as a stored answer. A row that
+    can't be read is shown as that, and the rows around it are still shown.
+    """
+    store, scope, path = _store(settings), settings.scope(), settings.database_path()
+    task = None if store is None else store.get_task(scope, args.task)
+    if store is None or task is None:
+        raise StorageError(f"there is no task {args.task} for {scope}")
+    if args.run is not None and not 1 <= args.run <= max(task.runs, 1):
+        raise _UsageError(f"task {task.id} has {task.runs} run(s): --run must be one of them")
+    events = (
+        runlog.read_log(path).list_events(scope, task.id, run=args.run)
+        if has_run_log_table(path)
+        else ()
+    )
+    runs = sorted({event.run for event in events})
+    if args.json:
+        shown = {
+            "task": task.id,
+            "agent": task.agent_id,
+            "status": task.status,
+            "audit_record": False,
+            "runs": [
+                {
+                    "run": run,
+                    "events": [_event_json(event) for event in events if event.run == run],
+                }
+                for run in runs
+            ],
+        }
+        print(json.dumps(shown, indent=2), file=out)
+        return EXIT_OK
+    print(terminal_safe(f"Task {task.id} for agent {task.agent_id}: {task.status}"), file=out)
+    print(
+        "  The stored events of its runs. A log to read, not the audit record (`vanthor audit "
+        "list` is that): secrets were removed and long values were cut before it was stored.",
+        file=out,
+    )
+    if not events:
+        print("  (no stored events)", file=out)
+    for run in runs:
+        print(f"  run {run}:", file=out)
+        for event in (event for event in events if event.run == run):
+            if isinstance(event, InvalidEvent):
+                print(f"    #{event.seq:<4} (a stored row that can't be read)", file=out)
+                continue
+            line = f"{_stamp(event.at)}  {runlog.event_line(event)}"
+            print(f"    {indented(line, _CONTINUATION)}", file=out)
+    return EXIT_OK
+
+
+def _event_json(event: StoredEvent | InvalidEvent) -> dict[str, object]:
+    if isinstance(event, InvalidEvent):
+        return {"seq": event.seq, "valid": False}
+    return {
+        "seq": event.seq,
+        "valid": True,
+        "at": _iso(event.at),
+        "type": event.type,
+        "cut": event.cut,
+        "data": event.data,
+    }
 
 
 # ---------------------------------------------------------------- changes
@@ -484,6 +584,11 @@ def _create_or_update(
             "runs, every run of this agent ends as cost_unknown after its first model call.",
             file=err,
         )
+    if not creating:
+        # What already queues work for this agent by itself runs with what
+        # is being confirmed here: other tools, other approvals.
+        for line in _queuing_by_itself(settings, args.agent):
+            print(terminal_safe(line), file=err)
     question = (
         f"Register agent {args.agent} for {scope}? Tasks queued for it run with nobody watching."
         if creating
@@ -492,7 +597,7 @@ def _create_or_update(
     method = _confirmed(question, args, stdin, err)
     if method is None:
         return EXIT_FAILED
-    target = open_store(settings.database_path())
+    target = _writer(settings)
     if existing is None:
         target.create_agent(scope, args.agent, config, actor=security.actor(), confirmation=method)
         print(terminal_safe(f"Registered agent {args.agent} for {scope}."), file=out)
@@ -520,7 +625,7 @@ def _set_status(
     args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
 ) -> int:
     scope = settings.scope()
-    store, agent = _agent(settings, args.agent)
+    _reader, agent = _agent(settings, args.agent)
     wanted = "enabled" if args.action == "enable" else "disabled"
     if agent.status == wanted:
         print(terminal_safe(f"Nothing to change: agent {agent.id} is already {wanted}."), file=out)
@@ -530,16 +635,18 @@ def _set_status(
         # Enabling an agent also lets its schedules fire again, and one
         # whose moment came while the agent was off queues a task the next
         # time a worker looks. That is work this answer authorizes, so it is
-        # named before the question.
+        # named before the question. So is everything else that queues work
+        # for this agent by itself: its other enabled schedules, and the
+        # enabled triggers that name it as their target.
         owed = _owed_schedules(settings, agent.id)
-        for line in owed:
+        for line in _queuing_by_itself(settings, agent.id, owed=owed):
             print(terminal_safe(line), file=err)
         confirmed = _confirmed(
             f"Enable agent {agent.id} for {scope}? Its queued tasks will run with nobody "
             "watching"
             + (
-                f", and the {len(owed)} schedule(s) above each queue a task the next time a "
-                "worker looks."
+                f", and the {len(owed)} schedule(s) above that are due each queue a task the "
+                "next time a worker looks."
                 if owed
                 else "."
             ),
@@ -550,7 +657,7 @@ def _set_status(
         if confirmed is None:
             return EXIT_FAILED
         method = confirmed
-    store.update_agent(
+    _writer(settings).update_agent(
         scope,
         agent.id,
         expected_revision=agent.revision,
@@ -569,22 +676,36 @@ def _set_status(
 
 
 def _owed_schedules(settings: Settings, agent_id: str) -> list[str]:
-    """One line for each enabled schedule of the agent that queues a task at
-    a worker's next look. Reads only, and creates no table."""
+    """The IDs of the agent's enabled schedules that queue a task at a
+    worker's next look. Reads only, and creates no table."""
     path = settings.database_path()
     if not has_schedule_table(path):
         return []
-    due = open_schedule_store(path).due_now(settings.scope(), agent_id=agent_id)
+    due = read_schedule_store(path).due_now(settings.scope(), agent_id=agent_id)
+    return [schedule.id for schedule in due]
+
+
+def _queuing_by_itself(
+    settings: Settings, agent_id: str, *, owed: Collection[str] = ()
+) -> list[str]:
+    """One line for everything enabled that queues a task for the agent with
+    nobody asking: its schedules, and the triggers whose target it is.
+
+    Shown before the question of ``enable`` and ``update``. Enabling an
+    agent, or giving it other tools, decides what all of these run with, so
+    a person is shown them and not left to remember them. A schedule named
+    in ``owed`` is due: its task is queued the next time a worker looks.
+    Reads only.
+    """
     return [
-        f"  schedule {schedule.id} ({schedule.spec.describe()}) is due: it queues a task at "
-        "the next look"
-        for schedule in due
+        *schedules.queuing_for(settings, agent_id, owed=owed),
+        *triggers.queuing_for(settings, agent_id),
     ]
 
 
 def _enqueue(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
     scope = settings.scope()
-    store, agent = _agent(settings, args.agent)
+    _reader, agent = _agent(settings, args.agent)
     available: datetime | None = None
     if args.not_before is not None:
         try:
@@ -609,6 +730,9 @@ def _enqueue(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
             "--dedupe-key must be 1 to 64 letters, digits or . _ : - and start with a letter "
             "or a digit"
         )
+    # Only now, with nothing left to refuse: opening the store that writes
+    # is what brings an older database up to date.
+    store = _writer(settings)
     if args.dedupe_key is None:
         created = True
         task = store.enqueue(
@@ -662,9 +786,12 @@ def _enqueue(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
 
 
 def _cancel_or_retry(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
-    store, scope = _store(settings), settings.scope()
-    if store is None:
+    reader, scope = _store(settings), settings.scope()
+    if reader is None or reader.get_task(scope, args.task) is None:
+        # Said by the look, before the store that writes is opened: a typo
+        # in a task's ID changes nothing, not even the schema version.
         raise StorageError(f"there is no task {args.task} for {scope}")
+    store = _writer(settings)
     if args.action == "cancel":
         task = store.cancel_task(scope, args.task, actor=security.actor())
         print(terminal_safe(f"Cancelled task {task.id}. It will not run."), file=out)
@@ -775,6 +902,10 @@ def _task_json(task: TaskRecord, *, full: bool = False) -> dict[str, object]:
         "dedupe_key": task.dedupe_key or None,
         "schedule": task.schedule_id or None,
         "scheduled_for": _iso(task.scheduled_for),
+        "trigger": task.trigger_id or None,
+        "source_task": task.source_task_id or None,
+        "chain_root": task.chain_root or None,
+        "chain_depth": task.chain_depth,
     }
     if full:
         shown["result"] = task.result
@@ -791,6 +922,11 @@ def _print_task(task: TaskRecord, runs: tuple[RunRecord, ...], out: TextIO) -> N
     if task.schedule_id:
         lines.append(
             f"  schedule:   {task.schedule_id}, the firing of {_stamp(task.scheduled_for)} UTC"
+        )
+    if task.trigger_id:
+        lines.append(
+            f"  trigger:    {task.trigger_id}, after task {task.source_task_id} (follow-up "
+            f"{task.chain_depth} of at most {MAX_CHAIN_DEPTH} in the chain of {task.chain_root})"
         )
     if task.dedupe_key:
         lines.append(f"  key:        {task.dedupe_key}")

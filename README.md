@@ -62,6 +62,8 @@ demonstrated too:
 | `vanthor secrets map PLUGIN NAME VARIABLE` and `vanthor secrets list` | A plugin is handed one named secret from an environment variable. Values are never shown or stored |
 | `vanthor agents create reporter --tool calculator`, `vanthor agents enqueue reporter "..."`, then `vanthor agents run-due` | A registered agent completes queued tasks with nobody at the terminal, and the answers are there afterwards (see below) |
 | `vanthor agents schedule add tick reporter "every 15m" "Calculate 6 times 7" --start-now`, then `vanthor agents run-due` | A schedule queues its task by itself and the worker runs it. Run `run-due` again: nothing is queued twice |
+| `vanthor agents log TASK_ID` | What a background run did, event by event, after the fact. Secrets are removed before anything is stored |
+| `vanthor agents create checker --tool calculator`, `vanthor agents trigger add checked reporter completed checker "Calculate 3 plus 4"`, `vanthor agents enqueue reporter "..."`, then `vanthor agents run-due` | When the reporter's task completes, the checker's task is queued and run by the same start |
 | `vanthor audit list` and `vanthor audit verify` | Every policy decision, approval and policy change of this workspace, in a hash-chained log |
 
 ## Quick start
@@ -343,6 +345,17 @@ vanthor agents schedule list               # what is scheduled, and when each fi
 vanthor agents schedule disable hourly     # it queues nothing more
 vanthor agents work --poll 30              # run-due in a loop, until Ctrl-C or `vanthor stop`
 vanthor agents enqueue reporter "..." --dedupe-key report:2026-11-27   # queued once, however often it is run
+
+# what a run did, afterwards: its stored events (a log to read, not the audit record)
+vanthor agents log TASK_ID
+vanthor agents log TASK_ID --run 2 --json
+
+# a follow-up task (asks first): when a task of one agent ends, queue a fixed objective for another
+vanthor agents create checker --tool calculator
+vanthor agents trigger add checked reporter completed checker "Calculate 3 plus 4"
+vanthor agents trigger add alarm reporter failed checker "Calculate 1 plus 1"
+vanthor agents trigger list                # what follows what, and how often it fired
+vanthor agents trigger disable alarm       # it queues nothing more
 ```
 
 - **Nobody is asked anything in a background run.** A tool that needs approval is declined,
@@ -374,12 +387,25 @@ vanthor agents enqueue reporter "..." --dedupe-key report:2026-11-27   # queued 
 - **`agents work` is a foreground loop, not a service.** It ends on Ctrl-C and when the stop
   file appears, and nothing starts it again. For work that should survive a reboot, cron
   starting `run-due` is still the way.
+- **Every background run leaves a log.** `agents log TASK_ID` shows its events in the
+  console's words: model calls, tool calls with their arguments and results, the end. Before
+  anything is stored, every secret the workspace maps and the harness's own keys are replaced
+  by `[secret removed]`, and only then are long values cut. The same goes for the stored
+  answer. It is a convenience, not evidence: it has no hash chain, it will be prunable, and
+  it stores what your tools returned. `vanthor audit list` is still the record of what was
+  allowed.
+- **A trigger is a rule, not a message.** `ON` is `completed`, `failed` or `any`. The
+  follow-up gets the fixed objective you typed and **nothing of the task that ended**: a
+  model's answer can't choose the next agent or write its request. It runs under the target
+  agent's own tools and limits. One task you queue leads to at most 10 more: a chain is at
+  most 3 follow-ups deep, and a loop (A sets off B, B sets off A) ends there, with an error
+  and exit code 1 so that you hear of it. An agent can't trigger itself.
 - **Retries wait longer each time** (5, 10, 20 minutes by default), and
   `agents create --one-at-a-time` keeps two tasks of one agent from running at once.
 
 A crontab line for it could be `*/10 * * * * vanthor agents run-due --quiet`. Nothing has been
 tried yet with a real model or a real scheduler. The reasoning and the plan for the rest of v0.5
-(stored events, per-agent budgets and memory) are in
+(per-agent budgets and memory, retention) are in
 [ADR-0020](docs/decisions/0020-v05-plan-persistent-autonomous-agents.md).
 
 ### Quality checks (the same ones CI runs)

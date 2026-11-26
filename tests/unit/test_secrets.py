@@ -398,3 +398,13 @@ def test_a_manifest_without_secrets_keeps_the_digest_it_was_approved_with():
 
 
 EXAMPLE_DIGEST_BEFORE_SLICE_2 = "dc10dce4eb3f62b2373a7b73d7a42a628934ac8cc7f631b4ca56696d6537aaa6"
+
+
+def test_the_broker_names_every_value_it_could_hand_out_for_redaction():
+    """ADR-0020, slice 3: what a background run stores is cleaned of every
+    secret of the workspace, also of one no tool was handed in that run."""
+    assert broker().known_values() == {CANARY}
+    # Not set, too short, or not granted and mapped: not a value it hands out.
+    assert broker(environ={"OTHER": "other-value"}).known_values() == frozenset()
+    assert broker(environ={"WEATHER_TOKEN": "short"}).known_values() == frozenset()
+    assert broker(WorkspacePolicy()).known_values() == frozenset()

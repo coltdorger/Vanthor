@@ -50,11 +50,11 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 | `security/` | Sentinel (initial) | Permission policy (default deny), the per-workspace policy document and its evaluator, and human approval. Pure decisions, no I/O | `PermissionPolicy`, `AllowlistPolicy`, `WorkspacePolicy`, `WorkspacePermissionPolicy`, `PluginGrant`, `ToolRule`, `Approver`, `ApprovalResponse`, `DenyingApprover` |
 | `plugins/` | Nexus | The plugin manifest, discovery of available plugins, loading the ones a workspace enabled, and the host process their code runs in (section 9) | `PluginManifest`, `PluginCandidate`, `PluginSetup`, `discover`, `load`, `code_digest`, `host_process.load_hosted` |
 | `context/` | Memory (initial) | Assembles each model request: system prompt, history, tools, and retrieved knowledge as untrusted reference data. Keeps all of it within a budget | `ContextBuilder`, `ContextBudget`, `fit_to_budget`, `render_reference` |
-| `memory/` | Memory (initial) | Durable conversations and project knowledge, isolated by user and workspace: the storage protocols, their SQLite adapters with schema migrations, deterministic chunking, and retrieval (sections 7 and 8). Also workspace policies and the audit log (section 9), and registered agents with their task queue, run history and schedules (section 10) | `AgentRegistry`, `TaskQueue`, `AgentConfig`, `TaskRecord`, `Claim`, `RunRecord`, `SQLiteAgentStore`, `ScheduleStore`, `ScheduleSpec`, `ScheduleRecord`, `SQLiteScheduleStore`, `AuditLog`, `AuditEntry`, `AuditRecord`, `PolicyStore`, `SQLiteSecurityStore`, `SessionStore`, `Scope`, `SessionRecord`, `StoredMessage`, `SQLiteSessionStore`, `KnowledgeStore`, `DocumentRecord`, `SQLiteKnowledgeStore`, `chunk_text`, `KnowledgeRetriever`, `RetrievedChunk`, `Embedder` |
+| `memory/` | Memory (initial) | Durable conversations and project knowledge, isolated by user and workspace: the storage protocols, their SQLite adapters with schema migrations, deterministic chunking, and retrieval (sections 7 and 8). Also workspace policies and the audit log (section 9), and registered agents with their task queue, run history, schedules, triggers and the stored event log of their runs (section 10) | `AgentRegistry`, `TaskQueue`, `AgentConfig`, `TaskRecord`, `Claim`, `RunRecord`, `SQLiteAgentStore`, `ScheduleStore`, `ScheduleSpec`, `ScheduleRecord`, `SQLiteScheduleStore`, `TriggerStore`, `TriggerRecord`, `SQLiteTriggerStore`, `RunLog`, `EventRow`, `StoredEvent`, `stored_data`, `SQLiteRunLog`, `AuditLog`, `AuditEntry`, `AuditRecord`, `PolicyStore`, `SQLiteSecurityStore`, `SessionStore`, `Scope`, `SessionRecord`, `StoredMessage`, `SQLiteSessionStore`, `KnowledgeStore`, `DocumentRecord`, `SQLiteKnowledgeStore`, `chunk_text`, `KnowledgeRetriever`, `RetrievedChunk`, `Embedder` |
 | `runtime/` | Core | Execution lifecycle, explicit state machine, bounded loop, limits, cancellation | `AgentRuntime`, `Execution`, `ExecutionState`, `ExecutionLimits`, `CancellationToken` |
 | `observability/` | Sentinel / Command | Structured events and pluggable sinks | `Event`, `EventType`, `EventBus`, `ConsoleSink`, `JsonlSink`, `MemorySink` |
 | `config/` | — | Validated settings from `VANTHOR_*` environment variables | `Settings` |
-| `cli/` | Terminal (initial) | The `vanthor` command and demo scenarios. The only place that reads user files (`knowledge add`), loads plugins, stores a policy and asks a person (`ConsoleApprover`). Also the worker that runs queued tasks and queues what schedules owe (`agents run-due`, `agents work`, section 10) | `main()`, `run_due`, `work`, `LeaseKeeper`, `BackgroundApprover`, `StopRequest` |
+| `cli/` | Terminal (initial) | The `vanthor` command and demo scenarios. The only place that reads user files (`knowledge add`), loads plugins, stores a policy and asks a person (`ConsoleApprover`). Also the worker that runs queued tasks and queues what schedules owe (`agents run-due`, `agents work`, section 10) | `main()`, `run_due`, `work`, `LeaseKeeper`, `BackgroundApprover`, `StopRequest`, `RunLogSink` |
 
 *(planned)* `agents/`, `events/` bus and
 `scheduler/` packages (v0.5: the first agent code lives in `memory/` and `cli/`, see section
@@ -574,9 +574,15 @@ vanthor agents run-due         (cli/worker.py: started by cron, Task Scheduler o
         refused ─► the claim is lost ─► interrupt the run
   AgentRuntime.run(objective, agent_id, tools = the agent's, limits = the agent's,
                    approver = BackgroundApprover(the agent's pre-approved tools))
-  finish, naming the token            ─► completed | queued again | failed, the answer,
-                                         the run's usage                              + audit record
+        every event ─► RunLogSink ─► cleaned of secrets, then cut ─► agent_run_events
+                                         (naming the token: no audit record, not the audit log)
+  finish, naming the token            ─► completed | queued again | failed, the answer
+                                         (cleaned of secrets), the run's usage        + audit record
         token no longer the task's ─► nothing is written
+        the task ended (completed | failed) ─► each enabled trigger of its agent, a savepoint
+                                         each: one task for the trigger's agent with the
+                                         trigger's fixed objective                    + audit record
+                                         or, past a bound, nothing                    + audit record
 ```
 
 - **An agent is a row, not a process.** `agents` holds a status and one JSON document
@@ -620,6 +626,26 @@ vanthor agents run-due         (cli/worker.py: started by cron, Task Scheduler o
   (ADR-0020, section 10.10). However many firings went by, one task
   is queued (`once`, stored per schedule). A scheduled task is inserted by the function that
   inserts every task, and from there is a task like any other.
+- **A run's events are stored, as a log and not as a record** (slice 3). `RunLogSink` is
+  one more sink on a background run's bus. It keeps every event but the pieces of streamed
+  text, and hands each to `memory.runlog.stored_data`, which first cleans every string, key
+  and number with a function it is given and only then cuts to size, so a cut can't leave
+  half a secret. The function is the broker's redaction over every secret of the workspace
+  and the harness's credentials. `memory` does not import `security`: `cli/runlog.py` brings
+  them together. Writes name the lease token, are batched at the steps that matter (before a
+  model call or a tool call, after a tool result, at the end), and never fail a run. The log
+  has no hash chain and can be pruned: what was *decided* is in the audit log, and the log's
+  first event carries the `execution_id` that ties the two.
+- **A trigger is a rule the queue applies when a task ends** (slice 3). `agent_triggers`
+  holds a source agent, an ending (`completed`, `failed`, `any`), a target agent and a fixed
+  objective. `finish` and `recover_expired` call `fire_triggers` inside their write
+  transaction, so an ending and its follow-up are one write and nothing has to catch up.
+  The follow-up is inserted by the function that inserts every task, with the trigger's own
+  objective: nothing of the task that ended goes into it, so model output can't choose the
+  next agent or write its request. Every task carries its chain's root and depth. A chain
+  ends at 3 follow-ups deep and 10 tasks, a unique index allows one task per trigger and
+  source task, and an agent can't trigger itself. A bound that is reached is an audit record
+  and an error of that start.
 - **`agents work` is `run-due` in a loop.** Each look is a whole start, so nothing is cached
   between tasks that a person could have changed. It waits in half-second pieces, asking the
   stop file before each, and ends on the stop file (exit 1) or Ctrl-C (exit 130). It holds no
@@ -644,7 +670,8 @@ per user across workspaces, routing with health memory. From the v0.4 plan
 (keyring), authentication, killing a built-in tool that is running, plugin event handlers and integrations, policy rules per agent or
 per argument, and audit export and anchoring. From the v0.5 plan (ADR-0020): schedules in
 local time or with cron syntax, an end date or a maximum number of firings for a schedule,
-stored events and triggers, per-agent budgets and policy
+passing a task's result to the task a trigger queues, a rate limit for triggers, retention
+of stored events, per-agent budgets and policy
 rules, an agent's own memory across tasks, an approval inbox for calls that need a person,
 task retention, and a check of stored agents against the audit log. Each has a home in the
 roadmap, and none of them requires changing the loop's contract.

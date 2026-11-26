@@ -91,6 +91,14 @@ SCHEDULE_CHANGED = "schedule.changed"
 # moment back on the grid after a clock that was wrong.
 SCHEDULE_AUTO_DISABLED = "schedule.auto_disabled"
 SCHEDULE_REALIGNED = "schedule.realigned"
+# v0.5 slice 3: triggers. Storing or changing one is a person's decision,
+# like a schedule. A trigger that queues a task is a ``task.enqueued`` record
+# that names the trigger and the task that set it off. A trigger that was due
+# and queued nothing (the chain was at its bound, the agent it is for is
+# switched off) says so here, with the reason.
+TRIGGER_CREATED = "trigger.created"
+TRIGGER_CHANGED = "trigger.changed"
+TRIGGER_SKIPPED = "trigger.skipped"
 
 
 class _Frozen(BaseModel):
