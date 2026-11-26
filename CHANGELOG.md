@@ -77,7 +77,7 @@ All notable changes to VANTHOR are documented here. The format follows
 ### Added
 
 - **v0.6 slice 3: independent verification** (ADR-0021, section 17, with fourteen more
-  decisions for the founder, 29 to 42). Tried with the mock provider only.
+  decisions for the founder, 29 to 43). Tried with the mock provider only.
   - `vanthor agents create | update --verify-with AGENT` names an agent that checks what
     this agent's tasks delegate, and `agents update --no-verify` takes it away. Confirmed
     and audited like every change to an agent. Before the question the command says what a
@@ -88,13 +88,20 @@ All notable changes to VANTHOR are documented here. The format follows
     was asked and what was answered as delimited, untrusted data, under an objective that
     is the harness's own, and runs with **no tools**, nobody to delegate to, and limits no
     larger than the work's.
-  - The verifier must end its answer with `VERDICT: accepted`, `VERDICT: rejected` or
-    `VERDICT: unsure`. The harness reads that line strictly, once, and stores it. Anything
-    else (another word, another case, a second verdict line, no answer) is recorded as
-    `unsure` and marked as not readable. Nothing is ever read as `accepted` except that one
-    exact line.
-  - Never the agent that did the work, the agent that asked for it, or an agent above it
-    in the tree. A check that is due and is not queued (the verifier is off, is not
+  - The verifier must end its answer with `VERDICT <token>: accepted`,
+    `VERDICT <token>: rejected` or `VERDICT <token>: unsure`. The token is random, chosen by
+    the harness for each check after the work was answered, and stated to the verifier
+    outside the work: a verdict line in the work itself, also one the checker quotes last,
+    has no token and is not read. The harness reads the line strictly, once, and stores it.
+    Anything else (another word, another case, a second mention of a verdict, no answer) is
+    recorded as `unsure` and marked as not readable. In delegated text a model is shown,
+    the word "verdict" is hyphenated.
+  - Never the agent that did the work, the agent that asked for it, an agent above it in
+    the tree, or an agent whose own work is below it.
+  - `agents disable` of a verifier, `agents update --no-verify` and `--verify-with OTHER`
+    cancel the checks that are queued for it, in the same write (`task.cancelled`, because
+    `verifier_withdrawn`): the task that waits goes on with the answer shown as not
+    checked. A check that is due and is not queued (the verifier is off, is not
     independent, the tree is full) leaves a `verification.skipped` record with the reason.
   - The delegating task waits for the check as it waits for the work, until the same
     deadline (`--wait-at-most`), and its next run is shown the verdict beside the answer,

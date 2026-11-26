@@ -181,7 +181,12 @@ def test_a_delegated_answer_is_checked_and_the_verdict_is_shown_beside_it(db):
     # The check: the harness's objective, the work as data, and no tool.
     judged = shown("agents", "task", check)
     assert judged["objective"] == VERIFICATION_OBJECTIVE
-    assert judged["result"] == "Agent math answered what was asked.\nVERDICT: accepted"
+    ((token,),) = raw(db, "SELECT verdict_token FROM agent_delegations WHERE task_id = ?", check)
+    assert judged["result"] == f"Agent math answered what was asked.\nVERDICT {token}: accepted"
+    # The token is in the check's own answer and nowhere a person or
+    # another run is shown the work, a tree or a record.
+    assert token not in json.dumps([audit(), shown("agents", "tree", lead), work])
+    assert token not in json.dumps(shown("agents", "task", lead))
     assert judged["delegated_by"]["verifies"] == child
     assert (judged["delegated_by"]["task"], judged["delegated_by"]["payer"]) == (lead, "lead")
     assert judged["verdict"]["verdict"] == "accepted" and judged["verification"] is None
@@ -396,7 +401,10 @@ def test_a_check_whose_verifier_was_withdrawn_is_failed_and_the_parent_goes_on(d
     assert code == EXIT_OK
     child = summary["tasks"][1]["task"]
     check = summary["tasks"][1]["verification"]["task"]
-    ok("agents", "update", "lead", "--no-verify", "--yes")
+    # Withdrawn by an edit of the stored row: `agents update --no-verify`
+    # cancels a queued check itself (the next test). The worker's own look
+    # at who checks is what is left for a row nobody's command changed.
+    raw(db, "UPDATE agents SET config = json_remove(config, '$.verify_with') WHERE id = 'lead'")
     code, summary, _err = run_due()
     assert [(t["agent"], t["status"], t["error_code"]) for t in summary["tasks"]] == [
         ("checker", "failed", "delegation_revoked"),
@@ -412,6 +420,48 @@ def test_a_check_whose_verifier_was_withdrawn_is_failed_and_the_parent_goes_on(d
     assert task["result"] == (
         f"Agent math answered (task {child}): {ANSWER} "
         "[checked by agent checker: none (the check is failed)]"
+    )
+    assert not [r for r in audit() if r["type"] == "verification.verdict"]
+
+
+@pytest.mark.parametrize(
+    "commands",
+    [
+        (("agents", "update", "lead", "--no-verify", "--yes"),),
+        (("agents", "disable", "checker"),),
+        (("agents", "disable", "checker"), ("agents", "update", "lead", "--no-verify", "--yes")),
+        (("agents", "update", "lead", "--verify-with", "writer", "--yes"),),
+    ],
+)
+def test_a_queued_check_nobody_will_run_is_cancelled_and_never_holds_the_parent(db, commands):
+    """The review's M2. ``lead`` waits without a deadline. Its check is
+    queued, and then the verifier is switched off, or withdrawn, or both,
+    or replaced: the check is cancelled by that command, and the parent
+    runs with the answer shown as not checked."""
+    team()
+    lead = enqueue()
+    code, summary, _err = run_due("--max-tasks", "2")
+    assert code == EXIT_OK
+    child = summary["tasks"][1]["task"]
+    check = summary["tasks"][1]["verification"]["task"]
+    assert raw(db, "SELECT wait_until FROM agent_delegations WHERE task_id = ?", check) == [(None,)]
+    for command in commands:
+        ok(*command)
+    assert shown("agents", "task", check)["status"] == "cancelled"
+    (record,) = [r for r in audit() if r["type"] == "task.cancelled"]
+    assert record["data"] == {
+        "task": check,
+        "agent": "checker",
+        "because": "verifier_withdrawn",
+        "above": lead,
+        "verifies_task": child,
+    }
+    code, summary, _err = run_due()
+    assert code == EXIT_OK
+    assert [(t["agent"], t["status"]) for t in summary["tasks"]] == [("lead", "completed")]
+    assert shown("agents", "task", lead)["result"] == (
+        f"Agent math answered (task {child}): {ANSWER} "
+        "[checked by agent checker: none (the check is cancelled)]"
     )
     assert not [r for r in audit() if r["type"] == "verification.verdict"]
 
@@ -465,3 +515,34 @@ def test_a_person_cancels_a_parent_and_is_told_of_the_check_below(db):
     ok("agents", "retry", lead)
     said = ok("agents", "cancel", lead, "--tree")
     assert shown("agents", "task", check)["status"] == "cancelled"
+
+
+def test_a_task_is_shown_also_when_the_row_of_its_check_cant_be_read(db):
+    """The review's L2: a look shows what is there."""
+    team()
+    lead = enqueue()
+    code, summary, _err = run_due("--max-tasks", "2")
+    assert code == EXIT_OK
+    child = summary["tasks"][1]["task"]
+    check = summary["tasks"][1]["verification"]["task"]
+    raw(db, "UPDATE agent_delegations SET depth = 'x' WHERE task_id = ?", check)
+    text = ok("agents", "task", child)
+    assert "checked by: not known: its check can't be read" in text
+    work = shown("agents", "task", child)
+    assert work["status"] == "completed" and work["verification"] is None
+    assert "can't be used" in work["check_unreadable"]
+    # The parent's view says the same of the child's check, and the tree
+    # still lists every task.
+    above = shown("agents", "task", lead)
+    assert above["delegated"][0]["verification"] == {
+        "task": check,
+        "agent": "checker",
+        "status": "unreadable",
+        "verdict": None,
+        "parsed": None,
+    }
+    assert "check_unreadable" not in above
+    assert ok("agents", "tree", lead)
+    # A task whose check is readable has no such key.
+    raw(db, "UPDATE agent_delegations SET depth = 1 WHERE task_id = ?", check)
+    assert "check_unreadable" not in shown("agents", "task", child)

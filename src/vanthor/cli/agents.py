@@ -137,7 +137,8 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
         "--no-verify",
         action="store_true",
         help="have nothing check what the agent's tasks delegate any more. A check that is "
-        "already queued is failed instead of run (the check was withdrawn)",
+        "already queued is cancelled in the same write, and the task that waits for it goes "
+        "on with the answer shown as not checked",
     )
     update.add_argument(
         "--no-approve", action="store_true", help="withdraw every approval given beforehand"
@@ -490,12 +491,16 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
         except StorageError as exc:
             origin, unreadable = None, exc.message
         children = delegations.results_for(scope, task.id)
-        checked = delegations.verification_of(scope, task.id)
-        own_verdict = (
-            delegations.verification_of(scope, origin.verifies)
-            if origin is not None and origin.verifies
-            else None
-        )
+        # The same for the row of the task that checks this one's answer:
+        # the task is shown, and its check is said to be unreadable.
+        bad_check = ""
+        checked = own_verdict = None
+        try:
+            checked = delegations.verification_of(scope, task.id)
+            if origin is not None and origin.verifies:
+                own_verdict = delegations.verification_of(scope, origin.verifies)
+        except StorageError as exc:
+            bad_check = exc.message
         if args.json:
             shown = {
                 **_task_json(task, full=True),
@@ -534,6 +539,8 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
                 # is a check, the verdict it gave (section 17).
                 "verification": _verification_json(checked),
                 "verdict": _verification_json(own_verdict),
+                # Only when the row of a check can't be read.
+                **({"check_unreadable": bad_check} if bad_check else {}),
             }
             print(json.dumps(shown, indent=2), file=out)
             return EXIT_OK
@@ -586,6 +593,11 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
                     f"  checked by: agent {checked.agent_id} (task {checked.task_id}): "
                     f"{_verdict_text(checked)}. A verdict is an opinion, and changed nothing"
                 ),
+                file=out,
+            )
+        if bad_check:
+            print(
+                terminal_safe(f"  checked by: not known: its check can't be read ({bad_check})"),
                 file=out,
             )
         if unreadable:

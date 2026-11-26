@@ -557,7 +557,7 @@ def test_the_tree_bound_is_counted_per_tree(db, agents, store):
         raw(
             db,
             "INSERT INTO agent_delegations VALUES ('local', 'alpha', ?, 'math', ?, 'lead', 9, "
-            "?, 1, 'lead', '{}', ?, NULL, '')",
+            "?, 1, 'lead', '{}', ?, NULL, '', '')",
             f"tsk_filler{number}",
             f"tsk_elsewhere{number}",
             root.task.id,

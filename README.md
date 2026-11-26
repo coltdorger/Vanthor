@@ -394,8 +394,9 @@ vanthor agents update lead --no-verify     # nothing is checked any more
   for others counts against both budgets. Tried with the mock provider only (ADR-0021).
 - **A verifier gives a second opinion, not a guarantee.** With `--verify-with`, VANTHOR
   itself (no model) queues a check when a delegated task completes. The verifier is shown
-  the request and the answer as data, has no tools, and must end with `VERDICT: accepted`,
-  `rejected` or `unsure`. Anything VANTHOR can't read as exactly that is recorded as
+  the request and the answer as data, has no tools, and must end with a `VERDICT` line that
+  carries a random token VANTHOR chose for that check, and `accepted`, `rejected` or
+  `unsure`. Anything VANTHOR can't read as exactly that is recorded as
   `unsure`, never as accepted. It is never the agent that did the work or one the work
   was done for. The task that asked waits for the check and is shown the verdict beside
   the answer. A verdict changes nothing by itself: no retry, no trigger. It is another

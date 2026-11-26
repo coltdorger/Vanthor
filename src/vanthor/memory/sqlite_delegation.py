@@ -161,6 +161,12 @@ _SQL_CHECK_BY_SUBJECT = (
     f"SELECT {_SQL_DELEGATION_COLUMNS} FROM agent_delegations "  # noqa: S608 - constants only
     "WHERE user_id = ? AND workspace_id = ? AND verifies = ? ORDER BY rowid LIMIT 1"
 )
+# The token a check's verdict line must carry. Read for the run that is to
+# check, and for nothing else: no view shows it.
+_SQL_VERDICT_MARK = (
+    "SELECT verdict_token FROM agent_delegations "
+    "WHERE user_id = ? AND workspace_id = ? AND task_id = ? AND verifies != ''"
+)
 # What the store that writes reads its own rows at.
 LATEST = VERIFY_VERSION
 
@@ -380,6 +386,19 @@ class SQLiteDelegationStore:
                 try:
                     child = _delegation(row)
                 except StorageError:
+                    if row[11]:
+                        # A check whose row can't be read is no child of
+                        # its own either: the answer it was to check is
+                        # shown with a check that says nothing.
+                        checks.setdefault(
+                            str(row[11]),
+                            Verification(
+                                task_id=_shown_id(row[0]),
+                                agent_id=_shown_id(row[1]),
+                                status="unreadable",
+                            ),
+                        )
+                        continue
                     results.append(
                         DelegatedResult(
                             task_id=_shown_id(row[0]),
@@ -423,7 +442,18 @@ class SQLiteDelegationStore:
                 return DelegatedResult(
                     task_id=own.verifies, agent_id="", parent_run=0, status="removed", to_check=True
                 )
-            return _result(connection, scope, work).model_copy(update={"to_check": True})
+            stored = connection.execute(
+                _SQL_VERDICT_MARK, (scope.user_id, scope.workspace_id, task_id)
+            ).fetchone()
+            token = "" if stored is None else str(stored[0])
+            if re.fullmatch(r"[0-9a-f]{16}", token) is None:
+                raise StorageError(
+                    f"the stored delegation of task {task_id} has no token for its verdict "
+                    "and can't be used"
+                )
+            return _result(connection, scope, work).model_copy(
+                update={"to_check": True, "verdict_token": token}
+            )
 
     def verification_of(self, scope: Scope, task_id: str) -> Verification | None:
         """The check of ``task_id``'s answer, with its verdict, or None

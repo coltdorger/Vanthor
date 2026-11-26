@@ -796,7 +796,8 @@ vanthor agents run-due                                  (cli/worker.py)
   walks reach it, the worker finds its payer and its ceiling. Two counts leave it out
   (per run, per task: what a *model* may ask for) and two include it (tree, chain).
   `memory/verification.py` has the rules without SQL: the fixed objective, `parse_verdict`
-  (the last line, one of three words, no second verdict line, else `unsure`),
+  (the last line, with the token stored for this check, one of three words, no other
+  mention of a verdict, else `unsure`),
   `checking_ceiling` and `for_checking` (no tool, no approval, no delegates). When the
   checking task completes, `finish` reads the verdict once and inserts it into
   `agent_verdicts` with a `verification.verdict` record. Nothing updates that table, and

@@ -121,24 +121,32 @@ _ACCEPTABLE = re.compile(
 _NO_ANSWER = "I can only handle simple arithmetic in mock mode"
 
 
+# Where a check's frame states the token its verdict line must carry: in the
+# harness's words above the first delimiter, never inside a text.
+_VERDICT_TOKEN = re.compile(r"Your verdict token is ([0-9a-f]{16})\.")
+
+
 def _verdict_on_delegated(messages: Sequence[Message]) -> str:
-    """The mock's check of the first piece of work it is shown."""
+    """The mock's check of the first piece of work it is shown. Its last
+    line carries the token the frame states, as a real verifier's must."""
     for message in messages:
         if message.role is not Role.USER or not message.text:
             continue
         block = _DELEGATED.search(message.text)
         if block is None:
             continue
+        stated = _VERDICT_TOKEN.search(message.text[: block.start()])
+        line = "VERDICT: " if stated is None else f"VERDICT {stated.group(1)}: "
         number, token, agent, _task, _status, body = block.groups()
         answer = re.search(_DELEGATED_ANSWER.format(number, token), body, re.DOTALL)
         if answer is None:
-            return f"Agent {agent} gave no answer to check.\nVERDICT: unsure"
+            return f"Agent {agent} gave no answer to check.\n{line}unsure"
         text = answer.group(1).strip()
         if text.startswith(_NO_ANSWER):
-            return f"Agent {agent} did not do what was asked.\nVERDICT: rejected"
+            return f"Agent {agent} did not do what was asked.\n{line}rejected"
         if _ACCEPTABLE.match(text):
-            return f"Agent {agent} answered what was asked.\nVERDICT: accepted"
-        return f"I can't tell whether agent {agent} did what was asked.\nVERDICT: unsure"
+            return f"Agent {agent} answered what was asked.\n{line}accepted"
+        return f"I can't tell whether agent {agent} did what was asked.\n{line}unsure"
     return "There is no work to check.\nVERDICT: unsure"
 
 

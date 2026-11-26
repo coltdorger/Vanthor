@@ -519,7 +519,7 @@ def test_a_stored_loop_of_rows_is_walked_once(db, agents, store):
     raw(
         db,
         "INSERT INTO agent_delegations VALUES ('local', 'alpha', ?, 'patient', ?, 'math', 1, "
-        "?, 1, 'patient', '{}', ?, NULL, '')",
+        "?, 1, 'patient', '{}', ?, NULL, '', '')",
         parent,
         child,
         parent,

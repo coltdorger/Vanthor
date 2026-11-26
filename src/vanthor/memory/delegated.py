@@ -86,6 +86,10 @@ class DelegatedResult(BaseModel):
     # True: this is not a child of the run's task. It is the work the run
     # is asked to check, and the run is a verifier's.
     to_check: bool = False
+    # For work to check only: the token of this check, which the verifier's
+    # verdict line must carry (``memory.verification``). The harness's own,
+    # never a text: it is stated in the frame, outside every delimiter.
+    verdict_token: str = Field(default="", pattern=r"^([0-9a-f]{16})?$")
 
 
 def _cut(text: str, limit: int) -> str:

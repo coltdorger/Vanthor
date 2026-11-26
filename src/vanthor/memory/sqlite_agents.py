@@ -110,7 +110,7 @@ from vanthor.memory.audit import (
     VERIFICATION_VERDICT,
     AuditEntry,
 )
-from vanthor.memory.delegation import MAX_TREE_TASKS, Authority
+from vanthor.memory.delegation import MAX_TREE_TASKS, Authority, DelegationRecord
 from vanthor.memory.sqlite import (
     DEFAULT_BUSY_TIMEOUT_SECONDS,
     LATEST_VERSION,
@@ -124,8 +124,10 @@ from vanthor.memory.triggers import TriggerRecord
 from vanthor.memory.verification import (
     VERIFICATION_ACTOR,
     VERIFICATION_OBJECTIVE,
+    VERIFIER_WITHDRAWN,
     SkipReason,
     checking_ceiling,
+    new_verdict_token,
     parse_verdict,
 )
 
@@ -357,8 +359,29 @@ _SQL_DELEGATED_BY_RUN = _SQL_DELEGATED_BY_RUN_OF_12 + " AND verifies = ''"
 # is a check, and what a check of it would hang under.
 _SQL_LINK = (
     "SELECT parent_task_id, parent_agent_id, parent_run, root_task_id, depth, "
-    "payer_agent_id, authority, wait_until, verifies FROM agent_delegations "
-    "WHERE user_id = ? AND workspace_id = ? AND task_id = ?"
+    "payer_agent_id, authority, wait_until, verifies, verdict_token, created_at "
+    "FROM agent_delegations WHERE user_id = ? AND workspace_id = ? AND task_id = ?"
+)
+# The work one task delegated (never the checks under it), in the order it
+# was delegated: whose work an answer may be built on.
+_SQL_WORK_BELOW = (
+    "SELECT task_id, agent_id FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
+    "AND parent_task_id = ? AND verifies = '' ORDER BY rowid LIMIT ?"
+)
+# The queued checks one agent would run, and the queued checks of work one
+# agent asked for: what a write that switches a verifier off, or changes
+# who checks, ends in the same transaction (section 17, review fixes).
+_SQL_QUEUED_CHECKS_BY = (
+    "SELECT task_id, agent_id, parent_task_id, verifies FROM agent_delegations "
+    "WHERE user_id = ? AND workspace_id = ? AND verifies != '' AND agent_id = ? "
+    "AND task_id IN (SELECT id FROM agent_tasks WHERE user_id = ? AND workspace_id = ? "
+    "AND status = 'queued') ORDER BY rowid"
+)
+_SQL_QUEUED_CHECKS_FOR = (
+    "SELECT task_id, agent_id, parent_task_id, verifies FROM agent_delegations "
+    "WHERE user_id = ? AND workspace_id = ? AND verifies != '' AND parent_agent_id = ? "
+    "AND task_id IN (SELECT id FROM agent_tasks WHERE user_id = ? AND workspace_id = ? "
+    "AND status = 'queued') ORDER BY rowid"
 )
 _SQL_CHECK_OF = (
     "SELECT task_id FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
@@ -375,7 +398,7 @@ _SQL_COUNT_TREE = (
 _SQL_INSERT_CHECK = (
     "INSERT INTO agent_delegations (user_id, workspace_id, task_id, agent_id, parent_task_id, "
     "parent_agent_id, parent_run, root_task_id, depth, payer_agent_id, authority, created_at, "
-    "wait_until, verifies) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    "wait_until, verifies, verdict_token) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 _SQL_INSERT_VERDICT = (
     "INSERT INTO agent_verdicts (user_id, workspace_id, task_id, subject_task_id, verdict, "
@@ -688,6 +711,17 @@ class SQLiteAgentStore:
                 ),
             )
             append_record(connection, scope, entry, now)
+            if readable_version(self._database, connection) >= VERIFY_VERSION:
+                _withdraw_checks(
+                    connection,
+                    scope,
+                    agent_id,
+                    off=new_status != "enabled",
+                    checker=new_config.verify_with,
+                    changed=new_config.verify_with != existing.config.verify_with,
+                    actor=actor,
+                    now=now,
+                )
             updated = _get_agent(connection, scope, agent_id)
         if updated is None:  # pragma: no cover - it was written in this transaction
             raise StorageError(f"agent {agent_id} disappeared while it was being stored")
@@ -1915,6 +1949,7 @@ def queue_verification(
     """
     key = (scope.user_id, scope.workspace_id)
     parent_id, asking_id = str(link[0]), str(link[1])
+    name: str | None = None
     try:
         with database.step(connection):
             asking = _get_agent(connection, scope, asking_id)
@@ -1939,15 +1974,33 @@ def queue_verification(
                     break
                 involved.add(str(above[1]))
                 step = str(above[0])
+            # And the agents whose work is below this work: the answer was
+            # built on what they answered, so one of them would be judging
+            # its own work at one remove. The checks down there are not
+            # work, and the agents that ran them are not counted.
+            seen = {child.id}
+            pending = [child.id]
+            while pending and len(seen) <= _MAX_TREE_WALK:
+                rows = connection.execute(
+                    _SQL_WORK_BELOW, (*key, pending.pop(0), _MAX_TREE_WALK)
+                ).fetchall()
+                for below, agent in rows:
+                    if str(below) not in seen:
+                        seen.add(str(below))
+                        pending.append(str(below))
+                        involved.add(str(agent))
             why: tuple[SkipReason, str] | None = None
             ceiling = ""
-            if verifier is None or verifier.status != "enabled":
+            if not _usable_link(child, link):
+                why = ("invalid", f"the stored delegation of task {child.id} is not valid")
+            elif verifier is None or verifier.status != "enabled":
                 why = ("verifier_unavailable", f"agent {name} is gone or switched off")
             elif verifier.id in involved:
                 why = (
                     "not_independent",
-                    f"agent {name} did this work, asked for it, or is above it in its tree: "
-                    "an agent does not check work it has a part in",
+                    f"agent {name} did this work, asked for it, is above it in its tree, or "
+                    "did work below it that the answer is built on: an agent does not check "
+                    "work it has a part in",
                 )
             elif (
                 marked
@@ -2001,18 +2054,7 @@ def queue_verification(
                 append_record(
                     connection,
                     scope,
-                    AuditEntry(
-                        type=VERIFICATION_SKIPPED,
-                        actor=VERIFICATION_ACTOR,
-                        data={
-                            "task": child.id,
-                            "agent": child.agent_id,
-                            "for_task": parent_id,
-                            "for_agent": asking_id,
-                            "verifier": name,
-                            "reason": reason,
-                        },
-                    ),
+                    _skipped_entry(child, parent_id, asking_id, name, reason),
                     now,
                 )
                 return _Checked(
@@ -2056,16 +2098,156 @@ def queue_verification(
                     _stamp(now),
                     deadline,
                     child.id,
+                    # Chosen now: the work was answered before this token
+                    # existed. It goes into no record and no view.
+                    new_verdict_token(),
                 ),
             )
             return _Checked(task_id=task_id, agent_id=verifier.id)
     except StorageError as exc:
+        # The step was undone, and with it any record it wrote. That a
+        # check was due and is not there is still said, in a step of its
+        # own: an answer nobody checked must not look like one nobody was
+        # to check.
+        _record_alone(
+            database,
+            connection,
+            scope,
+            _skipped_entry(child, parent_id, asking_id, name or "", "failed"),
+            now,
+        )
         return _Checked(
             skipped="failed",
             note=(
                 f"the check of task {child.id} could not be queued, and its answer is not "
                 f"checked: {exc.message}"
             ),
+        )
+
+
+def _skipped_entry(
+    child: TaskRecord, parent_id: str, asking_id: str, verifier: str, reason: SkipReason
+) -> AuditEntry:
+    """The record of a check that was due for ``child``'s answer and was
+    not queued."""
+    return AuditEntry(
+        type=VERIFICATION_SKIPPED,
+        actor=VERIFICATION_ACTOR,
+        data={
+            "task": child.id,
+            "agent": child.agent_id,
+            "for_task": parent_id,
+            "for_agent": asking_id,
+            "verifier": verifier,
+            "reason": reason,
+        },
+    )
+
+
+def _record_alone(
+    database: SQLiteDatabase,
+    connection: Connection,
+    scope: Scope,
+    entry: AuditEntry,
+    now: datetime,
+) -> None:
+    """Append ``entry`` in a step of its own, after the step it is about
+    was undone. If even that can't be written, the ending it belongs to is
+    still recorded: the caller reports the failure in what it returns."""
+    try:
+        with database.step(connection):
+            append_record(connection, scope, entry, now)
+    except StorageError:
+        pass
+
+
+def _usable_link(child: TaskRecord, link: tuple[object, ...]) -> bool:
+    """Whether the delegation row of ``child`` is one a check can be hung
+    beside: every value a check's row copies from it is what a delegation
+    writes (the same model the reads use). A row somebody edited is copied
+    nowhere."""
+    try:
+        DelegationRecord(
+            task_id=child.id,
+            agent_id=child.agent_id,
+            parent_task_id=str(link[0]),
+            parent_agent_id=str(link[1]),
+            parent_run=link[2],  # type: ignore[arg-type]  # validated by the model
+            root_task_id=str(link[3]),
+            depth=link[4],  # type: ignore[arg-type]
+            payer_agent_id=str(link[5]),
+            authority=str(link[6]),
+            created_at=_moment(link[10], "a delegation"),
+            wait_until=_optional_moment(link[7], "a delegation"),
+            verifies=str(link[8]),
+        )
+    except (ValidationError, StorageError):
+        return False
+    return (
+        isinstance(link[2], int)
+        and isinstance(link[4], int)
+        and all(re.fullmatch(IDENTIFIER_PATTERN, str(link[index])) is not None for index in (1, 5))
+    )
+
+
+def _withdraw_checks(
+    connection: Connection,
+    scope: Scope,
+    agent_id: str,
+    *,
+    off: bool,
+    checker: str | None,
+    changed: bool,
+    actor: str,
+    now: datetime,
+) -> None:
+    """Cancel the queued checks that the change of agent ``agent_id`` left
+    with nobody to run them or nobody who asked for them, each with its
+    record, in the write that changes the agent.
+
+    * ``off``: the agent is not enabled after this write. A check queued
+      for it would never be claimed, and a task that waits without a
+      deadline would wait for it for ever.
+    * ``changed``: who checks what the agent delegates is someone else now
+      (``checker``), or nobody. The checks queued for the agent named
+      before were asked for by a configuration that no longer says so.
+
+    A check that is running is left to end: its run is bounded, and the
+    verdict of a check that was withdrawn meanwhile is advice like any
+    other. A cancelled check gives no verdict, so the task that waits is
+    shown the answer as not checked (decision 36)."""
+    key = (scope.user_id, scope.workspace_id)
+    rows: list[tuple[object, ...]] = []
+    if off:
+        rows += connection.execute(_SQL_QUEUED_CHECKS_BY, (*key, agent_id, *key)).fetchall()
+    if changed:
+        rows += [
+            row
+            for row in connection.execute(_SQL_QUEUED_CHECKS_FOR, (*key, agent_id, *key)).fetchall()
+            if str(row[1]) != checker
+        ]
+    moment = _stamp(now)
+    done: set[str] = set()
+    for task, verifier, parent, subject in rows:
+        if str(task) in done:
+            continue
+        done.add(str(task))
+        connection.execute(_SQL_CANCEL_TASK, (moment, moment, *key, str(task)))
+        append_record(
+            connection,
+            scope,
+            AuditEntry(
+                type=TASK_CANCELLED,
+                actor=actor,
+                data={
+                    "task": str(task),
+                    "agent": str(verifier),
+                    "because": VERIFIER_WITHDRAWN,
+                    "above": str(parent),
+                    "verifies_task": str(subject),
+                },
+            ),
+            now,
         )
 
 
@@ -2089,7 +2271,7 @@ def _record_verdict(
     a verdict changes no task.
     """
     key = (scope.user_id, scope.workspace_id)
-    verdict, parsed, reason = parse_verdict(outcome.result)
+    verdict, parsed, reason = parse_verdict(outcome.result, str(link[9]))
     try:
         with database.step(connection):
             connection.execute(
@@ -2116,6 +2298,27 @@ def _record_verdict(
                 now,
             )
     except StorageError as exc:
+        # As in ``queue_verification``: the step and its record are undone,
+        # and that there is no verdict is recorded by itself.
+        _record_alone(
+            database,
+            connection,
+            scope,
+            AuditEntry(
+                type=VERIFICATION_SKIPPED,
+                actor=VERIFICATION_ACTOR,
+                execution_id=outcome.execution_id,
+                data={
+                    "task": str(link[8]),
+                    "check": check.id,
+                    "for_task": str(link[0]),
+                    "for_agent": str(link[1]),
+                    "verifier": check.agent_id,
+                    "reason": "failed",
+                },
+            ),
+            now,
+        )
         return _Checked(
             skipped="failed",
             note=f"the verdict of task {check.id} could not be stored: {exc.message}",

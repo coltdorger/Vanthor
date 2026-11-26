@@ -642,6 +642,11 @@ MIGRATIONS: tuple[Migration, ...] = (
         # * agent_delegations.verifies: the task whose answer this task
         #   checks. '': it checks nothing and is delegated work, which is
         #   what every row written before this migration means.
+        # * agent_delegations.verdict_token: for a check, a random token the
+        #   harness chose when it queued the check, after the work was
+        #   answered. The verifier is told it, and only a last line that
+        #   carries it is read as a verdict: the work can't have written
+        #   one. '' for every other row. Never shown in a view or a record.
         # And one table holds the verdict the harness read, written once in
         # the write that completes the checking task. It is a table of its
         # own because a delegation's row is never updated (section 15.2).
@@ -654,6 +659,7 @@ MIGRATIONS: tuple[Migration, ...] = (
         name="tasks that check a delegated answer, and their verdicts",
         statements=(
             "ALTER TABLE agent_delegations ADD COLUMN verifies TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE agent_delegations ADD COLUMN verdict_token TEXT NOT NULL DEFAULT ''",
             """
             CREATE INDEX agent_delegations_by_verified
                 ON agent_delegations (user_id, workspace_id, verifies)

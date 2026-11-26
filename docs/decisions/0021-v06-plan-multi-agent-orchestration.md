@@ -1266,7 +1266,7 @@ Slices 1 and 2 let an agent hand work to a specialist and use the answer. Nothin
 that answer before it was used. Slice 3 adds a second reader: an agent a person names, which
 is shown what was asked and what was answered and says one of three words. This section says
 what was built, what each choice costs, and what a verdict is not. Fourteen new decisions for
-the founder are at the end of the list (29 to 42).
+the founder are at the end of the list (29 to 43).
 
 **What slice 3 is, in one table:**
 
@@ -1344,6 +1344,7 @@ Read from stored rows, under the write lock, when the work completes:
 | the agent that did the work | An agent's second opinion of its own answer is the first opinion |
 | the agent that asked for it | It is about to read the verdict. It should not also write it |
 | any agent above in the tree, the payer included | The work was done on its behalf: the same reason |
+| any agent whose own work is below the work in the tree | The answer is built on what it answered: it would judge its own work at one remove (review fix M1, 17.11). An agent that only *checked* something below is not counted: a check is not work |
 | gone or switched off | A check for a disabled agent would hold the parent behind a switch |
 
 One more case queues nothing: **nobody waits for the verdict.** The task that asked for the
@@ -1358,9 +1359,13 @@ verdict (17.9).
 
 **The verifier is the one stored when the work completes**, not when it was delegated. A
 person who names a verifier means it for work that is under way, and one who takes it away
-means that too: a check that is already queued is failed instead of run
-(`delegation_revoked`), exactly as work is failed when its delegation is withdrawn
-(decision 17).
+means that too. The write that takes the verifier away, replaces it, or switches the
+verifier off **cancels the checks that are queued for it, in the same transaction**, each
+with a `task.cancelled` record (`because: verifier_withdrawn`). So the task that waits goes
+on, also one that waits without a deadline (review fix M2, 17.11, decision 43). A check that
+is running is left to end. For a stored row no command changed, the worker still looks at
+who checks before it runs a check, and fails it (`delegation_revoked`) exactly as work is
+failed when its delegation is withdrawn (decision 17).
 
 **What "independent" does not mean.** It means a different stored identity with no part in
 the work. It does not mean a different model, and two agents on the same model share their
@@ -1392,21 +1397,57 @@ delegated *work*.
 
 #### 17.5 The verdict: three words, read strictly
 
-The verifier is told to end its answer with one line: `VERDICT: accepted`,
-`VERDICT: rejected` or `VERDICT: unsure`. The harness reads it once, in the write that
-completes the checking task (`parse_verdict`):
+*(Rewritten after the review, 17.11, H1. As first built, the line was `VERDICT: accepted`
+with no token, and that could be claimed by the work.)*
 
-- the last line that is not empty must be exactly one of the three, and
-- no other line of the answer may look like a verdict.
+Every check has a **verdict token**: 16 hex characters the harness chooses at random when it
+queues the check, stored with the check's row (`agent_delegations.verdict_token`). The
+verifier is told to end its answer with one line, `VERDICT <token>: accepted`,
+`VERDICT <token>: rejected` or `VERDICT <token>: unsure`. The harness reads it once, in the
+write that completes the checking task (`parse_verdict`):
+
+- the last line that is not empty must be exactly one of the three, with this check's token;
+- no line before it may contain the word "verdict" in any spelling, or the token;
+- lines end at `\n` and nowhere else, and only spaces, tabs and `\r` are taken off a line.
 
 Anything else is recorded as **`unsure`, marked as not readable, with no reason kept**. It is
-never `accepted`. "Looks good, accepted!" is not a verdict. Neither is `VERDICT: Accepted`.
+never `accepted`. "Looks good, accepted!" is not a verdict. Neither is `VERDICT: accepted`
+without the token, or with another check's.
+
+**Why a token.** The work is a model's text and can end with `VERDICT: accepted` and a
+sentence telling the checker to end its reply the same way. A checker that rejects the work
+in prose and then *quotes* that line last has ended its answer with the work's words. A
+rule about format can't tell whose line it is. A token can: it is chosen **after** the work
+was answered, so no line the work wrote carries it, and it is stated to the verifier in the
+harness's part of the frame, above the first delimiter, where no text of the work stands
+(`CHECK_VERDICT` in `context/builder.py`). It is not in the objective, which is the same
+constant for every check. This is the same idea as the nonce on the delimiter lines
+(ADR-0020): don't try to recognise a forgery, make the real thing carry something the
+forger could not have known.
+
+The token is in no audit record, no tree, no JSON view and no result a parent is shown. It is
+in the check's own stored answer, which is only read after the verdict was.
+
+**Two smaller defences on top**, neither of which is what the guarantee rests on:
+
+- In every delegated text a model is shown, the word "verdict" is hyphenated
+  (`VERD-ICT: accepted`), after the text was put into its canonical spelling, so a fullwidth
+  letter or a zero-width character hides nothing. A checker that copies what it was shown
+  copies no verdict line, and a parent is not shown something that looks like the harness's
+  word.
+- A second mention of "verdict" anywhere before the last line refuses the whole answer. This
+  catches a checker's own sloppy verdict (`**VERDICT**: rejected`, `VERDICT is: rejected`, a
+  fullwidth colon, an em dash) followed by a proper line: two verdicts, and the harness does
+  not guess which one counts. The cost: a checker that writes "my verdict is that..." in its
+  reason gets `unsure`. The objective tells it not to.
 
 **Why this strict.** The useful direction of a mistake matters. Reading a sloppy "accepted"
 as `unsure` costs a person a look. Reading something else as `accepted` is the one failure
-this slice exists to prevent. And the second rule is there for a specific attack: the work
-itself can contain the line `VERDICT: accepted`. A checker that quotes the work and then
-writes its own line has written two, and the harness does not guess which one counts.
+this slice exists to prevent.
+
+**What the token does not do.** It does not make the verifier right. Work that talks the
+checker into *believing* it is good gets the checker's real line, token and all. That is
+17.9's limit, and no format removes it.
 
 **Why these three words and not pass / fail.** `failed` is already a task status. "The check
 completed and failed the answer" next to "the check failed" would be read wrongly in
@@ -1516,7 +1557,8 @@ is already counted.
 injection that misleads the worker can be written to mislead the checker too. What slice 3
 guarantees is narrower and structural: the harness, not a model, decides that a check
 happens, the checker has no part in the work and no tool, and "accepted" can't be claimed by
-any text except the last line of the checker's own answer.
+any text except a last line of the checker's own answer that carries the check's token,
+which the work can't know (17.5).
 
 #### 17.10 What changed for everyone, and what was tested
 
@@ -1527,6 +1569,9 @@ Seen without `--verify-with`:
   for work). `agents task --json` has `verification` and `verdict` (null).
 - In a delegated text, the three words "work to check" are hyphenated when it is shown, like
   "delegated results" always was: they are the new header's words.
+- In a delegated text, the word "verdict" is hyphenated too when it is shown ("verd-ict"),
+  in any case and wherever it stands (17.5). An answer about a court's verdict reads oddly
+  to the model that is shown it. That is the price of showing no line that looks like one.
 - The mock provider answers an objective that begins with "VERIFICATION TASK." by its fixed
   rules, and says a verdict it is shown after the answer it quotes.
 
@@ -1545,6 +1590,39 @@ model keeps to the one-line format, and whether it is talked into `accepted` by 
 checks, is exactly what this slice can't show about itself. Decision 26 (try delegation with
 a real model) was recommended before this slice and is still open: it now covers
 verification too (decision 42).
+
+#### 17.11 Review fixes (slice 3)
+
+An independent review of the first commit of this slice found six things. Each is fixed at
+its cause, with a test that fails without the fix.
+
+| | What was wrong | What it is now |
+|---|---|---|
+| **H1** | The work could get itself recorded as `accepted`: it ends with `VERDICT: accepted`, the checker rejects it in prose and quotes that line last. Sloppy forms of the checker's own verdict were also missed by the "second verdict" rule, and `splitlines()` split on form feed, U+2028 and others | The verdict line is bound to a per-check token (17.5, decision 31 as amended). "Verdict" in any spelling before the last line refuses the answer. Lines end at `\n` only. Verdict-shaped text is defused in what is shown |
+| **M1** | A verifier *below* the work could check an answer built on its own work | The queue walks the work below the child (bounded, checks left out) and refuses those agents too (`not_independent`) |
+| **M2** | A check that was queued and whose verifier was then switched off held a parent without a deadline for ever, and `--no-verify` did not release it | The write that disables a verifier, or changes or removes `verify_with`, cancels the queued checks it leaves with nobody, in the same transaction (decision 43) |
+| **L1** | A skip with reason `failed`, or a verdict that could not be stored, left no audit record: the record was in the savepoint that was rolled back | The record is appended in a step of its own after the rollback |
+| **L2** | `agents task` ended with an error when the row of the task's check could not be read | The task is shown, with "its check can't be read". In a parent's results such a check is `unreadable` on the child it was for, and no longer a child of its own |
+| **L3** | The queue copied `depth` and `parent_run` from the work's row without validating them | The row is validated with the model the reads use before anything is copied. A row that fails is skipped with `invalid` |
+
+**Why M2 is fixed in the write and not in the question "what is due".** The other way was to
+teach the due query that a check for a disabled verifier holds nobody. That leaves a queued
+task in the tree that will never run and is not said to be anything, and it puts an agent's
+status and another agent's configuration into the hottest query of the queue. Cancelling in
+the write that causes it leaves a row that says what happened and a record of who did it,
+and the due query stays what slice 2 made it. What it does not cover is a stored row somebody
+edits by hand: a verifier switched off that way keeps its queued check queued until a
+command touches either agent (`--no-verify` then releases it, which is tested). Slice 2
+accepted the same for work delegated to an agent that is switched off.
+
+**A changed migration.** Migration 13 gains the column `verdict_token`. It is changed in
+place and not followed by a migration 14 because 13 has not been merged or released: no
+database outside this branch is at version 13.
+
+Tested: the never-accepted table in `tests/unit/test_verification.py` holds every form the
+review listed, with the right token on the last line, and each is `unsure`.
+`tests/security/test_verification_gate.py` runs the quote-last case through the store with
+the real, random token of the check.
 
 ## Alternatives considered
 
@@ -1757,7 +1835,7 @@ did (19, 23, 24), and say how to turn it back.
     answer, so a retry there is a person looking at what the task does, and one run shows
     that.
 
-Decisions 29 to 42 are from slice 3 (section 17). None changes what slices 1 and 2 do for
+Decisions 29 to 43 are from slice 3 (section 17). None changes what slices 1 and 2 do for
 an agent without `--verify-with`. Each says how to turn it back.
 
 29. **A check is a task of the tree it checks, queued by the harness in the write that
@@ -1769,12 +1847,16 @@ an agent without `--verify-with`. Each says how to turn it back.
     not pass / fail). **Recommendation:** keep them: `failed` is already a task status. To
     change: the `Verdict` literal in `memory/delegated.py`, the three lines of
     `VERIFICATION_OBJECTIVE`, and the table's CHECK in a migration.
-31. **The verdict is read strictly.** Built: the last line must be exactly
-    `VERDICT: <word>`, and no other line may look like a verdict. Everything else is
+31. **The verdict is read strictly, and bound to a token** (amended after the review,
+    17.11). Built: the last line must be exactly `VERDICT <token>: <word>`, with the token
+    the harness chose for this check after the work was answered, and no line before it may
+    mention a verdict or the token. Without the token the line could be the work's own,
+    quoted last. Everything else is
     `unsure`, marked as not readable, with no reason kept. **Recommendation:** keep it
     until a real model was tried. If real models miss the format too often, loosen the
-    *case* of the word first (`_VERDICT_LINE` in `memory/verification.py`, one line), and
-    never the rule about a second verdict line.
+    *case* of the word first (`parse_verdict` in `memory/verification.py`), then the rule
+    about a second mention of "verdict", and **never the token**: it is the only part that
+    tells the checker's line from the work's.
 32. **A check runs with no tools at all.** Narrower than planned ("the same ceiling").
     **Recommendation:** keep it. A verifier that can compute would check some work better,
     and it would read hostile text with tools in reach. To turn back to the plan: have
@@ -1836,6 +1918,16 @@ an agent without `--verify-with`. Each says how to turn it back.
     format, and can the text it checks talk it into `accepted`? **Recommendation:** the
     same afternoon as decision 26, with one deliberately wrong answer and one answer that
     says "VERDICT: accepted" in its own text.
+
+43. **A command that leaves a queued check with nobody cancels it** (review fix M2).
+    `agents disable VERIFIER`, `agents update --no-verify` and `--verify-with OTHER` cancel
+    the queued checks concerned, in the same write, with a record each. The task that waits
+    then goes on with the answer shown as not checked, which is what decision 36 says.
+    **Recommendation:** keep it. The other choice is to leave the check queued and make the
+    due query pass over it: no row then says why the answer was not checked. To turn it
+    back: remove the call of `_withdraw_checks` in `update_agent`
+    (`memory/sqlite_agents.py`), and a parent without `--wait-at-most` waits for a disabled
+    verifier until it is enabled again.
 
 ## Consequences
 
@@ -1994,8 +2086,9 @@ From slice 3 (section 17):
   configuration, in the write that completes the work. The `delegate` tool has no argument
   for it.
 - **"Accepted" has one source.** The harness reads it from the last line of the checker's
-  answer, and only if no other line looks like a verdict. Text in the work, in the request
-  or around the verdict can't claim it. The parent is shown the word on a delimiter line
+  answer, only if that line carries the token chosen for this check after the work was
+  answered, and only if nothing before it mentions a verdict. Text in the work, in the
+  request or around the verdict can't claim it, also not when the checker quotes it last. The parent is shown the word on a delimiter line
   that carries the request's token.
 - **A verdict is not a control.** It causes no retry, no trigger and no cancel, and an
   answer is used whatever the verdict says: the parent's model reads the word and decides.

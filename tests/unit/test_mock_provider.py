@@ -225,7 +225,7 @@ def test_without_reference_data_the_mock_says_what_it_can_do():
 
 
 # --- verification (ADR-0021, section 17): the mock checks by fixed rules ---
-def _check(answer: str | None, status: str = "completed") -> str:
+def _check(answer: str | None, status: str = "completed", stated: str = "0123456789abcdef") -> str:
     from vanthor.context.builder import render_delegated
     from vanthor.memory.delegated import DelegatedResult
     from vanthor.memory.verification import VERIFICATION_OBJECTIVE, parse_verdict
@@ -238,6 +238,7 @@ def _check(answer: str | None, status: str = "completed") -> str:
         objective="Calculate 25 multiplied by 17",
         result=answer,
         to_check=True,
+        verdict_token=stated,
     )
     request = ModelRequest(
         model="mock",
@@ -247,9 +248,13 @@ def _check(answer: str | None, status: str = "completed") -> str:
     )
     response = run(ArithmeticMockProvider().complete(request))
     assert response.stop_reason is StopReason.END_TURN and not response.message.tool_calls
-    verdict, parsed, _reason = parse_verdict(response.message.text)
-    # Whatever it concludes, the harness can read it.
-    assert parsed
+    verdict, parsed, _reason = parse_verdict(response.message.text, stated)
+    # Whatever it concludes, the harness can read it: the mock's last line
+    # carries the token the frame states.
+    assert parsed == bool(stated)
+    assert response.message.text.splitlines()[-1].startswith(
+        f"VERDICT {stated}: " if stated else "VERDICT: "
+    )
     return verdict
 
 
@@ -268,6 +273,10 @@ def _check(answer: str | None, status: str = "completed") -> str:
 )
 def test_the_mock_checks_work_by_fixed_rules_and_calls_no_tool(answer, verdict):
     assert _check(answer) == verdict
+
+
+def test_the_mock_gives_no_verdict_the_harness_reads_without_a_token_in_the_frame():
+    assert _check("The result is 425.", stated="") == "unsure"
 
 
 def test_the_mock_says_the_verdict_it_is_shown_after_the_answer():
