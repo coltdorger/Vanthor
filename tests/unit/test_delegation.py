@@ -557,7 +557,7 @@ def test_the_tree_bound_is_counted_per_tree(db, agents, store):
         raw(
             db,
             "INSERT INTO agent_delegations VALUES ('local', 'alpha', ?, 'math', ?, 'lead', 9, "
-            "?, 1, 'lead', '{}', ?, NULL)",
+            "?, 1, 'lead', '{}', ?, NULL, '')",
             f"tsk_filler{number}",
             f"tsk_elsewhere{number}",
             root.task.id,
@@ -858,7 +858,7 @@ def test_a_look_at_a_version_10_database_finds_no_delegations_and_changes_nothin
     # The first command that changes something brings it up to date, and the
     # task is the row the look showed.
     migrated = SQLiteAgentStore(db)
-    assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)] and LATEST_VERSION == 12
+    assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)] and LATEST_VERSION == 13
     assert migrated.get_task(SCOPE, task.id) == due
     assert migrated.next_due(SCOPE) == due
 

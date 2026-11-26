@@ -34,6 +34,32 @@ CUT_MARK = " [cut]"
 ChildStatus = Literal[
     "queued", "running", "completed", "failed", "cancelled", "removed", "unreadable"
 ]
+# What a check of a child's answer can conclude (ADR-0021, section 17). The
+# harness reads one of these three words from the checking run's answer, and
+# nothing else of that answer is taken for a verdict.
+Verdict = Literal["accepted", "rejected", "unsure"]
+# What of a checker's reason a parent's run is shown.
+MAX_VERDICT_REASON_CHARS = 300
+
+
+class Verification(BaseModel):
+    """What a parent's run is shown of the check of one child's answer: the
+    task that checked it, how that task stands, and the verdict the harness
+    read. ``reason`` was written by a model: untrusted data, to be
+    delimited."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    task_id: str
+    agent_id: str
+    status: ChildStatus
+    # None: there is no verdict (the check is not over, or it did not
+    # complete). Never a guess: a check that failed is not an acceptance.
+    verdict: Verdict | None = None
+    # False with a verdict: the checking run completed and its answer did
+    # not end in a verdict the harness could read. Recorded as ``unsure``.
+    parsed: bool = True
+    reason: str = ""
 
 
 class DelegatedResult(BaseModel):
@@ -54,6 +80,12 @@ class DelegatedResult(BaseModel):
     # a child that failed is shown by its status and the harness's code.
     result: str | None = None
     error_code: str = ""
+    # The check of this child's answer, where the delegating agent has a
+    # verifier (slice 3). None: nothing checked it.
+    verification: Verification | None = None
+    # True: this is not a child of the run's task. It is the work the run
+    # is asked to check, and the run is a verifier's.
+    to_check: bool = False
 
 
 def _cut(text: str, limit: int) -> str:
@@ -76,6 +108,17 @@ def prepared(
                     else _cut(clean(result.result), MAX_DELEGATED_RESULT_CHARS)
                 ),
                 "error_code": result.error_code[:64],
+                "verification": (
+                    None
+                    if result.verification is None
+                    else result.verification.model_copy(
+                        update={
+                            "reason": _cut(
+                                clean(result.verification.reason), MAX_VERDICT_REASON_CHARS
+                            )
+                        }
+                    )
+                ),
             }
         )
         for result in results

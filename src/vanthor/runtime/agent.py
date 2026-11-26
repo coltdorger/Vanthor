@@ -350,6 +350,17 @@ class AgentRuntime:
                         "agent": result.agent_id,
                         "status": result.status,
                         "chars": len(result.result or ""),
+                        # The check of that answer, as the run is shown it:
+                        # the word the harness read, never the reason.
+                        **(
+                            {}
+                            if result.verification is None
+                            else {
+                                "verdict": result.verification.verdict,
+                                "checked_by_task": result.verification.task_id,
+                            }
+                        ),
+                        **({"to_check": True} if result.to_check else {}),
                     }
                     for result in execution.delegated
                 ],

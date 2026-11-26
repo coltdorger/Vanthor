@@ -56,6 +56,13 @@ out by the store when the child is queued and never changed afterwards.
 Past it the child no longer holds its parent: the parent is run again and
 is shown that child as not finished.
 
+**A check is a task of the same tree** (slice 3, section 17). Where the
+delegating agent names a verifier, the harness queues a task for it when a
+child completes: a row like a delegated task's, under the same parent, with
+``verifies`` naming the child. It counts against the tree and the chain,
+and not against what a *model* may ask for per run and per task. See
+:mod:`vanthor.memory.verification`.
+
 **A task that delegated is not over.** The runtime can't suspend a run
 (ADR-0020, section 12.6), so the run *ends*, and its task goes back to the
 queue instead of being completed. It is not due while a child of it is
@@ -240,6 +247,11 @@ class DelegationRecord(_Frozen):
     # over. Written with the row and never changed: a deadline that a retry
     # or a change of the agent could move would not be one.
     wait_until: datetime | None = None
+    # The task whose answer this task checks (slice 3, section 17 of the
+    # ADR). "": it checks nothing: it is work a run delegated. A task that
+    # checks was queued by the harness, hangs under the task that waits for
+    # the work, and is counted in the same tree and chain.
+    verifies: str = ""
 
     def ceiling(self) -> Authority:
         """The stored ceiling. Raises ``ValueError`` when it is not valid:
@@ -312,6 +324,11 @@ class TreeNode(_Frozen):
     # Until when the task that delegated this one waits for it. None: until
     # it is over, and always for the tree's first task.
     wait_until: datetime | None = None
+    # For a task that checks another's answer (section 17): the task it
+    # checks, and the verdict the harness read ("" while there is none).
+    verifies: str = ""
+    verdict: str = ""
+    verdict_parsed: bool = True
 
 
 @runtime_checkable

@@ -71,6 +71,7 @@ from vanthor.memory.agents import (
     TaskRecord,
     TaskStatus,
 )
+from vanthor.memory.delegated import Verification
 from vanthor.memory.delegation import (
     DELEGATE_TOOL,
     MAX_DELEGATION_DEPTH,
@@ -87,6 +88,7 @@ from vanthor.memory.sqlite_runlog import has_run_log_table
 from vanthor.memory.sqlite_schedules import has_schedule_table
 from vanthor.memory.sqlite_usage import read_agent_periods
 from vanthor.memory.usage import AgentAllowance, PeriodStatus
+from vanthor.memory.verification import VERDICTS, checking_ceiling, for_checking
 from vanthor.observability.events import terminal_safe
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
@@ -130,6 +132,12 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
         action="store_true",
         help="let the agent's tasks wait for what they delegate until it is over, however "
         "long. Tasks that are already delegated keep the deadline they were given",
+    )
+    update.add_argument(
+        "--no-verify",
+        action="store_true",
+        help="have nothing check what the agent's tasks delegate any more. A check that is "
+        "already queued is failed instead of run (the check was withdrawn)",
     )
     update.add_argument(
         "--no-approve", action="store_true", help="withdraw every approval given beforehand"
@@ -309,6 +317,17 @@ def _add_config_options(parser: argparse.ArgumentParser) -> None:
         "it stopped waiting for. Without it, a task waits until everything it delegated "
         "is over",
     )
+    parser.add_argument(
+        "--verify-with",
+        metavar="AGENT",
+        help="an agent that checks what this one's tasks delegate. When a delegated task "
+        "completes, the harness (no model) queues a task for AGENT: it is shown the request "
+        "and the answer as data, has no tools, and gives a verdict (accepted, rejected or "
+        "unsure). The delegating task waits for the check as it waits for the work, and its "
+        "next run is shown the verdict beside the answer. A verdict changes nothing by "
+        "itself. AGENT must be another agent than this one and than the one that did the "
+        "work. The check is counted against this agent's budget and the tree's bounds",
+    )
     parser.add_argument("--max-iterations", type=int, help="model calls per run")
     parser.add_argument("--max-tool-calls", type=int, help="tool calls per run")
     parser.add_argument("--timeout", type=float, help="seconds per run")
@@ -471,6 +490,12 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
         except StorageError as exc:
             origin, unreadable = None, exc.message
         children = delegations.results_for(scope, task.id)
+        checked = delegations.verification_of(scope, task.id)
+        own_verdict = (
+            delegations.verification_of(scope, origin.verifies)
+            if origin is not None and origin.verifies
+            else None
+        )
         if args.json:
             shown = {
                 **_task_json(task, full=True),
@@ -486,6 +511,9 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
                         "root_task": origin.root_task_id,
                         "payer": origin.payer_agent_id,
                         "wait_until": _iso(origin.wait_until),
+                        # Only for a task that checks another's answer
+                        # (section 17): delegated work is shown as before.
+                        **({"verifies": origin.verifies} if origin.verifies else {}),
                     }
                 ),
                 "delegated": [
@@ -494,9 +522,18 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
                         "agent": child.agent_id,
                         "run": child.parent_run,
                         "status": child.status,
+                        **(
+                            {}
+                            if child.verification is None
+                            else {"verification": _verification_json(child.verification)}
+                        ),
                     }
                     for child in children
                 ],
+                # The check of this task's own answer, and for a task that
+                # is a check, the verdict it gave (section 17).
+                "verification": _verification_json(checked),
+                "verdict": _verification_json(own_verdict),
             }
             print(json.dumps(shown, indent=2), file=out)
             return EXIT_OK
@@ -504,10 +541,18 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
         if origin is not None:
             print(
                 terminal_safe(
-                    f"  delegated by: run {origin.parent_run} of task {origin.parent_task_id} "
-                    f"(agent {origin.parent_agent_id}), {origin.depth} of at most "
-                    f"{MAX_DELEGATION_DEPTH} deep. Counted against the budget of agent "
-                    f"{origin.payer_agent_id}"
+                    (
+                        f"  checks:     the answer of task {origin.verifies}, for task "
+                        f"{origin.parent_task_id} (agent {origin.parent_agent_id}). Queued by "
+                        "the harness, runs with no tools. Verdict: "
+                        f"{_verdict_text(own_verdict)}. Counted against the budget of agent "
+                        if origin.verifies
+                        else f"  delegated by: run {origin.parent_run} of task "
+                        f"{origin.parent_task_id} (agent {origin.parent_agent_id}), "
+                        f"{origin.depth} of at most {MAX_DELEGATION_DEPTH} deep. Counted "
+                        "against the budget of agent "
+                    )
+                    + f"{origin.payer_agent_id}"
                     + (
                         ""
                         if origin.payer_agent_id == task.agent_id
@@ -526,6 +571,20 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
                 terminal_safe(
                     f"  delegated:  task {child.task_id} to agent {child.agent_id}, by run "
                     f"{child.parent_run}: {child.status}"
+                    + (
+                        ""
+                        if child.verification is None
+                        else f". Checked by agent {child.verification.agent_id} (task "
+                        f"{child.verification.task_id}): {_verdict_text(child.verification)}"
+                    )
+                ),
+                file=out,
+            )
+        if checked is not None:
+            print(
+                terminal_safe(
+                    f"  checked by: agent {checked.agent_id} (task {checked.task_id}): "
+                    f"{_verdict_text(checked)}. A verdict is an opinion, and changed nothing"
                 ),
                 file=out,
             )
@@ -647,6 +706,11 @@ def _tree(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
                     "unreadable": node.unreadable,
                     "error_code": node.error_code or None,
                     "wait_until": _iso(node.wait_until),
+                    # For a task that checks another's answer (section 17):
+                    # the task it checks and the verdict the harness read.
+                    "verifies": node.verifies or None,
+                    "verdict": node.verdict or None,
+                    "verdict_parsed": node.verdict_parsed if node.verdict else None,
                     "created_at": _iso(node.created_at),
                     "finished_at": _iso(node.finished_at),
                 }
@@ -678,6 +742,12 @@ def _tree(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
         elif node.error_code and node.status != "completed":
             state += f" ({node.error_code})"
         by = f"  <- run {node.parent_run} of {node.parent_task_id}" if node.parent_task_id else ""
+        if node.verifies:
+            # Queued by the harness, for the task that waits for the work.
+            verdict = node.verdict or "no verdict"
+            if node.verdict and not node.verdict_parsed:
+                verdict += " (no verdict could be read)"
+            by = f"  <- checks {node.verifies} for {node.parent_task_id}: {verdict}"
         if node.unreadable:
             by += "  (its stored delegation can't be read: where it hangs is a guess)"
         if node.wait_until is not None and node.status in {"queued", "running"}:
@@ -831,6 +901,12 @@ def _config(args: argparse.Namespace, base: AgentConfig) -> AgentConfig:
         changes["wait_at_most_seconds"] = None
     elif args.wait_at_most is not None:
         changes["wait_at_most_seconds"] = _wait_seconds(args.wait_at_most)
+    if getattr(args, "no_verify", False):
+        if args.verify_with is not None:
+            raise _UsageError("--no-verify and --verify-with can't both be given")
+        changes["verify_with"] = None
+    elif args.verify_with is not None:
+        changes["verify_with"] = args.verify_with
     if getattr(args, "no_tools", False):
         changes["tools"] = ()
     elif args.tool:
@@ -914,7 +990,10 @@ def _create_or_update(
             f"{', '.join(unknown)} is not a tool of {scope} (see `vanthor tools`): "
             "an agent can only be given tools that exist here"
         )
-    delegation_lines = _delegation_lines(settings, args.agent, config)
+    delegation_lines = [
+        *_delegation_lines(settings, args.agent, config),
+        *_verification_lines(settings, args.agent, config),
+    ]
     for line in _agent_lines(args.agent, config):
         print(terminal_safe(line), file=err)
     for line in delegation_lines:
@@ -1061,9 +1140,22 @@ def _queuing_by_itself(
         for agent in (() if store is None else store.list_agents(settings.scope()))
         if agent_id in agent.config.delegates and agent.status == "enabled"
     )
+    checking = sorted(
+        agent.id
+        for agent in (() if store is None else store.list_agents(settings.scope()))
+        if agent.config.verify_with == agent_id and agent.status == "enabled"
+    )
     return [
         *schedules.queuing_for(settings, agent_id, owed=owed),
         *triggers.queuing_for(settings, agent_id),
+        *(
+            [
+                f"  agents whose delegated work it checks: {', '.join(checking)} (a check "
+                "has no tools, whatever this agent is given)"
+            ]
+            if checking
+            else []
+        ),
         *(
             [
                 f"  agents whose runs may delegate work to it: {', '.join(delegating)} "
@@ -1245,11 +1337,20 @@ def _cancel_or_retry(args: argparse.Namespace, settings: Settings, out: TextIO) 
         task = store.cancel_task(scope, args.task, actor=security.actor())
         print(terminal_safe(f"Cancelled task {task.id}. It will not run."), file=out)
         below = [
-            child.task_id
+            found
             for child in worker.read_delegations(settings.database_path()).results_for(
                 scope, task.id
             )
-            if child.status in {"queued", "running"}
+            for found, state in (
+                (child.task_id, child.status),
+                # The check of a child's answer hangs under this task too.
+                *(
+                    []
+                    if child.verification is None
+                    else [(child.verification.task_id, child.verification.status)]
+                ),
+            )
+            if state in {"queued", "running"}
         ]
         if below:
             # As before slice 2, a cancelled task's children are left as
@@ -1331,8 +1432,67 @@ def _agent_lines(agent_id: str, config: AgentConfig, status: str = "") -> list[s
             f"  waits at most: {_wait_text(config.wait_at_most_seconds)} for a task it "
             "delegated, then is run again without its answer"
         )
+    if config.verify_with is not None:
+        lines.append(f"  checked by:    {config.verify_with} (what its tasks delegate)")
     if config.instructions:
         lines.append(f"  instructions:  {config.instructions}")
+    return lines
+
+
+def _verification_lines(settings: Settings, agent_id: str, config: AgentConfig) -> list[str]:
+    """What a person is shown, before the question, about the agent that
+    checks what this one delegates (ADR-0021, section 17): what a check is
+    given, what it may use, who pays and what it counts against. Raises
+    :class:`_UsageError` for a verifier that can't be stored: itself, or an
+    agent that is not registered.
+    """
+    name = config.verify_with
+    if name is None:
+        return []
+    if name == agent_id:
+        raise _UsageError("an agent can't check its own work: --verify-with needs another agent")
+    store, scope = _store(settings), settings.scope()
+    verifier = None if store is None else store.get_agent(scope, name)
+    if verifier is None:
+        raise _UsageError(
+            f"there is no agent {name} for {scope}: only an agent that is registered can "
+            "check another's work"
+        )
+    usable = for_checking(narrowed(verifier.config, checking_ceiling(authority_of(config))))
+    lines = [
+        f"  verification: when a task this agent delegated completes, the harness queues a "
+        f"task for agent {name}. No model asks for it.",
+        "    it is shown what was asked and what was answered, as data, and must end with "
+        f"one of: {', '.join(VERDICTS)}. Anything else is recorded as unsure.",
+        f"    a check runs with no tools and nobody to delegate to, at most "
+        f"{_limits_text(usable)}, with {name}'s own instructions and model.",
+        "    a verdict changes nothing by itself: no retry, no trigger. This agent's task "
+        "waits for the check as it waits for the work, and is shown the verdict beside the "
+        "answer.",
+        f"    a check is one of the at most {MAX_TREE_TASKS} tasks of its tree, and is "
+        "counted against THIS agent's budget"
+        + (
+            f" and against {name}'s own"
+            if (verifier.config.budget_day, verifier.config.budget_month) != (None, None)
+            else ""
+        )
+        + ".",
+    ]
+    if verifier.status != "enabled":
+        lines.append(f"    note: {name} is disabled: nothing is checked while it is.")
+    if name in config.delegates:
+        lines.append(
+            f"    note: {name} is also in --delegate-to. Work {name} does itself is not "
+            "checked: an agent does not check its own work."
+        )
+    if not config.delegates:
+        lines.append("    note: this agent delegates to nobody, so there is nothing to check.")
+    if verifier.config.model == config.model and verifier.config.provider == config.provider:
+        lines.append(
+            f"    note: {name} answers with the same provider and model as this agent. A "
+            "second model reading the first one's output shares fewer blind spots when it "
+            "is a different one (--model). A verdict is an opinion, not proof."
+        )
     return lines
 
 
@@ -1492,6 +1652,30 @@ def _approved(tool: str, config: AgentConfig) -> str:
     if origin is None:
         return f"{tool} (origin not stored: declined until it is approved again)"
     return f"{tool} (built-in)" if origin == BUILTIN_ORIGIN else f"{tool} (plugin {origin})"
+
+
+def _verdict_text(check: Verification | None) -> str:
+    """A check's verdict in words: the one the harness read, or that there
+    is none and how the checking task stands."""
+    if check is None:
+        return "none"
+    if check.verdict is None:
+        return f"none (the check is {check.status})"
+    return check.verdict + ("" if check.parsed else " (no verdict could be read)")
+
+
+def _verification_json(check: Verification | None) -> dict[str, object] | None:
+    """A check for ``--json``: IDs, the status and the verdict. The
+    checker's reason is in its own task's answer (``agents task``)."""
+    if check is None:
+        return None
+    return {
+        "task": check.task_id,
+        "agent": check.agent_id,
+        "status": check.status,
+        "verdict": check.verdict,
+        "parsed": check.parsed if check.verdict is not None else None,
+    }
 
 
 def _agent_json(agent: AgentRecord) -> dict[str, object]:

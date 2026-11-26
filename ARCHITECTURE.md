@@ -786,6 +786,30 @@ vanthor agents run-due                                  (cli/worker.py)
   in its one transaction (`for_agent(payer, also=runner)`, bound only by `cli/worker.py`).
 - **Schema, again.** Migration 12 adds the two columns. A read-only store reads a version
   11 database as it is, with the statements of before the columns.
+- **Verification (slice 3, ADR-0021 section 17).** `AgentConfig.verify_with` names the
+  agent that checks what an agent delegates. In `finish` (`memory/sqlite_agents.py`), the
+  write that completes a delegated task also inserts a task for that agent
+  (`queue_verification`: a savepoint, so the ending is recorded whatever becomes of it)
+  and a row in `agent_delegations` under the same parent, tree, payer and deadline, with
+  `verifies` naming the work. Because it is such a row, everything of slice 2 applies to
+  it unchanged: the parent is not due while it is unfinished and waited for, the cancel
+  walks reach it, the worker finds its payer and its ceiling. Two counts leave it out
+  (per run, per task: what a *model* may ask for) and two include it (tree, chain).
+  `memory/verification.py` has the rules without SQL: the fixed objective, `parse_verdict`
+  (the last line, one of three words, no second verdict line, else `unsure`),
+  `checking_ceiling` and `for_checking` (no tool, no approval, no delegates). When the
+  checking task completes, `finish` reads the verdict once and inserts it into
+  `agent_verdicts` with a `verification.verdict` record. Nothing updates that table, and
+  no statement that decides anything (due, claim, cancel, triggers) reads it. A checking
+  task fires no trigger.
+- **What a check and its parent are shown.** The worker hands the runtime the same
+  `delegated=` it always did. For a check it holds the one task to check
+  (`DelegatedResult.to_check`, from `subject_of`), and the context builder puts it under
+  the header "WORK TO CHECK". For the parent, a child carries its `verification`, and the
+  builder adds a `VERDICT` delimiter line with the harness's word and, between the
+  lines, the checker's reason. The runtime did not change beyond two keys of an event.
+- **Schema, a third time.** Migration 13 adds the column and the table. A read-only store
+  reads a version 12 database as it is (`'' AS verifies`, no verdicts).
 - **Why a package.** The tool needs `tools` (to be a tool) and `memory` (to reach the
   queue). `memory` may not import `tools`, and `cli` is wiring. `agents/` sits beside
   `runtime` and `plugins`, imports neither, and only `cli` imports it
@@ -808,6 +832,7 @@ rules, an agent's own memory across tasks, an approval inbox for calls that need
 task retention, and a check of stored agents against the audit log. From the v0.6 plan
 (ADR-0021): a share of the budget per child or a cost limit per tree, cancelling the
 children of a parent that failed, stopping a child that is running when its parent stops
-waiting, verification by another agent, an agent writing to project knowledge, conflict
+waiting, checking the final answer of the task a person queued, a verifier with tools, a
+rule that a task does not go on without a verdict, an agent writing to project knowledge, conflict
 resolution, agent templates, agent-to-agent messages, and delegation from `vanthor run`. Each has a home in the
 roadmap, and none of them requires changing the loop's contract.

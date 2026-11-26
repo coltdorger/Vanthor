@@ -148,12 +148,20 @@ def test_a_deadline_and_a_delegation_are_written_once_and_never_changed():
             # The two columns of slice 2 are in no SET, of any table.
             assert not re.search(r"\bSET\b.*\bWAIT_UNTIL\b", statement), (relative, statement)
             assert not re.search(r"\bSET\b.*\bALSO_AGENT_ID\b", statement), (relative, statement)
-            # The two places that name the columns in a write are the two
-            # inserts.
+            # The places that name the columns in a write are inserts.
             for columns in re.findall(r"INSERT INTO \w+ \(([^)]*)\)", statement):
                 if "WAIT_UNTIL" in columns or "ALSO_AGENT_ID" in columns:
                     writers.add(relative)
-    assert writers == {"memory/sqlite_delegation.py", "memory/sqlite_usage.py"}
+    # Two until slice 3. The third is the row of a task that checks an
+    # answer (ADR-0021, section 17), which the queue inserts in the write
+    # that completes the work: it copies the work's deadline and makes none
+    # (tests/unit/test_verification.py holds that, and
+    # tests/security/test_verification_gate.py that it is the one insert).
+    assert writers == {
+        "memory/sqlite_delegation.py",
+        "memory/sqlite_usage.py",
+        "memory/sqlite_agents.py",
+    }
 
 
 def _calls_in(function: ast.AST, name: str) -> list[ast.Call]:

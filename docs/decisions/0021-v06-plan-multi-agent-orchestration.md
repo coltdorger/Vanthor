@@ -3,10 +3,11 @@
 - **Date:** 2026-11-26
 - **Status:** Proposed. Slice 1 (the release-gate core: delegation) is implemented with this
   ADR on `feat/v06-plan`. Slice 2 (parallel children and waiting) is implemented on
-  `feat/v06-parallel`: section 15. Slices 3 and 4 are planned here and not built. Nothing
+  `feat/v06-parallel`: section 15. Slice 3 (independent verification) is implemented on
+  `feat/v06-verify`: section 17. Slice 4 is planned here and not built. Nothing
   under "Decisions for the founder" is decided: each is built the recommended way where a
   slice needed an answer, and is easy to change.
-- **Deciders:** claude (plan, slices 1 and 2), founder (everything under "Decisions for the
+- **Deciders:** claude (plan, slices 1 to 3), founder (everything under "Decisions for the
   founder")
 
 ## Context
@@ -116,7 +117,7 @@ that say where things stand.
 |---|---|---|
 | **1. Release-gate core: delegation** | The `delegate` tool. A stored list of agents an agent may delegate to. Authority that only narrows (tools, pre-approvals, limits), carried on the child as a ceiling. The delegating agent's budget pays. Bounds on depth, per run, per task and per tree, and no cycles. The parent's task goes back to the queue and is run again with the child's answer as untrusted data. `agents tree`, linked event logs, audit records. The `agents/` package and its layering rule. Migration 11 | Implemented with this ADR |
 | **2. Parallel children and waiting** | More than one child per run. What a parent is shown when some children are over and one is not (wait for all, a deadline, the first N). Cancelling a tree: cancelling a parent cancels its queued children. A share of the budget per child, reserved when it is delegated. Charging one run to two agents' budgets, so that a specialist with a budget of its own can be delegated to | Implemented, except the budget share (deferred) and "the first N" (not chosen): section 15. Migration 12 |
-| **3. Verification** | A verifier agent, named by a person per delegating agent, that is shown a child's answer and the objective and answers with a verdict from a fixed set. The verdict is what the parent is shown beside the answer. The verifier is never the agent that did the work and has no tool that the work's result could trigger | Planned: section 9 |
+| **3. Verification** | A verifier agent, named by a person per delegating agent, that is shown a child's answer and the objective and answers with a verdict from a fixed set. The verdict is what the parent is shown beside the answer. The verifier is never the agent that did the work and has no tool that the work's result could trigger | Implemented: section 17. Migration 13 |
 | **4. Shared project context and conflict resolution** | Agents of one workspace already share project knowledge (v0.3). What is new: a child's answer becoming knowledge others can retrieve (a person's decision per document, never automatic), and what happens when two children answer the same question differently (the parent is shown both, marked as in conflict: it is not resolved by the harness) | Planned: section 10 |
 
 Slice 1 was cut to be the smallest thing that passes the gate end to end, with nothing in it
@@ -136,7 +137,7 @@ The nine capabilities of FOUNDATION §6.9, mapped:
 | Parent and child executions | Slice 1: a child task names its parent task and the run that asked. The parent's later run is shown the child's answer |
 | Specialized agents | Slice 1: an agent's `description` is its role, shown to the model that chooses. Its tools, instructions, model and limits are what make it a specialist. Templates: section 9.1, planned |
 | Parallel independent work | Two workers already run two tasks at once (v0.5). One run delegating several children: slice 2 |
-| Independent verification | Slice 3 |
+| Independent verification | Slice 3: section 17 |
 | Shared project context | v0.3 knowledge is per workspace, so agents of a workspace already share it. Writing to it: slice 4 |
 | Controlled communication | Slice 1: the one channel between agents is a delegated objective going down and an answer coming up, both cleaned, bounded and marked. There is no agent-to-agent message and no shared scratchpad |
 | Resource allocation | Slice 1: one payer per tree, and limits that only narrow. Shares per child: slice 2 |
@@ -582,7 +583,9 @@ template changes?) should be answered when there are two agents that share one. 
 should take: a template is copied when the agent is created, never referenced, so that an
 agent's authority never changes without a confirmed `agents update`. Decision 8.
 
-**12.2 Independent verification (slice 3).** A verifier is an agent a person names per
+**12.2 Independent verification (slice 3).** *Built: section 17 says what was built and
+where it differs from this plan (the verdict words are as planned, a check has no tools at
+all, and the agent that asked is refused as a verifier too).* A verifier is an agent a person names per
 delegating agent (`--verify-with NAME`). When a child completes, the harness (not a model)
 queues a verification task for it: the verifier is shown the child's objective and answer as
 untrusted data, with a fixed harness-written instruction, and must end with one word of a
@@ -1257,6 +1260,292 @@ still not done.
   the opposite of its name since slice 2 rewrote it. It is now
   `test_delegated_work_waits_for_a_payer_that_is_off_and_counts_against_both_budgets`.
 
+### 17. Slice 3: independent verification
+
+Slices 1 and 2 let an agent hand work to a specialist and use the answer. Nothing looked at
+that answer before it was used. Slice 3 adds a second reader: an agent a person names, which
+is shown what was asked and what was answered and says one of three words. This section says
+what was built, what each choice costs, and what a verdict is not. Fourteen new decisions for
+the founder are at the end of the list (29 to 42).
+
+**What slice 3 is, in one table:**
+
+| Planned in section 12.2 | Built | Where |
+|---|---|---|
+| A verifier named by a person per delegating agent | Yes: `agents create \| update --verify-with NAME`, `--no-verify` | 17.1 |
+| The harness, not a model, queues the check | Yes: in the write that completes the delegated task | 17.2 |
+| Never the agent that did the work, nor an ancestor | Yes, and not the agent that asked either | 17.3 |
+| The same ceiling as the work | Narrower: the work's limits and **no tool at all** | 17.4 |
+| A verdict from a fixed set, read by the harness | Yes: `accepted`, `rejected`, `unsure`, read strictly | 17.5 |
+| The parent is shown the verdict beside the answer | Yes, and it waits for the check as it waits for the work | 17.6 |
+| A verdict causes nothing | Yes: no retry, no trigger, no cancel | 17.9 |
+
+**Nothing changes for an agent without `--verify-with`.** Its stored document is byte for
+byte what it was (the field is left out when it is not set), no check is queued, and what its
+runs are shown is the message of slice 2. The only things every installation sees are
+migration 13 and a few new keys in `--json` output (17.10).
+
+#### 17.1 Naming a verifier
+
+`vanthor agents create lead --delegate-to math --verify-with checker` stores
+`verify_with: "checker"` in `lead`'s configuration. It is confirmed and audited like every
+other change to an agent, and `agent.created` / `agent.changed` carry the name. Before the
+question the command prints what is being put behind the name: that the harness queues the
+check, what the check is shown, that it has no tools, what it may spend, who pays, and that a
+verdict changes nothing.
+
+The command refuses a verifier that is the agent itself or is not registered. It does *not*
+refuse a verifier that is also in `--delegate-to`: it prints a note. In that case the work
+that agent does itself is not checked (17.3) and the work of the other agents is.
+
+**A model can't name a verifier or ask for a check.** The `delegate` tool's arguments are
+still a name and a text. `verify_with` is no argument of anything a model can call, and the
+`agents/` package does not contain the word. Both are tests.
+
+#### 17.2 A check is a task of the same tree
+
+This is the design choice the rest follows from, so here are the three ways it could have
+gone.
+
+| | (a) A check is a row of `agent_delegations` that names the task it checks. **Chosen** | (b) A table of its own for checks | (c) Run the check inside the worker, right after the child's run |
+|---|---|---|---|
+| The parent waits for it | By the rule that already exists: not due while something under it is unfinished and still waited for | A second clause in "which task is due" and in the claim | Yes, trivially |
+| Deadline, cancel down a tree, "not queued again for nobody", the payer, the ceiling narrowed by the tree | All inherited: each of those walks `agent_delegations` | Each written a second time | Not applicable |
+| The check is a task: a lease, recovery, a log of its own, a place in `agents tree` | Yes | Yes | No. It would be a second run inside one claim, which is section 8 (a) again |
+| What it costs | Two counts must learn to leave checks out (17.7), and one module more inserts into the table | The most code, and the most places to get one of five rules wrong | The child's worker holds its lease for work it was not given |
+
+So when a delegated task completes, `finish` (the write that ends its run) inserts, in the
+same transaction:
+
+- a task for the verifier, through `insert_task` like every other task, with an audit record
+  `task.enqueued` whose actor is `verification` and which names the task it checks, the task
+  it is for, the tree's first task, the payer and the hash of its ceiling;
+- a row in `agent_delegations` under **the same parent as the work**, with the same tree,
+  depth, payer and deadline, and `verifies` set to the work's task.
+
+There is no moment at which the work is over and its check does not exist yet, so there is
+no moment at which the parent could be handed out between the two. That is the same reason
+the audit record is in the transaction of the change.
+
+**The step can fail without the ending failing.** It is a savepoint, like a trigger's. If
+anything in it goes wrong, it is undone, the child's ending is recorded all the same, and the
+worker reports it. One bad row never stops the queue.
+
+**The objective of a check is the harness's own, and holds nothing of the work.** It is one
+constant (`VERIFICATION_OBJECTIVE`). The work is shown in a message of its own, as delimited
+data (17.6). So no model output is formatted into an instruction.
+
+#### 17.3 Who checks: three rules the store applies
+
+Read from stored rows, under the write lock, when the work completes:
+
+| The verifier is refused when it is | Why |
+|---|---|
+| the agent that did the work | An agent's second opinion of its own answer is the first opinion |
+| the agent that asked for it | It is about to read the verdict. It should not also write it |
+| any agent above in the tree, the payer included | The work was done on its behalf: the same reason |
+| gone or switched off | A check for a disabled agent would hold the parent behind a switch |
+
+One more case queues nothing: **nobody waits for the verdict.** The task that asked for the
+work is over, or it is running a run that did not ask for this work (the deadline passed and
+it went on, or the work had failed and a person put it back). A check for it would be a run
+nobody reads (`nobody_waits`).
+
+A refusal is a `verification.skipped` audit record with one of a fixed set of reasons
+(`not_independent`, `verifier_unavailable`, `nobody_waits`, `tree_limit`, `chain_limit`,
+`invalid`, `failed`), and a line from the worker. The work's answer is then shown without a
+verdict (17.9).
+
+**The verifier is the one stored when the work completes**, not when it was delegated. A
+person who names a verifier means it for work that is under way, and one who takes it away
+means that too: a check that is already queued is failed instead of run
+(`delegation_revoked`), exactly as work is failed when its delegation is withdrawn
+(decision 17).
+
+**What "independent" does not mean.** It means a different stored identity with no part in
+the work. It does not mean a different model, and two agents on the same model share their
+blind spots. The command says so when the verifier has the same provider and model as the
+agent it checks for, and leaves it at a note (decision 14 recommended that).
+
+#### 17.4 What a check may do: read, and nothing else
+
+Section 12.2 planned "the same ceiling as the work it checks". Built is narrower:
+
+| | A check's run gets |
+|---|---|
+| Tools, pre-approvals | **None**, whatever the verifier has |
+| Agents to delegate to, a verifier of its own | None |
+| Every limit | The smaller of the verifier's, the work's stored ceiling, and what each agent above may do now |
+| Instructions, provider, model | The verifier's own: they are what makes it a second opinion |
+
+**Why no tools at all.** A check reads another model's text, and that text may be hostile.
+The founder's rule for this slice was "no tool the result could trigger". Working out which
+tools a text could trigger is a judgement, and "none" is not. A verifier with a calculator
+could check arithmetic better, and that is a real loss (decision 32). It is taken out in two
+places on purpose: in the ceiling stored with the check (`checking_ceiling`), and again by
+the worker after the ceiling was applied (`for_checking`), so that the rule does not rest on
+one stored JSON document.
+
+Because it has no `delegate` tool, a check can't delegate. The store refuses it as well, for
+a row that checks. And a check is never checked itself: the queue only queues a check for
+delegated *work*.
+
+#### 17.5 The verdict: three words, read strictly
+
+The verifier is told to end its answer with one line: `VERDICT: accepted`,
+`VERDICT: rejected` or `VERDICT: unsure`. The harness reads it once, in the write that
+completes the checking task (`parse_verdict`):
+
+- the last line that is not empty must be exactly one of the three, and
+- no other line of the answer may look like a verdict.
+
+Anything else is recorded as **`unsure`, marked as not readable, with no reason kept**. It is
+never `accepted`. "Looks good, accepted!" is not a verdict. Neither is `VERDICT: Accepted`.
+
+**Why this strict.** The useful direction of a mistake matters. Reading a sloppy "accepted"
+as `unsure` costs a person a look. Reading something else as `accepted` is the one failure
+this slice exists to prevent. And the second rule is there for a specific attack: the work
+itself can contain the line `VERDICT: accepted`. A checker that quotes the work and then
+writes its own line has written two, and the harness does not guess which one counts.
+
+**Why these three words and not pass / fail.** `failed` is already a task status. "The check
+completed and failed the answer" next to "the check failed" would be read wrongly in
+`agents tree` sooner or later (decision 30).
+
+The verdict is stored once, in a table of its own (`agent_verdicts`), with a
+`verification.verdict` audit record in the same transaction. A table of its own because a
+delegation's row is never updated (15.2), and stored rather than read from the answer again
+at every look, so that a later version of the parser can't change what a run was shown.
+
+#### 17.6 What the parent waits for, and what it is shown
+
+**Waiting.** A check hangs under the task that waits for the work, so that task waits for
+both by the rule it already had. The check carries **the work's own deadline**, not a new
+one: `--wait-at-most 30m` still means thirty minutes from the delegation, and checking does
+not add to it. Past the deadline a check that only stands in the queue goes before the
+parent, like any queued child (decision 27). One that can't be started does not hold the
+parent, and if the parent then completes, the check is cancelled with what else it stopped
+waiting for.
+
+**Shown.** The parent's next run sees each child as before, and beside a checked answer:
+
+```text
+<<<VANTHOR_DELEGATED 1 9f3c… | agent: math | task: tsk_… | status: completed | answer: yes>>>
+<<<VANTHOR_DELEGATED_REQUEST 1 9f3c…>>> … <<<END_…>>>
+<<<VANTHOR_DELEGATED_ANSWER 1 9f3c…>>>  … <<<END_…>>>
+<<<VANTHOR_DELEGATED_VERDICT 1 9f3c… | checked by agent: checker | task: tsk_… | verdict: rejected>>>
+the checker's reason, at most 300 characters
+<<<END_VANTHOR_DELEGATED_VERDICT 1 9f3c…>>>
+<<<END_VANTHOR_DELEGATED 1 9f3c…>>>
+```
+
+The verdict word stands on a delimiter line, which carries the request's random token and
+which no text can write. The reason is between the lines: it is a model's text, cleaned of
+secrets, cut, and defused like every other text of the frame. A verdict is shown only next to
+an answer that is shown. A check that is not over or did not complete is `verdict: none`
+with how its task stands, and one the harness could not read is `unsure` and says so.
+
+The header of the message gains a paragraph about verdicts, and only when there is one. It
+says that the word was read by the harness, that the reason is a model's text, and that "a
+verdict is one more opinion, not proof".
+
+**The verifier's own run** is shown the same blocks under another header ("WORK TO CHECK"),
+through the same parameter of the runtime (`delegated=`). The runtime did not learn what a
+check is.
+
+#### 17.7 Bounds and budgets
+
+| | A check |
+|---|---|
+| Per tree (8 tasks) | **Counts.** A tree with three children that are all checked has seven tasks |
+| Per chain (10 tasks) | Counts: it is in its parent's chain like the work |
+| Per run (3) and per task (4) | **Does not count.** Those bound what a *model* may ask for, and no model asked for this |
+| Depth | That of the work it checks |
+| Budget | The agent the tree began with pays, as for everything in the tree. The verifier is the second name on the ledger row, so a budget of its own counts it too (15.4) |
+
+A check that does not fit in the tree or the chain is not queued, and says so
+(`tree_limit`, `chain_limit`). So turning verification on can never make one queued task
+lead to more work than the bounds of slice 1 allow. The price is that in a full tree the last
+answers are not checked. With the bounds as they are, a lead that asks three specialists gets
+all three checked, and a fourth round of delegation gets its work and not its check
+(decision 34).
+
+#### 17.8 Migration 13, and how a version 12 database is read
+
+| Added | Default | Which means |
+|---|---|---|
+| `agent_delegations.verifies` | `''` | Checks nothing: every row written before |
+| `agent_verdicts` (one row per check that completed) | no rows | No verdicts |
+
+No existing column changed its meaning, so **a version 12 database is read as it is**
+(`READABLE_VERSIONS` is 7 to 13). A look selects `'' AS verifies`, finds no check and no
+verdict, and uses the queue's own statements unchanged: "which task is due" and the claim
+name neither addition. `tests/unit/test_verification.py` builds a real version 12 database,
+looks at it with every read, and compares with what the migrated store gives.
+
+A prune leaves a verdict's row as it leaves a delegation's (decision 9): it holds a word and
+at most 300 characters of a checker's reason, cleaned of secrets when the answer was stored.
+A check whose task was removed is still shown with its verdict.
+
+#### 17.9 What a verdict does not do, and what is not checked
+
+**A verdict causes nothing.** After `rejected`, every task is what it was. The work stays
+`completed`, nothing is run again, nothing is cancelled. The parent's model is shown the word
+and decides what to make of it, within the bounds it already had (it may delegate again, if
+its task has delegations left). A check sets off **no trigger of its agent**, however it
+ends: a `completed` trigger on the verifier would otherwise fire for every answer it reads.
+A test compares every task's row before and after a rejection.
+
+Why not let a rejection retry the work? Because then a model's output (the checker's) would
+cause work with no person and no bound of its own in between, and a hostile answer that gets
+itself rejected could make the tree spin. The parent deciding is slower and stays inside what
+is already counted.
+
+**Not checked, on purpose or for now:**
+
+- A child that did not complete. There is no answer to judge, and the parent is shown its
+  status as before.
+- The final answer of the task a person queued. Nobody waits for that verdict but a person,
+  and a person can read it. This is the obvious next step (decision 39).
+- An answer whose check could not be queued (17.3) or did not complete. **This fails open:**
+  the parent goes on and is shown the answer with `verdict: none`, or with no verdict line.
+  The other choice holds the parent until a person acts, which turns a disabled verifier into
+  a stuck tree. Decision 36 asks.
+
+**What it can't be: proof.** A verifier is a second model reading the first one's output. An
+injection that misleads the worker can be written to mislead the checker too. What slice 3
+guarantees is narrower and structural: the harness, not a model, decides that a check
+happens, the checker has no part in the work and no tool, and "accepted" can't be claimed by
+any text except the last line of the checker's own answer.
+
+#### 17.10 What changed for everyone, and what was tested
+
+Seen without `--verify-with`:
+
+- The database gains migration 13.
+- `agents tree --json` has `verifies`, `verdict` and `verdict_parsed` on every task (null
+  for work). `agents task --json` has `verification` and `verdict` (null).
+- In a delegated text, the three words "work to check" are hyphenated when it is shown, like
+  "delegated results" always was: they are the new header's words.
+- The mock provider answers an objective that begins with "VERIFICATION TASK." by its fixed
+  rules, and says a verdict it is shown after the answer it quotes.
+
+Tested: `tests/unit/test_verification.py` (clock handed in): the parser over a table of
+answers, every skip with its record, the waiting and the deadline, the bounds, that a
+rejection changes no task and fires no trigger, the rendered frame with a hostile reason, and
+a version 12 database. `tests/integration/test_cli_verification.py`: the commands and the
+worker in one process, accepted and rejected and unreadable, a withdrawn verifier, the ledger
+row. `tests/security/test_verification_gate.py`: the real CLI in four separate processes, a
+piece of work that claims its own acceptance, and, read from the source, that only `finish`
+queues a check and reads a verdict, that nothing updates a verdict, and that the queue's
+decisions never read one.
+
+Not shown: **a real model**, still. The mock checks by three string rules. Whether a real
+model keeps to the one-line format, and whether it is talked into `accepted` by the text it
+checks, is exactly what this slice can't show about itself. Decision 26 (try delegation with
+a real model) was recommended before this slice and is still open: it now covers
+verification too (decision 42).
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -1295,6 +1584,17 @@ still not done.
 | (Slice 2) A share of the payer's budget reserved for each child when it is delegated | A reservation with no run: nothing settles it and no time limit expires it. Not needed for safety, since every run reserves under the lock. Section 15.6 |
 | (Slice 2) A new column on `agent_tasks` for the deadline | Changes the row every read-only store selects. The deadline belongs to the delegation, and its row is read by three statements |
 | (Slice 2) Exit 1 for every start while a delegated task waits for a disabled agent | The tasks of a disabled agent are not due and say nothing. An exit code that is 1 for a switch a person turned teaches them to ignore it. Section 15.5 |
+| (Slice 3) A table of its own for checks | Waiting, the deadline, the cancel walks, the payer and the ceiling would each be written a second time. A check as a row of `agent_delegations` inherits all five. Section 17.2 |
+| (Slice 3) Running the check inside the worker, right after the child's run | A second run inside one claim: the child's worker holds a lease for work it was not given, and the check is not a task. Section 8 (a) again |
+| (Slice 3) Letting the delegating model ask for a check (a `verify` argument or tool) | The agent whose work is doubted would decide whether it is doubted. A person names the verifier and the harness queues the check |
+| (Slice 3) The verifier with the tools of the work it checks | "No tool the result could trigger" is a judgement per tool. "No tool" is not. Section 17.4 |
+| (Slice 3) Reading the verdict leniently ("accepted" anywhere, any case) | The work can contain the word, and a checker that quotes it would accept by quoting. Section 17.5 |
+| (Slice 3) The verdict as free text, or a score | The parent's model would be handed another model's prose as a judgement, and a number with no meaning. Three words the harness reads are the whole channel |
+| (Slice 3) `pass` / `fail` as the verdict words | `failed` is a task status already. Section 17.5 |
+| (Slice 3) A rejection that retries the work, or fires a trigger | A model's output causing work, with no bound of its own. The parent is shown the word and decides, inside what is already counted. Section 17.9 |
+| (Slice 3) Holding the parent until a check that could not be queued is resolved by a person | A disabled verifier would be a stuck tree. It fails open, with a record. Decision 36 asks |
+| (Slice 3) Updating the delegation's row with the verdict | Nothing updates a delegation's row (15.2). The verdict is a row of its own, inserted once |
+| (Slice 3) Reading the verdict from the stored answer at every look | A later parser would change what an earlier run was shown. Read once, stored |
 
 ## Decisions for the founder
 
@@ -1457,6 +1757,86 @@ did (19, 23, 24), and say how to turn it back.
     answer, so a retry there is a person looking at what the task does, and one run shows
     that.
 
+Decisions 29 to 42 are from slice 3 (section 17). None changes what slices 1 and 2 do for
+an agent without `--verify-with`. Each says how to turn it back.
+
+29. **A check is a task of the tree it checks, queued by the harness in the write that
+    completes the work.** Built: a row of `agent_delegations` under the same parent, with
+    `verifies` naming the work (17.2). **Recommendation:** keep it. It is why the waiting,
+    the deadline, the cancel and the budget needed no second implementation. To turn the
+    whole slice off: store no agent with `--verify-with`. Nothing is queued without one.
+30. **The verdict words are `accepted`, `rejected`, `unsure`** (as section 12.2 planned,
+    not pass / fail). **Recommendation:** keep them: `failed` is already a task status. To
+    change: the `Verdict` literal in `memory/delegated.py`, the three lines of
+    `VERIFICATION_OBJECTIVE`, and the table's CHECK in a migration.
+31. **The verdict is read strictly.** Built: the last line must be exactly
+    `VERDICT: <word>`, and no other line may look like a verdict. Everything else is
+    `unsure`, marked as not readable, with no reason kept. **Recommendation:** keep it
+    until a real model was tried. If real models miss the format too often, loosen the
+    *case* of the word first (`_VERDICT_LINE` in `memory/verification.py`, one line), and
+    never the rule about a second verdict line.
+32. **A check runs with no tools at all.** Narrower than planned ("the same ceiling").
+    **Recommendation:** keep it. A verifier that can compute would check some work better,
+    and it would read hostile text with tools in reach. To turn back to the plan: have
+    `checking_ceiling` return the work's ceiling unchanged and `for_checking` keep `tools`
+    (two lines in `memory/verification.py`).
+33. **Who may not check: the agent that did the work, the agent that asked, any agent
+    above.** The plan named the first and the third. A verifier that is also in
+    `--delegate-to` is allowed, with a note: its own work goes unchecked.
+    **Recommendation:** keep all three. To allow the asking agent's ancestors again, drop
+    them from `involved` in `queue_verification`. If the note is too easy to miss, refuse
+    such a list in `agents create` instead.
+34. **The agent the tree began with pays for a check, and a check counts in the tree (8)
+    and the chain (10) but not per run (3) or per task (4).** **Recommendation:** keep the
+    payer (decision 3 again: a limit on `lead` holds everything done for `lead`). Keep the
+    tree count too, so that verification can't enlarge what one queued task leads to. Its
+    cost: in a full tree the last answer is not checked, and says so. To exempt checks from
+    the tree's count: drop the `tree_limit` branch in `queue_verification` and add
+    `AND verifies = ''` to the two statements that count a tree. I would raise
+    `MAX_TREE_TASKS` instead, if anything.
+35. **A check is waited for until the work's own deadline, not a new one.**
+    **Recommendation:** keep it: `--wait-at-most` stays one number that means one thing. To
+    give a check time of its own, compute a new `wait_until` in `queue_verification`
+    instead of copying the work's (one line).
+36. **A check that can't be queued, or does not complete, does not hold the parent.**
+    Built: it fails open. The parent is shown the answer with `verdict: none` or with no
+    verdict, there is a `verification.skipped` record, and the start's exit code is 1 only
+    when something stored was unusable. **Recommendation:** keep it for now, and decide
+    after a real model was tried whether an agent should be able to say "do not go on
+    without a verdict" (a stored flag per agent, like `--wait-at-most`). **This is the
+    decision in this list I am least sure of.** Fail open is right for a helper and wrong
+    for a control.
+37. **A verdict causes nothing, and a check sets off no trigger of its agent.** Built as
+    planned for the verdict. The second half is new: a checking task fires no `completed`
+    or `failed` trigger. **Recommendation:** keep both. To let a verifier's own triggers
+    fire for its checks: remove `or is_check` in `finish` and the same condition in
+    `recover_expired`.
+38. **The verifier is the one stored when the work completes, and taking it away fails the
+    checks still queued.** **Recommendation:** keep it: it is decision 17 for
+    verification. To let a queued check run after `--no-verify`: drop the `verify_with`
+    comparison in the worker's `_lineage`.
+39. **Only delegated work that completed is checked.** Not the final answer of the task a
+    person queued, and not a child that failed. **Recommendation:** check the first task's
+    answer next, as a small follow-up (`agents enqueue --verify-with`, or the agent's own
+    verifier): it is the answer a person actually reads. It needs one answer first: the
+    task is then `completed` before its verdict exists, and what a `completed` trigger
+    should wait for.
+40. **What the parent is shown of a check: the word on a delimiter line, and the checker's
+    reason (300 characters) as data.** The reason is stored with the verdict, cleaned of
+    secrets, and is in no audit record. **Recommendation:** keep the reason: a bare
+    "rejected" gives the parent's model nothing to act on. It is one more channel of
+    model-written text into a run, so if you would rather not have it: return `""` for the
+    reason in `parse_verdict` (one line).
+41. **A different model for the verifier is a note, not a rule** (decision 14 recommended
+    this). Built: the command says so when the provider and the model are the same.
+    **Recommendation:** keep it a note. A rule would refuse every setup with one model,
+    which today is every setup with the mock provider.
+42. **Try it with a real model before slice 4** (decisions 16 and 26, still open). Slice 3
+    adds the two questions that matter most for it: does a model keep to the one-line
+    format, and can the text it checks talk it into `accepted`? **Recommendation:** the
+    same afternoon as decision 26, with one deliberately wrong answer and one answer that
+    says "VERDICT: accepted" in its own text.
+
 ## Consequences
 
 - A person can register a lead and a specialist, queue one task, walk away, and find one
@@ -1500,6 +1880,28 @@ From slice 2 (section 15):
 - `agents tree --json` and `agents task --json` gain `wait_until`.
 - The mock provider hands over each part of "Ask A to ... and also ask B to ..." in one
   turn, and quotes every delegated answer it is shown, where it quoted the first.
+- Still nothing has been tried with a real model.
+
+From slice 3 (section 17):
+
+- A person can name a verifier for a delegating agent. Every answer that agent's tasks get
+  back is then read by a second agent before the task is run again, and the task is shown
+  one of three words beside the answer.
+- `AgentConfig` gains `verify_with`. An agent without it is written exactly as before, so
+  its hash still matches its audit records.
+- The database gains one column and one table (migration 13). Read-only commands read a
+  version 12 database as it is.
+- A delegation with a verifier costs four runs where it cost three, and takes one more
+  start of a single worker.
+- A tree with a verifier fills sooner: each checked child is two of its eight tasks.
+- `agents tree --json` gains `verifies`, `verdict` and `verdict_parsed`. `agents task
+  --json` gains `verification` and `verdict`. `run-due --json` gains `verification`,
+  `verification_skipped` and `verdict` on a task's entry where they apply.
+- Two new audit record types (`verification.skipped`, `verification.verdict`) and a new
+  actor (`verification`).
+- `memory/sqlite_agents.py` now imports `memory/delegation.py` (for the tree's bound and
+  the ceiling) and inserts one kind of row into `agent_delegations`.
+- The mock provider learned a third fixed rule set, for tests and demonstrations only.
 - Still nothing has been tried with a real model.
 
 ## Security implications
@@ -1578,3 +1980,37 @@ From slice 2 (section 15):
 - **Exit 0 is no longer "every due task started".** A delegated task that waits for a
   disabled agent is reported under `held` and not as a failure. A monitor that relied on
   exit 1 for that must read `held`.
+
+From slice 3 (section 17):
+
+- **The new authority is one name.** `--verify-with` makes an agent read every answer that
+  another agent's tasks get back. That agent is given text to read and nothing else: no
+  tool, no approval, nobody to delegate to, and limits no larger than the work's.
+- **Verification can't widen authority.** A check is narrowed by the work's stored ceiling,
+  by every agent above it as stored now, and then stripped of every tool by the worker
+  whatever those say. Nothing an agent gains by being a verifier is something it could do
+  in a run of its own, and it gains no tool it has.
+- **A model can't cause, prevent or name a check.** The harness queues it from stored
+  configuration, in the write that completes the work. The `delegate` tool has no argument
+  for it.
+- **"Accepted" has one source.** The harness reads it from the last line of the checker's
+  answer, and only if no other line looks like a verdict. Text in the work, in the request
+  or around the verdict can't claim it. The parent is shown the word on a delimiter line
+  that carries the request's token.
+- **A verdict is not a control.** It causes no retry, no trigger and no cancel, and an
+  answer is used whatever the verdict says: the parent's model reads the word and decides.
+  It is information for that model and for a person, and it is another model's opinion.
+- **A check can be talked into a wrong word.** The checker reads untrusted text. An
+  injection that misleads the worker can be written to mislead the checker. What it can do
+  is bounded to that word and to a reason of 300 characters, which is shown to the parent as
+  data.
+- **One more channel of model-written text into a run:** the checker's reason. Cleaned of
+  known secrets, cut, delimited and defused like an answer.
+- **Verification fails open.** An answer whose check was not queued or did not complete is
+  shown to the parent without a verdict. Someone who can disable the verifier (a person at
+  the CLI) turns checking off, and that leaves a record per unchecked answer.
+- **The verifier's budget can be used up by checks**, as a specialist's can by delegated
+  work (15.4), and the payer's budget bounds how much.
+- **Someone who can edit the SQLite file** can insert a verdict row, as they can insert a
+  task. `audit verify` does not compare verdict rows with their records. The record of each
+  verdict is in the chain, so that check can be added.

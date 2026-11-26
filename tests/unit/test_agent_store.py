@@ -984,6 +984,8 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
         "agent_pruned_keys",
         # v0.6 (migration 11, ADR-0021): delegated tasks.
         "agent_delegations",
+        # And migration 13 (ADR-0021, section 17): the verdicts of checks.
+        "agent_verdicts",
     ):
         connection.execute(f"DROP TABLE {table}")
     # And migration 10's column on the ledger, so that this is a version 6

@@ -168,7 +168,8 @@ The plan is [ADR-0021](docs/decisions/0021-v06-plan-multi-agent-orchestration.md
 slices. Slice 1 (the release-gate core: delegation) is implemented on `feat/v06-plan`, with
 its own test through the real CLI in separate processes
 (`tests/security/test_delegation_gate.py`), with the mock provider. Slice 2 (parallel
-children and waiting, ADR-0021 section 15) is implemented on `feat/v06-parallel`. **Nothing has been tried
+children and waiting, ADR-0021 section 15) is implemented on `feat/v06-parallel`. Slice 3
+(independent verification, ADR-0021 section 17) is implemented on `feat/v06-verify`. **Nothing has been tried
 with a real model**, and that matters more here than in any earlier milestone: whether a
 model ends its run after delegating, and what it does with another agent's answer, is
 behaviour the mock provider can't show (ADR-0021, section 13 and decision 16).
@@ -182,7 +183,7 @@ behaviour the mock provider can't show (ADR-0021, section 13 and decision 16).
 | Controlled communication | 🟡 slice 1. One channel: an objective down, an answer up. No agent-to-agent message, no shared scratchpad |
 | Observable histories (the release gate) | 🟡 slice 1. `vanthor agents tree TASK`, `agents task` (who delegated it, what it delegated), the stored log of every run (`agents log`, with a `delegation.results` event for what a run was shown), and audit records (`task.enqueued` by `delegation`, `delegation.refused`) |
 | Parallel independent work | 🟡 slice 2. One run can hand work to up to 3 agents, each with a call of its own. Its task waits for all of them (or for the stored deadline) and its next run is shown every child, in the order they were asked. How many run at the same moment is the number of workers, as for any tasks (v0.5) |
-| Independent verification | ⬜ slice 3 |
+| Independent verification | 🟡 slice 3. A person names a verifier per delegating agent (`agents create \| update --verify-with`, confirmed and audited). When a delegated task completes, the harness (no model) queues a task for the verifier in the same write. It is shown the request and the answer as marked data, runs with no tools, and must end with `VERDICT: accepted`, `rejected` or `unsure`: anything else is recorded as `unsure`, never as accepted. Never the agent that did the work, the agent that asked, or one above. The delegating task waits for the check as for the work (same deadline) and is shown the verdict beside the answer. A verdict causes nothing: no retry, no trigger. A check counts in the tree and the chain and is paid for by the agent the tree began with. Not checked: the final answer of the task a person queued. A verdict is a second model's opinion, not proof |
 | Shared project context | ⬜ slice 4. Agents of a workspace already read the same project knowledge (v0.3). Writing to it is not built |
 | Conflict resolution | ⬜ slice 4 |
 
@@ -204,9 +205,19 @@ it stopped waiting for), `agents cancel` cascading only with `--tree`, **a
 delegated run counted against two budgets** (this lifts slice 1's refusal of a specialist
 with a budget), **exit 0 for a task that waits for a disabled agent** (was 1), a cost limit
 per tree instead of budget shares, and **a real model before slice 3**.
+From slice 3 (decisions 29 to 42): a check being a task of the tree, the three verdict
+words, **how strictly a verdict is read**, **a check having no tools at all** (narrower than
+planned), who may not check, a check counting in the tree's 8 tasks, the work's deadline
+covering its check, **verification failing open** (an answer whose check could not be made
+is used without a verdict: the decision I am least sure of), a check setting off no trigger,
+a withdrawn verifier failing queued checks, **checking the first task's own answer next**,
+the checker's reason being shown to the parent, a different model being a note, and **a
+real model before slice 4** (decisions 16 and 26 are still open, and this slice depends on
+the answer more than any other).
 
 **Agent:** Claude Code. The plan and slice 1 are on `feat/v06-plan` (PR #70), with the fixes
 of its review (ADR-0021, section 14: an unbounded loop of a trigger and a delegation list,
 a held task holding its agent's queue, authority revoked after a delegation, an unreadable
 delegation row, and two flaky tests). Two more decisions for the founder came out of it
-(17 and 18). Slice 2 is on `feat/v06-parallel`, not yet reviewed.
+(17 and 18). Slice 2 is on `feat/v06-parallel` and merged into `milestone/v0.6` with its
+review fixes (section 16). Slice 3 is on `feat/v06-verify`, not yet reviewed.
