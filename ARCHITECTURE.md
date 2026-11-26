@@ -393,7 +393,8 @@ vanthor run                    (cli/security.py, before the model is called)
   for each plugin the document enables:
      discover: find the package, read vanthor-plugin.json           no plugin code runs
      compare manifest digest + code digest with the grant           differs ─► the run does not start
-     load: import, register(setup) ─► Tools                         the plugin's code runs here
+     load: read the package once, compare with the grant again,
+           import from those bytes (no .pyc), register(setup)       the plugin's code runs here
      check against the manifest: same names, risk, approval flag    differs ─► nothing registered
   ─► ToolRegistry (built-ins + this workspace's plugin tools)
   ─► WorkspacePermissionPolicy  ─► AgentRuntime(registry, policy, approver, audit)
@@ -411,6 +412,11 @@ vanthor run                    (cli/security.py, before the model is called)
   and approval flag, each named with the plugin's prefix (`example-notes` owns
   `example_notes_*`), stamped with `Tool.plugin`. One mismatch rejects the whole plugin.
   `register` is given a `PluginSetup` (name and configuration) and nothing else.
+- **What is hashed is what runs.** `load` takes one snapshot of the package (every file's hash,
+  the bytes of every `.py`), checks its digest against the grant, and puts a finder first on
+  `sys.meta_path` that serves the package and its submodules from the snapshot. Python's own
+  file finder, which trusts `__pycache__`, never sees an approved plugin. Links, pipes and
+  devices inside a package are refused before anything is opened.
 - **In-process plugins are trusted code.** Nothing above confines what an imported package does.
   The guarantees are about the model: a plugin's tool exists only in a workspace that enabled
   the plugin, and every call goes through validation, policy, approval, limits and the audit
@@ -433,11 +439,14 @@ vanthor run                    (cli/security.py, before the model is called)
   exits. It returns `ApprovalResponse(approved, method)`.
 - **The audit log.** `audit_log` rows are keyed by user, workspace and a per-scope sequence.
   Each stores the previous record's hash and its own SHA-256 over every field as stored. The
-  store has no update or delete, and triggers abort both. A policy change and its record are one
+  store has no update or delete, and triggers abort both (and an insert over an existing
+  record, which is what `INSERT OR REPLACE` is). A policy change and its record are one
   transaction. The runtime records `policy.allowed`, `policy.denied`, `approval.granted`,
   `approval.declined` and `tool.rejected` (unknown tool) before acting, and a call whose record
   can't be written returns `audit_unavailable` instead of running. Records carry tool names and
-  the SHA-256 of the arguments, never arguments or results.
+  an HMAC-SHA256 of the arguments (key in `<database>.audit-key`, handed to the runtime by the
+  CLI), never arguments or results, and no free text the model chose. Policy-changing records
+  carry the SHA-256 of the policy they produced, which `audit verify` compares with the stored one.
 - **What the chain is worth.** It detects an edited, removed or reordered record and records
   copied from another workspace. It has no secret, so it does not detect a full rewrite by
   someone who can write the file, or a cut-off end unless the head hash was kept elsewhere

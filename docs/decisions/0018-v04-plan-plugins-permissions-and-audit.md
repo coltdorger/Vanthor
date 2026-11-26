@@ -1,7 +1,8 @@
 # ADR-0018: v0.4 plan: plugins, permissions and audit
 
 - **Date:** 2026-11-25
-- **Status:** Proposed. Slice 1 is implemented on `feat/v04-plugins-permissions`. Merging that
+- **Status:** Proposed. Slice 1 is implemented on `feat/v04-plugins-permissions`, with the
+  fixes from its independent review (section 9). Merging that
   branch is the founder's confirmation of slice 1. The later slices and the items under
   "Decisions for the founder" are not decided.
 - **Deciders:** claude (plan and slice 1), founder (everything under "Decisions for the founder")
@@ -337,6 +338,118 @@ So slice 1 does this and says so:
 
 Real authentication arrives with the first interface that is reached over a network (slice 4).
 
+### 9. Review fixes (2026-11-26)
+
+An independent review of slice 1 found no critical issue and a list of smaller ones. The fixes
+change a few statements made above, so they are recorded here instead of being edited in
+silently. Where a section above says something different, this section is the current truth.
+
+**What is hashed is what runs (changes section 4, "Loading verifies the grant").** The code
+digest left out `__pycache__`, on the reasoning that Python rewrites caches by itself. That
+reasoning forgot the other direction: Python also *reads* them. The importer runs a cached
+`.pyc` whose header matches the source's size and modification time, so someone who could write
+into a plugin's directory could plant bytecode that ran with the approved digest unchanged. The
+same gap let a sourceless `extra.pyc` be imported as a submodule, and a symlinked subdirectory
+be imported without ever being hashed (the walk did not follow links, the importer does).
+
+The fix is not to hash the cache. A cache that must match the source is a second copy of the
+truth, and the importer would still be reading the disk after the check. Instead an approved
+plugin is no longer imported by Python's file finder at all:
+
+1. `load()` reads the package once: every file's hash, and the bytes of every `.py` file.
+2. If that snapshot's digest is not the approved one, nothing is imported.
+3. A finder is put first on `sys.meta_path` that answers for the plugin's package and all its
+   submodules, from the snapshot only. Its loader overrides `get_code` to call
+   `source_to_code` on the snapshot's bytes. No bytecode is read or written.
+4. A name under the package that is not a `.py` file in the snapshot is not importable. That
+   covers sourceless `.pyc` files and compiled extensions inside the package.
+
+This also closes the gap between hashing and importing (the old check compared directories
+*after* `import_module` had already run the code): the import never returns to the disk.
+Compiling goes through `importlib`'s own `source_to_code`, so `src/` still contains no call to
+`compile`, `exec` or `eval`, and the invariant test is unchanged.
+
+| Considered | Why not |
+|---|---|
+| Hash `__pycache__` too | Python rewrites it, so every run would look like a change. And the import would still read the disk after the check |
+| `sys.dont_write_bytecode` plus deleting caches | Process-wide, racy, and writes into a directory VANTHOR does not own |
+| Refuse any package that has a `__pycache__` | Every package that was ever imported normally has one |
+
+Costs: an approved plugin's source stays in memory for the life of the process (the package is
+capped at 64 MB), a plugin package must be pure Python (it may still *depend* on compiled
+packages installed elsewhere), and a package that something else already imported is refused
+rather than trusted. A plugin's data files are still read from disk when the plugin opens them.
+
+**Looking before reading.** The digest opened and read every directory entry before checking
+anything about it, so `plugins show` on an untrusted package could hang on a named pipe or read
+a link to `/dev/zero`. Entries are now examined with `lstat` first. A link, a junction or
+anything that is not a regular file or directory refuses the package. A regular file is counted
+against the budget by its reported size before it is opened, opened without following links
+and without blocking, and hashed in chunks.
+
+**Tool names belong to one plugin (changes decision 7).** `notes` owns `notes_*` and
+`notes-extra` owns `notes_extra_*`, so `notes` could declare `notes_extra_delete`. A plugin now
+may not declare a tool under the prefix of another available or enabled plugin whose prefix
+extends its own. It is checked at `plugins enable` and again at load. The longer prefix wins
+because it is the more specific claim, and because the other direction is unavoidable: every
+tool of `notes-extra` starts with `notes_`.
+
+**The loader checks the object, not its constructor.** Only `Tool` itself is accepted (a
+subclass could answer differently each time a field is read). A frozen dataclass does not stop
+`object.__setattr__`, so name, timeout (at most 300 seconds), description and schema size,
+handler and tags are checked on what is there. The manifest does not declare a timeout or a
+schema, so these are limits, not comparisons. Every failure is a `PluginError`.
+
+**Strict manifests.** Booleans must be JSON booleans (`"requires_approval": "no"` used to parse
+as false), a key may appear once per object (a parser keeps the last one, a reader sees the
+first), and `NaN` and `Infinity` are refused.
+
+**The approval question (changes section 6).** The arguments were printed as one JSON string cut
+at 2000 characters, so a long early argument could push `path` out of view. Each argument is now
+listed by name and cut separately with a visible marker. If anything was cut, the first question
+does not accept a yes: the arguments are printed in full, and then the person is asked. Input
+typed before a question appeared is discarded when the input is a terminal. `--approve NAME`
+must name a tool of the workspace.
+
+**What the audit log holds (changes section 7).**
+
+- *No free text from the model.* A tool name that is not shaped like a tool name, and a call
+  ID that is not shaped like an ID, are stored as `unrecognized:sha256:<hash>`. A plugin
+  refusal records the type of the plugin's exception and not its message. The message goes to
+  the person at the terminal (`PluginError.detail`) and is stored nowhere. `audit list` quotes
+  any value that is not a plain token, so stored text can't add a field to a line.
+- *Argument digests are keyed.* The record held the SHA-256 of the arguments, described as
+  "enough to confirm, not to read". For small arguments that was wrong: a boolean or a short
+  number can be found by hashing every candidate. The digest is now HMAC-SHA256
+  (`arguments_hmac_sha256`) under a random 32-byte key.
+
+  *Where the key lives.* In a file beside the database, `<database>.audit-key`, mode 0600,
+  created the first time a run is audited. The alternative was a table in the database. A key
+  in the same file travels with every copy of the log and protects nothing, and it could never
+  be removed without touching a database whose point is that it is not edited. A separate file
+  can be withheld from a copy, and deleted. **Deleting it makes every earlier digest unlinkable
+  to any arguments, permanently, without changing a record or the chain.** That is the log's
+  only way to forget, and it is intended. The next audited run creates a new key.
+
+  This is not the HMAC that "Alternatives considered" rejects. That one was for the *chain*,
+  against an attacker who owns the account, and a key they can read gives nothing there. This
+  one is for *confidentiality* against someone who has the log and not the key file. The
+  account's owner and an enabled plugin can read the key, and SECURITY.md says so.
+- *NaN has no digest.* Canonical JSON now refuses NaN and the infinities instead of writing
+  the non-JSON text `NaN`. A call whose arguments contain one can't be given a digest, so with
+  an audit log it is not run (`audit_unavailable`), like any call that can't be recorded.
+- *Three triggers.* `INSERT OR REPLACE` removes the old row without running a `DELETE`
+  trigger, so a record could be replaced by an insert. Migration 5 adds a `BEFORE INSERT`
+  trigger that aborts when the key exists.
+- *The policy is tied to the log.* Every policy-changing record carries the SHA-256 of the
+  policy document it produced. `audit verify` compares the newest one with the stored policy
+  and reports a mismatch: the policy table has no triggers, and an edit there used to be
+  invisible. Like the chain, this is evidence against edits that did not also rewrite the log.
+
+**Not fixed here, to be filed as issues:** manifest text or streamed model text that imitates
+one of the harness's own lines (`[APPROVAL] ...`), and a run cancelled between the audit record
+and the tool call leaving an "allowed" record for a call that did not happen.
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -411,8 +524,9 @@ This ADR is mostly security, so only the residual risks are listed here.
 - **An enabled plugin is fully trusted code.** It can read the API key from the environment,
   the database, and anything the OS user can. The enable question says this in plain words.
 - **Importing a plugin runs its top-level code** before `register` is called and before its
-  tools are checked. The digest check before the import is what stands between "approved" and
-  "run". It covers the plugin's own package directory, not what that package imports.
+  tools are checked. The digest check is what stands between "approved" and "run", and the
+  import is served from the bytes that were checked (section 9). It covers the plugin's own
+  package directory, not what that package imports.
 - **Discovery trusts the Python environment.** Anything that can install a package or set
   `PYTHONPATH` could already run code in this process. VANTHOR adds no new way in: a discovered
   plugin still does nothing until a person enables it in a workspace.

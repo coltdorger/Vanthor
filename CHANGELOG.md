@@ -167,7 +167,7 @@ All notable changes to VANTHOR are documented here. The format follows
   triggers that abort `UPDATE` and `DELETE`). `vanthor audit list` and `vanthor audit verify
   [--expect-head HASH]`. `AgentRuntime(audit=...)` records each decision before acting on it and
   does not run a call it can't record (`audit_unavailable`). Records hold tool names and the
-  SHA-256 of the arguments, never the arguments. `VANTHOR_AUDIT=true` audits every run. Without
+  a digest of the arguments, never the arguments. `VANTHOR_AUDIT=true` audits every run. Without
   it a run is audited once its workspace has a stored policy.
 - `Tool.plugin`, `ToolContext.capabilities`, `PolicyDecision.capabilities`, the `audit.failed`
   event, and `method` on `approval.resolved`. All have defaults.
@@ -175,6 +175,45 @@ All notable changes to VANTHOR are documented here. The format follows
   separate processes, two workspaces, a plugin enabled in one), and invariants: nothing a model
   outputs changes the stored policy, a policy is stored from exactly one function, only the CLI
   imports `plugins/`, only the loader imports a module by name.
+
+### Security
+
+Fixes from the independent review of v0.4 slice 1 (ADR-0018, "Review fixes"). None was reachable
+by a model alone: each needs write access to the plugin's directory, a hostile plugin, or a
+hostile model output in front of an inattentive person.
+
+- **A plugin's approved digest could be bypassed through the bytecode cache.** The digest left
+  out `__pycache__`, and Python's importer runs a cached `.pyc` whose header matches the
+  source's size and modification time. An approved plugin is now imported by a finder that
+  serves the package and its submodules from one snapshot: the bytes that were hashed are the
+  bytes that are compiled, no bytecode is read or written, and nothing is read from the disk
+  after the check. A `.pyc` outside `__pycache__` is hashed, and a compiled-only module or
+  extension inside a plugin package is not importable. A package containing a symbolic link, a
+  junction, a named pipe or a device is refused. `load()` now takes the approved digest.
+- **`plugins show | list` could hang or exhaust memory on a hostile package.** Files are looked
+  at with `lstat` before they are opened, counted against the size budget by their reported
+  size, and hashed in chunks.
+- **The approval question could hide arguments.** Every argument is listed by name and cut
+  separately, and when anything was cut a yes does not count until the full view was shown.
+- **Keys typed before a question no longer answer it** when the input is a terminal.
+- **The audit log no longer stores text the model chose.** A tool name or call ID that doesn't
+  have the shape of one is stored as a marker and its SHA-256. A plugin refusal records the
+  exception's type, not its message (the person still sees the message). `audit list` quotes
+  values, so stored text can't forge a field.
+- **Argument digests are keyed.** `arguments_sha256` is replaced by `arguments_hmac_sha256`,
+  HMAC-SHA256 under a random key kept in `<database>.audit-key` (mode 0600), so small arguments
+  can't be guessed from the log. Deleting the key file makes earlier digests unlinkable.
+- **`INSERT OR REPLACE` could overwrite an audit record.** Migration 5 adds a `BEFORE INSERT`
+  trigger.
+- **Policy changes record the SHA-256 of the resulting policy**, and `audit verify` compares the
+  newest one with the stored policy: a policy edited in the database file is reported.
+- `run --approve NAME` with a name that is not a tool of the workspace is an error (exit 2).
+- A plugin may not declare a tool under the prefix of another available or enabled plugin
+  (`notes` can't declare `notes_extra_delete` beside `notes-extra`), at enable and at load.
+- The loader accepts only `Tool` itself (no subclass), limits a plugin tool's timeout (300 s),
+  description and schema size, and turns every failure into a `PluginError`.
+- Manifests are parsed strictly: a boolean must be a JSON boolean, a key may appear once, and
+  `NaN`/`Infinity` are refused. Canonical JSON for the audit log refuses them too.
 
 ### Changed
 

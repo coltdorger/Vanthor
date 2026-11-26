@@ -264,7 +264,8 @@ uv run vanthor audit verify                             # recompute the hash cha
   runs a larger `--timeout`.
 - **The audit log** records every policy decision, approval, plugin change and policy change of
   a workspace that has a stored policy (or of every run with `VANTHOR_AUDIT=true`). It holds
-  tool names and a hash of the arguments, never the arguments. It is append-only and
+  tool names and a keyed digest of the arguments, never the arguments (the key is in
+  `<database>.audit-key`: delete it and the old digests match nothing any more). It is append-only and
   hash-chained: `audit verify` finds a record that was edited, removed or reordered. It can't
   stop someone who can write the database file from rewriting the whole chain, and it can't see
   the newest records being cut off unless you kept the head hash it prints
