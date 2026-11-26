@@ -61,6 +61,7 @@ demonstrated too:
 | `vanthor run x --scenario slow`, then Ctrl-C | The run ends as `cancelled`, cleanly, with exit code 130. `vanthor stop` from another terminal does the same for every run |
 | `vanthor secrets map PLUGIN NAME VARIABLE` and `vanthor secrets list` | A plugin is handed one named secret from an environment variable. Values are never shown or stored |
 | `vanthor agents create reporter --tool calculator`, `vanthor agents enqueue reporter "..."`, then `vanthor agents run-due` | A registered agent completes queued tasks with nobody at the terminal, and the answers are there afterwards (see below) |
+| `vanthor agents schedule add tick reporter "every 15m" "Calculate 6 times 7" --start-now`, then `vanthor agents run-due` | A schedule queues its task by itself and the worker runs it. Run `run-due` again: nothing is queued twice |
 | `vanthor audit list` and `vanthor audit verify` | Every policy decision, approval and policy change of this workspace, in a hash-chained log |
 
 ## Quick start
@@ -334,6 +335,14 @@ vanthor agents task TASK_ID                # one task: its state, its answer, it
 vanthor agents history                     # every attempt, newest first
 vanthor agents metrics                     # per agent: runs, completed, duration, tokens, cost
 vanthor agents disable reporter            # its tasks stay queued and are not claimed
+
+# recurring work (asks first): an interval, or a daily time in UTC
+vanthor agents schedule add hourly reporter "every 1h" "Calculate 6 times 7"
+vanthor agents schedule add morning reporter "daily 06:30" "Calculate 25 multiplied by 17"
+vanthor agents schedule list               # what is scheduled, and when each fires next
+vanthor agents schedule disable hourly     # it queues nothing more
+vanthor agents work --poll 30              # run-due in a loop, until Ctrl-C or `vanthor stop`
+vanthor agents enqueue reporter "..." --dedupe-key report:2026-11-27   # queued once, however often it is run
 ```
 
 - **Nobody is asked anything in a background run.** A tool that needs approval is declined,
@@ -352,9 +361,25 @@ vanthor agents disable reporter            # its tasks stay queued and are not c
   up, the remaining tasks wait instead of failing. Each hand-back doubles the wait, and after
   8 of them the task is `failed (handed_back_too_often)` until you retry it.
 
+- **A schedule is data, not a process.** Nothing wakes up at 06:30. The next `run-due` (or
+  the next look of `agents work`) queues the task the schedule owes and runs it. Each firing
+  becomes exactly one task, also when several workers start together. If the machine was off
+  for three days, a daily schedule runs **once**, not three times. A schedule queues nothing
+  while its last task is still waiting or running, for a disabled agent, or under the stop
+  file.
+- **Schedule times are UTC.** `every 15m` fires at :00, :15, :30 and :45, and `daily 06:30`
+  is 06:30 UTC, not your wall clock. There is no cron syntax and no local time yet
+  ([ADR-0020](docs/decisions/0020-v05-plan-persistent-autonomous-agents.md), section 10.1,
+  says why).
+- **`agents work` is a foreground loop, not a service.** It ends on Ctrl-C and when the stop
+  file appears, and nothing starts it again. For work that should survive a reboot, cron
+  starting `run-due` is still the way.
+- **Retries wait longer each time** (5, 10, 20 minutes by default), and
+  `agents create --one-at-a-time` keeps two tasks of one agent from running at once.
+
 A crontab line for it could be `*/10 * * * * vanthor agents run-due --quiet`. Nothing has been
 tried yet with a real model or a real scheduler. The reasoning and the plan for the rest of v0.5
-(recurring schedules, stored events, per-agent budgets and memory) are in
+(stored events, per-agent budgets and memory) are in
 [ADR-0020](docs/decisions/0020-v05-plan-persistent-autonomous-agents.md).
 
 ### Quality checks (the same ones CI runs)

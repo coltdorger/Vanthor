@@ -106,7 +106,9 @@ child, Windows process trees, whether `in_process` should survive, and resource 
 ## v0.5 Persistent autonomous agents: progress
 
 The plan is [ADR-0020](docs/decisions/0020-v05-plan-persistent-autonomous-agents.md), in four
-slices. Slice 1 (the release-gate core) is implemented on `feat/v05-agents`. The release gate
+slices. Slice 1 (the release-gate core) is merged into `milestone/v0.5` (PR #61). Slice 2
+(scheduling) is implemented on `feat/v05-scheduling`, with its own test through the real CLI
+in separate processes (`tests/security/test_scheduling_gate.py`). The release gate
 has an end-to-end test that runs the real CLI in separate processes with no terminal
 (`tests/security/test_agent_security.py`), with the mock provider, and a second one in which a
 real worker process dies in the middle of a task. Nothing has been tried yet with a real model,
@@ -118,10 +120,10 @@ with cron or with Task Scheduler.
 | Agent configuration (tools, pre-approved tools, provider and model, instructions, run limits, attempts) | ✅ slice 1. One validated document per agent, every change confirmed and audited |
 | Persistent agent identities | 🟡 slice 1: the ID is in every task, run, event and audit record. An agent's own memory across tasks is slice 4 |
 | Task queues (`agents enqueue \| tasks \| task \| cancel \| retry`) | ✅ slice 1. Durable, first in first out, per workspace |
-| Background execution (`agents run-due`) | ✅ slice 1. A command that runs what is due and exits, for cron or Task Scheduler. No daemon, no listener. A polling loop is slice 2 |
-| Execution recovery | ✅ slice 1. Leases with heartbeats and fencing tokens. One attempt by default: a task whose worker died is `failed` until a person retries it. A run that made no model call because of the budget, the stop file or a cancellation is handed back, at most 8 times |
+| Background execution (`agents run-due`, `agents work`) | ✅ slice 1: a command that runs what is due and exits, for cron or Task Scheduler. No daemon, no listener. ✅ slice 2: `agents work --poll`, the same start in a foreground loop that ends on Ctrl-C and on the stop file |
+| Execution recovery | ✅ slice 1. Leases with heartbeats and fencing tokens. One attempt by default: a task whose worker died is `failed` until a person retries it. A run that made no model call because of the budget, the stop file or a cancellation is handed back, at most 8 times. ✅ slice 2: the wait doubles after every failed attempt (backoff), `--one-at-a-time` per agent, `--dedupe-key` on enqueue |
 | Agent performance tracking (`agents history`, `agents metrics`) | ✅ slice 1. Per run and per agent. Trends over time are slice 4 |
-| Task scheduler | 🟡 slice 1: `--not-before` on one task. Recurring schedules are slice 2 |
+| Task scheduler (`agents schedule add \| update \| list \| show \| enable \| disable`) | ✅ slice 2. `every 15m` and `daily 06:30` (UTC). One task per firing, also with several workers. After missed firings, one task, not one each. Confirmed and audited like an agent |
 | Internal event system | 🟡 the event bus carries the agent on every event. Stored events and triggers are slice 3 |
 
 **Waiting on the founder** (ADR-0020, "Decisions for the founder"): how background work is
@@ -129,6 +131,12 @@ started (cron only, a polling loop, a service), the default of one attempt, appr
 nobody there (a stored list now, an inbox later), whether a pre-approval is too coarse, whether
 a background run on a hosted provider must have a spending limit, agent memory, always-on audit
 for background runs, missed schedule firings, one task at a time per agent, who may queue a
-task, retention, an `agents/` package, lease defaults, and the worker's exit code.
+task, retention, an `agents/` package, lease defaults, and the worker's exit code. From
+slice 2 (decisions 15 to 22): the schedule syntax, **the time zone of a schedule (UTC only
+today)**, where an interval's grid starts, a schedule not queuing behind its own unfinished
+task, what the two off switches mean for a schedule, no delete for schedules, how
+`agents work` ends, and the backoff.
 
-**Agent:** Claude Code. Slice 1 is on `feat/v05-agents`, waiting for review.
+**Agent:** Claude Code. Slice 1 is merged (PR #61). Slice 2 is on `feat/v05-scheduling`,
+waiting for review. Slices 3 (stored events and triggers) and 4 (per-agent control and
+memory) are not started.

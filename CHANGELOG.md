@@ -8,6 +8,69 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Added
 
+- **v0.5 slice 2: scheduling** (ADR-0020, section 10, with the reasoning and eight more
+  decisions for the founder).
+  - **Recurring schedules.** `vanthor agents schedule add | update | list | show | enable |
+    disable`. A schedule queues one objective for one agent again and again. Two forms:
+    `every 15m` (units `m`, `h`, `d`: on the grid that starts at 1970-01-01 00:00 UTC, so at
+    :00, :15, :30 and :45) and `daily 06:30`, **in UTC**. No cron syntax and no local time, on
+    purpose. Storing, changing and enabling one is confirmed by a person (typed, or `--yes`)
+    and written to the audit log with the hash of its objective. `--start-now` also queues one
+    task at the next look. A schedule is never deleted: `disable` is the off switch.
+  - **One task per firing.** `agents run-due` now queues what the schedules owe before it
+    looks at the queue. The firing is made under the database's write lock, in one transaction
+    with its audit record, and a unique index on (schedule, moment) refuses a second task even
+    if that logic were wrong. Tested with eight threads and with four real worker processes.
+  - **Missed firings run once.** After three days off, a daily schedule queues one task, not
+    three, and its audit record says how many firings went by. A schedule queues nothing
+    while its previous task is still queued or running, nothing for a disabled agent, and
+    nothing while the stop file exists. The policy (`once`) is stored with each schedule.
+  - **`vanthor agents work --poll S`.** `run-due` in a foreground loop: every look is a whole
+    start. It ends on Ctrl-C (exit 130, after recording a task that was running) and when the
+    stop file appears (exit 1, within half a second while it waits). `--max-rounds N` ends it
+    after N looks. Not a service: it opens no port and nothing restarts it.
+  - **Backoff.** A task with attempts left waits `--retry-delay` after its first failed
+    attempt, twice that after the second, and so on, up to a week. No random part.
+  - **One task at a time.** `agents create | update --one-at-a-time`: a task of that agent is
+    claimed only while none of its tasks is running, however many workers there are. Decided
+    under the write lock, in the claim. Off by default. `update --several-at-a-time` turns it
+    off again.
+  - **Keys for enqueue.** `agents enqueue ... --dedupe-key KEY` queues a task only if that
+    agent never had one with that key. The second time it queues nothing, shows the task that
+    is there and exits 0. A key is never free again, and is per agent.
+  - Migration 8 (`agent_schedules`, three columns on `agent_tasks`, two partial unique
+    indexes). Two audit event types (`schedule.created`, `schedule.changed`). A firing is a
+    `task.enqueued` record whose actor is `schedule`.
+  - **Review fixes** (ADR-0020, section 10.10).
+    - *One schedule that can't be fired no longer stops the others.* Each schedule is a
+      savepoint of its own in the look. A stored row that does not parse, or a write the
+      database refuses, is reported as a problem (exit 1) and the queue is still worked. A
+      firing whose task already exists counts as fired. `schedule list` and `show` print an
+      invalid row as `NOT VALID`, and `schedule disable` works by the ID alone.
+    - *A schedule stranded by a wrong clock is realigned.* An enabled schedule whose next
+      moment is more than one period and five minutes away is put back on the grid, with a
+      `schedule.realigned` record and a problem line.
+    - *A schedule whose tasks keep failing is switched off.* After 5 failed tasks in a row
+      the worker disables it (`schedule.auto_disabled`, exit 1). `schedule show` has the
+      count and the reason. `schedule enable` starts the count again. Three more columns in
+      migration 8, which exists only on this branch.
+    - `agents enable` names the schedules that will fire at the next look, `schedule enable`
+      shows the schedule and its objective before it asks, and `schedule add` checks the ID
+      first (exit 2) and says when the schedule first fires.
+    - Further lines of a stored multi-line text start with `| `, and long runs of spaces are
+      cut, in the schedule views, `agents task` and the worker's problem lines.
+    - The objective's digest in a schedule's audit records is an HMAC under the audit key
+      (`objective_hmac_sha256`).
+    - A Ctrl-C between a claim and the run's own handler ends the run. An enqueue with a key
+      that is already there still says when the agent is disabled.
+    - `run-due --json` and `work --json` have `schedule_notices`. `schedule list | show
+      --json` have `valid`, `consecutive_failures`, `consecutive_failures_limit` and
+      `disabled_reason`.
+  - Tests: every scheduling test has its clock handed to it, and the loop's one wait is
+    replaced in tests, so none sleeps. `tests/security/test_scheduling_gate.py` runs the real
+    CLI in separate processes with no terminal: a scheduled agent fires and completes with the
+    mock provider, four workers make one task of one firing, and a looping worker is ended by
+    `vanthor stop`.
 - **v0.5 slice 1: persistent agents and background tasks** (ADR-0020, which has the plan for
   the milestone, the tradeoffs, and fourteen decisions for the founder).
   - **An agent registry.** `vanthor agents create | list | show | update | enable | disable`.

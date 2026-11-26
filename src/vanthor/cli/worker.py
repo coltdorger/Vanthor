@@ -1,10 +1,17 @@
-"""``vanthor agents run-due``: the worker that runs queued tasks (ADR-0020).
+"""``vanthor agents run-due`` and ``agents work``: the worker that runs
+queued tasks (ADR-0020).
 
 A background agent, in VANTHOR, is not a process that stays up. It is a
 queue in the database and this command, which a person starts in the
 foreground or hands to cron or Task Scheduler. Each time it is started it
-takes back the tasks of workers that died, runs the tasks that are due, one
-after the other, and exits. It opens no socket and leaves nothing running.
+takes back the tasks of workers that died, queues what the schedules owe,
+runs the tasks that are due, one after the other, and exits. It opens no
+socket and leaves nothing running.
+
+``agents work`` is the same start in a loop, for a person who would rather
+leave a terminal open than write a crontab line. It is still a foreground
+command: it ends on Ctrl-C and when the stop file appears, and nothing
+starts it again.
 
 Nobody is at the terminal when it runs, and nothing here assumes that
 somebody is. So every control of an interactive run applies, and the ones
@@ -41,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import secrets
 import threading
 import time
@@ -53,7 +61,13 @@ from pydantic import ValidationError
 
 from vanthor.cli import security
 from vanthor.cli.approval import NON_INTERACTIVE, PREAPPROVED
-from vanthor.cli.interrupt import EXIT_INTERRUPTED, InterruptHandler, handling_interrupts
+from vanthor.cli.interrupt import (
+    EXIT_INTERRUPTED,
+    INTERRUPT_SOURCE,
+    InterruptHandler,
+    StopRequest,
+    handling_interrupts,
+)
 from vanthor.config.settings import Settings
 from vanthor.context.builder import DEFAULT_SYSTEM_PROMPT, ContextBuilder
 from vanthor.core.errors import StorageError
@@ -80,7 +94,9 @@ from vanthor.memory.agents import (
     TaskQueue,
     TaskRecord,
 )
+from vanthor.memory.schedules import ScheduleStore
 from vanthor.memory.sqlite_agents import SQLiteAgentStore, has_agent_tables
+from vanthor.memory.sqlite_schedules import SQLiteScheduleStore
 from vanthor.memory.store import Scope
 from vanthor.memory.usage import SpendingLedger
 from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink, terminal_safe
@@ -113,6 +129,16 @@ FINISH_RETRY_SECONDS: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0, 8.0)
 UNREPORTED = "unreported"
 # A hand-back for one of these would meet every other task of this start too.
 _HALTING_CODES = frozenset({BUDGET_CODE, STOPPED_CODE})
+# ``agents work``: how long the loop waits between two looks, and the bounds
+# of that. A second is as often as it is worth asking a database on a disk.
+DEFAULT_POLL_SECONDS = 30.0
+MIN_POLL_SECONDS = 1.0
+MAX_POLL_SECONDS = 3600.0
+MAX_ROUNDS = 1_000_000
+# The wait between two looks is made in pieces this long, and the stop file
+# is asked before each. So `vanthor stop` ends an idle loop within this
+# long, and so does Ctrl-C on a platform where a wait can't be interrupted.
+IDLE_SLICE_SECONDS = 0.5
 
 
 class RunUnavailable(Exception):
@@ -269,19 +295,48 @@ def open_store(path: Path) -> SQLiteAgentStore:
     return SQLiteAgentStore(path)
 
 
+def open_schedule_store(path: Path) -> SQLiteScheduleStore:
+    """The one place the CLI chooses the schedule backend."""
+    return SQLiteScheduleStore(path)
+
+
 def add_parser(actions: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     due = actions.add_parser(
         "run-due",
-        help="run the queued tasks that are due, one after the other, and exit. Asks nothing: "
-        "made to be started by cron or Task Scheduler",
+        help="queue what the schedules owe, run the tasks that are due, one after the other, "
+        "and exit. Asks nothing: made to be started by cron or Task Scheduler",
     )
-    due.add_argument("--agent", metavar="ID", help="only this agent's tasks")
+    work = actions.add_parser(
+        "work",
+        help="do what run-due does, again and again, in the foreground, until Ctrl-C or "
+        "`vanthor stop`. Asks nothing. Not a service: it ends with its terminal",
+    )
+    work.add_argument(
+        "--poll",
+        type=float,
+        default=DEFAULT_POLL_SECONDS,
+        metavar="S",
+        help=f"seconds between two looks for work (default {DEFAULT_POLL_SECONDS:g})",
+    )
+    work.add_argument(
+        "--max-rounds",
+        type=int,
+        metavar="N",
+        help="exit after N looks (default: go on until stopped)",
+    )
+    for parser in (due, work):
+        _add_worker_options(parser)
+
+
+def _add_worker_options(due: argparse.ArgumentParser) -> None:
+    due.add_argument("--agent", metavar="ID", help="only this agent's tasks and schedules")
     due.add_argument(
         "--max-tasks",
         type=int,
         default=DEFAULT_MAX_TASKS,
         metavar="N",
-        help=f"stop after N tasks (default {DEFAULT_MAX_TASKS}): the rest wait for the next start",
+        help=f"stop after N tasks (default {DEFAULT_MAX_TASKS}): the rest wait for the next "
+        "start, or the next look",
     )
     due.add_argument(
         "--lease-seconds",
@@ -297,7 +352,8 @@ def add_parser(actions: argparse._SubParsersAction[argparse.ArgumentParser]) -> 
         default=DEFAULT_RETRY_DELAY_SECONDS,
         metavar="S",
         help="how long a task waits before it is tried again, after it was handed back or "
-        f"when it has attempts left (default {DEFAULT_RETRY_DELAY_SECONDS:g})",
+        f"when it has attempts left (default {DEFAULT_RETRY_DELAY_SECONDS:g}). Twice as long "
+        "after every further time",
     )
     due.add_argument("--events-file", type=Path, help="also write JSONL events to this file")
     due.add_argument("--quiet", action="store_true", help="print only the summary")
@@ -309,10 +365,16 @@ class _Report:
     worker: str
     tasks: list[dict[str, object]] = field(default_factory=list)
     recovered: list[dict[str, object]] = field(default_factory=list)
+    # The tasks that schedules queued in this start.
+    fired: list[dict[str, object]] = field(default_factory=list)
+    # What the look had to say about single schedules (each is a problem too).
+    notices: list[dict[str, object]] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     interrupted: bool = False
     # True: nothing more is claimed in this start (``problems`` says why).
     halted: bool = False
+    # True: the stop file is why this start claimed nothing.
+    stopped: bool = False
 
     @property
     def failed(self) -> bool:
@@ -324,6 +386,47 @@ class _Report:
             or any(task["status"] == "failed" for task in self.recovered)
         )
 
+    @property
+    def idle(self) -> bool:
+        """Nothing happened in this start, so there is nothing to say."""
+        return not (self.tasks or self.recovered or self.fired or self.problems)
+
+
+def _usable(args: argparse.Namespace, settings: Settings, err: TextIO) -> bool:
+    """Whether the options both worker commands share can be used. Says why not."""
+    if not 1 <= args.max_tasks <= MAX_TASKS:
+        print(f"error: --max-tasks must be between 1 and {MAX_TASKS}", file=err)
+        return False
+    if not MIN_LEASE_SECONDS <= args.lease_seconds <= MAX_LEASE_SECONDS:
+        print(
+            f"error: --lease-seconds must be between {MIN_LEASE_SECONDS:g} and "
+            f"{MAX_LEASE_SECONDS:g}",
+            file=err,
+        )
+        return False
+    if not 0 <= args.retry_delay <= 7 * 24 * 3600:
+        print("error: --retry-delay must be between 0 seconds and 7 days", file=err)
+        return False
+    if args.agent is not None:
+        path, scope = settings.database_path(), settings.scope()
+        queue = open_store(path) if has_agent_tables(path) else None
+        if queue is None or queue.get_agent(scope, args.agent) is None:
+            # A name that is not an agent is a mistake in the command (a typo
+            # in a crontab), not an empty queue: "nothing is due" would hide it.
+            print(terminal_safe(f"error: there is no agent {args.agent} for {scope}"), file=err)
+            return False
+    return True
+
+
+def _sayer(args: argparse.Namespace, err: TextIO) -> Callable[[str], None]:
+    verbose = not args.quiet and not args.json
+
+    def say(text: str) -> None:
+        if verbose:
+            print(terminal_safe(f"[WORKER] {text}"), file=err)
+
+    return say
+
 
 def run_due(
     args: argparse.Namespace,
@@ -334,49 +437,164 @@ def run_due(
     open_run: OpenRun,
     stop_reason: Callable[[], str | None],
 ) -> int:
-    if not 1 <= args.max_tasks <= MAX_TASKS:
-        print(f"error: --max-tasks must be between 1 and {MAX_TASKS}", file=err)
+    if not _usable(args, settings, err):
         return EXIT_USAGE
-    if not MIN_LEASE_SECONDS <= args.lease_seconds <= MAX_LEASE_SECONDS:
-        print(
-            f"error: --lease-seconds must be between {MIN_LEASE_SECONDS:g} and "
-            f"{MAX_LEASE_SECONDS:g}",
-            file=err,
-        )
-        return EXIT_USAGE
-    if not 0 <= args.retry_delay <= 7 * 24 * 3600:
-        print("error: --retry-delay must be between 0 seconds and 7 days", file=err)
-        return EXIT_USAGE
-    verbose = not args.quiet and not args.json
     report = _Report(worker=f"wrk_{secrets.token_hex(6)}")
-
-    def say(text: str) -> None:
-        if verbose:
-            print(terminal_safe(f"[WORKER] {text}"), file=err)
-
-    path, scope = settings.database_path(), settings.scope()
-    # Looking for work must not create a database: with none there is no
-    # agent, so there is nothing to do.
-    queue = open_store(path) if has_agent_tables(path) else None
-    if args.agent is not None and (queue is None or queue.get_agent(scope, args.agent) is None):
-        # A name that is not an agent is a mistake in the command (a typo in
-        # a crontab), not an empty queue: "nothing is due" would hide it.
-        print(terminal_safe(f"error: there is no agent {args.agent} for {scope}"), file=err)
-        return EXIT_USAGE
-    if queue is None:
-        # The stop file is reported whether or not there is work it stops.
-        stopped = stop_reason()
-        if stopped is not None:
-            report.problems.append(f"nothing was claimed: {stopped}")
-    else:
-        try:
-            _work(args, settings, scope, queue, report, say, err, open_run, stop_reason)
-        except StorageError as exc:
-            report.problems.append(exc.message)
-    _summarize(args, scope, report, out, err)
+    _start(args, settings, report, _sayer(args, err), err, open_run, stop_reason)
+    _summarize(args, settings.scope(), report, out, err)
     if report.interrupted:
         return EXIT_INTERRUPTED
     return EXIT_FAILED if report.failed else EXIT_OK
+
+
+def work(
+    args: argparse.Namespace,
+    settings: Settings,
+    out: TextIO,
+    err: TextIO,
+    *,
+    open_run: OpenRun,
+    stop_reason: Callable[[], str | None],
+) -> int:
+    """``agents work``: ``run-due``, again and again, until someone ends it.
+
+    The same code with a loop around it, and nothing more: every look is a
+    whole start of ``run-due`` (the stop file, the recovery of dead workers'
+    tasks, the schedules, then the due tasks), built from scratch, so a
+    task meets the policy and the agents as they are when it starts, not as
+    they were when the loop began. It runs in the foreground and holds no
+    lock, no connection and no claim while it waits.
+
+    It ends, without leaving anything claimed:
+
+    * on Ctrl-C (SIGTERM, Ctrl-Break). Between two tasks the loop just ends.
+      During a task the run is cancelled and its outcome recorded first,
+      exactly as ``run-due`` does. Exit code 130 either way.
+    * when the stop file appears: before a look, or within half a second
+      while it waits. Exit code 1, as for a ``run-due`` the stop file held.
+    * after ``--max-rounds`` looks.
+    """
+    if not _usable(args, settings, err):
+        return EXIT_USAGE
+    if not MIN_POLL_SECONDS <= args.poll <= MAX_POLL_SECONDS:
+        print(
+            f"error: --poll must be between {MIN_POLL_SECONDS:g} and {MAX_POLL_SECONDS:g} seconds",
+            file=err,
+        )
+        return EXIT_USAGE
+    if args.max_rounds is not None and not 1 <= args.max_rounds <= MAX_ROUNDS:
+        print(f"error: --max-rounds must be between 1 and {MAX_ROUNDS}", file=err)
+        return EXIT_USAGE
+    scope, say = settings.scope(), _sayer(args, err)
+    worker = f"wrk_{secrets.token_hex(6)}"
+    request = StopRequest(err, announce=not args.quiet and not args.json)
+    say(
+        f"Worker {worker} looks for work for {scope} every {args.poll:g} s. "
+        "Ctrl-C or `vanthor stop` ends it"
+    )
+    rounds, failed, interrupted, stopped = 0, False, False, None
+    with handling_interrupts(request):
+        while True:
+            rounds += 1
+            report = _Report(worker=worker)
+            _start(
+                args,
+                settings,
+                report,
+                say,
+                err,
+                open_run,
+                stop_reason,
+                lambda: request.requested,
+            )
+            if not report.idle:
+                _summarize(args, scope, report, out, err, one_line=True)
+            failed = failed or report.failed
+            if report.interrupted or request.requested:
+                interrupted = True
+                break
+            if report.stopped:
+                stopped = "the stop file"
+                break
+            if args.max_rounds is not None and rounds >= args.max_rounds:
+                break
+            stopped = _idle(args.poll, request, stop_reason)
+            if stopped is not None:
+                print(indented(f"error: the worker stopped: {stopped}", "       "), file=err)
+                break
+            if request.requested:
+                interrupted = True
+                break
+    ending = "interrupted" if interrupted else "stopped" if stopped is not None else "done"
+    if args.json:
+        shown = {"worker": worker, "rounds": rounds, "ended": ending, "failed": failed}
+        print(json.dumps(shown), file=out)
+    else:
+        print(terminal_safe(f"Worker {worker} ended ({ending}) after {rounds} look(s)."), file=out)
+    if interrupted:
+        return EXIT_INTERRUPTED
+    return EXIT_FAILED if failed or stopped is not None else EXIT_OK
+
+
+def _idle(
+    seconds: float, request: StopRequest, stop_reason: Callable[[], str | None]
+) -> str | None:
+    """Wait for the next look. Returns why nothing may start, if the stop
+    file appears meanwhile, and returns early when a stop was requested.
+
+    The wait is counted in the pieces that were asked for, not read off a
+    clock: nothing here depends on how long a piece really took, and a test
+    that replaces the waiting replaces all of the time there is.
+    """
+    remaining = seconds
+    while remaining > 0:
+        stopped = stop_reason()
+        if stopped is not None:
+            return stopped
+        piece = min(remaining, IDLE_SLICE_SECONDS)
+        if request.wait(piece):
+            return None
+        remaining -= piece
+    return None
+
+
+def _start(
+    args: argparse.Namespace,
+    settings: Settings,
+    report: _Report,
+    say: Callable[[str], None],
+    err: TextIO,
+    open_run: OpenRun,
+    stop_reason: Callable[[], str | None],
+    interrupted: Callable[[], bool] = lambda: False,
+) -> None:
+    """One start of the worker: everything ``run-due`` does before its summary."""
+    path, scope = settings.database_path(), settings.scope()
+    # Looking for work must not create a database: with none there is no
+    # agent, so there is nothing to do.
+    if not has_agent_tables(path):
+        # The stop file is reported whether or not there is work it stops.
+        stopped = stop_reason()
+        if stopped is not None:
+            report.stopped = True
+            report.problems.append(f"nothing was claimed: {stopped}")
+        return
+    try:
+        _work(
+            args,
+            settings,
+            scope,
+            open_store(path),
+            open_schedule_store(path),
+            report,
+            say,
+            err,
+            open_run,
+            stop_reason,
+            interrupted,
+        )
+    except StorageError as exc:
+        report.problems.append(exc.message)
 
 
 def _work(
@@ -384,11 +602,13 @@ def _work(
     settings: Settings,
     scope: Scope,
     queue: SQLiteAgentStore,
+    schedules: ScheduleStore,
     report: _Report,
     say: Callable[[str], None],
     err: TextIO,
     open_run: OpenRun,
     stop_reason: Callable[[], str | None],
+    interrupted: Callable[[], bool],
 ) -> None:
     verbose = not args.quiet and not args.json
     # Agents whose runs could not be set up in this start. Their tasks stay
@@ -401,8 +621,14 @@ def _work(
     while len(report.tasks) < args.max_tasks and not report.interrupted and not report.halted:
         stopped = stop_reason()
         if stopped is not None:
-            # Before anything is claimed: what is queued stays queued.
+            # Before anything is claimed or queued: what is queued stays
+            # queued, and what a schedule owes stays owed.
+            report.stopped = True
             report.problems.append(f"nothing was claimed: {stopped}")
+            return
+        if interrupted():
+            # A Ctrl-C between two tasks of a worker that loops.
+            report.interrupted = True
             return
         for lost in queue.recover_expired(scope):
             what = "back in the queue" if lost.requeued else "failed: it has no attempts left"
@@ -412,6 +638,40 @@ def _work(
             )
             report.recovered.append(
                 {"task": lost.task.id, "agent": lost.task.agent_id, "status": lost.task.status}
+            )
+        # What the schedules owe becomes tasks before the queue is looked
+        # at, so a firing that is due runs in the start that notices it.
+        look = schedules.fire_due(scope, agent_id=args.agent)
+        for notice in look.notices:
+            # A schedule that could not be fired, was realigned or was
+            # switched off. The look went on with the others, and goes on
+            # to the queue below: one schedule does not hold the workspace's
+            # work. It is a problem all the same, so the start exits with 1.
+            # (Said once per start: a row that does not parse is met again
+            # by every look of this loop.)
+            if notice.message not in report.problems:
+                report.problems.append(notice.message)
+                report.notices.append(
+                    {"schedule": notice.schedule_id, "kind": notice.kind, "message": notice.message}
+                )
+        for firing in look.firings:
+            missed = (
+                f" ({firing.missed} earlier firing(s) went by and get no task of their own)"
+                if firing.missed
+                else ""
+            )
+            say(
+                f"Schedule {firing.schedule_id} queued task {firing.task.id} for agent "
+                f"{firing.agent_id}, for {firing.scheduled_for:%Y-%m-%d %H:%M} UTC{missed}"
+            )
+            report.fired.append(
+                {
+                    "schedule": firing.schedule_id,
+                    "task": firing.task.id,
+                    "agent": firing.agent_id,
+                    "scheduled_for": firing.scheduled_for.isoformat(),
+                    "missed": firing.missed,
+                }
             )
         due = queue.next_due(scope, agent_id=args.agent, skip_agents=skipped)
         if due is None:
@@ -435,6 +695,11 @@ def _work(
                 )
                 continue
             try:
+                if interrupted():
+                    # Ctrl-C while this look was preparing a run: nothing is
+                    # claimed after a person asked the worker to stop.
+                    report.interrupted = True
+                    return
                 claim = queue.claim(
                     scope,
                     due.id,
@@ -448,7 +713,17 @@ def _work(
                         f"(attempt {claim.task.attempts} of {claim.task.max_attempts})"
                     )
                     _run_claim(
-                        args, settings, scope, queue, claim, parts, report, say, err, stop_reason
+                        args,
+                        settings,
+                        scope,
+                        queue,
+                        claim,
+                        parts,
+                        report,
+                        say,
+                        err,
+                        stop_reason,
+                        interrupted,
                     )
             finally:
                 # A task's plugin host processes end with the task (ADR-0019).
@@ -511,6 +786,7 @@ def _run_claim(
     say: Callable[[str], None],
     err: TextIO,
     stop_reason: Callable[[], str | None],
+    interrupted: Callable[[], bool] = lambda: False,
 ) -> None:
     verbose = not args.quiet and not args.json
     task, config = claim.task, claim.agent.config
@@ -535,6 +811,15 @@ def _run_claim(
     # only marks the token, and the worker stops once the outcome is stored.
     # (The second Ctrl-C still ends the process at once: see cli/interrupt.)
     with keeper, handling_interrupts(handler):
+        if interrupted():
+            # A Ctrl-C that arrived after the last check and before this
+            # handler was in place went to the loop's own handler, which
+            # only remembers it. Nothing would cancel this run, and the
+            # worker would go on for a whole task after being told to stop.
+            # So the question is asked once more, now that every later
+            # signal reaches the run: the token is interrupted, the run
+            # ends before its first model call, and the task is handed back.
+            token.interrupt("interrupted by the user (Ctrl-C)", source=INTERRUPT_SOURCE)
         try:
             runtime = AgentRuntime(
                 provider=parts.provider,
@@ -732,8 +1017,16 @@ def _ending(task: TaskRecord, outcome: TaskOutcome, *, handed_back: bool = False
 
 
 def _summarize(
-    args: argparse.Namespace, scope: Scope, report: _Report, out: TextIO, err: TextIO
+    args: argparse.Namespace,
+    scope: Scope,
+    report: _Report,
+    out: TextIO,
+    err: TextIO,
+    *,
+    one_line: bool = False,
 ) -> None:
+    """Print what one start did. ``one_line``: as one line of JSON (a worker
+    that loops prints one per look that did something)."""
     if args.json:
         shown = {
             "user_id": scope.user_id,
@@ -741,17 +1034,22 @@ def _summarize(
             "worker": report.worker,
             "tasks": report.tasks,
             "recovered": report.recovered,
+            "fired": report.fired,
+            "schedule_notices": report.notices,
             "problems": report.problems,
             "interrupted": report.interrupted,
         }
-        print(json.dumps(shown, indent=2), file=out)
+        print(json.dumps(shown, indent=None if one_line else 2), file=out)
     else:
-        if not report.tasks and not report.problems and not report.recovered:
+        if report.idle:
             print(terminal_safe(f"Nothing is due for {scope}."), file=out)
         # Part of the summary, so shown under --quiet as well: a task that
         # failed while nobody was looking is what the summary is for.
         for lost in report.recovered:
             line = f"{lost['task']}  {lost['agent']}  abandoned (lease_expired) -> {lost['status']}"
+            print(terminal_safe(line), file=out)
+        for fired in report.fired:
+            line = f"{fired['task']}  {fired['agent']}  queued by schedule {fired['schedule']}"
             print(terminal_safe(line), file=out)
         for task in report.tasks:
             code = f" ({task['error_code']})" if task["error_code"] else ""
@@ -761,13 +1059,32 @@ def _summarize(
         print(indented(f"error: {problem}", "       "), file=err)
 
 
+# What every further line of a stored text starts with, after its indent.
+CONTINUATION_MARK = "| "
+# The longest run of spaces a stored text is shown with.
+MAX_SPACE_RUN = 8
+_SPACE_RUN = re.compile(rf"[ \t]{{{MAX_SPACE_RUN + 1},}}")
+
+
 def indented(text: str, indent: str) -> str:
     """``text`` made safe for a terminal, with every line after the first
-    behind ``indent``.
+    behind ``indent`` and a visible mark (``| ``).
 
     For a value that may span lines and is shown among the harness's own
-    lines. A line break inside it can then never start a line that looks
-    like one of those: the harness's lines start further left.
+    lines: an objective, an answer, an error message. Three things keep it
+    from imitating one of those lines:
+
+    * A line break inside it starts a line that is indented, so it does not
+      start where the harness's lines start.
+    * That line begins with the mark, which no line of the harness has. An
+      indent alone is not enough: the text can bring its own spaces, and a
+      reader can't tell eight of the harness's from eight of the text's.
+    * A long run of spaces or tabs is cut to ``MAX_SPACE_RUN`` spaces. Padded
+      to the width of the terminal, a single line wraps, and what follows
+      the padding would stand at the left edge like a line of its own.
+
+    The text is changed only on the screen: ``--json`` prints it as stored.
     """
-    first, *rest = terminal_safe(text, keep="\n\t").split("\n")
-    return "\n".join([first, *(f"{indent}{line}" for line in rest)])
+    safe = _SPACE_RUN.sub(" " * MAX_SPACE_RUN, terminal_safe(text, keep="\n\t"))
+    first, *rest = safe.split("\n")
+    return "\n".join([first, *(f"{indent}{CONTINUATION_MARK}{line}" for line in rest)])

@@ -391,6 +391,64 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 7",
         ),
     ),
+    Migration(
+        # Scheduling (ADR-0020, slice 2). A schedule is a row that says when
+        # a task is owed next. A firing becomes a task under the write lock,
+        # and the two unique indexes are what make "one task per firing" and
+        # "one task per key" true even if that code were wrong: the database
+        # refuses the second row. Both are partial, so the tasks that have
+        # neither a schedule nor a key (all of slice 1's) are not in them.
+        version=8,
+        name="schedules, firings and task keys",
+        statements=(
+            """
+            CREATE TABLE agent_schedules (
+                user_id       TEXT    NOT NULL,
+                workspace_id  TEXT    NOT NULL,
+                id            TEXT    NOT NULL,
+                agent_id      TEXT    NOT NULL,
+                spec          TEXT    NOT NULL,
+                objective     TEXT    NOT NULL,
+                status        TEXT    NOT NULL CHECK (status IN ('enabled', 'disabled')),
+                missed        TEXT    NOT NULL,
+                max_attempts  INTEGER,
+                next_fire_at  TEXT    NOT NULL,
+                last_fired_at TEXT,
+                last_task_id  TEXT    NOT NULL DEFAULT '',
+                fired         INTEGER NOT NULL DEFAULT 0 CHECK (fired >= 0),
+                passed_over   INTEGER NOT NULL DEFAULT 0 CHECK (passed_over >= 0),
+                consecutive_failures INTEGER NOT NULL DEFAULT 0
+                    CHECK (consecutive_failures >= 0),
+                counted_task_id TEXT  NOT NULL DEFAULT '',
+                disabled_reason TEXT  NOT NULL DEFAULT '',
+                revision      TEXT    NOT NULL,
+                created_at    TEXT    NOT NULL,
+                updated_at    TEXT    NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, id),
+                FOREIGN KEY (user_id, workspace_id, agent_id)
+                    REFERENCES agents (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE INDEX agent_schedules_by_next
+                ON agent_schedules (user_id, workspace_id, status, next_fire_at)
+            """,
+            "ALTER TABLE agent_tasks ADD COLUMN dedupe_key TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE agent_tasks ADD COLUMN schedule_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE agent_tasks ADD COLUMN scheduled_for TEXT",
+            """
+            CREATE UNIQUE INDEX agent_tasks_one_per_key
+                ON agent_tasks (user_id, workspace_id, agent_id, dedupe_key)
+                WHERE dedupe_key != ''
+            """,
+            """
+            CREATE UNIQUE INDEX agent_tasks_one_per_firing
+                ON agent_tasks (user_id, workspace_id, schedule_id, scheduled_for)
+                WHERE schedule_id != ''
+            """,
+            "PRAGMA user_version = 8",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 
@@ -520,6 +578,29 @@ class SQLiteDatabase:
                 connection.execute("COMMIT")
         except sqlite3.Error as exc:
             raise StorageError(f"the {self._label} at {self._path} failed: {exc}") from exc
+
+    @contextlib.contextmanager
+    def step(self, connection: sqlite3.Connection) -> Iterator[None]:
+        """One part of a write transaction that may fail without the rest.
+
+        A savepoint: what the block wrote is undone if it raises, and what
+        the transaction wrote before it stays. A ``sqlite3`` failure leaves
+        here as a :class:`StorageError`, like one from :meth:`transaction`,
+        so the caller can report it and go on with the next part. (Only this
+        module may name ``sqlite3``, so only it can catch one.)
+        """
+        connection.execute("SAVEPOINT step")
+        try:
+            yield
+        except BaseException as exc:
+            # Back to where the step began, and then the savepoint itself is
+            # given up: what remains is the transaction as it was before.
+            connection.execute("ROLLBACK TO step")
+            connection.execute("RELEASE step")
+            if isinstance(exc, sqlite3.Error):
+                raise StorageError(f"the {self._label} at {self._path} failed: {exc}") from exc
+            raise
+        connection.execute("RELEASE step")
 
     def _migrate(self) -> None:
         with self.transaction(write=False) as connection:

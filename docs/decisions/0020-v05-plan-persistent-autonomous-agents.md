@@ -1,10 +1,13 @@
 # ADR-0020: v0.5 plan: persistent autonomous agents
 
 - **Date:** 2026-11-26
-- **Status:** Proposed. Slice 1 is implemented on `feat/v05-agents`. Merging that branch is the
-  founder's confirmation of slice 1. Nothing under "Decisions for the founder" is decided: each
-  is built the recommended way where slice 1 needed an answer, and is easy to change.
-- **Deciders:** claude (plan and slice 1), founder (everything under "Decisions for the founder")
+- **Status:** Proposed. Slice 1 is merged into `milestone/v0.5` (PR #61). Slice 2 (scheduling,
+  section 10) is implemented on `feat/v05-scheduling`, with the fixes of its review (section
+  10.10). Nothing under "Decisions for the
+  founder" is decided: each is built the recommended way where a slice needed an answer, and
+  is easy to change.
+- **Deciders:** claude (plan, slices 1 and 2), founder (everything under "Decisions for the
+  founder")
 
 ## Context
 
@@ -98,7 +101,7 @@ session.
 | Slice | Contents | Status |
 |---|---|---|
 | **1. Release-gate core** | Agent registry and stored configuration, persistent identities, a durable task queue with leases and fencing tokens, `agents run-due`, recovery of expired leases, per-agent run history and metrics, the gate test in separate processes | Implemented with this ADR |
-| **2. Scheduling** | Recurring schedules stored per agent (an interval, a daily time) that `run-due` turns into tasks, once per firing (a uniqueness key, so two workers can't both create it). What a missed firing does. `agents work --poll` as a foreground loop. Backoff between attempts. One running task per agent, if wanted. Task deduplication keys for `enqueue` | Not started. Decisions 1, 8 and 9 |
+| **2. Scheduling** | Recurring schedules stored per agent (an interval, a daily time) that `run-due` turns into tasks, once per firing (a uniqueness key, so two workers can't both create it). What a missed firing does. `agents work --poll` as a foreground loop. Backoff between attempts. One running task per agent, if wanted. Task deduplication keys for `enqueue` | Implemented: section 10. Decisions 1, 8, 9 and 15 to 22 |
 | **3. Events** | A durable record of each background run's events (`agents log TASK`), so that what happened can be read without having passed `--events-file`. Operator-defined triggers: "when a task of agent A completes, queue this for agent B", stored and audited like an agent | Not started. Touches v0.6, see decision 10 |
 | **4. Per-agent control and memory** | Budgets per agent, policy rules per agent (deferred from ADR-0018), an agent's own stored conversation or notes across tasks, an approval inbox (a call that needs a person waits instead of being declined), retention and pruning of tasks and runs, metrics over time | Not started. Decisions 3, 5, 6 and 11 |
 
@@ -116,10 +119,10 @@ The nine objectives, mapped:
 | Agent configuration | Slice 1: `AgentConfig`, one validated JSON document per agent |
 | Persistent agent identities | Slice 1: an ID that is never reused, in every task, run, event and audit record. Slice 4 adds memory |
 | Task queues | Slice 1: `agent_tasks`, first in first out, per workspace |
-| Background execution | Slice 1: `agents run-due`. Slice 2: the polling loop |
+| Background execution | Slice 1: `agents run-due`. Slice 2: the polling loop, `agents work` |
 | Execution recovery | Slice 1: leases, heartbeats, `recover_expired`, `agents retry` |
 | Agent performance tracking | Slice 1: `agent_runs`, `agents history`, `agents metrics`. Slice 4: trends |
-| Task scheduler | Slice 1: `--not-before` on one task. Slice 2: recurring schedules |
+| Task scheduler | Slice 1: `--not-before` on one task. Slice 2: recurring schedules, `agents schedule` |
 | Internal event system | The existing event bus carries the agent's ID on every event. Slice 3: stored events and triggers |
 
 ### 3. Where the code lives
@@ -473,6 +476,378 @@ run, and isolation by `user_id`), and what the fixes above opened: asking the bu
 claim, a place for the answer of an `unreported` run, and the same continuation indent for
 `vanthor run`'s own output.
 
+### 10. Slice 2: scheduling
+
+Slice 2 is what section 2 said it would be, with nothing added and nothing left out: recurring
+schedules, one task per firing, a policy for missed firings, `agents work`, backoff, one task
+at a time per agent, and keys that make an enqueue happen once. The one item this ADR had
+suggested for slice 2 *outside* that list (under "Security implications": `audit verify`
+comparing the stored agents with the log) is not built. It is still worth doing, and is still
+open.
+
+```text
+a person, at the CLI
+  vanthor agents schedule add nightly reporter "daily 06:30" "..."  ─► asks ─► agent_schedules
+                                                                              + audit record
+
+every start of the worker (run-due), and every look of `agents work`
+  stop file there?            ─► queue nothing, claim nothing
+  recover_expired
+  fire_due (BEGIN IMMEDIATE)  ─► for each enabled schedule of an enabled agent whose moment came:
+                                   its previous task still queued or running? ─► leave it owed
+                                   else one agent_tasks row for the latest due firing
+                                        + task.enqueued record (actor: schedule, how many missed)
+                                        + next_fire_at moved past now          one transaction
+  next_due, claim, run, finish   exactly as in slice 1: a scheduled task is a task
+```
+
+**Where the code is.** `memory/schedules.py` has the syntax, the arithmetic and the protocol,
+and no SQL. `memory/sqlite_schedules.py` is the store (migration 8). `cli/schedules.py` has
+the commands a person uses. The firing step and the loop are in `cli/worker.py`. FOUNDATION
+§13 sketches a `scheduler/` package. It was not created, for the reason section 3 gives for
+`agents/`: what a scheduler *is* here is a table and one transaction, which must be in
+`memory/`, and a step of the worker, which must be in `cli/`. There is nothing left over.
+
+#### 10.1 The syntax, and why it is this small
+
+Two forms:
+
+| You write | It fires | Stored as |
+|---|---|---|
+| `every 15m` (units `m`, `h`, `d`, from 1 minute to 366 days) | at every multiple of 15 minutes since 1970-01-01 00:00 UTC: at :00, :15, :30, :45 | a period of 900 seconds |
+| `daily 06:30` | once a day at 06:30 **UTC** | a period of 86400 seconds and an offset of 23400 |
+
+Both are "a period and an offset into it" (`ScheduleSpec`), so the whole of the time
+arithmetic is three integer divisions: the last firing at or before a moment, the first one
+after it, and how many lie between two moments. There is no calendar in it: no month lengths,
+no weekdays, no clock changes. That is what makes it possible to test every branch with a
+clock the test holds, and it is why this was written here instead of pulled in.
+
+*Why not cron syntax.* `*/15 * * * *` is five fields with lists, ranges, steps and two ways to
+say "day". A correct parser for it is a few hundred lines and a known source of bugs (what
+does day-of-month *and* day-of-week mean together?). Nothing VANTHOR needs today can't be said
+with the two forms above, and the one cron line a user already has, the one that starts
+`run-due`, can carry any pattern cron can express: a schedule is not the only way to run work
+at a time. If "weekdays at 9" is wanted later, a third form (`weekly mon-fri 09:00`) fits the
+same arithmetic with a period of a week. Decision 15.
+
+*Why UTC.* A daily time in local time needs two things. A time-zone database: Python's
+`zoneinfo` reads the operating system's, and Windows has none, so the `tzdata` package would
+become a runtime dependency, and "Pydantic stays the only runtime dependency" is a rule of
+this project. And an answer for the two days a year when 02:30 does not exist or happens
+twice. UTC has neither problem, and it is what `--not-before`, every stored timestamp and
+every line of output already use. The cost is real: "06:30" is not your 06:30, and it moves
+by an hour against your wall clock twice a year. The commands say "UTC" wherever they show a
+time so that nobody is surprised by it. **This is a founder decision** (decision 16).
+
+*Why the grid starts at the epoch and not when the schedule was created.* `every 15m` could
+also mean "15 minutes after I typed this, then every 15 after that". Anchored to the epoch, a
+schedule's moments are a function of its text alone: two schedules with the same text fire
+together, `schedule show` can be checked by eye, and nothing needs to be stored to know when
+it fires. It is also what cron's `*/15` does. The cost is that `every 7h` does not line up
+with days, and the first firing comes sooner than a full period. `--start-now` covers "and
+also once right away". Decision 17.
+
+One spelling per schedule is stored: `every 60m` is stored as `every 1h`, and `every 1d` as
+`daily 00:00`. A stored schedule that does not parse is a storage error, like a stored agent.
+
+#### 10.2 Exactly one task per firing
+
+The guarantee slice 1 gave for a claim ("two workers can't both get it") is needed again one
+step earlier: two workers that start in the same minute must not both *create* the task. It is
+kept the same way, and then once more.
+
+1. **The firing is made under the write lock.** `fire_due` opens `BEGIN IMMEDIATE`, reads the
+   schedules whose `next_fire_at` has come, and for each inserts the task, appends the audit
+   record and moves `next_fire_at` past now, all in that one transaction. SQLite serves a
+   second worker afterwards, and it finds no moment that has come. The `UPDATE` that moves the
+   moment also names the moment it expects to find (`AND next_fire_at = ?`), like every write
+   to a claim names what it expects.
+2. **The database refuses a second row anyway.** A unique index on `(schedule, moment)`
+   (`agent_tasks_one_per_firing`) means that even a bug in step 1 could not put two tasks for
+   one firing into the table. This is the "uniqueness key" section 2 promised. It is partial
+   (`WHERE schedule_id != ''`), so tasks that came from no schedule are not in it.
+
+A scheduled task is inserted by the same function that inserts a task a person queued
+(`insert_task`), so it has the same row, the same place in the queue and the same audit
+record, with three more fields: which schedule, which firing, and how many firings went by
+without a task. From there nothing knows that it was scheduled: it is claimed under a lease,
+runs under the agent's limits and the workspace policy, is admitted by the budget, and is
+held by the stop file.
+
+Tests: eight threads on one due schedule, four real worker processes on one due schedule, a
+raw `INSERT` of a second row that the index refuses, and a firing whose audit record can't be
+written, which leaves no task and leaves the firing owed.
+
+#### 10.3 Missed firings: once (decision 8)
+
+The machine was off for three days. A daily schedule owes three firings. Built as
+recommended: **one task**, for the latest of them, and the audit record says how many were
+left out (`"missed": 2`). The schedule counts them too (`schedule show`: "1 task queued, and 2
+firing(s) went by without one").
+
+Why not one each: the three runs would start at the same moment and do the same thing, three
+times the cost for a report nobody needed three of. Why not none: "the laptop was closed at
+06:30" would then mean "no report today", and a schedule that silently does nothing is worse
+than one that is late. A firing that is merely late (no later one has come due) always runs.
+
+The policy is stored with each schedule in a column, `missed`, and `once` is the only value
+there is. Storing it now costs one column, and means that when a second policy is wanted the
+existing schedules already say which one they were promised.
+
+Three more rules follow from "once", and each is a choice:
+
+- **A schedule never queues behind itself.** While the task of its previous firing is still
+  queued or running, nothing is fired. The moment stays owed, and when that task is over the
+  firings that went by meanwhile are missed ones: one task. Without this, an agent whose
+  budget ran out at noon would collect a task every 15 minutes until midnight, and run them
+  all at once the next morning. Decision 18.
+- **A disabled agent's schedule queues nothing**, and when the agent is enabled again, what
+  went by is missed: one task, at the next look. (A disabled agent's *queued tasks* wait and
+  then all run. A schedule is different on purpose: it would otherwise be a way to pile up
+  work behind a switch that is off.)
+- **A disabled schedule owes nothing when it is enabled again**, and neither does one whose
+  timing was changed. A person switched it off so that it would not run. It starts from the
+  next moment of its grid. So the two off switches differ: disabling the agent is "not now",
+  disabling the schedule is "not this". Decision 19.
+
+Nothing is fired while the stop file exists: the stop check comes first in every start, so
+the firing stays owed and is made, once, when the file is gone.
+
+#### 10.4 A schedule is authority, so it is confirmed
+
+A schedule is the widest thing a person can authorize here: not one task with nobody
+watching, but that task again and again with nobody watching. So `schedule add`,
+`schedule update` and `schedule enable` are confirmed the way `agents create`, `update` and
+`enable` are (typed on a terminal, or `--yes` without one), with what is being authorized
+printed before the question, including the time zone. `schedule disable` is not asked about:
+it only takes away. Each writes an audit record (`schedule.created`, `schedule.changed`) in
+the same transaction as the row, with the schedule, the agent, the timing, the next moment
+and the SHA-256 of the objective. Never the objective itself: the log can't be shortened, and
+the rule from section 7 holds.
+
+A schedule's ID is never reused and there is no delete, for the reason an agent's is not: the
+tasks it queued name it. Decision 20.
+
+What a schedule can't do: change which agent it is for (store another one), give its tasks
+more than the agent's tools or limits (it has no such fields), or approve anything. Its
+tasks' attempts can be set (`--max-attempts`), like an enqueue's.
+
+#### 10.5 `agents work`: the loop (decision 1, option b)
+
+`vanthor agents work --poll 30` is `run-due` with a loop around it, and deliberately nothing
+more. Every look is a whole start: the stop file, the recovery, the schedules, then the due
+tasks, each run built from scratch. So a task started by the loop meets the policy, the
+agents and the plugins as they are when it starts, not as they were when the loop began, and
+there is no second code path to keep as careful as the first. While it waits it holds no
+lock, no connection and no claim.
+
+It is a foreground command and not a service: nothing starts it at boot, nothing restarts it,
+it opens no port, and it ends with its terminal. `run-due` from cron remains the way that
+survives a reboot.
+
+How it ends, without leaving anything claimed:
+
+| What happens | The loop | Exit code |
+|---|---|---|
+| Ctrl-C (SIGTERM, Ctrl-Break) while it waits | ends at once | 130 |
+| Ctrl-C while a task runs | the run is cancelled and its outcome recorded first, exactly as in `run-due` (section 9, M1). Then the loop ends | 130 |
+| The stop file appears | noticed before the next look, or within half a second while waiting. The loop ends | 1 |
+| `--max-rounds N` looks are done | ends | 0, or 1 if a task failed in any look |
+| A second Ctrl-C at any time | the process ends at once, as everywhere | 130 |
+
+*Why it exits on the stop file instead of waiting for it to go away.* A stop is a person
+saying "nothing runs". A loop that sits there and resumes by itself when the file is removed
+has turned that into "nothing runs for now", and the person who clears the file may not know
+a worker is waiting behind it. Ending means that starting work again takes a person. It is
+also what `run-due` does (exit 1), so cron's failure mail says the same thing either way.
+Decision 21.
+
+*How the waiting is built, and why.* The wait is made in pieces of half a second, with the
+stop file asked before each. Two reasons. `vanthor stop` then ends an idle loop in half a
+second instead of a poll interval. And on Windows a Ctrl-C does not interrupt a thread that
+is blocked on a lock, so a 30-second wait would be a 30-second deaf spot: half a second is
+the longest it can be now. The wait counts the pieces it asked for and reads no clock. That
+is less exact than a deadline (a look drifts by the time the stop check takes) and makes the
+loop testable without a single sleep: a test replaces the one object that waits
+(`StopRequest`), and with it replaces all of the time there is.
+
+The security invariants of the worker still hold and are still tested: one thread (the lease
+keeper's), no `signal`, `asyncio`, `sched` or `socket` import in `cli/worker.py`, nothing
+read from standard input, and no option that approves or confirms on either command.
+
+#### 10.6 Backoff
+
+Slice 1 already doubled the wait after every *hand-back* (section 9, M2). A task with
+attempts left waited a flat `--retry-delay` after every *failed attempt*. It now waits
+`--retry-delay` after the first, twice that after the second, and so on, never more than a
+week. With the default of 5 minutes and 4 attempts: 5, 10 and 20 minutes. Whatever made an
+attempt fail (a provider that is down, a rate limit) is given more room the more often it
+did, instead of being asked again at a steady beat.
+
+Two things it is not. There is **no jitter**: the random part of a backoff keeps many clients
+from retrying in step against one server, and here one worker runs one task at a time. A wait
+that can be worked out by hand is worth more. And a task **taken back from a dead worker** is
+still queued again at once (if it has attempts left): the lease has already cost it two
+minutes, and the reason it failed is the worker, not the task. Both are in decision 22.
+
+The two counts are apart: a hand-back does not lengthen the wait after a failed attempt, or
+the other way round.
+
+#### 10.7 One task at a time per agent (decision 9)
+
+`agents create --one-at-a-time` (and `update --one-at-a-time` / `--several-at-a-time`) stores
+a flag in the agent's configuration. With it, a task of that agent is claimed only while no
+other task of it is running, however many workers there are. The check is in `claim`, in the
+same write transaction that makes the claim, so it is as safe as the claim. `next_due` passes
+such an agent's tasks over too, but only so that a worker does not keep looking at a task it
+can't have: the guarantee is the one under the lock.
+
+Off by default, as recommended: slice 1's behaviour is unchanged, and the budget reservation
+already bounds what two runs at once can spend. It is for agents whose tasks write the same
+thing, and it has to exist before agents get memory (slice 4), where two runs of one agent at
+once would be two writers of one notebook.
+
+A task whose worker died holds its agent until the task is taken back, which is the lease's
+length at most. Recovery comes first in every start, so that needs no rule of its own.
+
+#### 10.8 Keys that make an enqueue happen once
+
+`vanthor agents enqueue reporter "..." --dedupe-key report:2026-11-26` queues the task only
+if that agent never had a task with that key. The second time it queues nothing, prints the
+task that is there, and exits 0: the key exists so that running a command twice is harmless
+(a crontab line that fires twice, a script that is retried). The lookup and the insert are
+one write transaction, and a unique index (`agent_tasks_one_per_key`) backs it, as for
+firings.
+
+Three choices in it. **A key is never free again**, not even when its task completed, failed
+or was cancelled: "this piece of work was asked for" stays true, and `agents retry` is how
+that task runs again. The other reading (free again once the task is over) would make the key
+mean "not while one is in the queue", which is what `--one-at-a-time` is for. **A key belongs
+to one agent**: the same key for two agents is two tasks. **A duplicate writes nothing**, so
+it leaves no audit record: nothing changed. The record of the one enqueue that happened has
+the key in it.
+
+#### 10.9 The schema: migration 8
+
+One new table, `agent_schedules`, three new columns on `agent_tasks` (`dedupe_key`,
+`schedule_id`, `scheduled_for`) and the two partial unique indexes. Migration 7 is merged now,
+so it is not touched: this is a new migration, and a database from slice 1 is upgraded in
+place by the first `agents` command that opens its store (the worker, a change, or one of
+slice 1's views, which have always opened it). A test builds a real version-7 database with
+tasks in it and upgrades it. `schedule list` and `schedule show` treat a database without the
+table as having no schedules and change nothing.
+
+#### 10.10 Review fixes (slice 2)
+
+The review of PR #63 found three things that were wrong in a way a person would have met, and
+a list of smaller ones. All three have the same shape: **slice 2 made a schedule's firing
+safe, and did not ask what happens to a schedule that can't be fired, or that should not be.**
+
+**M1. One schedule that could not be fired stopped the whole workspace.** `fire_due` handled
+every due schedule in one transaction and raised at the first problem. Two ways to get there:
+a stored row that does not parse (`every 0m` written to the row by hand), and a unique-index
+collision (a firing got its task, the clock was set back, and the schedule was switched off
+and on, which made the same moment its next one again). Either way every look failed, for
+every schedule, until the grid moved on or someone edited the database. And `schedule list`,
+`show` and `disable` failed on the bad row too, so the command that would have ended it could
+not run.
+
+- *Each schedule is a step of its own.* The look is still one transaction under one write
+  lock (section 10.2 is unchanged), and each schedule is a savepoint inside it
+  (`SQLiteDatabase.step`). What fails is undone for that schedule only and comes back as a
+  notice. The worker reports it as a problem, exits with 1, and goes on to the queue.
+  **Tradeoff:** a look that fails for one schedule now succeeds for the rest, so "the look
+  raised" is no longer how a caller learns of it. `fire_due` returns a `Look` (firings and
+  notices) instead of a tuple, and the worker has to read both. I chose a savepoint over one
+  transaction per schedule because a locked database would otherwise be waited for once per
+  schedule, and because "one firing step under one lock" is the sentence the rest of this
+  section relies on.
+- *A task that already exists for a firing means the firing happened.* The look asks before
+  it inserts. If the task is there, the schedule moves on and nothing else is written: no
+  task, no record, no count. The unique index is still the proof (10.2). **Tradeoff:** this
+  is silent. I think that is right, because nothing happened that a person has to act on, but
+  it does mean a clock that was set back leaves no trace here.
+- *A row that is not valid can be seen and switched off.* `list` and `show` print it as
+  `NOT VALID` with its stored timing (`list_stored`), and `disable` works by the ID alone
+  (`disable_schedule`): it never reads the row as a schedule. Its audit record holds the ID
+  and `valid: false` and nothing else of the row. `get_schedule` and `update` still refuse
+  such a row: they need its meaning. **Tradeoff:** a second read path that tolerates what the
+  first refuses. It is used by the views and by nothing that acts.
+- An invalid row is reported at every look until someone disables it. That is noise on
+  purpose: it is an enabled schedule that never runs.
+
+**M2. A clock that jumped ahead and was corrected stranded a schedule, silently.** A look
+under a clock in 2036 set the next moment to 2036. Back in 2026 the schedule did nothing and
+said nothing. Now a look realigns any enabled schedule whose next moment is more than one
+period plus five minutes away: it is set to the first grid moment after now, with a
+`schedule.realigned` record (`from`, `to`) and a problem line. Nothing is caught up.
+**Why that bound:** every write sets the next moment to the first one after "now", so it is
+never legitimately more than a period away. The five minutes are for an ordinary correction
+(NTP taking seconds back), which should not write to the audit log. **Tradeoff:** the task
+that was queued under the wrong clock still exists, with a `scheduled_for` in 2036. It is not
+removed: the queue has no delete, and it did run. And a clock that is wrong in the other
+direction (set back, then corrected forward) looks like a machine that was off: one task for
+the missed firings, which is the `once` policy doing its job.
+
+**M3. A schedule whose task always failed re-fired forever.** Each firing was a new task with
+a fresh attempt count and a fresh hand-back cap, so the bounds slice 1 put on a task did not
+bound a schedule. Now the schedule counts its tasks that failed one after the other, and at
+five the look switches it off (`schedule.auto_disabled`, a problem line, exit 1). See
+decision 23 for the number and what counts.
+
+- The count is taken by the look, not by the queue: when a look finds that the schedule's
+  last task has ended and has not been counted, it counts it (`counted_task_id` makes that
+  happen once). So the queue's code did not change, and `cli/worker.py` is still the only
+  thing that changes a schedule besides a person. It happens at every look, not only when the
+  schedule is due, so `run-due` reports the switch-off in the start that ran the fifth task.
+- `schedule show` has the count and, for a schedule the harness switched off, the reason.
+  `schedule list` marks it (`disabled*`). `schedule enable`, which was already confirmed,
+  starts the count from nothing, and so does a confirmed `update` of an enabled schedule.
+- Three columns, added to **migration 8 in place** (`consecutive_failures`,
+  `counted_task_id`, `disabled_reason`). Migration 8 exists only on this branch: I checked
+  that it is in neither `milestone/v0.5` nor `main`, so no database that anyone was told to
+  keep has it. A database made by an earlier commit of this branch has to be made again.
+- **Tradeoff:** a schedule can now be off without a person having switched it off. That is
+  the point, and it is also a new way for nightly work to stop. It is reported three times
+  (the worker's exit code, the audit log, `schedule show`), and nothing switches it on again
+  but a person.
+
+**The smaller ones.**
+
+- **L1.** `agents enable` lists, before its question, the agent's enabled schedules that will
+  queue a task at the next look (`due_now`, read-only). Enabling the agent is what authorizes
+  those.
+- **L2.** `schedule enable` prints the schedule and its objective before asking, like `add`.
+- **L3.** Every further line of a stored multi-line text starts with `| ` after its indent,
+  and a run of more than eight spaces or tabs is shown as eight. An indent alone could be
+  imitated by text that brings its own spaces, and padding to the terminal's width could
+  wrap text to the left edge. It is one helper (`cli/worker.indented`), so the schedule
+  views, slice 1's `agents task` and the worker's problem lines all changed. `--json` is
+  untouched. **Tradeoff:** what is shown is no longer exactly what is stored.
+- **L4.** The objective's digest in a schedule's audit records is an HMAC under the audit key
+  (`objective_hmac_sha256`) when the CLI stores it. A plain hash of a short sentence can be
+  confirmed by guessing. The store still writes `objective_sha256` when it is handed no key
+  (no command does that: it is what a caller without a key file gets, and what the unit tests
+  use). `schedule disable` must not depend on the key file, so if that can't be read its
+  record has no digest of the objective at all, which loses nothing: switching off does not
+  change the objective. The field's name says which one a record holds. **Limit:** records
+  written before this fix hold the plain hash, and nothing rewrites the log.
+- **L6.** `schedule add` checks the ID before the preview (exit 2, like every other mistake
+  in what was typed), and the preview says when the schedule first fires.
+- **L7.** After a task's interrupt handler is installed, the worker asks once more whether a
+  stop was already requested, and interrupts the run if so. A Ctrl-C in the gap had been
+  remembered by the loop's handler and acted on only after the task.
+- **L8.** An enqueue whose key is already there still says that the agent is disabled, if
+  the task it found is waiting.
+- **L9.** Tests that send a real signal to the in-process loop (skipped on Windows), that
+  `schedule list` and `show` leave a version-7 database at version 7, and that a database
+  with finished tasks and run rows migrates.
+
+**Not done here, for a follow-up issue:** L5 of the review. A task retried by a person after
+its failure was counted does not take the count back if it then completes (the next firing's
+ending decides). The limit of five is a constant, not a setting of the schedule.
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -490,6 +865,15 @@ claim, a place for the answer of an `unreported` run, and the same continuation 
 | Pre-approving in the workspace policy instead of per agent | The policy already can (`policy allow`). The agent's list exists for a tool that should ask when a person is there and not ask for this one agent |
 | Storing only a pointer to a session as the task's answer | Needs sessions to be saved for background runs, which is decision 6 |
 | A new `agents/` package now | Would hold nothing: see section 3 |
+| Cron syntax for schedules | A parser to get wrong, for patterns nothing here needs. Section 10.1 |
+| A scheduler library (APScheduler, croniter, schedule) | A runtime dependency, and each brings its own idea of a job store or a running thread |
+| Daily times in local time | Needs a time-zone database (`tzdata` on Windows: a dependency) and a rule for the hour a clock change skips or repeats. Section 10.1, decision 16 |
+| A table of firings, one row per firing | The unique index on the task says the same thing with no second table to keep in step with the first |
+| Materialising firings in `schedule add`, ahead of time | A list of future tasks that has to be thrown away on every change, and that grows without anyone looking |
+| One task per missed firing | The same work several times at the same moment. Section 10.3 |
+| A loop that waits out the stop file | Turns "stop" into "pause", and resumes with nobody deciding to. Section 10.5 |
+| `time.sleep(poll)` in the loop | Deaf to the stop file for the whole interval, and on Windows to Ctrl-C too. Untestable without sleeping |
+| A dedupe key that is free again when its task is over | Then it means "not two in the queue", which is another feature. Section 10.8 |
 
 ## Decisions for the founder
 
@@ -499,6 +883,7 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
    Scheduler, which is slice 1; (b) also a foreground polling loop, `agents work --poll`;
    (c) a daemon or service VANTHOR installs. **Recommendation:** (a) now, (b) in slice 2, never
    (c) before v1.0. Cron is the part of this that someone else already made reliable.
+   *Slice 2 built (b)* (section 10.5).
 2. **What happens to a task whose worker died.** Built: one attempt by default, so it is
    `failed` until a person retries, and `--max-attempts` opts in to automatic retries.
    **Recommendation:** keep 1 as the default. The first tools with real side effects (v0.7's
@@ -527,10 +912,12 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
    run).
 8. **Missed schedule firings (slice 2).** If the machine was off for three days, does a daily
    task run three times, once, or not at all? **Recommendation:** once. Store the policy with
-   the schedule so that it can be chosen per schedule later.
+   the schedule so that it can be chosen per schedule later. *Built that way* (section 10.3):
+   `once` is stored with every schedule and is the only policy there is.
 9. **One task at a time per agent?** Today two workers can run two tasks of one agent at once.
    **Recommendation:** leave it for slice 1 (the budget reservation already bounds the money)
-   and make "one at a time" an agent setting in slice 2, before agents get memory.
+   and make "one at a time" an agent setting in slice 2, before agents get memory. *Built
+   that way* (section 10.7): `--one-at-a-time`, off by default.
 10. **Who may queue a task.** Built: only a person, at the command line. An agent queuing work
     for another agent is delegation, which is v0.6 and needs its own rules (who authorized the
     child, whose budget pays). **Recommendation:** keep it to people until v0.6. Slice 3's
@@ -549,6 +936,55 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
     taken back with no attempts left is a task that failed, and does (section 9, M4).
     **Recommendation:** keep it. It
     makes cron's own failure mail useful without making a recovered crash look like a new one.
+
+15. **The schedule syntax.** Built: `every N` with `m`, `h` or `d`, and `daily HH:MM`. No cron
+    expressions, no weekdays, no "first of the month". **Recommendation:** keep it this small
+    until a schedule you want can't be written, then add one form for that (weekdays fit the
+    same arithmetic). Cron itself can still start `run-due` on any pattern.
+16. **The time zone of a schedule. Yours to decide.** Built: UTC, only, and said wherever a
+    time is shown. Local time would need `tzdata` as a runtime dependency on Windows and a
+    rule for clock changes. **Recommendation:** UTC until it annoys you in practice. If it
+    does, the smallest honest step is a fixed offset per schedule (`daily 06:30 +01:00`),
+    which needs no database and no dependency, and does not follow summer time.
+17. **Where an interval's grid starts.** Built: at 1970-01-01 00:00 UTC, so `every 15m` is :00,
+    :15, :30, :45 for everyone. The alternative is the moment the schedule was created.
+    **Recommendation:** keep it. `--start-now` gives "and once right away".
+18. **A schedule does not queue behind its own unfinished task.** Built. The alternative is
+    one task per firing whatever happened to the last one. **Recommendation:** keep it. It is
+    what stops a blocked agent from collecting a day's worth of the same task.
+19. **What the two off switches mean for a schedule.** Built: a *disabled agent's* schedule
+    owes one task when the agent is enabled again (like a machine that was off). A *disabled
+    schedule* owes nothing when it is enabled again. **Recommendation:** keep the difference,
+    and tell me if the first half surprises you: "enabling the agent runs its schedule once,
+    straight away" is the part most likely to.
+20. **A schedule can't be deleted.** Built, like agents: `disable` is the off switch and the
+    ID is never reused. **Recommendation:** keep it until retention (decision 11) removes old
+    tasks. A schedule with no tasks left could then be removed with them.
+21. **How `agents work` ends.** Built: on the stop file it exits with 1 instead of waiting
+    for the file to go away, and on Ctrl-C it exits with 130 even when nothing was running.
+    **Recommendation:** keep both. If you ever run it under a supervisor that reads exit
+    codes, 130 for a requested stop may need to be 0 there.
+22. **Backoff.** Built: the wait doubles after every failed attempt, from `--retry-delay`
+    (5 minutes), to at most a week, with no random part. A task taken back from a dead worker
+    is queued again at once. The base delay is an option of the worker, not a setting of the
+    agent. **Recommendation:** keep it, and move the delay into the agent's configuration if
+    two agents ever need different ones.
+23. **When a failing schedule is switched off (review of slice 2). Yours to decide.** Built:
+    after **5** tasks of one schedule failed one after the other, the worker disables the
+    schedule, records it and exits with 1. A person enables it again. What counts: a task
+    that ended as `failed` (it used up its attempts, was handed back too often, or was
+    abandoned with no attempt left). A task that completed starts the count again. One a
+    person cancelled does neither. Why 5: each of those tasks was already retried as often as
+    the agent allows, so five in a row is not one bad moment. It is a working week of a daily
+    schedule and a good hour of `every 15m`, and it bounds what a broken schedule can spend
+    to five tasks' limits after its last success. Options: (a) 5, fixed (built); (b) 3, which
+    stops sooner and would switch off an hourly schedule over a two-hour provider outage; (c)
+    a number per schedule (`--max-failures`), which is one more thing to confirm and store;
+    (d) a time instead of a count ("failing for a day"), which treats `every 1m` and `daily`
+    alike but needs a second clock rule; (e) never, and only report. **Recommendation:** (a)
+    now. The weak spot is a short period: an outage of 75 minutes switches off an
+    `every 15m` schedule, and someone has to enable it. If that bites, (c) is the next step,
+    not a larger constant.
 
 ## Consequences
 
@@ -572,6 +1008,25 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
 - `cli/policy.py`'s `known_tools` lost its underscore: `agents create` uses it too.
 - Nothing has been tried with a real model, with cron or with Task Scheduler. The gate test
   starts the worker as cron would (a new process, no terminal), but no schedule was installed.
+- Slice 2: the database gains a table, three columns and two indexes (migration 8). A slice 1
+  database is upgraded in place by the first `agents` command that opens its store.
+- Slice 2: every start of the worker now opens one more write transaction (the firing step),
+  whether or not anything is scheduled. It is short, and it is one more moment at which two
+  workers wait for each other.
+- Slice 2: a task with more than one attempt now waits longer before its third and later
+  attempts than it did in slice 1. Nothing else about existing tasks changed.
+- Slice 2: an agent's configuration has one more field (`one_at_a_time`). An agent stored by
+  slice 1 reads back with it off, and the SHA-256 of its configuration, as the audit log
+  records it from now on, is the hash of the document *with* the field. So for such an agent
+  the hash in a new `task.claimed` record differs from the one in its old `agent.created`
+  record although nobody changed it. Nothing compares the two yet. The check this ADR wants
+  (`audit verify` against the stored agents) has to know about this when it is written, or
+  slice 1 databases have to be declared disposable, which they are today: v0.5 is unreleased.
+- Slice 2: a schedule's times are UTC. A person who thinks in local time has to convert, and
+  the result moves by an hour against the wall clock when the clocks change.
+- Slice 2: the audit log grows by one record per firing more than before (the `task.enqueued`
+  a person's enqueue also writes). A schedule of `every 1m` is 1440 tasks and about 5800
+  records a day, forever: retention (decision 11) matters sooner with schedules than without.
 
 ## Security implications
 
@@ -599,3 +1054,18 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
   approves anything. The modules open no listener and start no process.
 - **The stop file is still global and still a file.** It holds background work exactly as it
   holds interactive runs, and anyone who can delete in the data directory can let it go on.
+- **A schedule is standing authority over time** (slice 2). One confirmation authorizes a task
+  for as long as the schedule is enabled. What bounds it: each task has the agent's limits and
+  the workspace's budget, a schedule can't queue behind its own unfinished task, the shortest
+  period is a minute, and `schedule disable`, `agents disable` and the stop file each hold it.
+  What does not bound it: there is no end date and no maximum number of firings. An objective
+  pasted from somewhere else into `schedule add` is a prompt injection that repeats.
+- **Who can store a schedule** is who can queue a task: a person at the CLI. Nothing below
+  `cli/` imports the schedule store, only `cli/schedules.py` creates or changes a schedule,
+  only `cli/worker.py` fires one, and one function inserts every task row
+  (`tests/security/test_agent_security.py`). Someone who can edit the SQLite file can insert a
+  schedule directly, without a record, exactly as they can insert an agent.
+- **`agents work` is not a service.** It opens no listener, starts no process and reads no
+  input. It holds the worker's environment (an API key, if a hosted provider is configured)
+  in memory for as long as it runs, which `run-due` does not: that is the cost of a loop, and
+  a reason to prefer cron for anything long-lived.

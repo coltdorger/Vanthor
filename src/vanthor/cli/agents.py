@@ -30,22 +30,24 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import TextIO
 
 from pydantic import ValidationError
 
-from vanthor.cli import security, worker
+from vanthor.cli import schedules, security, worker
 from vanthor.cli.approval import confirm
 from vanthor.cli.policy import known_tools, tool_origins
-from vanthor.cli.worker import OpenRun, indented, open_store
+from vanthor.cli.worker import OpenRun, indented, open_schedule_store, open_store
 from vanthor.config.settings import Settings
 from vanthor.core.errors import ConfigurationError, PluginError, StorageError
 from vanthor.gateway.accounting import format_money
 from vanthor.gateway.factory import PROVIDER_NAMES
 from vanthor.memory.agents import (
     BUILTIN_ORIGIN,
+    DEDUPE_KEY_PATTERN,
     MAX_ATTEMPTS,
     MAX_HAND_BACKS,
     TASK_STATUSES,
@@ -57,6 +59,7 @@ from vanthor.memory.agents import (
     TaskStatus,
 )
 from vanthor.memory.sqlite_agents import SQLiteAgentStore, has_agent_tables
+from vanthor.memory.sqlite_schedules import has_schedule_table
 from vanthor.observability.events import terminal_safe
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
@@ -93,6 +96,11 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     update.add_argument(
         "--no-approve", action="store_true", help="withdraw every approval given beforehand"
     )
+    update.add_argument(
+        "--several-at-a-time",
+        action="store_true",
+        help="let tasks of this agent run at once again (the opposite of --one-at-a-time)",
+    )
 
     show = actions.add_parser("show", help="one agent: configuration, queue and metrics")
     show.add_argument("agent", metavar="ID")
@@ -127,6 +135,13 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
         help="don't run it before this moment: ISO 8601 with a time zone, "
         "for example 2026-11-27T06:00:00Z",
     )
+    enqueue.add_argument(
+        "--dedupe-key",
+        metavar="KEY",
+        help="queue it only if this agent never had a task with this key (letters, digits "
+        "and . _ : -). For a command that may be run twice: the second time queues nothing "
+        "and shows the task that is there",
+    )
     enqueue.add_argument("--json", action="store_true", help="print JSON")
 
     tasks = actions.add_parser("tasks", help="the tasks in the queue, newest first")
@@ -156,6 +171,7 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     metrics.add_argument("--agent", metavar="ID", help="only this agent")
     metrics.add_argument("--json", action="store_true", help="print JSON")
 
+    schedules.add_parser(actions)
     worker.add_parser(actions)
 
 
@@ -198,6 +214,12 @@ def _add_config_options(parser: argparse.ArgumentParser) -> None:
         help=f"attempts per task, 1 to {MAX_ATTEMPTS} (default 1: a task whose run did not "
         "complete is not run again without a person)",
     )
+    parser.add_argument(
+        "--one-at-a-time",
+        action="store_true",
+        default=None,
+        help="never run two tasks of this agent at once, however many workers there are",
+    )
 
 
 def run(
@@ -215,6 +237,10 @@ def run(
             return worker.run_due(
                 args, settings, out, err, open_run=open_run, stop_reason=stop_reason
             )
+        if args.action == "work":
+            return worker.work(args, settings, out, err, open_run=open_run, stop_reason=stop_reason)
+        if args.action == "schedule":
+            return schedules.run(args, settings, out, err, stdin)
         if args.action in {"create", "update"}:
             return _create_or_update(args, settings, out, err, stdin)
         if args.action in {"enable", "disable"}:
@@ -356,6 +382,12 @@ def _config(args: argparse.Namespace, base: AgentConfig) -> AgentConfig:
             changes[option] = value
     if args.timeout is not None:
         changes["timeout_seconds"] = args.timeout
+    if getattr(args, "several_at_a_time", False):
+        if args.one_at_a_time:
+            raise _UsageError("--one-at-a-time and --several-at-a-time can't both be given")
+        changes["one_at_a_time"] = False
+    elif args.one_at_a_time:
+        changes["one_at_a_time"] = True
     if args.max_cost is not None:
         try:
             changes["max_cost"] = Decimal(args.max_cost)
@@ -495,8 +527,22 @@ def _set_status(
         return EXIT_OK
     method = NOT_REQUIRED
     if wanted == "enabled":
+        # Enabling an agent also lets its schedules fire again, and one
+        # whose moment came while the agent was off queues a task the next
+        # time a worker looks. That is work this answer authorizes, so it is
+        # named before the question.
+        owed = _owed_schedules(settings, agent.id)
+        for line in owed:
+            print(terminal_safe(line), file=err)
         confirmed = _confirmed(
-            f"Enable agent {agent.id} for {scope}? Its queued tasks will run with nobody watching.",
+            f"Enable agent {agent.id} for {scope}? Its queued tasks will run with nobody "
+            "watching"
+            + (
+                f", and the {len(owed)} schedule(s) above each queue a task the next time a "
+                "worker looks."
+                if owed
+                else "."
+            ),
             args,
             stdin,
             err,
@@ -522,6 +568,20 @@ def _set_status(
     return EXIT_OK
 
 
+def _owed_schedules(settings: Settings, agent_id: str) -> list[str]:
+    """One line for each enabled schedule of the agent that queues a task at
+    a worker's next look. Reads only, and creates no table."""
+    path = settings.database_path()
+    if not has_schedule_table(path):
+        return []
+    due = open_schedule_store(path).due_now(settings.scope(), agent_id=agent_id)
+    return [
+        f"  schedule {schedule.id} ({schedule.spec.describe()}) is due: it queues a task at "
+        "the next look"
+        for schedule in due
+    ]
+
+
 def _enqueue(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
     scope = settings.scope()
     store, agent = _agent(settings, args.agent)
@@ -544,19 +604,53 @@ def _enqueue(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
         raise _UsageError(f"--max-attempts must be between 1 and {MAX_ATTEMPTS}")
     if not args.objective.strip():
         raise _UsageError("the objective must not be empty")
-    task = store.enqueue(
-        scope,
-        agent.id,
-        args.objective,
-        actor=security.actor(),
-        max_attempts=args.max_attempts,
-        available_at=available,
-    )
+    if args.dedupe_key is not None and re.fullmatch(DEDUPE_KEY_PATTERN, args.dedupe_key) is None:
+        raise _UsageError(
+            "--dedupe-key must be 1 to 64 letters, digits or . _ : - and start with a letter "
+            "or a digit"
+        )
+    if args.dedupe_key is None:
+        created = True
+        task = store.enqueue(
+            scope,
+            agent.id,
+            args.objective,
+            actor=security.actor(),
+            max_attempts=args.max_attempts,
+            available_at=available,
+        )
+    else:
+        queued = store.enqueue_once(
+            scope,
+            agent.id,
+            args.objective,
+            dedupe_key=args.dedupe_key,
+            actor=security.actor(),
+            max_attempts=args.max_attempts,
+            available_at=available,
+        )
+        task, created = queued.task, queued.created
     if args.json:
-        print(json.dumps(_task_json(task, full=True), indent=2), file=out)
+        shown = {**_task_json(task, full=True), "created": created}
+        print(json.dumps(shown, indent=2), file=out)
         return EXIT_OK
-    print(terminal_safe(f"Queued task {task.id} for agent {agent.id} ({scope})."), file=out)
-    if agent.status != "enabled":
+    if not created:
+        # Not an error: the command was run twice, and the key is there so
+        # that this is harmless. What it found is said, so that a key reused
+        # by mistake for different work is noticed.
+        print(
+            terminal_safe(
+                f"Nothing was queued: agent {agent.id} already has task {task.id} "
+                f"({task.status}) with the key {task.dedupe_key}."
+            ),
+            file=out,
+        )
+    else:
+        print(terminal_safe(f"Queued task {task.id} for agent {agent.id} ({scope})."), file=out)
+    # Also for the task that was already there: a cron line that queues with
+    # a key every night says "nothing was queued" from the second night on,
+    # and would never say why nothing runs.
+    if agent.status != "enabled" and task.status == "queued":
         print(
             terminal_safe(
                 f"  Agent {agent.id} is disabled: the task waits until "
@@ -623,6 +717,8 @@ def _agent_lines(agent_id: str, config: AgentConfig, status: str = "") -> list[s
         ),
         f"  each run:      at most {_limits_text(config)}",
         f"  each task:     at most {config.max_attempts} attempt(s)",
+        "  at once:       "
+        + ("one task at a time" if config.one_at_a_time else "as many tasks as there are workers"),
     ]
     if config.instructions:
         lines.append(f"  instructions:  {config.instructions}")
@@ -676,6 +772,9 @@ def _task_json(task: TaskRecord, *, full: bool = False) -> dict[str, object]:
         "lease_expires_at": _iso(task.lease_expires_at),
         "execution_id": task.execution_id or None,
         "error_code": task.error_code or None,
+        "dedupe_key": task.dedupe_key or None,
+        "schedule": task.schedule_id or None,
+        "scheduled_for": _iso(task.scheduled_for),
     }
     if full:
         shown["result"] = task.result
@@ -689,6 +788,12 @@ def _print_task(task: TaskRecord, runs: tuple[RunRecord, ...], out: TextIO) -> N
         f"  attempts:   {task.attempts} of {task.max_attempts}",
         f"  queued:     {_stamp(task.created_at)} UTC",
     ]
+    if task.schedule_id:
+        lines.append(
+            f"  schedule:   {task.schedule_id}, the firing of {_stamp(task.scheduled_for)} UTC"
+        )
+    if task.dedupe_key:
+        lines.append(f"  key:        {task.dedupe_key}")
     if task.hand_backs:
         lines.append(f"  handed back: {task.hand_backs} of at most {MAX_HAND_BACKS} times")
     if task.status == "queued":

@@ -93,14 +93,16 @@ src/vanthor/
                   process, both only for a plugin a person enabled
   context/        context assembly: what the model sees, and the context budget
   memory/         durable sessions, project knowledge, workspace policies, the audit log,
-                  budgets and the usage ledger, registered agents and their task queue:
+                  budgets and the usage ledger, registered agents, their task queue and
+                  their schedules:
                   the storage protocols, their SQLite adapters (sqlite.py is the only module
                   that may import sqlite3), chunking and retrieval
   runtime/        execution record, state machine, the agent loop (Core)
   observability/  structured events and sinks
   config/         validated settings from VANTHOR_* env vars
-  cli/            the `vanthor` command, and the worker that runs queued tasks
-                  (`vanthor agents run-due`, ADR-0020)
+  cli/            the `vanthor` command, and the worker that runs queued tasks and
+                  queues what schedules owe (`vanthor agents run-due`, `agents work`,
+                  ADR-0020)
 tests/unit | integration | security | contract (every provider must pass tests/contract)
 ```
 
@@ -120,10 +122,12 @@ and the plugin host is handed the environment by `cli` and passes on an allowlis
 from the other (an embedder) is a protocol in `memory`, implemented in `gateway`, wired in `cli`.
 Only `cli` reads files a user names. The model gets no file or knowledge tool.
 Only `cli/agents.py` creates or changes an agent and queues, cancels or retries a task, and only
-`cli/worker.py` claims, extends and finishes one (ADR-0020). Nothing below `cli` imports the
-agent registry or the queue. The worker never asks a person anything and has no flag that
-approves a tool: an approval for unattended work is stored with the agent. It starts no process
-and opens no listener.
+`cli/worker.py` claims, extends and finishes one (ADR-0020). Only `cli/schedules.py` creates or
+changes a schedule, and only `cli/worker.py` fires one. Nothing below `cli` imports the
+agent registry, the queue or the schedules. The worker never asks a person anything and has no
+flag that approves a tool: an approval for unattended work is stored with the agent. It starts
+no process and opens no listener, also when it loops (`agents work` is a foreground command,
+not a service).
 
 Don't create empty packages for future subsystems (agents, scheduler, …). Create them when
 the first real code for them lands.

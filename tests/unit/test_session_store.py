@@ -447,11 +447,13 @@ def test_a_new_database_is_at_the_latest_version(store, db):
     # Sessions (migration 1), project knowledge (migration 2, ADR-0017), and
     # workspace policies with the audit log (migration 4, ADR-0018), budgets and
     # the usage ledger (migration 6, ADR-0018 slice 2), and agents with their
-    # task queue and run history (migration 7, ADR-0020).
+    # task queue and run history (migration 7, ADR-0020), and their schedules
+    # (migration 8, ADR-0020 slice 2).
     assert tables == {
         "agents",
         "agent_tasks",
         "agent_runs",
+        "agent_schedules",
         "sessions",
         "messages",
         "documents",

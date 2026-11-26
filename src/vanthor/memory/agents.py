@@ -107,6 +107,9 @@ HAND_BACK_CODES: frozenset[str] = frozenset({BUDGET_CODE, STOPPED_CODE, CANCELLE
 # also doubles the wait, so eight of them span about ten hours at the default
 # delay: long enough for a daily budget to matter, short enough to end.
 MAX_HAND_BACKS = 8
+# The shape of a key that makes an enqueue happen only once: short and
+# printable, like an identifier, with a colon allowed (``report:2026-11-26``).
+DEDUPE_KEY_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$"
 HANDED_BACK_TOO_OFTEN = "handed_back_too_often"
 # Where a tool that was approved beforehand came from, when it is not a
 # plugin's. Parentheses can't be part of a plugin's name, so this can never
@@ -164,6 +167,10 @@ class AgentConfig(_Frozen):
     # otherwise. 1: a task whose run did not complete is never run again
     # without a person.
     max_attempts: int = Field(default=1, ge=1, le=MAX_ATTEMPTS)
+    # True: a task of this agent is claimed only while no other task of it
+    # is running, whatever the number of workers. For an agent whose tasks
+    # must not overlap (they write the same thing, or will share memory).
+    one_at_a_time: bool = False
 
     @model_validator(mode="after")
     def _consistent(self) -> Self:
@@ -228,6 +235,11 @@ class TaskRecord(_Frozen):
     result: str | None = None
     error_code: str = ""
     error_message: str = ""
+    # The key a person gave it so that it is queued only once, or "".
+    dedupe_key: str = ""
+    # The schedule that queued it and the firing it is for, or "" and None.
+    schedule_id: str = ""
+    scheduled_for: datetime | None = None
 
     def is_due(self, now: datetime) -> bool:
         return self.status == "queued" and self.available_at <= now
@@ -272,6 +284,15 @@ class TaskOutcome(_Frozen):
     currency: str = Field(default="", pattern=r"^([A-Z]{3})?$")
     # None when the run's cost can't be computed.
     cost: Amount | None = None
+
+
+class Enqueued(_Frozen):
+    """The answer to an enqueue with a key."""
+
+    task: TaskRecord
+    # False: the agent already had a task with this key. That task is
+    # returned, and nothing was written.
+    created: bool
 
 
 class Finished(_Frozen):
@@ -419,6 +440,26 @@ class TaskQueue(Protocol):
         the agent's."""
         ...
 
+    def enqueue_once(
+        self,
+        scope: Scope,
+        agent_id: str,
+        objective: str,
+        *,
+        dedupe_key: str,
+        actor: str,
+        max_attempts: int | None = None,
+        available_at: datetime | None = None,
+    ) -> Enqueued:
+        """Add a task unless the agent ever had one with ``dedupe_key``.
+
+        The key is the caller's name for "this piece of work". The check and
+        the insert are one write, so two callers with one key get one task.
+        A key is never free again: a task that completed, failed or was
+        cancelled still holds it (``retry`` is how that task runs again).
+        """
+        ...
+
     def get_task(self, scope: Scope, task_id: str) -> TaskRecord | None: ...
 
     def list_tasks(
@@ -442,7 +483,8 @@ class TaskQueue(Protocol):
         """The task a worker would claim next, changing nothing: the oldest
         queued task of an enabled agent whose time has come. ``skip_agents``
         names agents whose tasks are passed over (a worker that could not
-        set up one agent's runs goes on with the others)."""
+        set up one agent's runs goes on with the others). The tasks of an
+        agent that runs one at a time are passed over while one is running."""
         ...
 
     def claim(
@@ -459,7 +501,9 @@ class TaskQueue(Protocol):
         None when the task is no longer queued and due, or its agent is not
         enabled or is not at ``agent_revision`` any more: whatever the
         worker prepared was prepared for a different state of the world, so
-        it looks again. The claim and its audit record are one write.
+        it looks again. None too when the agent runs one task at a time and
+        one of its tasks is running. The claim and its audit record are one
+        write.
         """
         ...
 
@@ -492,6 +536,11 @@ class TaskQueue(Protocol):
         of HAND_BACK_CODES: then the task is handed back, waits twice as
         long as after its previous hand-back, and is failed as
         ``handed_back_too_often`` at the MAX_HAND_BACKS-th.
+
+        A task with attempts left waits before the next one, and longer each
+        time (backoff): ``retry_delay_seconds`` after the first attempt,
+        twice that after the second, and so on. Whatever made an attempt
+        fail is given more time the more often it did.
         """
         ...
 

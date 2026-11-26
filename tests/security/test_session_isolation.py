@@ -176,7 +176,18 @@ def test_every_statement_names_the_scope():
 def test_statements_are_constants_with_bound_parameters():
     """No SQL is assembled at run time: every execute() gets a constant."""
     tree = ast.parse((SRC / "memory" / "sqlite.py").read_text(encoding="utf-8"))
-    fixed = {"BEGIN", "BEGIN IMMEDIATE", "COMMIT", "ROLLBACK"}
+    # Transaction control, with nothing in it but keywords and one fixed name:
+    # the transaction itself, and the savepoint of one step inside it
+    # (``SQLiteDatabase.step``, the review of v0.5 slice 2).
+    fixed = {
+        "BEGIN",
+        "BEGIN IMMEDIATE",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT step",
+        "ROLLBACK TO step",
+        "RELEASE step",
+    }
     seen = 0
     for node in ast.walk(tree):
         if not (

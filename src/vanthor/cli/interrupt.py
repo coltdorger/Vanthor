@@ -96,6 +96,58 @@ class InterruptHandler:
             print(text, file=self._err, flush=True)
 
 
+class StopRequest:
+    """What a signal does to a worker that is between two tasks
+    (``vanthor agents work``, ADR-0020). Callable as a signal handler.
+
+    There is no run to cancel then, only a loop to end. The first Ctrl-C (or
+    SIGTERM, or Ctrl-Break) is remembered, and wakes the loop if it is
+    waiting for its next look. The second one ends the process at once, as
+    everywhere else. While a task runs, that task's own
+    :class:`InterruptHandler` is installed over this one, and this one is
+    put back when the task's outcome is recorded.
+
+    The waiting is here too (:meth:`wait`), so that the loop has one thing
+    to ask and a test has one thing to replace: no test of the loop sleeps.
+    """
+
+    def __init__(
+        self,
+        err: TextIO,
+        *,
+        announce: bool = True,
+        force: Callable[[], None] = _force_exit,
+    ) -> None:
+        self._err = err
+        self._announce = announce
+        self._force = force
+        self._event = threading.Event()
+        self.count = 0
+
+    @property
+    def requested(self) -> bool:
+        return self._event.is_set()
+
+    def __call__(self, signum: int = 0, frame: FrameType | None = None) -> None:
+        self.count += 1
+        if self.count > 1:
+            self._say("\n[VANTHOR] Interrupted again: exiting now, without cleaning up.")
+            self._force()
+            return
+        self._event.set()
+        self._say("\n[VANTHOR] Interrupted: the worker stops. No task was running.")
+
+    def wait(self, seconds: float) -> bool:
+        """Wait up to ``seconds``. True as soon as a stop was requested."""
+        return self._event.wait(seconds)
+
+    def _say(self, text: str) -> None:
+        if not self._announce:
+            return
+        with contextlib.suppress(Exception):
+            print(text, file=self._err, flush=True)
+
+
 def _signals() -> list[signal.Signals]:
     found = [signal.SIGINT]
     for name in ("SIGTERM", "SIGBREAK"):
@@ -106,7 +158,7 @@ def _signals() -> list[signal.Signals]:
 
 
 @contextlib.contextmanager
-def handling_interrupts(handler: InterruptHandler) -> Iterator[bool]:
+def handling_interrupts(handler: InterruptHandler | StopRequest) -> Iterator[bool]:
     """Route Ctrl-C (and SIGTERM, Ctrl-Break) to ``handler`` inside the block.
 
     Yields whether the handlers were installed. The previous handlers are put

@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 
 from vanthor.cli.main import build_parser
-from vanthor.memory import sqlite_agents
+from vanthor.memory import sqlite_agents, sqlite_schedules
 
 REPO = Path(__file__).resolve().parents[2]
 SRC = REPO / "src" / "vanthor"
@@ -250,7 +250,7 @@ def _callers(names: set[str]) -> dict[str, set[str]]:
     found: dict[str, set[str]] = {name: set() for name in names}
     for path in sorted(SRC.rglob("*.py")):
         relative = path.relative_to(SRC).as_posix()
-        if relative == "memory/sqlite_agents.py":
+        if relative in {"memory/sqlite_agents.py", "memory/sqlite_schedules.py"}:
             continue  # where they are defined
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if (
@@ -263,8 +263,29 @@ def _callers(names: set[str]) -> dict[str, set[str]]:
 
 
 def test_agents_and_the_queue_are_changed_by_a_persons_commands_only():
-    by_a_person = {"create_agent", "update_agent", "enqueue", "cancel_task", "retry_task"}
+    by_a_person = {
+        "create_agent",
+        "update_agent",
+        "enqueue",
+        "enqueue_once",
+        "cancel_task",
+        "retry_task",
+    }
     assert _callers(by_a_person) == {name: {"cli/agents.py"} for name in by_a_person}
+
+
+def test_schedules_are_changed_by_a_persons_commands_and_fired_by_the_worker_only():
+    by_a_person = {"create_schedule", "update_schedule", "disable_schedule"}
+    assert _callers(by_a_person) == {name: {"cli/schedules.py"} for name in by_a_person}
+    assert _callers({"fire_due"}) == {"fire_due": {"cli/worker.py"}}
+    # The one function that inserts a task row is used by the two stores and
+    # nothing else: there is no third way for a task to come into being.
+    users = {
+        path.relative_to(SRC).as_posix()
+        for path in sorted(SRC.rglob("*.py"))
+        if "insert_task" in path.read_text(encoding="utf-8")
+    }
+    assert users == {"memory/sqlite_agents.py", "memory/sqlite_schedules.py"}
 
 
 def test_only_the_worker_claims_extends_and_finishes_a_task():
@@ -280,21 +301,38 @@ def test_nothing_below_the_cli_can_reach_the_registry_or_the_queue():
         if package in {"cli", "memory"}:
             continue
         for name in _imports(path):
-            assert not name.startswith(("vanthor.memory.agents", "vanthor.memory.sqlite_agents")), (
-                path
-            )
+            assert not name.startswith(
+                (
+                    "vanthor.memory.agents",
+                    "vanthor.memory.sqlite_agents",
+                    "vanthor.memory.schedules",
+                    "vanthor.memory.sqlite_schedules",
+                )
+            ), path
             assert name.split(".")[-1] not in {
                 "AgentRegistry",
                 "TaskQueue",
                 "SQLiteAgentStore",
                 "AgentConfig",
+                "ScheduleStore",
+                "SQLiteScheduleStore",
             }, path
     agent = (SRC / "runtime" / "agent.py").read_text(encoding="utf-8")
-    for word in ("lease_token", "heartbeat", "enqueue", "create_agent", "update_agent"):
+    for word in (
+        "lease_token",
+        "heartbeat",
+        "enqueue",
+        "create_agent",
+        "update_agent",
+        "create_schedule",
+        "update_schedule",
+        "disable_schedule",
+        "fire_due",
+    ):
         assert word not in agent, word
     # And the memory package's own front door does not hand them out either.
     init = (SRC / "memory" / "__init__.py").read_text(encoding="utf-8")
-    assert "agents" not in init
+    assert "agents" not in init and "schedule" not in init
 
 
 def test_no_tool_and_no_run_option_names_an_agent_a_task_or_the_queue():
@@ -323,16 +361,20 @@ def test_the_worker_asks_nobody_and_reads_no_input():
     assert "stdin" not in arguments and "answers" not in arguments
     # The command line of the worker has nothing that approves a tool: an
     # approval is stored with the agent, by a person, with a record.
-    options = vars(build_parser().parse_args(["agents", "run-due"]))
-    assert not any("approve" in name or "yes" in name for name in options)
+    for command in ("run-due", "work"):
+        options = vars(build_parser().parse_args(["agents", command]))
+        assert not any("approve" in name or "yes" in name for name in options), command
 
 
 def test_the_agent_modules_open_no_listener_and_start_nothing():
     for relative in (
         "cli/worker.py",
         "cli/agents.py",
+        "cli/schedules.py",
         "memory/agents.py",
         "memory/sqlite_agents.py",
+        "memory/schedules.py",
+        "memory/sqlite_schedules.py",
     ):
         path = SRC / relative
         imported = {name.split(".")[0] for name in _imports(path)}
@@ -356,6 +398,9 @@ def test_the_agent_modules_open_no_listener_and_start_nothing():
     # One thread, and it is the lease keeper's: nothing else runs beside a task.
     source = (SRC / "cli" / "worker.py").read_text(encoding="utf-8")
     assert source.count("threading.Thread(") == 1 and "daemon=True" in source
+    # The loop of `agents work` waits and looks again. It does not sleep on
+    # its own: the one wait is the stop request's, which a signal ends.
+    assert "time.sleep(pause)" in source and source.count("sleep(") == 1
 
 
 def test_the_agent_statements_are_constants_that_name_the_scope():
@@ -402,27 +447,26 @@ def test_the_agent_statements_are_constants_that_name_the_scope():
     assert seen >= 20
 
 
-def test_a_claim_and_its_end_are_written_with_their_audit_record():
-    """Each method that changes a task appends to the audit log inside its
-    own write transaction: there is no path that changes one without."""
-    tree = ast.parse((SRC / "memory" / "sqlite_agents.py").read_text(encoding="utf-8"))
-    store = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "SQLiteAgentStore"
+def _store_methods(module: str, store: str) -> tuple[set[str], set[str]]:
+    """The methods of a store that open a write transaction, and those that
+    append to the audit log: directly, or through ``insert_task``."""
+    tree = ast.parse((SRC / "memory" / module).read_text(encoding="utf-8"))
+    body = next(
+        node.body for node in tree.body if isinstance(node, ast.ClassDef) and node.name == store
     )
     recorded = {
         method.name
-        for method in store.body
+        for method in body
         if isinstance(method, ast.FunctionDef)
         and any(
-            isinstance(node, ast.Call) and getattr(node.func, "id", "") == "append_record"
+            isinstance(node, ast.Call)
+            and getattr(node.func, "id", "") in {"append_record", "insert_task"}
             for node in ast.walk(method)
         )
     }
     writers = {
         method.name
-        for method in store.body
+        for method in body
         if isinstance(method, ast.FunctionDef)
         and any(
             isinstance(node, ast.keyword)
@@ -432,15 +476,109 @@ def test_a_claim_and_its_end_are_written_with_their_audit_record():
             for node in ast.walk(method)
         )
     }
+    return writers, recorded
+
+
+def test_a_claim_and_its_end_are_written_with_their_audit_record():
+    """Each method that changes a task appends to the audit log inside its
+    own write transaction: there is no path that changes one without."""
+    writers, recorded = _store_methods("sqlite_agents.py", "SQLiteAgentStore")
     # A heartbeat only moves a lease's end. Everything else leaves a record.
     assert writers - recorded == {"heartbeat"}
+    # ``_enqueue`` is what ``enqueue`` and ``enqueue_once`` both are.
     assert recorded == {
         "create_agent",
         "update_agent",
-        "enqueue",
+        "_enqueue",
         "claim",
         "finish",
         "recover_expired",
         "cancel_task",
         "retry_task",
     }
+    # A task row is inserted in one function, and that function appends the
+    # record itself, in the transaction it was handed.
+    tree = ast.parse((SRC / "memory" / "sqlite_agents.py").read_text(encoding="utf-8"))
+    insert = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "insert_task"
+    )
+    called = {
+        getattr(node.func, "id", "") for node in ast.walk(insert) if isinstance(node, ast.Call)
+    }
+    assert "append_record" in called
+    source = (SRC / "memory" / "sqlite_agents.py").read_text(encoding="utf-8")
+    assert source.count("_SQL_INSERT_TASK,") == 1
+
+
+def test_a_schedule_and_its_firing_are_written_with_their_audit_record():
+    """Storing a schedule, changing one and firing one each append to the
+    audit log in the transaction that makes the change. There is no write
+    to a schedule without a record."""
+    writers, recorded = _store_methods("sqlite_schedules.py", "SQLiteScheduleStore")
+    assert (
+        writers
+        == recorded
+        == {
+            "create_schedule",
+            "update_schedule",
+            "disable_schedule",
+            "fire_due",
+        }
+    )
+    # What a look does to a schedule besides firing it (switching it off
+    # after too many failures, realigning it after a wrong clock) is written
+    # by two functions the look calls inside its transaction. Each appends
+    # its own record, next to the statement that makes the change.
+    tree = ast.parse((SRC / "memory" / "sqlite_schedules.py").read_text(encoding="utf-8"))
+    for name, statement in (
+        ("_count_last_task", "_SQL_AUTO_DISABLE_SCHEDULE"),
+        ("_realign", "_SQL_MOVE_SCHEDULE"),
+    ):
+        function = next(
+            node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name
+        )
+        names = {node.id for node in ast.walk(function) if isinstance(node, ast.Name)}
+        assert {"append_record", statement} <= names, name
+
+
+def test_the_schedule_statements_are_constants_that_name_the_scope():
+    statements = {
+        name: value
+        for name, value in vars(sqlite_schedules).items()
+        if name.startswith("_SQL_") and name not in {"_SQL_SCHEDULE_COLUMNS", "_SQL_TABLE_EXISTS"}
+    }
+    assert len(statements) >= 6
+    for name, sql in statements.items():
+        assert "{" not in sql and "%s" not in sql, name
+        if sql.startswith("INSERT"):
+            assert "(user_id, workspace_id, " in sql, name
+        else:
+            assert "WHERE user_id = ? AND workspace_id = ?" in sql, name
+        # A schedule is never deleted either.
+        assert not sql.startswith(("DELETE", "DROP")), name
+    # A firing moves a schedule on only from the moment it was read at, and
+    # only while it is enabled.
+    advance = statements["_SQL_ADVANCE_SCHEDULE"]
+    assert "status = 'enabled'" in advance and advance.rstrip().endswith("next_fire_at = ?")
+    # Only an enabled schedule of an enabled agent is ever looked at, so
+    # only one of those is ever due.
+    due = statements["_SQL_LOOK_SCHEDULES"]
+    assert due.count("status = 'enabled'") == 2
+    # And every other write a look makes is to an enabled schedule too. A
+    # person's switching off is the one write that needs no more than the ID.
+    for name in ("_SQL_MOVE_SCHEDULE", "_SQL_AUTO_DISABLE_SCHEDULE", "_SQL_DISABLE_SCHEDULE"):
+        assert "AND id = ? AND status = 'enabled'" in statements[name], name
+    tree = ast.parse((SRC / "memory" / "sqlite_schedules.py").read_text(encoding="utf-8"))
+    seen = 0
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"execute", "executemany", "executescript"}
+        ):
+            seen += 1
+            assert node.func.attr == "execute"
+            assert isinstance(node.args[0], ast.Name) and node.args[0].id.startswith("_SQL_")
+    assert seen >= 6
