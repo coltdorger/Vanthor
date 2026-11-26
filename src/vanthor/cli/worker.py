@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import secrets
 import threading
 import time
@@ -62,6 +63,7 @@ from vanthor.cli import security
 from vanthor.cli.approval import NON_INTERACTIVE, PREAPPROVED
 from vanthor.cli.interrupt import (
     EXIT_INTERRUPTED,
+    INTERRUPT_SOURCE,
     InterruptHandler,
     StopRequest,
     handling_interrupts,
@@ -365,6 +367,8 @@ class _Report:
     recovered: list[dict[str, object]] = field(default_factory=list)
     # The tasks that schedules queued in this start.
     fired: list[dict[str, object]] = field(default_factory=list)
+    # What the look had to say about single schedules (each is a problem too).
+    notices: list[dict[str, object]] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     interrupted: bool = False
     # True: nothing more is claimed in this start (``problems`` says why).
@@ -637,7 +641,20 @@ def _work(
             )
         # What the schedules owe becomes tasks before the queue is looked
         # at, so a firing that is due runs in the start that notices it.
-        for firing in schedules.fire_due(scope, agent_id=args.agent):
+        look = schedules.fire_due(scope, agent_id=args.agent)
+        for notice in look.notices:
+            # A schedule that could not be fired, was realigned or was
+            # switched off. The look went on with the others, and goes on
+            # to the queue below: one schedule does not hold the workspace's
+            # work. It is a problem all the same, so the start exits with 1.
+            # (Said once per start: a row that does not parse is met again
+            # by every look of this loop.)
+            if notice.message not in report.problems:
+                report.problems.append(notice.message)
+                report.notices.append(
+                    {"schedule": notice.schedule_id, "kind": notice.kind, "message": notice.message}
+                )
+        for firing in look.firings:
             missed = (
                 f" ({firing.missed} earlier firing(s) went by and get no task of their own)"
                 if firing.missed
@@ -696,7 +713,17 @@ def _work(
                         f"(attempt {claim.task.attempts} of {claim.task.max_attempts})"
                     )
                     _run_claim(
-                        args, settings, scope, queue, claim, parts, report, say, err, stop_reason
+                        args,
+                        settings,
+                        scope,
+                        queue,
+                        claim,
+                        parts,
+                        report,
+                        say,
+                        err,
+                        stop_reason,
+                        interrupted,
                     )
             finally:
                 # A task's plugin host processes end with the task (ADR-0019).
@@ -759,6 +786,7 @@ def _run_claim(
     say: Callable[[str], None],
     err: TextIO,
     stop_reason: Callable[[], str | None],
+    interrupted: Callable[[], bool] = lambda: False,
 ) -> None:
     verbose = not args.quiet and not args.json
     task, config = claim.task, claim.agent.config
@@ -783,6 +811,15 @@ def _run_claim(
     # only marks the token, and the worker stops once the outcome is stored.
     # (The second Ctrl-C still ends the process at once: see cli/interrupt.)
     with keeper, handling_interrupts(handler):
+        if interrupted():
+            # A Ctrl-C that arrived after the last check and before this
+            # handler was in place went to the loop's own handler, which
+            # only remembers it. Nothing would cancel this run, and the
+            # worker would go on for a whole task after being told to stop.
+            # So the question is asked once more, now that every later
+            # signal reaches the run: the token is interrupted, the run
+            # ends before its first model call, and the task is handed back.
+            token.interrupt("interrupted by the user (Ctrl-C)", source=INTERRUPT_SOURCE)
         try:
             runtime = AgentRuntime(
                 provider=parts.provider,
@@ -998,6 +1035,7 @@ def _summarize(
             "tasks": report.tasks,
             "recovered": report.recovered,
             "fired": report.fired,
+            "schedule_notices": report.notices,
             "problems": report.problems,
             "interrupted": report.interrupted,
         }
@@ -1021,13 +1059,32 @@ def _summarize(
         print(indented(f"error: {problem}", "       "), file=err)
 
 
+# What every further line of a stored text starts with, after its indent.
+CONTINUATION_MARK = "| "
+# The longest run of spaces a stored text is shown with.
+MAX_SPACE_RUN = 8
+_SPACE_RUN = re.compile(rf"[ \t]{{{MAX_SPACE_RUN + 1},}}")
+
+
 def indented(text: str, indent: str) -> str:
     """``text`` made safe for a terminal, with every line after the first
-    behind ``indent``.
+    behind ``indent`` and a visible mark (``| ``).
 
     For a value that may span lines and is shown among the harness's own
-    lines. A line break inside it can then never start a line that looks
-    like one of those: the harness's lines start further left.
+    lines: an objective, an answer, an error message. Three things keep it
+    from imitating one of those lines:
+
+    * A line break inside it starts a line that is indented, so it does not
+      start where the harness's lines start.
+    * That line begins with the mark, which no line of the harness has. An
+      indent alone is not enough: the text can bring its own spaces, and a
+      reader can't tell eight of the harness's from eight of the text's.
+    * A long run of spaces or tabs is cut to ``MAX_SPACE_RUN`` spaces. Padded
+      to the width of the terminal, a single line wraps, and what follows
+      the padding would stand at the left edge like a line of its own.
+
+    The text is changed only on the screen: ``--json`` prints it as stored.
     """
-    first, *rest = terminal_safe(text, keep="\n\t").split("\n")
-    return "\n".join([first, *(f"{indent}{line}" for line in rest)])
+    safe = _SPACE_RUN.sub(" " * MAX_SPACE_RUN, terminal_safe(text, keep="\n\t"))
+    first, *rest = safe.split("\n")
+    return "\n".join([first, *(f"{indent}{CONTINUATION_MARK}{line}" for line in rest)])

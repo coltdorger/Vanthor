@@ -275,7 +275,7 @@ def test_agents_and_the_queue_are_changed_by_a_persons_commands_only():
 
 
 def test_schedules_are_changed_by_a_persons_commands_and_fired_by_the_worker_only():
-    by_a_person = {"create_schedule", "update_schedule"}
+    by_a_person = {"create_schedule", "update_schedule", "disable_schedule"}
     assert _callers(by_a_person) == {name: {"cli/schedules.py"} for name in by_a_person}
     assert _callers({"fire_due"}) == {"fire_due": {"cli/worker.py"}}
     # The one function that inserts a task row is used by the two stores and
@@ -326,6 +326,7 @@ def test_nothing_below_the_cli_can_reach_the_registry_or_the_queue():
         "update_agent",
         "create_schedule",
         "update_schedule",
+        "disable_schedule",
         "fire_due",
     ):
         assert word not in agent, word
@@ -516,7 +517,30 @@ def test_a_schedule_and_its_firing_are_written_with_their_audit_record():
     audit log in the transaction that makes the change. There is no write
     to a schedule without a record."""
     writers, recorded = _store_methods("sqlite_schedules.py", "SQLiteScheduleStore")
-    assert writers == recorded == {"create_schedule", "update_schedule", "fire_due"}
+    assert (
+        writers
+        == recorded
+        == {
+            "create_schedule",
+            "update_schedule",
+            "disable_schedule",
+            "fire_due",
+        }
+    )
+    # What a look does to a schedule besides firing it (switching it off
+    # after too many failures, realigning it after a wrong clock) is written
+    # by two functions the look calls inside its transaction. Each appends
+    # its own record, next to the statement that makes the change.
+    tree = ast.parse((SRC / "memory" / "sqlite_schedules.py").read_text(encoding="utf-8"))
+    for name, statement in (
+        ("_count_last_task", "_SQL_AUTO_DISABLE_SCHEDULE"),
+        ("_realign", "_SQL_MOVE_SCHEDULE"),
+    ):
+        function = next(
+            node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name
+        )
+        names = {node.id for node in ast.walk(function) if isinstance(node, ast.Name)}
+        assert {"append_record", statement} <= names, name
 
 
 def test_the_schedule_statements_are_constants_that_name_the_scope():
@@ -538,9 +562,14 @@ def test_the_schedule_statements_are_constants_that_name_the_scope():
     # only while it is enabled.
     advance = statements["_SQL_ADVANCE_SCHEDULE"]
     assert "status = 'enabled'" in advance and advance.rstrip().endswith("next_fire_at = ?")
-    # Only an enabled schedule of an enabled agent is ever due.
-    due = statements["_SQL_DUE_SCHEDULES"]
+    # Only an enabled schedule of an enabled agent is ever looked at, so
+    # only one of those is ever due.
+    due = statements["_SQL_LOOK_SCHEDULES"]
     assert due.count("status = 'enabled'") == 2
+    # And every other write a look makes is to an enabled schedule too. A
+    # person's switching off is the one write that needs no more than the ID.
+    for name in ("_SQL_MOVE_SCHEDULE", "_SQL_AUTO_DISABLE_SCHEDULE", "_SQL_DISABLE_SCHEDULE"):
+        assert "AND id = ? AND status = 'enabled'" in statements[name], name
     tree = ast.parse((SRC / "memory" / "sqlite_schedules.py").read_text(encoding="utf-8"))
     seen = 0
     for node in ast.walk(tree):

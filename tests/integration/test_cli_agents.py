@@ -1369,11 +1369,14 @@ def test_stored_text_cannot_draw_a_line_of_the_task_view(db):
         "runs, newest first",
     ]
     assert own[-1].startswith("    ") and f"{task_id} #1" in own[-1]
-    assert f"{indent}  ended:      2099-01-01 00:00:00 UTC" in lines
-    assert f"{indent}Task tsk_fake for agent root: completed" in lines
-    assert f"{indent}  last error: none: all is well" in lines
-    assert f"{indent}    2099-01-01 00:00:00  tsk_fake #9  root  completed" in lines
-    assert f"{indent}\ttabbed [2J" in lines
+    # ... and behind the mark no line of the command has, so that spaces the
+    # text brings itself can't pass for the command's indent.
+    assert all(line.startswith(f"{indent}| ") for line in lines if line.startswith(indent))
+    assert f"{indent}|   ended:      2099-01-01 00:00:00 UTC" in lines
+    assert f"{indent}| Task tsk_fake for agent root: completed" in lines
+    assert f"{indent}|   last error: none: all is well" in lines
+    assert f"{indent}|     2099-01-01 00:00:00  tsk_fake #9  root  completed" in lines
+    assert f"{indent}| \ttabbed [2J" in lines
     assert "  objective:  do it" in lines and "  answer:     done " in lines
     assert sum("ended:" in line for line in own) == 1
     # --json is the text exactly as stored.
@@ -1383,9 +1386,23 @@ def test_stored_text_cannot_draw_a_line_of_the_task_view(db):
 
 def test_a_problem_that_spans_lines_continues_behind_an_indent():
     assert worker.indented("error: one\ntwo\n\x1b[2Jthree", "       ") == (
-        "error: one\n       two\n        [2Jthree"
+        "error: one\n       | two\n       |  [2Jthree"
     )
     assert worker.indented("one line", "  ") == "one line"
+
+
+def test_padding_in_stored_text_cannot_push_a_forged_line_to_the_left_edge():
+    """A line padded to the terminal's width wraps, and what follows the
+    padding would stand at the left edge like a line of the command's own.
+    Long runs of spaces and tabs are cut, on every line."""
+    forged = "do it" + " " * 300 + "Task tsk_fake: completed\nmore" + "\t" * 40 + "[WORKER] ok"
+    shown = worker.indented(forged, "    ")
+    assert shown == (
+        "do it" + " " * 8 + "Task tsk_fake: completed\n    | more" + " " * 8 + "[WORKER] ok"
+    )
+    assert max(len(line) for line in shown.splitlines()) < 60
+    # A run that fits is left as it was typed.
+    assert worker.indented("a" + " " * 8 + "b", "") == "a" + " " * 8 + "b"
 
 
 @pytest.mark.parametrize(

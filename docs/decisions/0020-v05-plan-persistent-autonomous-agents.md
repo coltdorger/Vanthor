@@ -2,7 +2,8 @@
 
 - **Date:** 2026-11-26
 - **Status:** Proposed. Slice 1 is merged into `milestone/v0.5` (PR #61). Slice 2 (scheduling,
-  section 10) is implemented on `feat/v05-scheduling`. Nothing under "Decisions for the
+  section 10) is implemented on `feat/v05-scheduling`, with the fixes of its review (section
+  10.10). Nothing under "Decisions for the
   founder" is decided: each is built the recommended way where a slice needed an answer, and
   is easy to change.
 - **Deciders:** claude (plan, slices 1 and 2), founder (everything under "Decisions for the
@@ -737,6 +738,116 @@ slice 1's views, which have always opened it). A test builds a real version-7 da
 tasks in it and upgrades it. `schedule list` and `schedule show` treat a database without the
 table as having no schedules and change nothing.
 
+#### 10.10 Review fixes (slice 2)
+
+The review of PR #63 found three things that were wrong in a way a person would have met, and
+a list of smaller ones. All three have the same shape: **slice 2 made a schedule's firing
+safe, and did not ask what happens to a schedule that can't be fired, or that should not be.**
+
+**M1. One schedule that could not be fired stopped the whole workspace.** `fire_due` handled
+every due schedule in one transaction and raised at the first problem. Two ways to get there:
+a stored row that does not parse (`every 0m` written to the row by hand), and a unique-index
+collision (a firing got its task, the clock was set back, and the schedule was switched off
+and on, which made the same moment its next one again). Either way every look failed, for
+every schedule, until the grid moved on or someone edited the database. And `schedule list`,
+`show` and `disable` failed on the bad row too, so the command that would have ended it could
+not run.
+
+- *Each schedule is a step of its own.* The look is still one transaction under one write
+  lock (section 10.2 is unchanged), and each schedule is a savepoint inside it
+  (`SQLiteDatabase.step`). What fails is undone for that schedule only and comes back as a
+  notice. The worker reports it as a problem, exits with 1, and goes on to the queue.
+  **Tradeoff:** a look that fails for one schedule now succeeds for the rest, so "the look
+  raised" is no longer how a caller learns of it. `fire_due` returns a `Look` (firings and
+  notices) instead of a tuple, and the worker has to read both. I chose a savepoint over one
+  transaction per schedule because a locked database would otherwise be waited for once per
+  schedule, and because "one firing step under one lock" is the sentence the rest of this
+  section relies on.
+- *A task that already exists for a firing means the firing happened.* The look asks before
+  it inserts. If the task is there, the schedule moves on and nothing else is written: no
+  task, no record, no count. The unique index is still the proof (10.2). **Tradeoff:** this
+  is silent. I think that is right, because nothing happened that a person has to act on, but
+  it does mean a clock that was set back leaves no trace here.
+- *A row that is not valid can be seen and switched off.* `list` and `show` print it as
+  `NOT VALID` with its stored timing (`list_stored`), and `disable` works by the ID alone
+  (`disable_schedule`): it never reads the row as a schedule. Its audit record holds the ID
+  and `valid: false` and nothing else of the row. `get_schedule` and `update` still refuse
+  such a row: they need its meaning. **Tradeoff:** a second read path that tolerates what the
+  first refuses. It is used by the views and by nothing that acts.
+- An invalid row is reported at every look until someone disables it. That is noise on
+  purpose: it is an enabled schedule that never runs.
+
+**M2. A clock that jumped ahead and was corrected stranded a schedule, silently.** A look
+under a clock in 2036 set the next moment to 2036. Back in 2026 the schedule did nothing and
+said nothing. Now a look realigns any enabled schedule whose next moment is more than one
+period plus five minutes away: it is set to the first grid moment after now, with a
+`schedule.realigned` record (`from`, `to`) and a problem line. Nothing is caught up.
+**Why that bound:** every write sets the next moment to the first one after "now", so it is
+never legitimately more than a period away. The five minutes are for an ordinary correction
+(NTP taking seconds back), which should not write to the audit log. **Tradeoff:** the task
+that was queued under the wrong clock still exists, with a `scheduled_for` in 2036. It is not
+removed: the queue has no delete, and it did run. And a clock that is wrong in the other
+direction (set back, then corrected forward) looks like a machine that was off: one task for
+the missed firings, which is the `once` policy doing its job.
+
+**M3. A schedule whose task always failed re-fired forever.** Each firing was a new task with
+a fresh attempt count and a fresh hand-back cap, so the bounds slice 1 put on a task did not
+bound a schedule. Now the schedule counts its tasks that failed one after the other, and at
+five the look switches it off (`schedule.auto_disabled`, a problem line, exit 1). See
+decision 23 for the number and what counts.
+
+- The count is taken by the look, not by the queue: when a look finds that the schedule's
+  last task has ended and has not been counted, it counts it (`counted_task_id` makes that
+  happen once). So the queue's code did not change, and `cli/worker.py` is still the only
+  thing that changes a schedule besides a person. It happens at every look, not only when the
+  schedule is due, so `run-due` reports the switch-off in the start that ran the fifth task.
+- `schedule show` has the count and, for a schedule the harness switched off, the reason.
+  `schedule list` marks it (`disabled*`). `schedule enable`, which was already confirmed,
+  starts the count from nothing, and so does a confirmed `update` of an enabled schedule.
+- Three columns, added to **migration 8 in place** (`consecutive_failures`,
+  `counted_task_id`, `disabled_reason`). Migration 8 exists only on this branch: I checked
+  that it is in neither `milestone/v0.5` nor `main`, so no database that anyone was told to
+  keep has it. A database made by an earlier commit of this branch has to be made again.
+- **Tradeoff:** a schedule can now be off without a person having switched it off. That is
+  the point, and it is also a new way for nightly work to stop. It is reported three times
+  (the worker's exit code, the audit log, `schedule show`), and nothing switches it on again
+  but a person.
+
+**The smaller ones.**
+
+- **L1.** `agents enable` lists, before its question, the agent's enabled schedules that will
+  queue a task at the next look (`due_now`, read-only). Enabling the agent is what authorizes
+  those.
+- **L2.** `schedule enable` prints the schedule and its objective before asking, like `add`.
+- **L3.** Every further line of a stored multi-line text starts with `| ` after its indent,
+  and a run of more than eight spaces or tabs is shown as eight. An indent alone could be
+  imitated by text that brings its own spaces, and padding to the terminal's width could
+  wrap text to the left edge. It is one helper (`cli/worker.indented`), so the schedule
+  views, slice 1's `agents task` and the worker's problem lines all changed. `--json` is
+  untouched. **Tradeoff:** what is shown is no longer exactly what is stored.
+- **L4.** The objective's digest in a schedule's audit records is an HMAC under the audit key
+  (`objective_hmac_sha256`) when the CLI stores it. A plain hash of a short sentence can be
+  confirmed by guessing. The store still writes `objective_sha256` when it is handed no key
+  (no command does that: it is what a caller without a key file gets, and what the unit tests
+  use). `schedule disable` must not depend on the key file, so if that can't be read its
+  record has no digest of the objective at all, which loses nothing: switching off does not
+  change the objective. The field's name says which one a record holds. **Limit:** records
+  written before this fix hold the plain hash, and nothing rewrites the log.
+- **L6.** `schedule add` checks the ID before the preview (exit 2, like every other mistake
+  in what was typed), and the preview says when the schedule first fires.
+- **L7.** After a task's interrupt handler is installed, the worker asks once more whether a
+  stop was already requested, and interrupts the run if so. A Ctrl-C in the gap had been
+  remembered by the loop's handler and acted on only after the task.
+- **L8.** An enqueue whose key is already there still says that the agent is disabled, if
+  the task it found is waiting.
+- **L9.** Tests that send a real signal to the in-process loop (skipped on Windows), that
+  `schedule list` and `show` leave a version-7 database at version 7, and that a database
+  with finished tasks and run rows migrates.
+
+**Not done here, for a follow-up issue:** L5 of the review. A task retried by a person after
+its failure was counted does not take the count back if it then completes (the next firing's
+ending decides). The limit of five is a constant, not a setting of the schedule.
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -858,6 +969,22 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
     is queued again at once. The base delay is an option of the worker, not a setting of the
     agent. **Recommendation:** keep it, and move the delay into the agent's configuration if
     two agents ever need different ones.
+23. **When a failing schedule is switched off (review of slice 2). Yours to decide.** Built:
+    after **5** tasks of one schedule failed one after the other, the worker disables the
+    schedule, records it and exits with 1. A person enables it again. What counts: a task
+    that ended as `failed` (it used up its attempts, was handed back too often, or was
+    abandoned with no attempt left). A task that completed starts the count again. One a
+    person cancelled does neither. Why 5: each of those tasks was already retried as often as
+    the agent allows, so five in a row is not one bad moment. It is a working week of a daily
+    schedule and a good hour of `every 15m`, and it bounds what a broken schedule can spend
+    to five tasks' limits after its last success. Options: (a) 5, fixed (built); (b) 3, which
+    stops sooner and would switch off an hourly schedule over a two-hour provider outage; (c)
+    a number per schedule (`--max-failures`), which is one more thing to confirm and store;
+    (d) a time instead of a count ("failing for a day"), which treats `every 1m` and `daily`
+    alike but needs a second clock rule; (e) never, and only report. **Recommendation:** (a)
+    now. The weak spot is a short period: an outage of 75 minutes switches off an
+    `every 15m` schedule, and someone has to enable it. If that bites, (c) is the next step,
+    not a larger constant.
 
 ## Consequences
 

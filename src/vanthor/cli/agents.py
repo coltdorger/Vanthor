@@ -40,7 +40,7 @@ from pydantic import ValidationError
 from vanthor.cli import schedules, security, worker
 from vanthor.cli.approval import confirm
 from vanthor.cli.policy import known_tools, tool_origins
-from vanthor.cli.worker import OpenRun, indented, open_store
+from vanthor.cli.worker import OpenRun, indented, open_schedule_store, open_store
 from vanthor.config.settings import Settings
 from vanthor.core.errors import ConfigurationError, PluginError, StorageError
 from vanthor.gateway.accounting import format_money
@@ -59,6 +59,7 @@ from vanthor.memory.agents import (
     TaskStatus,
 )
 from vanthor.memory.sqlite_agents import SQLiteAgentStore, has_agent_tables
+from vanthor.memory.sqlite_schedules import has_schedule_table
 from vanthor.observability.events import terminal_safe
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
@@ -526,8 +527,22 @@ def _set_status(
         return EXIT_OK
     method = NOT_REQUIRED
     if wanted == "enabled":
+        # Enabling an agent also lets its schedules fire again, and one
+        # whose moment came while the agent was off queues a task the next
+        # time a worker looks. That is work this answer authorizes, so it is
+        # named before the question.
+        owed = _owed_schedules(settings, agent.id)
+        for line in owed:
+            print(terminal_safe(line), file=err)
         confirmed = _confirmed(
-            f"Enable agent {agent.id} for {scope}? Its queued tasks will run with nobody watching.",
+            f"Enable agent {agent.id} for {scope}? Its queued tasks will run with nobody "
+            "watching"
+            + (
+                f", and the {len(owed)} schedule(s) above each queue a task the next time a "
+                "worker looks."
+                if owed
+                else "."
+            ),
             args,
             stdin,
             err,
@@ -551,6 +566,20 @@ def _set_status(
     )
     print(terminal_safe(f"Agent {agent.id} is {wanted}. {after}"), file=out)
     return EXIT_OK
+
+
+def _owed_schedules(settings: Settings, agent_id: str) -> list[str]:
+    """One line for each enabled schedule of the agent that queues a task at
+    a worker's next look. Reads only, and creates no table."""
+    path = settings.database_path()
+    if not has_schedule_table(path):
+        return []
+    due = open_schedule_store(path).due_now(settings.scope(), agent_id=agent_id)
+    return [
+        f"  schedule {schedule.id} ({schedule.spec.describe()}) is due: it queues a task at "
+        "the next look"
+        for schedule in due
+    ]
 
 
 def _enqueue(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
@@ -616,9 +645,12 @@ def _enqueue(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
             ),
             file=out,
         )
-        return EXIT_OK
-    print(terminal_safe(f"Queued task {task.id} for agent {agent.id} ({scope})."), file=out)
-    if agent.status != "enabled":
+    else:
+        print(terminal_safe(f"Queued task {task.id} for agent {agent.id} ({scope})."), file=out)
+    # Also for the task that was already there: a cron line that queues with
+    # a key every night says "nothing was queued" from the second night on,
+    # and would never say why nothing runs.
+    if agent.status != "enabled" and task.status == "queued":
         print(
             terminal_safe(
                 f"  Agent {agent.id} is disabled: the task waits until "

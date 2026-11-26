@@ -86,6 +86,11 @@ TASK_REQUEUED = "task.requeued"
 # that names the schedule and says how many firings went by without one.
 SCHEDULE_CREATED = "schedule.created"
 SCHEDULE_CHANGED = "schedule.changed"
+# What the harness did to a schedule by itself (the review of slice 2):
+# switched it off after too many failed tasks in a row, or put its next
+# moment back on the grid after a clock that was wrong.
+SCHEDULE_AUTO_DISABLED = "schedule.auto_disabled"
+SCHEDULE_REALIGNED = "schedule.realigned"
 
 
 class _Frozen(BaseModel):

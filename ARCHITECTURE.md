@@ -562,6 +562,10 @@ vanthor agents run-due         (cli/worker.py: started by cron, Task Scheduler o
   fire_due (BEGIN IMMEDIATE)          ─► each enabled schedule whose moment came: one task for
                                          the latest due firing, next moment moved on   + audit record
                                          (not while its previous task is unfinished)
+                                         each schedule a savepoint: one that can't be fired is
+                                         reported, the rest go on. Also here: a schedule whose
+                                         last 5 tasks failed is switched off, and one a wrong
+                                         clock stranded is realigned                  + audit record
   next_due                            ─► the oldest due task of an enabled agent, nothing changed
   build the run as `vanthor run` does ─► provider, policy, plugins, budget, audit (always on)
                                          can't be built ─► nothing claimed, exit 1
@@ -609,7 +613,11 @@ vanthor agents run-due         (cli/worker.py: started by cron, Task Scheduler o
   calendar arithmetic anywhere. Nothing wakes up at a moment: every start of the worker calls
   `fire_due`, which, in one write transaction, inserts the task, appends its audit record and
   moves the moment past now. Two workers can't both do it, and a unique index on
-  (schedule, moment) refuses a second task regardless. However many firings went by, one task
+  (schedule, moment) refuses a second task regardless. Each schedule is a savepoint in that
+  transaction, so one that can't be fired (a row that does not parse, a refused write) is
+  reported and does not stop the others, and the same look switches off a schedule after five
+  failed tasks in a row and realigns one whose next moment a wrong clock left too far away
+  (ADR-0020, section 10.10). However many firings went by, one task
   is queued (`once`, stored per schedule). A scheduled task is inserted by the function that
   inserts every task, and from there is a task like any other.
 - **`agents work` is `run-due` in a loop.** Each look is a whole start, so nothing is cached

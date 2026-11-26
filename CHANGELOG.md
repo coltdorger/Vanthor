@@ -41,6 +41,31 @@ All notable changes to VANTHOR are documented here. The format follows
   - Migration 8 (`agent_schedules`, three columns on `agent_tasks`, two partial unique
     indexes). Two audit event types (`schedule.created`, `schedule.changed`). A firing is a
     `task.enqueued` record whose actor is `schedule`.
+  - **Review fixes** (ADR-0020, section 10.10).
+    - *One schedule that can't be fired no longer stops the others.* Each schedule is a
+      savepoint of its own in the look. A stored row that does not parse, or a write the
+      database refuses, is reported as a problem (exit 1) and the queue is still worked. A
+      firing whose task already exists counts as fired. `schedule list` and `show` print an
+      invalid row as `NOT VALID`, and `schedule disable` works by the ID alone.
+    - *A schedule stranded by a wrong clock is realigned.* An enabled schedule whose next
+      moment is more than one period and five minutes away is put back on the grid, with a
+      `schedule.realigned` record and a problem line.
+    - *A schedule whose tasks keep failing is switched off.* After 5 failed tasks in a row
+      the worker disables it (`schedule.auto_disabled`, exit 1). `schedule show` has the
+      count and the reason. `schedule enable` starts the count again. Three more columns in
+      migration 8, which exists only on this branch.
+    - `agents enable` names the schedules that will fire at the next look, `schedule enable`
+      shows the schedule and its objective before it asks, and `schedule add` checks the ID
+      first (exit 2) and says when the schedule first fires.
+    - Further lines of a stored multi-line text start with `| `, and long runs of spaces are
+      cut, in the schedule views, `agents task` and the worker's problem lines.
+    - The objective's digest in a schedule's audit records is an HMAC under the audit key
+      (`objective_hmac_sha256`).
+    - A Ctrl-C between a claim and the run's own handler ends the run. An enqueue with a key
+      that is already there still says when the agent is disabled.
+    - `run-due --json` and `work --json` have `schedule_notices`. `schedule list | show
+      --json` have `valid`, `consecutive_failures`, `consecutive_failures_limit` and
+      `disabled_reason`.
   - Tests: every scheduling test has its clock handed to it, and the loop's one wait is
     replaced in tests, so none sleeps. `tests/security/test_scheduling_gate.py` runs the real
     CLI in separate processes with no terminal: a scheduled agent fires and completes with the
