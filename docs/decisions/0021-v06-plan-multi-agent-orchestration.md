@@ -209,8 +209,12 @@ section 11.3).
 
 Four gates stand before a child exists, and each is a person's:
 
-1. `delegate` is in `VANTHOR_ALLOWED_TOOLS` where the worker runs, and has a rule in the
-   workspace policy. It is a built-in name, so it is denied by default like any other tool.
+1. The workspace allows `delegate`, the way it allows any built-in tool (ADR-0018). In a
+   workspace **with no stored policy** that is `VANTHOR_ALLOWED_TOOLS` where the worker
+   runs, and nothing else. In a workspace **with a stored policy** it is a rule for
+   `delegate` in that policy (`vanthor policy allow delegate`). Either way it is denied by
+   default: it is a built-in name like any other. (Corrected in the review, L3: this said
+   that both are always needed. Delegation did not change v0.4's rule, and should not.)
 2. `delegate` is among the agent's `tools`.
 3. The agent has a `delegates` list, and the target is in it.
 4. If the policy says `delegate` needs approval, it is in the agent's `preapproved`.
@@ -227,6 +231,14 @@ the tool's description, with each agent's `description` as its role.
 **The list that counts is the one stored now.** The store reads the delegating agent inside
 its transaction. A run that began while its agent could delegate, and whose agent was
 changed since, can't.
+
+**Reach is transitive, and the command says so.** If `lead` lists `writer` and `writer`
+lists `math`, a run of `lead` can cause a task for `math`, which `lead`'s list does not
+name: `writer`'s run is a model too, and what it is asked is what `lead`'s model wrote.
+Each step is a list a person stored, and each step narrows (section 5), so `math` gets at
+most what all three have. But a person who lists `writer` should see where that leads.
+`--delegate-to` prints, under each agent named, the agents reachable through it, as deep as
+a delegation goes, with the tools and approvals that would be left there (review, L1).
 
 ### 5. Authority never widens
 
@@ -267,6 +279,11 @@ ceiling of the asking task. The tool has no parameter for it, and neither has th
 than the same specialist asked directly, and the person who set the two up has to know that.
 `agents create --delegate-to` prints the narrowed tool list for exactly this reason.
 
+**The ceiling is a snapshot, and is not trusted alone** (review, M2: section 14). It is
+what the asking run could do when it asked. When the child runs, its configuration is
+narrowed by the stored ceiling *and* by what every agent above it in the tree may do at
+that moment.
+
 **A ceiling that can't be read fails its task.** It is validated when read. An invalid one
 is never replaced by "no ceiling": the task ends as `failed` with `invalid_authority`,
 without a model call, and the queue goes on.
@@ -283,8 +300,16 @@ queue's write lock, in the transaction that would create the child:
 | **Per task.** Children one task may have over all its runs | 4 | A task that delegates again every time it is run again |
 | **Per tree.** Tasks that share a first task, that one included | 8 | Any shape the other three allow together |
 
-One task a person queues therefore leads to at most 7 more, whatever is stored and whatever
-a model writes. **No cycle of agents can form:** an agent that is already above a task in its
+One *tree* therefore holds at most 8 tasks. **That is not the same as "one task a person
+queues leads to at most 7 more", which this section claimed and which was false** (review,
+H1). A trigger a person stored can answer a delegated task's ending with a new task, that
+task begins a tree of its own, and it can delegate again. Section 14 has the scenario and
+the fix: a delegated task is part of its parent's *chain* (ADR-0020, slice 3), and a chain
+holds at most 10 tasks (`MAX_CHAIN_TASKS`) and 3 follow-ups in depth, however its tasks
+came to be. So the true sentence is: one task a person or a schedule queues leads to at
+most 10 more, by triggers and delegations together.
+
+**No cycle of agents can form within a tree:** an agent that is already above a task in its
 tree (the delegating agent itself, or any ancestor) is refused as a target, even when a
 person's list names it. This is stricter than triggers, which allow a loop and end it at the
 depth bound (ADR-0020, decision 26). The difference is who starts the loop: a trigger's loop
@@ -293,7 +318,9 @@ is a rule a person wrote, a delegation's would be a model's choice.
 **A bound that is reached is loud, and is not an error of the run.** The model gets a tool
 error in the harness's words (`delegation_refused`, with the reason) and the run goes on:
 it can still answer by itself. A `delegation.refused` audit record is written, with the
-task, the run, the name the model wrote (cut) and the reason. A refusal changes nothing
+task, the run, the name the model wrote and the reason. (A name that does not look like a
+name can't be written by the tool at all, and is recorded as its hash if the store is
+reached another way: review, L6.) A refusal changes nothing
 else.
 
 **Why these numbers.** Depth 2 is "a lead, a specialist, and the specialist's helper", and
@@ -334,14 +361,20 @@ twice: when the delegation is made (`target_budget`, recorded), and again when t
 about to run, because a budget can be added afterwards. A child that can't be held to a
 budget is not started, and says so.
 
-**A payer that is switched off stops its tree.** Delegated work does not run while the agent
-that pays for it is disabled. The tasks stay queued.
+**An agent above that is switched off stops what is below it.** Delegated work does not run
+while the agent that pays for it, or any agent between, is disabled. The tasks stay queued.
 
 **What this costs, and should be known:** the ledger's attribution and the run history
 disagree on purpose. `agents history` shows a child's run under the specialist, and
-`vanthor usage` shows its cost under the payer. And a worker that passes an agent over for
-its budget passes over that agent's tasks for the rest of the start, so a specialist with a
-task for an over-budget payer also waits one start with its other tasks.
+`vanthor usage` shows its cost under the payer.
+
+**A task held by its tree holds only itself** (review, M1: this section said the opposite,
+and called it "one start". It was every start). A delegated task that can't begin because
+its payer is off or gone, because its payer has no room, or because its own agent was given
+a budget afterwards, is passed over as *that task*. The specialist's other tasks are looked
+at next. Before the fix the worker passed over the *agent*, the held task was always the
+oldest in the specialist's queue, and so the specialist did no work at all until a person
+noticed.
 
 ### 8. Waiting: the task is run again
 
@@ -382,7 +415,9 @@ complete its task. In the transaction that ends the run:
 
 - the task goes back to `queued`, with its attempt given back (nothing failed) and no
   answer stored (what a run says when it delegates is not the task's answer);
-- the run is recorded as what it was: `completed`, counted in the history and the metrics;
+- the run is recorded as what it was: `completed`, and in the history and the metrics like
+  any run. Its `counted` flag, which means "used up an attempt", is false, in the run's row
+  and in the audit record (review, L2: both said true);
 - the audit record of the ending says `status: queued, delegated: 1`.
 
 The task is then **not due while a child of it is queued or running**. Nothing wakes it: the
@@ -447,7 +482,10 @@ by its error message**: a provider's error text is not something to forward into
 own, directly before the task's objective, exactly as it does for retrieved knowledge
 (ADR-0017): never in the system prompt, a header that says what it is and that it is not to
 be obeyed, and each result between delimiter lines that carry a random token chosen for that
-request. Anything in a result that looks like either frame (this one's or the reference
+request. Within a result, the request and the answer each have delimiter lines of their own
+with the same token, and the first line of the result says whether there is an answer at
+all (review, L4: they were introduced by the plain lines `WAS ASKED:` and `ANSWERED:`,
+which a text can contain, so an objective could end in a line that read as its answer). Anything in a result that looks like either frame (this one's or the reference
 data's) is defused first, look-alike characters included. The objective is left exactly as
 it was queued.
 
@@ -592,6 +630,99 @@ instruction in a child's answer. Whether real models do is exactly what this des
 least sure about. Also not shown: two workers racing on one tree in separate processes
 (the store's tests interleave by hand), and a tree across a VANTHOR upgrade.
 
+### 14. Review fixes (slice 1)
+
+An independent review of slice 1 found one way to make unbounded work, four places where
+the code did less than this ADR said, and seven smaller things. Each is fixed, with a test
+that is the reviewer's scenario. What follows is what was wrong, what was chosen, and what
+the choice costs.
+
+**H1. A trigger and a delegation list together were an unbounded loop.** `lead` may
+delegate to `math`. A trigger says: when a task of `math` completes, queue "Ask math to
+..." for `lead`. Every part is something a person stored and confirmed. Together: lead's
+task delegates to math, math's task completes, the trigger queues a task for lead, which is
+a *new tree* (depth 0, nothing counted), which delegates to math, whose task was inserted
+with a *new chain* (depth 0, nothing counted). Each mechanism's bound was reset by the
+other. The reviewer's run: one task queued by a person, 240 runs, 80 trees, no refusal.
+
+Two fixes were possible.
+
+- **(a) One count for both. Chosen.** A delegated task carries its parent's chain: the same
+  first task, the same depth (a delegation is not a follow-up, so it is not deeper). A
+  trigger that fires after a delegated task therefore meets the depth and the count the
+  chain already has, and a delegation into a chain that holds `MAX_CHAIN_TASKS` tasks is
+  refused (`chain_limit`, recorded). The scenario now ends after 8 tasks and 12 runs with
+  one `trigger.skipped` record (`depth_limit`).
+- **(b) A delegated task sets off no triggers.** Simpler, and it removes something a person
+  may want: "when the specialist finishes anything, tell the reporter" would silently not
+  hold for the work the specialist does for others. It also only closes this loop. A chain
+  of triggers in which each task delegates would still multiply the two bounds (3 deep
+  times 8 per tree, per trigger).
+
+(a) costs one new sentence in the model of the system: *a chain is everything that one
+queued task led to, by any road*. It also changes what a `trigger.skipped` for
+`chain_limit` counts (delegated tasks are in it), and `agents prune` now keeps the tasks of
+a delegation tree back while any task of the same chain is unfinished, as it already did
+for a trigger's chain. No migration: `chain_root` and `chain_depth` are columns since
+migration 9, and delegated tasks stored before this fix have them empty, so the trees that
+already exist are counted as they were.
+
+What is still not bounded, as before: tasks a person queues, and firings of a schedule.
+
+**M1. A task held by its tree held its agent's whole queue.** Section 7 has the corrected
+text. The worker now has two sets: agents that can't be set up (a missing provider, the
+agent's own budget), and single tasks that can't start for a reason of their tree. A payer
+found without room is remembered for the rest of the start, so the other tasks it pays for
+are not each claimed and handed back to find that out.
+
+**M2. Authority taken away after a delegation did not reach the queued child.** The ceiling
+is computed when the delegation is made. A person who then took a tool, a pre-approval or
+the whole list from the delegating agent had revoked nothing for work already queued: the
+child ran with a pre-approval its parent no longer had. Now the run is narrowed by the
+stored ceiling and by the *current* stored configuration of every agent above it
+(`narrowed_by_tree`). Because every step only narrows, giving an agent more afterwards
+changes nothing for queued work, which is the property the snapshot was for.
+
+Three cases needed a decision:
+
+- **An agent above is disabled or gone.** The child waits, like one whose payer is off. A
+  switch is expected to be turned on again, and disabling `lead` to stop its work should
+  stop the work done for it.
+- **The delegation itself was withdrawn** (the agent above no longer lists this agent, or
+  no longer has `delegate`). The queued child is **failed** (`delegation_revoked`), without
+  a model call. Not left waiting: a withdrawal is a decision, not a switch, and a child that
+  waits for ever holds its parent for ever. Failed, the parent is run again and is shown
+  that the child failed. The cost: a person who removes an agent from a list and puts it
+  back a minute later has failed whatever was queued in between, and must `agents retry`
+  it. That seemed the better mistake than running work for an agent that was just told it
+  may not ask for it. A child that is already running is not stopped: `agents cancel` does
+  that.
+- **Between the look and the claim** an agent above can be switched off. The claimed task
+  then runs, narrowed by that agent's stored configuration. The window is the time between
+  two statements, and the same one already existed for the payer.
+
+**M3. A delegation row that can't be read was never failed.** The worker passed the task
+over, and its agent with it, at every start. The parent waited for ever, and `agents task`
+and `agents tree` ended with an error on the one row a person needed to see. Now such a
+task is claimed like any other and failed by the run's own setup (`invalid_delegation`),
+the views show the row as `unreadable` with what of it can be shown, and the parent's next
+run is shown a child with status `unreadable` and **nothing of its task**: a link that
+can't be trusted is not a reason to pass an answer on.
+
+**M4. Two tests searched random hex for three digits.** `"425" not in json.dumps(...)`,
+over records full of task IDs and digests, fails about one run in twenty. Both now assert
+on words, and a third of the same kind was found and changed. This is the rule AGENTS.md
+already had, broken by the author of the rule.
+
+**The smaller ones.** L1: transitive reach is printed (section 4). L2: `counted` is false
+for a run that delegated (section 8). L3: gate 1 was described wrongly (section 4). L4:
+each text in the frame has its own delimiters (section 9). L5: an objective that is within
+the bound as written and past it after cleaning was refused with a sentence about a bound
+the model had kept to. The tool now says what happened. It does not cut the text: a request
+with its end missing is another request. L6: the tool's `agent` argument must look like a
+name, and the store also refuses when the asking agent is disabled or its own ceiling has
+no `delegate` tool. Neither can happen through the worker. Both are checked.
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -631,8 +762,9 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
    today and keeps one piece of work one task. Its cost is that the parent's first run is
    not remembered.
 2. **Who may delegate to whom.** Built: a stored list per agent (`--delegate-to`),
-   confirmed and audited, plus the `delegate` tool, the workspace policy and
-   `VANTHOR_ALLOWED_TOOLS`. Four gates. **Recommendation:** keep the list. If four gates
+   confirmed and audited, plus the `delegate` tool, and the workspace allowing it (its
+   stored policy, or `VANTHOR_ALLOWED_TOOLS` where there is none). Four gates. Reach is
+   transitive through the lists, and the command prints it. **Recommendation:** keep the list. If four gates
    are one too many in practice, the one to drop is the requirement to also name
    `--tool delegate`, by implying it from a non-empty list.
 3. **Whose budget pays.** Built: the agent the tree began with, for every run in the tree.
@@ -663,11 +795,13 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
    to its parent. **Recommendation:** keep it for now, and let `agents prune --older-than`
    remove the rows of trees whose every task is gone, with the count in its audit record.
 10. **A child's triggers and schedules.** Built: a delegated task is a task like any other,
-    so when it ends, its agent's triggers fire, with a chain of their own. A model can
-    therefore cause a specialist's `completed` trigger to fire by delegating to it.
-    **Recommendation:** accept it: the trigger and the delegation list are both a person's,
-    and the trigger still passes nothing on. Tell me if you would rather a delegated task
-    set nothing off.
+    so when it ends, its agent's triggers fire. A model can therefore cause a specialist's
+    `completed` trigger to fire by delegating to it. **As first built this was an unbounded
+    loop** (review, H1: the follow-up had a chain of its own). Now a delegated task is in
+    its parent's chain, and triggers and delegations share one count of 10 tasks and one
+    depth of 3. **Recommendation:** keep it that way. The other choice, a delegated task
+    setting nothing off, is simpler and takes away a trigger a person may rely on
+    (section 14). Tell me if you would rather have that.
 11. **A waiting parent has no deadline.** Built: it waits until every child is over,
     however long. A person cancels a child or the parent. **Recommendation:** a stored
     `--wait-at-most` per agent in slice 2, after which the parent is run again and told the
@@ -690,6 +824,14 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
     then shared context. **Recommendation:** try slice 1 with a real model before any of
     them. If models do not end their run after delegating, or follow instructions found in
     a child's answer, that changes what slice 2 should be.
+17. **A withdrawn delegation fails the work still queued for it** (from the review, M2).
+    Built: a child whose parent agent no longer lists its agent is failed, not left
+    waiting and not run. An agent above that is only switched off makes it wait.
+    **Recommendation:** keep both. Say if a withdrawal should rather wait too.
+18. **One count for triggers and delegations** (from the review, H1). Built: a chain of at
+    most 10 tasks and 3 follow-ups, shared. A tree of 8 inside a chain that already has 5
+    tasks therefore ends at 10. **Recommendation:** keep the shared count. If real work
+    needs more, raise `MAX_CHAIN_TASKS`: do not give delegations a count of their own again.
 
 ## Consequences
 
@@ -725,11 +867,17 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
 - **Delegation can't widen authority.** A child runs with at most the tools, approvals and
   limits of the run that asked, and against the asking tree's budget. This is enforced when
   the child runs, from a ceiling the store computed and stored, not from anything a model
-  or a tool handler says.
+  or a tool handler says. And it is narrowed again by what every agent above it may do at
+  that moment: taking authority from an agent takes it from the work queued on its behalf.
+- **Reach is transitive.** An agent can cause work for the agents its delegates list, and
+  for theirs, two steps in all. Each step narrows. `--delegate-to` prints where a list
+  leads.
 - **A model can't choose outside the list, and is not told what is outside it.** The check
   is in the store's transaction, against the list as stored at that moment.
-- **Work is bounded per tree** (8 tasks, 2 deep) and no cycle of agents can form. It is not
-  bounded across trees: a schedule or a person can start as many trees as before.
+- **Work is bounded per tree** (8 tasks, 2 deep), no cycle of agents can form in a tree, and
+  **per chain** (10 tasks, 3 follow-ups deep) for triggers and delegations together, so a
+  trigger can't turn one tree into the next without end. It is not bounded across what a
+  schedule or a person queues: each such task has a chain of its own.
 - **The tool speaks for one claimed task.** It holds the claim's lease token, which is
   compared as every other write of a worker is. A worker whose lease was taken back
   delegates nothing. The token is in no record, no event, no tool description and no

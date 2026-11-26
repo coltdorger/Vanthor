@@ -41,7 +41,7 @@ from vanthor.memory.delegation import (
     MAX_DELEGATED_OBJECTIVE_CHARS,
     Delegations,
 )
-from vanthor.memory.store import Scope
+from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
 from vanthor.tools.base import RiskLevel, Tool, ToolContext
 
 # The error code a model is shown when a delegation queued nothing. The
@@ -53,8 +53,10 @@ _MAX_ROLE_CHARS = 200
 class DelegateArguments(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    # A name, and nothing that is not one: what a model writes here goes
+    # into a refusal's audit record and onto a terminal.
     agent: str = Field(
-        min_length=1,
+        pattern=IDENTIFIER_PATTERN,
         max_length=64,
         description="The name of the agent to hand the work to. One of the names listed.",
     )
@@ -108,6 +110,17 @@ def delegate_tool(
 
     def handler(arguments: DelegateArguments, context: ToolContext) -> dict[str, object]:
         objective = clean(arguments.task)
+        if len(objective) > MAX_DELEGATED_OBJECTIVE_CHARS:
+            # The text was within the bound as written (the arguments were
+            # validated) and is past it now: cleaning replaced something in
+            # it by a longer marker. Said as what it is, before the store
+            # answers with a sentence about a length the model kept to. It
+            # is not cut instead: a request with its end missing is a
+            # different request.
+            raise DelegationRefused(
+                "nothing was delegated: the task text is too long once the secrets in it "
+                "are replaced by their markers. Write the task without them, or shorter"
+            )
         answer = port.delegate(
             scope,
             task_id,

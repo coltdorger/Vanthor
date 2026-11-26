@@ -681,6 +681,7 @@ class SQLiteAgentStore:
         *,
         agent_id: str | None = None,
         skip_agents: Collection[str] = (),
+        skip_tasks: Collection[str] = (),
     ) -> TaskRecord | None:
         key = (scope.user_id, scope.workspace_id)
         with self._database.transaction(write=False) as connection:
@@ -704,7 +705,11 @@ class SQLiteAgentStore:
                     (*key, _stamp(self._clock()), agent_id, agent_id, *key, *key, *key),
                 )
             found = next(
-                (str(row[0]) for row in cursor if row[1] not in skip_agents and row[1] not in held),
+                (
+                    str(row[0])
+                    for row in cursor
+                    if row[1] not in skip_agents and row[1] not in held and row[0] not in skip_tasks
+                ),
                 None,
             )
             cursor.close()
@@ -864,6 +869,9 @@ class SQLiteAgentStore:
             if delegated:
                 status, error_code, error_message = "queued", "", ""
                 attempts, delay = task.attempts - 1, 0.0
+                # The attempt is given back, and the run's row and the audit
+                # record say so: ``counted`` means "used up an attempt".
+                counted = False
             elif completed:
                 status, error_code, error_message = "completed", "", ""
             elif handed_back and hand_backs >= MAX_HAND_BACKS:
@@ -1289,6 +1297,7 @@ def insert_task(
     trigger_id: str = "",
     source: TaskRecord | None = None,
     delegation: Mapping[str, object] | None = None,
+    delegated_by: TaskRecord | None = None,
 ) -> str:
     """Add a queued task and its audit record, inside the caller's write
     transaction. The one place a task row is created, whoever queues it: a
@@ -1302,13 +1311,22 @@ def insert_task(
 
     ``delegation`` is what the audit record of a delegated task says about
     where it came from (ADR-0021). The store that delegates works it out,
-    under the same write lock, and writes the delegation's own row."""
+    under the same write lock, and writes the delegation's own row.
+
+    ``delegated_by`` is the task whose run delegated the new one. The new
+    task is part of that task's chain: it carries the same first task and
+    the same depth (a delegation is not a follow-up, so it is not deeper).
+    So the tasks a trigger queues and the tasks a run delegates are counted
+    in one chain, and neither starts the other's bounds afresh."""
     key = (scope.user_id, scope.workspace_id)
     task_id = f"tsk_{uuid.uuid4().hex[:16]}"
     attempts = agent.config.max_attempts if max_attempts is None else max_attempts
     chained = bool(trigger_id) and source is not None
     root = (source.chain_root or source.id) if chained and source is not None else ""
     depth = source.chain_depth + 1 if chained and source is not None else 0
+    if delegated_by is not None and not chained:
+        root = delegated_by.chain_root or delegated_by.id
+        depth = delegated_by.chain_depth
     (sequence,) = connection.execute(_SQL_NEXT_QUEUE_SEQ, key).fetchone()
     connection.execute(
         _SQL_INSERT_TASK,
@@ -1413,7 +1431,8 @@ def fire_triggers(
                     why = (
                         "chain_limit",
                         f"the chain that began with task {root} already has {MAX_CHAIN_TASKS} "
-                        "triggered tasks, and that is as many as one chain may have",
+                        "triggered or delegated tasks, and that is as many as one chain may "
+                        "have",
                     )
                 elif target is None or target.status != "enabled":
                     why = (
@@ -1696,8 +1715,17 @@ def _run_record(row: tuple[object, ...]) -> RunRecord:
 def _metrics(agent_id: str, tasks: dict[str, int], runs: list[RunRecord]) -> AgentMetrics:
     """Add up one agent's runs. Amounts are added as decimals, per currency."""
     in_progress = [run for run in runs if run.outcome == RUNNING]
-    handed_back = [run for run in runs if run.outcome != RUNNING and not run.counted]
-    ended = [run for run in runs if run.outcome != RUNNING and run.counted]
+    # A run that completed and was not counted delegated (ADR-0021): its
+    # attempt was given back, and it is a run like any other in every sum
+    # here. A hand-back never completed.
+    ended = [
+        run for run in runs if run.outcome != RUNNING and (run.counted or run.outcome == COMPLETED)
+    ]
+    handed_back = [
+        run
+        for run in runs
+        if run.outcome != RUNNING and not run.counted and run.outcome != COMPLETED
+    ]
     abandoned = [run for run in ended if run.outcome == ABANDONED]
     completed = [run for run in ended if run.outcome == COMPLETED]
     timed = [

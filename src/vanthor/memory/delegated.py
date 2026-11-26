@@ -28,8 +28,12 @@ MAX_SHOWN_OBJECTIVE_CHARS = 500
 # answer for a whole one.
 CUT_MARK = " [cut]"
 
-# ``removed``: the child's row is gone (a prune took it).
-ChildStatus = Literal["queued", "running", "completed", "failed", "cancelled", "removed"]
+# ``removed``: the child's row is gone (a prune took it). ``unreadable``:
+# the stored row that links the child to its parent is not valid, so
+# nothing of the child is passed on.
+ChildStatus = Literal[
+    "queued", "running", "completed", "failed", "cancelled", "removed", "unreadable"
+]
 
 
 class DelegatedResult(BaseModel):
@@ -40,8 +44,9 @@ class DelegatedResult(BaseModel):
 
     task_id: str
     agent_id: str
-    # Which of the parent's runs delegated it.
-    parent_run: int = Field(ge=1)
+    # Which of the parent's runs delegated it, from 1. 0: not known (the
+    # stored row is unreadable).
+    parent_run: int = Field(ge=0)
     status: ChildStatus
     # What the child was asked: the parent's own earlier words.
     objective: str = ""

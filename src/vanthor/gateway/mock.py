@@ -93,11 +93,15 @@ _DELEGATE = re.compile(
 )
 _DELEGATED = re.compile(
     r"<<<VANTHOR_DELEGATED (\d+) ([0-9a-f]+) \| agent: (\S+) \| task: (\S+) "
-    r"\| status: (\w+)>>>\n"
-    r"(.*?)\n<<<END_VANTHOR_DELEGATED \1 \2>>>",
+    r"\| status: (\w+)[^\n]*>>>\n"
+    r"(.*?)<<<END_VANTHOR_DELEGATED \1 \2>>>",
     re.DOTALL,
 )
-_DELEGATED_ANSWER = re.compile(r"^ANSWERED:\n(.*)\Z", re.DOTALL | re.MULTILINE)
+# The answer is what is between the ANSWER delimiters that carry the
+# block's own number and token, and nothing else.
+_DELEGATED_ANSWER = (
+    "<<<VANTHOR_DELEGATED_ANSWER {0} {1}>>>\n(.*?)\n<<<END_VANTHOR_DELEGATED_ANSWER {0} {1}>>>"
+)
 
 
 def _estimate_tokens(request: ModelRequest) -> int:
@@ -155,8 +159,8 @@ def _answer_from_delegated(messages: Sequence[Message]) -> str | None:
         block = _DELEGATED.search(message.text)
         if block is None:
             continue
-        _, _, agent, task, status, body = block.groups()
-        answer = _DELEGATED_ANSWER.search(body)
+        number, token, agent, task, status, body = block.groups()
+        answer = re.search(_DELEGATED_ANSWER.format(number, token), body, re.DOTALL)
         if answer is None:
             return f"Agent {agent} gave no answer (task {task} is {status})."
         return f"Agent {agent} answered (task {task}): {answer.group(1)[:_MAX_QUOTE_CHARS]}"

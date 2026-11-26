@@ -174,7 +174,7 @@ behaviour the mock provider can't show (ADR-0021, section 13 and decision 16).
 
 | Objective (FOUNDATION §6.9) | Status |
 |---|---|
-| Task delegation | 🟡 slice 1. A `delegate` tool, built by the worker for one claimed task. An agent may ask only the agents a person listed for it (`agents create \| update --delegate-to`, confirmed and audited). The queue decides, in one transaction with the audit record. At most 2 deep, 1 per run, 4 per task, 8 tasks per tree, and never an agent already above the task |
+| Task delegation | 🟡 slice 1. A `delegate` tool, built by the worker for one claimed task. An agent may ask only the agents a person listed for it (`agents create \| update --delegate-to`, confirmed and audited). The queue decides, in one transaction with the audit record. At most 2 deep, 1 per run, 4 per task, 8 tasks per tree, and never an agent already above the task. Triggers and delegations share one chain: one queued task leads to at most 10 more (review fix, ADR-0021 section 14) |
 | Parent and child executions | 🟡 slice 1. A delegated task names the task and the run that asked. The asking run ends, its task goes back to the queue, is not due while a child is unfinished, and is run again from the beginning with each child's answer as marked, cleaned and bounded data. No run is suspended: the runtime can't do that (ADR-0021, section 8) |
 | Specialized agents | 🟡 slice 1: an agent's description is its role, shown to the model that chooses. Its tools, instructions, model and limits make it a specialist. Templates: planned |
 | Resource allocation | 🟡 slice 1. Delegated work gets the tools and approvals both agents have and the smaller of every limit, stored on the child as a ceiling. The agent the tree began with pays for every run in it. An agent with a budget of its own can't be delegated to yet. Shares per child: slice 2 |
@@ -185,7 +185,9 @@ behaviour the mock provider can't show (ADR-0021, section 13 and decision 16).
 | Shared project context | ⬜ slice 4. Agents of a workspace already read the same project knowledge (v0.3). Writing to it is not built |
 | Conflict resolution | ⬜ slice 4 |
 
-**Waiting on the founder** (ADR-0021, "Decisions for the founder", 1 to 16): **how a parent
+**Waiting on the founder** (ADR-0021, "Decisions for the founder", 1 to 18. 17 and 18 are
+from the review: a withdrawn delegation failing the work still queued for it, and one count
+for triggers and delegations): **how a parent
 waits (its task is run again, the decision a later slice can't cheaply undo)**, who may
 delegate to whom (a stored list, four gates in all), **whose budget pays (the agent the tree
 began with)**, authority only narrowing at run time, the bounds, what a parent's next run is
@@ -195,4 +197,8 @@ agent's triggers**, a waiting parent having no deadline, a failed parent not can
 children, a refusal being an audit record, how verification should be built, `vanthor run`
 not being able to delegate, and **trying slice 1 with a real model before slice 2**.
 
-**Agent:** Claude Code. The plan and slice 1 are on `feat/v06-plan`, waiting for review.
+**Agent:** Claude Code. The plan and slice 1 are on `feat/v06-plan` (PR #70), with the fixes
+of its review (ADR-0021, section 14: an unbounded loop of a trigger and a delegation list,
+a held task holding its agent's queue, authority revoked after a delegation, an unreadable
+delegation row, and two flaky tests). Two more decisions for the founder came out of it
+(17 and 18).

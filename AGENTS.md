@@ -154,7 +154,12 @@ builds a `delegate` tool, for the one task it holds, with that task's lease toke
 chooses a name out of the stored list and writes the request: the store decides everything
 else (`memory/sqlite_delegation.py`), in one transaction with its audit record, and a child is
 inserted through `insert_task` like every other task. Delegated work never gets a tool, an
-approval or a limit beyond what both agents have (`memory.delegation.narrowed`), and another
+approval or a limit beyond what both agents have (`memory.delegation.narrowed`), and when it
+runs it is narrowed again by what every agent above it may do then (`narrowed_by_tree`):
+never run a delegated task from its stored ceiling alone. A delegated task is in its parent's
+chain (`insert_task(delegated_by=...)`), so that triggers and delegations share one count: a
+new way to queue a task must join that count, not start one. A task that can't start for a
+reason of its tree is passed over as a task (`skip_tasks`), never as its agent. Another
 agent's answer reaches a run only through `memory.delegated.prepared` (cleaned, then cut) and
 the context builder's frame, as data. The bounds in `memory/delegation.py` are constants: a
 change to one is an ADR (ADR-0021).

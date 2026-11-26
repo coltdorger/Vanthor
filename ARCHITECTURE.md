@@ -702,13 +702,14 @@ vanthor agents run-due                                  (cli/worker.py)
       registry: registered, exposed, granted by the policy, as for any tool
       memory/sqlite_delegation.py, one write transaction:
         T still claimed with this token?  math in lead's stored list?  enabled?  not above T?
-        depth, per run, per task, per tree within bounds?  math without a budget of its own?
+        depth, per run, per task, per tree, per chain within bounds?  math without a budget?
           no  ─► delegation.refused audit record, and the model is told why
           yes ─► agent_tasks (child C) + agent_delegations (parent, run, root, payer, ceiling)
                  + task.enqueued audit record, actor `delegation`
     the run ends ─► finish: the run row is completed, T goes back to `queued`
   T is not due while C is queued or running
-  claim C: math's configuration narrowed by the stored ceiling, paid by the tree's first agent
+  claim C: math's configuration narrowed by the stored ceiling and by what lead may do now,
+           paid by the tree's first agent
   claim T, run 2: a fresh run, shown C's objective and answer as delimited data ─► T completed
 ```
 
@@ -728,9 +729,23 @@ vanthor agents run-due                                  (cli/worker.py)
   beginning and remembers nothing of the first except what it delegated and what came back.
   ADR-0021, section 8 compares this with a child inside the tool call, a separate
   continuation task, and waiting for a runtime that can suspend.
+- **One chain for triggers and delegations.** A delegated task carries its parent's
+  `chain_root` and `chain_depth` (`insert_task(delegated_by=...)`), and a delegation into a
+  chain of `MAX_CHAIN_TASKS` tasks is refused. Without this a trigger that answers a
+  delegated task with a task that delegates again starts a new tree and a new chain each
+  time round, and neither bound is ever reached (ADR-0021, section 14).
+- **The ceiling is a snapshot, so it is not used alone.** The worker reads the delegations
+  above a task (`lineage`) and narrows the run by the stored ceiling and by the current
+  configuration of every agent above (`narrowed_by_tree`). An agent above that is switched
+  off makes the task wait. A delegation that was withdrawn fails it. A row that can't be
+  read fails it too, and is shown as `unreadable` by the views.
+- **A task held by its tree is passed over as a task.** `next_due(skip_tasks=...)`: the
+  worker keeps agents it can't set up and single tasks it can't start apart, so one
+  delegated task that waits for its payer does not hold its agent's other work.
 - **An answer from another agent is untrusted data.** It is cleaned of the workspace's
   secrets and then cut (`memory.delegated.prepared`), and rendered by the context builder in
-  a frame with a per-request nonce that says what it is (`render_delegated`). It is a
+  a frame with a per-request nonce that says what it is (`render_delegated`), the request
+  and the answer each between delimiters of their own. It is a
   message, never part of the system prompt, and the tools, policy and limits of the run that
   reads it were fixed before it was read.
 - **Budget.** `agent_delegations.payer_agent_id` is the agent the tree began with. The

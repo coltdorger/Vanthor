@@ -470,7 +470,9 @@ class RunRecord(_Frozen):
     finished_at: datetime | None = None
     # ``running``, ``abandoned``, or the execution's terminal state.
     outcome: str
-    # Whether it used up one of the task's attempts.
+    # Whether it used up one of the task's attempts. False for a run that
+    # was handed back, and for one that completed by delegating (ADR-0021):
+    # its task went back to the queue with the attempt given back.
     counted: bool = True
     execution_id: str = ""
     error_code: str = ""
@@ -676,11 +678,14 @@ class TaskQueue(Protocol):
         *,
         agent_id: str | None = None,
         skip_agents: Collection[str] = (),
+        skip_tasks: Collection[str] = (),
     ) -> TaskRecord | None:
         """The task a worker would claim next, changing nothing: the oldest
         queued task of an enabled agent whose time has come. ``skip_agents``
         names agents whose tasks are passed over (a worker that could not
-        set up one agent's runs goes on with the others). The tasks of an
+        set up one agent's runs goes on with the others), and ``skip_tasks``
+        single tasks (one that can't start for a reason of its own, which
+        says nothing about its agent's other tasks). The tasks of an
         agent that runs one at a time are passed over while one is running."""
         ...
 

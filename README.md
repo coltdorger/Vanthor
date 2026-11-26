@@ -64,7 +64,7 @@ demonstrated too:
 | `vanthor agents schedule add tick reporter "every 15m" "Calculate 6 times 7" --start-now`, then `vanthor agents run-due` | A schedule queues its task by itself and the worker runs it. Run `run-due` again: nothing is queued twice |
 | `vanthor agents log TASK_ID` | What a background run did, event by event, after the fact. Secrets are removed before anything is stored |
 | `vanthor agents create checker --tool calculator`, `vanthor agents trigger add checked reporter completed checker "Calculate 3 plus 4"`, `vanthor agents enqueue reporter "..."`, then `vanthor agents run-due` | When the reporter's task completes, the checker's task is queued and run by the same start |
-| `vanthor agents create lead --tool delegate --tool calculator --delegate-to math`, `vanthor agents enqueue lead "Ask math to calculate 17 times 25"`, `vanthor agents run-due`, then `vanthor agents tree TASK_ID` | One agent asks another, waits in the queue, and answers with what came back. The tree shows which run asked whom (needs `delegate` in `VANTHOR_ALLOWED_TOOLS`, see below) |
+| `vanthor agents create lead --tool delegate --tool calculator --delegate-to math`, `vanthor agents enqueue lead "Ask math to calculate 17 times 25"`, `vanthor agents run-due`, then `vanthor agents tree TASK_ID` | One agent asks another, waits in the queue, and answers with what came back. The tree shows which run asked whom (needs `delegate` in `VANTHOR_ALLOWED_TOOLS`, or a rule for it in the workspace's stored policy if it has one, see below) |
 | `vanthor audit list` and `vanthor audit verify` | Every policy decision, approval and policy change of this workspace, in a hash-chained log |
 
 ## Quick start
@@ -370,8 +370,12 @@ vanthor agents update lead --no-delegates  # it can ask nobody any more
 
 - **Delegated work never has more authority than the agent that asked.** It gets the tools
   and approvals both agents have and the smaller of every limit, and is paid for by the
-  agent the tree began with. A run can ask one agent, a task four times, a tree holds at
-  most 8 tasks and is 2 deep. A run that asked ends, and its task is run again from the
+  agent the tree began with. What you take from an agent afterwards is taken from the work
+  still queued on its behalf, and taking an agent off the list fails that work. A run can
+  ask one agent, a task four times, a tree holds at most 8 tasks and is 2 deep, and one
+  queued task leads to at most 10 more, by delegations and triggers together. An agent
+  you list can pass work on to the agents in *its* list: `--delegate-to` prints where a
+  list leads. A run that asked ends, and its task is run again from the
   beginning once the answer is there: the answer is shown to it as data from another
   agent, not as instructions. Tried with the mock provider only (ADR-0021).
 

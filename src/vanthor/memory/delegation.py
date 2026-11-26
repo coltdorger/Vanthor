@@ -31,6 +31,22 @@ tasks one tree may hold (:data:`MAX_TREE_TASKS`). An agent that is already
 above a task in its tree is refused as a target, so no loop of agents can
 form.
 
+**A delegated task belongs to its parent's chain.** A trigger (ADR-0020,
+slice 3) can queue a task when a delegated task ends, and that task can
+delegate again: two mechanisms, each with bounds that the other one would
+start afresh. So there is one count for both. A delegated task carries its
+parent's chain (the task a person or a schedule queued, and how many
+follow-ups deep it is), and a chain holds at most ``MAX_CHAIN_TASKS`` tasks
+however they came to be. A delegation into a full chain is refused
+(``chain_limit``), and a trigger after a delegated task meets the depth and
+the count its parent's chain already has.
+
+**The ceiling is a floor of caution, not the whole check.** It is what the
+asking run could do *when it asked*. When the child runs, it is narrowed
+once more by what every agent above it in the tree may do *now*
+(:func:`narrowed_by_tree`): a tool, an approval or a limit a person has
+taken away since is taken away from work that is still queued.
+
 **A task that delegated is not over.** The runtime can't suspend a run
 (ADR-0020, section 12.6), so the run *ends*, and its task goes back to the
 queue instead of being completed. It is not due while a child of it is
@@ -41,6 +57,7 @@ data (:mod:`vanthor.memory.delegated`).
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import datetime
 from decimal import Decimal
 from typing import Literal, Protocol, runtime_checkable
@@ -167,6 +184,26 @@ def authority_of(config: AgentConfig, ceiling: Authority | None = None) -> Autho
     )
 
 
+def narrowed_by_tree(
+    config: AgentConfig, ceiling: Authority | None, above: Iterable[AgentConfig]
+) -> AgentConfig:
+    """``config`` as a delegated task's run may use it *now*: under the
+    ceiling that was stored when it was delegated, and under what each agent
+    above it in its tree may do today (``above``, in any order).
+
+    The stored ceiling alone is a snapshot. A person who takes a tool or an
+    approval from the delegating agent, or lowers a limit of it, after the
+    child was queued and before it ran, means it for that child too. And
+    since every step only narrows, the order of ``above`` does not matter,
+    and an agent that was *given* more since changes nothing: the stored
+    ceiling still holds.
+    """
+    result = narrowed(config, ceiling)
+    for other in above:
+        result = narrowed(result, authority_of(other))
+    return result
+
+
 class DelegationRecord(_Frozen):
     """That a task was delegated, by which run of which task, and under
     what. One row per child, written with the child."""
@@ -205,6 +242,8 @@ class DelegationRecord(_Frozen):
 # already above this task in its tree. ``target_budget``: it has a budget
 # of its own, and one run can't be counted against two agents yet.
 # ``depth_limit``, ``run_limit``, ``task_limit``, ``tree_limit``: a bound.
+# ``chain_limit``: the chain this task belongs to (follow-ups a trigger
+# queued and tasks that were delegated, counted together) is full.
 # ``objective``: empty or too long. ``claim_lost``: the run that called is
 # no longer the one that holds the task.
 RefusalReason = Literal[
@@ -216,6 +255,7 @@ RefusalReason = Literal[
     "run_limit",
     "task_limit",
     "tree_limit",
+    "chain_limit",
     "objective",
     "claim_lost",
 ]
@@ -246,6 +286,9 @@ class TreeNode(_Frozen):
     depth: int = Field(default=0, ge=0)
     # True: queued, and not due because a child of it is unfinished.
     waiting: bool = False
+    # True: the stored row that says who delegated this task can't be read.
+    # What is shown of where it hangs in the tree is then a best guess.
+    unreadable: bool = False
     error_code: str = ""
     created_at: datetime | None = None
     finished_at: datetime | None = None

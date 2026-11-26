@@ -20,6 +20,7 @@ import pytest
 
 from vanthor.cli import budget as budget_cli
 from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK, EXIT_USAGE, main
+from vanthor.memory.agents import MAX_CHAIN_DEPTH, MAX_CHAIN_TASKS
 from vanthor.memory.delegation import MAX_TREE_TASKS
 from vanthor.memory.sqlite import LATEST_VERSION, MIGRATIONS
 from vanthor.security.secrets import RESERVED_VARIABLES
@@ -302,7 +303,10 @@ def test_a_child_gets_only_the_tools_its_parent_had(db):
     assert created["data"]["tools"] == []
     assert created["data"]["limits"]["max_iterations"] == 5  # the smaller of 5 and 8
     assert "tool.requested" not in [e["type"] for e in events(child["task"])]
-    assert "425" not in json.dumps(shown("agents", "task", lead))
+    # Asserted on the answers themselves. (A search for the digits "425" in
+    # a dump that holds random hex IDs fails every twentieth run.)
+    assert "The result is" not in str(shown("agents", "task", child["task"])["result"])
+    assert "The result is" not in str(shown("agents", "task", lead)["result"])
     # A task a person queues for `math` itself has its tool as before.
     own = enqueue("math", "Calculate 25 multiplied by 17")
     assert run_due()[0] == EXIT_OK
@@ -406,7 +410,7 @@ def test_delegated_work_does_not_run_when_it_could_be_held_to_no_budget(db, tmp_
     ok("agents", "disable", "lead")
     code, summary, err = run_due()
     assert code == EXIT_EXECUTION_FAILED and summary["tasks"] == []
-    assert "does not run without the agent that pays" in err
+    assert "does not run while an agent it was delegated for is off" in err
     ok("agents", "enable", "lead", "--yes")
     code, summary, _err = run_due()
     assert code == EXIT_OK
@@ -480,3 +484,322 @@ def test_looking_at_a_tree_in_an_older_database_migrates_nothing(db, monkeypatch
     assert run_due()[0] == EXIT_OK
     assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)]
     assert shown("agents", "task", task)["result"] == "The result is 4."
+
+
+# ================================================================ review fixes (ADR-0021, section 14)
+def tasks_of(db: Path) -> list[tuple]:
+    return raw(
+        db,
+        "SELECT id, agent_id, status, chain_root, chain_depth FROM agent_tasks ORDER BY queue_seq",
+    )
+
+
+def test_a_trigger_that_answers_delegated_work_with_more_delegation_ends(db):
+    """H1. `lead` may delegate to `math`, and a trigger queues a task for
+    `lead` whenever a task of `math` completes. Each mechanism began the
+    other's bounds afresh: 240 runs and 80 trees from one task, with no
+    refusal, and no end. A delegated task is now part of its parent's chain,
+    so the trigger meets the depth the chain already has."""
+    team()
+    ok(
+        "agents",
+        "trigger",
+        "add",
+        "again",
+        "math",
+        "completed",
+        "lead",
+        "Ask math to calculate 2 multiplied by 3",
+        "--yes",
+    )
+    first = enqueue()
+    runs = 0
+    for _start in range(12):
+        _code, summary, _err = run_due("--max-tasks", "20")
+        runs += len(summary["tasks"])
+        if not summary["tasks"]:
+            break
+    else:
+        pytest.fail("the queue never became empty")
+    tasks = tasks_of(db)
+    # One task a person queued, and what it led to: bounded by the chain.
+    assert len(tasks) <= 1 + MAX_CHAIN_TASKS
+    assert {status for _id, _agent, status, _root, _depth in tasks} == {"completed"}
+    assert tasks[0][0] == first and tasks[0][3:] == ("", 0)
+    assert {root for _id, _agent, _status, root, _depth in tasks[1:]} == {first}
+    assert max(depth for *_rest, depth in tasks) == MAX_CHAIN_DEPTH
+    # Every delegated task has its parent's depth, every follow-up one more.
+    assert [(agent, depth) for _id, agent, _status, _root, depth in tasks] == [
+        ("lead", 0),
+        ("math", 0),
+        ("lead", 1),
+        ("math", 1),
+        ("lead", 2),
+        ("math", 2),
+        ("lead", 3),
+        ("math", 3),
+    ]
+    # Each task ran once, and each of lead's twice: bounded work.
+    assert runs == 12
+    # The end is said, not silent: the trigger that would have gone on.
+    (skipped,) = [r for r in audit() if r["type"] == "trigger.skipped"]
+    assert skipped["data"]["reason"] == "depth_limit"
+    assert skipped["data"]["source_task"] == tasks[-1][0]
+    # And nothing is left that a later start would pick up.
+    code, summary, _err = run_due()
+    assert code == EXIT_OK and summary["tasks"] == []
+    assert len(tasks_of(db)) == len(tasks)
+
+
+def test_a_child_held_by_its_tree_does_not_hold_its_agents_other_tasks(db):
+    """M1. The agent that pays is switched off. Its delegated task waits,
+    at the head of `math`'s queue, and `math`'s own task behind it runs."""
+    team()
+    lead = enqueue()
+    assert run_due("--max-tasks", "1")[0] == EXIT_OK
+    (child,) = shown("agents", "task", lead)["delegated"]
+    ok("agents", "disable", "lead")
+    own = enqueue("math", "Calculate 2 multiplied by 3")
+    code, summary, err = run_due()
+    # Exit 1: work that was due did not start. But the other task ran.
+    assert code == EXIT_EXECUTION_FAILED
+    assert [(t["task"], t["status"]) for t in summary["tasks"]] == [(own, "completed")]
+    assert f"task {child['task']} of agent math was not started and is still queued" in err
+    assert "the agent's other tasks go on" in err
+    assert shown("agents", "task", own)["result"] == "The result is 6."
+    assert shown("agents", "task", child["task"])["status"] == "queued"
+    # Switched on again, the tree goes on.
+    ok("agents", "enable", "lead", "--yes")
+    code, summary, _err = run_due()
+    assert code == EXIT_OK
+    assert [t["status"] for t in summary["tasks"]] == ["completed", "completed"]
+
+
+def test_a_child_whose_payer_has_no_budget_left_does_not_hold_its_agents_other_tasks(
+    db, tmp_path, monkeypatch
+):
+    """M1, for the budget. `lead` pays and has nothing left. The task done
+    on its behalf waits. `math`'s own task is not `lead`'s to pay for."""
+    prices(tmp_path, monkeypatch)
+    team("--tool", "calculator", "--budget-day", "5", "--max-cost", "1")
+    lead = enqueue()
+    assert run_due("--max-tasks", "1")[0] == EXIT_OK
+    (child,) = shown("agents", "task", lead)["delegated"]
+    ok("agents", "update", "lead", "--budget-day", "0", "--max-cost", "1", "--yes")
+    own = enqueue("math", "Calculate 2 multiplied by 3")
+    code, summary, err = run_due()
+    assert code == EXIT_EXECUTION_FAILED
+    assert [(t["task"], t["status"]) for t in summary["tasks"]] == [(own, "completed")]
+    assert [(o["agent"], o["task"]) for o in summary["over_budget"]] == [("lead", child["task"])]
+    assert f"task {child['task']} of agent math was not started" in err
+    assert shown("agents", "task", child["task"])["status"] == "queued"
+    # A specialist given a budget of its own after the fact: the same.
+    ok("agents", "update", "lead", "--budget-day", "5", "--max-cost", "1", "--yes")
+    ok("agents", "update", "math", "--budget-day", "5", "--max-cost", "1", "--yes")
+    other = enqueue("math", "Calculate 3 multiplied by 3")
+    code, summary, err = run_due()
+    assert code == EXIT_EXECUTION_FAILED
+    assert [(t["task"], t["status"]) for t in summary["tasks"]] == [(other, "completed")]
+    assert "can't be counted against two budgets" in err
+
+
+def approving_team() -> str:
+    """The calculator needs approval in this workspace, and both agents were
+    given it beforehand. Returns lead's task, after the run that delegated."""
+    ok("policy", "require-approval", "calculator", "--yes")
+    ok("policy", "allow", "delegate", "--yes")
+    ok("agents", "create", "math", "--tool", "calculator", "--approve", "calculator", "--yes")
+    ok(
+        "agents",
+        "create",
+        "lead",
+        "--tool",
+        "delegate",
+        "--tool",
+        "calculator",
+        "--approve",
+        "calculator",
+        "--delegate-to",
+        "math",
+        "--yes",
+    )
+    lead = enqueue()
+    code, summary, err = run_due("--max-tasks", "1")
+    assert code == EXIT_OK and [t["status"] for t in summary["tasks"]] == ["delegated"], err
+    return lead
+
+
+def test_an_approval_taken_from_the_delegating_agent_is_taken_from_queued_work(db):
+    """M2. The ceiling stored with a delegation is what the asking run could
+    do then. A person who revokes afterwards means the work still queued."""
+    lead = approving_team()
+    (child,) = shown("agents", "task", lead)["delegated"]
+    stored = raw(db, "SELECT authority FROM agent_delegations")[0][0]
+    assert json.loads(stored)["preapproved_from"] == {"calculator": "(built-in)"}
+    ok("agents", "update", "lead", "--no-approve", "--yes")
+    assert run_due("--max-tasks", "1")[1]["tasks"][0]["task"] == child["task"]
+    # The stored ceiling still says "approved". The run was held to what
+    # `lead` may do now: the call was declined, and nothing was calculated.
+    assert raw(db, "SELECT authority FROM agent_delegations")[0][0] == stored
+    kinds = [e["type"] for e in events(child["task"])]
+    assert "approval.resolved" in kinds and "tool.completed" not in kinds
+    assert shown("agents", "task", child["task"])["result"] != ANSWER
+    approvals = [r for r in audit() if r["type"].startswith("approval.")]
+    assert [r["type"] for r in approvals] == ["approval.declined"]
+
+
+def test_a_tool_or_a_limit_taken_from_the_delegating_agent_is_taken_from_queued_work(db):
+    lead = approving_team()
+    (child,) = shown("agents", "task", lead)["delegated"]
+    ok(
+        "agents",
+        "update",
+        "lead",
+        "--no-approve",
+        "--tool",
+        "delegate",
+        "--max-iterations",
+        "3",
+        "--yes",
+    )
+    assert shown("agents", "show", "lead")["config"]["tools"] == ["delegate"]
+    assert run_due("--max-tasks", "1")[1]["tasks"][0]["task"] == child["task"]
+    (created,) = [e for e in events(child["task"]) if e["type"] == "execution.created"]
+    assert created["data"]["tools"] == []
+    assert created["data"]["limits"]["max_iterations"] == 3
+    assert "tool.requested" not in [e["type"] for e in events(child["task"])]
+
+
+def test_a_withdrawn_delegation_fails_the_work_that_is_still_queued(db):
+    """M2, the list itself. `lead` may no longer ask `math`: what it asked
+    and `math` has not begun is not done. Failed, not left waiting: the
+    parent then runs again and is told, instead of waiting for ever."""
+    lead = approving_team()
+    (child,) = shown("agents", "task", lead)["delegated"]
+    ok("agents", "update", "lead", "--no-delegates", "--yes")
+    own = enqueue("math", "Calculate 2 multiplied by 3")
+    code, summary, _err = run_due()
+    assert code == EXIT_EXECUTION_FAILED
+    by_task = {t["task"]: t for t in summary["tasks"]}
+    assert (by_task[child["task"]]["status"], by_task[child["task"]]["error_code"]) == (
+        "failed",
+        "delegation_revoked",
+    )
+    assert "execution.created" not in [e["type"] for e in events(child["task"])]
+    assert "withdrawn" in shown("agents", "task", child["task"])["error_message"]
+    assert by_task[own]["status"] == "completed"
+    # The parent did not wait for ever: it ran again and was told. (It can
+    # calculate, and can't delegate any more, so it answered by itself.)
+    assert by_task[lead]["status"] == "completed"
+    (told,) = [e for e in events(lead) if e["type"] == "delegation.results"]
+    assert [(r["task"], r["status"]) for r in told["data"]["results"]] == [
+        (child["task"], "failed")
+    ]
+    assert shown("agents", "task", lead)["result"] == ANSWER
+
+
+def test_a_delegation_row_that_can_not_be_read_fails_its_task_and_is_shown_as_that(db):
+    """M3. The row was never failed: the child stayed queued, `math`'s
+    queue was passed over at every start, the parent waited for ever, and
+    `agents task` and `agents tree` ended with an error."""
+    team()
+    lead = enqueue()
+    assert run_due("--max-tasks", "1")[0] == EXIT_OK
+    (child,) = shown("agents", "task", lead)["delegated"]
+    raw(db, "UPDATE agent_delegations SET created_at = 'not a date'")
+    own = enqueue("math", "Calculate 2 multiplied by 3")
+    # Looking still works, and says what is wrong.
+    looked = shown("agents", "task", child["task"])
+    assert looked["delegated_by"]["unreadable"] is True
+    assert "not known" in ok("agents", "task", child["task"])
+    assert shown("agents", "task", lead)["delegated"] == [
+        {"task": child["task"], "agent": "math", "run": 1, "status": "unreadable"}
+    ]
+    for asked in (lead, child["task"]):
+        nodes = shown("agents", "tree", asked)["tasks"]
+        assert [(n["task"], n["unreadable"]) for n in nodes] == [
+            (lead, False),
+            (child["task"], True),
+        ]
+    assert "can't be read" in ok("agents", "tree", lead)
+    code, summary, _err = run_due()
+    assert code == EXIT_EXECUTION_FAILED
+    by_task = {t["task"]: t for t in summary["tasks"]}
+    assert (by_task[child["task"]]["status"], by_task[child["task"]]["error_code"]) == (
+        "failed",
+        "invalid_delegation",
+    )
+    assert "execution.created" not in [e["type"] for e in events(child["task"])]
+    # The specialist's own task ran, and the parent did not wait for ever:
+    # it ran again, and was shown nothing of a child it can't be sure of.
+    assert by_task[own]["status"] == "completed"
+    assert by_task[lead]["status"] == "completed"
+    assert shown("agents", "task", lead)["result"] == (
+        f"Agent math gave no answer (task {child['task']} is unreadable)."
+    )
+    code, summary, _err = run_due()
+    assert code == EXIT_OK and summary["tasks"] == []
+
+
+def test_a_person_is_shown_where_a_list_leads_beyond_the_agent_it_names(db):
+    """L1. `lead` lists `writer`, and `writer` lists `math`: a run of `lead`
+    can reach `math`, which its own list does not name."""
+    ok("agents", "create", "math", "--tool", "calculator", "--yes")
+    ok(
+        "agents",
+        "create",
+        "writer",
+        "--tool",
+        "delegate",
+        "--tool",
+        "calculator",
+        "--delegate-to",
+        "math",
+        "--yes",
+    )
+    code, _out, err = cli(
+        "agents",
+        "create",
+        "lead",
+        "--tool",
+        "delegate",
+        "--tool",
+        "calculator",
+        "--delegate-to",
+        "writer",
+        "--yes",
+    )
+    assert code == EXIT_OK
+    assert "writer: tools delegate, calculator; approved beforehand: none" in err
+    assert (
+        "and through writer, whose own list names it: math, with tools calculator; "
+        "approved beforehand: none" in err
+    )
+    # Without the tool to pass work on with, `writer` is where it ends.
+    code, _out, err = cli(
+        "agents", "create", "other", "--tool", "calculator", "--delegate-to", "writer", "--yes"
+    )
+    assert code == EXIT_OK and "and through writer" not in err
+
+
+def test_a_run_that_delegated_is_not_recorded_as_an_attempt(db):
+    """L2. The attempt is given back. The run's row and the audit record
+    said `counted` all the same."""
+    team()
+    lead = enqueue()
+    assert run_due()[0] == EXIT_OK
+    runs = {run["run"]: run for run in shown("agents", "task", lead)["runs"]}
+    assert (runs[1]["outcome"], runs[1]["counted"]) == ("completed", False)
+    assert (runs[2]["outcome"], runs[2]["counted"]) == ("completed", True)
+    ended = [
+        r["data"] for r in audit() if r["type"] == "task.finished" and r["data"]["task"] == lead
+    ]
+    assert [(r["run"], r["counted"], r["status"]) for r in ended] == [
+        (1, False, "queued"),
+        (2, True, "completed"),
+    ]
+    text = ok("agents", "task", lead)
+    assert "[delegated]" in text and "[handed back]" not in text
+    # It is a run all the same: the metrics count what it did.
+    (metrics,) = [m for m in shown("agents", "metrics")["agents"] if m["agent"] == "lead"]
+    assert (metrics["runs"], metrics["completed"], metrics["handed_back"]) == (2, 2, 0)

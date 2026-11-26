@@ -26,14 +26,20 @@ What is specific to this store:
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from pydantic import ValidationError
 
 from vanthor.core.errors import StorageError
-from vanthor.memory.agents import FINAL_STATUSES, AgentRecord, TaskRecord
+from vanthor.memory.agents import (
+    FINAL_STATUSES,
+    MAX_CHAIN_TASKS,
+    AgentRecord,
+    TaskRecord,
+)
 from vanthor.memory.audit import DELEGATION_REFUSED, AuditEntry
 from vanthor.memory.delegated import DelegatedResult
 from vanthor.memory.delegation import (
@@ -65,7 +71,7 @@ from vanthor.memory.sqlite_agents import (
     readable_version,
 )
 from vanthor.memory.sqlite_security import append_record
-from vanthor.memory.store import Scope
+from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
 
 _SQL_DELEGATION_COLUMNS = (
     "task_id, agent_id, parent_task_id, parent_agent_id, parent_run, root_task_id, depth, "
@@ -87,6 +93,18 @@ _SQL_COUNT_BY_RUN = (
 _SQL_COUNT_BY_PARENT = (
     "SELECT COUNT(*) FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
     "AND parent_task_id = ?"
+)
+# The tasks of one chain: the follow-ups a trigger queued and the tasks
+# that were delegated, counted together (the chain's first task is not in
+# it: its ``chain_root`` is empty).
+_SQL_COUNT_CHAIN = (
+    "SELECT COUNT(*) FROM agent_tasks WHERE user_id = ? AND workspace_id = ? AND chain_root = ?"
+)
+# Which tree a task is in, without reading the rest of its row: a view
+# still finds the tree when the row itself can't be used.
+_SQL_ROOT_OF = (
+    "SELECT root_task_id FROM agent_delegations "
+    "WHERE user_id = ? AND workspace_id = ? AND task_id = ?"
 )
 _SQL_COUNT_BY_ROOT = (
     "SELECT COUNT(*) FROM agent_delegations WHERE user_id = ? AND workspace_id = ? "
@@ -191,9 +209,12 @@ class SQLiteDelegationStore:
                             "task": parent.id,
                             "agent": parent.agent_id,
                             "run": parent.runs,
-                            # The name a model wrote, cut: it is recorded so
-                            # that a person can see what was tried.
-                            "target": agent_id[:64],
+                            # The name a model wrote: recorded so that a
+                            # person can see what was tried. One that does
+                            # not look like a name is recorded as its hash,
+                            # like a tool name is (ADR-0018): the log holds
+                            # no free text a model chose.
+                            "target": _recorded_name(agent_id),
                             "reason": reason,
                         },
                     ),
@@ -215,6 +236,7 @@ class SQLiteDelegationStore:
                 objective,
                 now=now,
                 actor=DELEGATION_ACTOR,
+                delegated_by=parent,
                 delegation={
                     "delegated_by_task": parent.id,
                     "delegated_by_agent": asking.id,
@@ -264,17 +286,52 @@ class SQLiteDelegationStore:
                 return None
             return _get_delegation(connection, scope, task_id)
 
+    def lineage(self, scope: Scope, task_id: str) -> tuple[DelegationRecord, ...]:
+        """The delegations above ``task_id``, its own first and then its
+        parent's, up to the tree's first task. Empty for a task nobody
+        delegated. Raises :class:`StorageError` for a row that can't be
+        read: whoever asks this is about to run the task."""
+        with self._database.transaction(write=False) as connection:
+            if readable_version(self._database, connection) < DELEGATION_VERSION:
+                return ()
+            rows: list[DelegationRecord] = []
+            step = _get_delegation(connection, scope, task_id)
+            # One more than a tree can be deep: a stored row that points
+            # back up is not followed forever.
+            for _ in range(MAX_DELEGATION_DEPTH + 1):
+                if step is None:
+                    break
+                rows.append(step)
+                step = _get_delegation(connection, scope, step.parent_task_id)
+            return tuple(rows)
+
     def results_for(self, scope: Scope, task_id: str) -> tuple[DelegatedResult, ...]:
         """What ``task_id``'s children have to show, in the order they were
         delegated: every child, over or not. Texts as they are stored: the
-        caller cleans and cuts them before a model is shown any."""
+        caller cleans and cuts them before a model is shown any.
+
+        A child whose delegation row can't be read is in it as
+        ``unreadable``, with nothing of its task: one bad row must not keep
+        its parent from running, and must not be passed on as if it were
+        sound."""
         key = (scope.user_id, scope.workspace_id)
         with self._database.transaction(write=False) as connection:
             if readable_version(self._database, connection) < DELEGATION_VERSION:
                 return ()
             results: list[DelegatedResult] = []
             for row in connection.execute(_SQL_CHILDREN, (*key, task_id, _READ_LIMIT)).fetchall():
-                child = _delegation(row)
+                try:
+                    child = _delegation(row)
+                except StorageError:
+                    results.append(
+                        DelegatedResult(
+                            task_id=_shown_id(row[0]),
+                            agent_id=_shown_id(row[1]),
+                            parent_run=_shown_count(row[4]),
+                            status="unreadable",
+                        )
+                    )
+                    continue
                 facts = connection.execute(_SQL_TASK_FACTS, (*key, child.task_id)).fetchone()
                 if facts is None:
                     results.append(
@@ -308,36 +365,36 @@ class SQLiteDelegationStore:
         """The delegation tree ``task_id`` is part of, its first task first,
         then every delegated task in the order it was queued. Empty when
         there is no such task. A task that was never part of a delegation is
-        a tree of one."""
+        a tree of one. A delegation row that can't be read is shown as
+        ``unreadable``, with what of it can be shown: this is a view, and
+        the row a person is looking for is likely that one."""
         key = (scope.user_id, scope.workspace_id)
         with self._database.transaction(write=False) as connection:
             if readable_version(self._database, connection) < DELEGATION_VERSION:
-                rows: list[DelegationRecord] = []
+                rows: list[tuple[DelegationRecord, bool]] = []
                 root = task_id
             else:
-                own = _get_delegation(connection, scope, task_id)
-                root = task_id if own is None else own.root_task_id
+                own = connection.execute(_SQL_ROOT_OF, (*key, task_id)).fetchone()
+                root = task_id if own is None else _shown_id(own[0])
                 rows = [
-                    _delegation(row)
+                    _delegation_for_view(row)
                     for row in connection.execute(_SQL_TREE, (*key, root, _READ_LIMIT)).fetchall()
                 ]
             first = _node(connection, scope, root, None)
             if first is None and not rows:
                 return ()
             nodes = [first or TreeNode(task_id=root, agent_id="", status="removed")]
-            for row in rows:
+            for row, readable in rows:
                 found = _node(connection, scope, row.task_id, row)
-                nodes.append(
-                    found
-                    or TreeNode(
-                        task_id=row.task_id,
-                        agent_id=row.agent_id,
-                        status="removed",
-                        parent_task_id=row.parent_task_id,
-                        parent_run=row.parent_run,
-                        depth=row.depth,
-                    )
+                node = found or TreeNode(
+                    task_id=row.task_id,
+                    agent_id=row.agent_id,
+                    status="removed",
+                    parent_task_id=row.parent_task_id,
+                    parent_run=row.parent_run,
+                    depth=row.depth,
                 )
+                nodes.append(node if readable else node.model_copy(update={"unreadable": True}))
         open_parents = {
             node.parent_task_id for node in nodes if node.status in {"queued", "running"}
         }
@@ -366,8 +423,13 @@ def _why_not(
     key = (scope.user_id, scope.workspace_id)
     if (
         asking is None
+        # Defence in depth: a claim is only given for an enabled agent, and
+        # a run under a ceiling without the tool is not shown the tool. A
+        # delegation is refused here all the same if either was got around.
+        or asking.status != "enabled"
         or named not in asking.config.delegates
         or DELEGATE_TOOL not in asking.config.tools
+        or (above is not None and DELEGATE_TOOL not in _ceiling_of(above).tools)
         or target is None
     ):
         # One answer for "not in the list", "no such agent" and "the list
@@ -424,6 +486,18 @@ def _why_not(
             f"the work this task is part of already has {in_tree} tasks, and that is as many "
             "as it may have",
         )
+    chain = parent.chain_root or parent.id
+    in_chain = int(connection.execute(_SQL_COUNT_CHAIN, (*key, chain)).fetchone()[0])
+    if in_chain >= MAX_CHAIN_TASKS:
+        # One count for what triggers queue and what runs delegate
+        # (ADR-0021, section 14): a trigger that answers a delegated task
+        # with a task that delegates again would otherwise begin a new tree
+        # each time round, and the tree's bound would never be reached.
+        return (
+            "chain_limit",
+            f"the work this task is part of already led to {in_chain} more tasks, and that "
+            "is as many as it may",
+        )
     if (target.config.budget_day, target.config.budget_month) != (None, None):
         # A delegated run is counted against the budget of the agent the
         # tree began with. This agent has a budget of its own, which that
@@ -437,19 +511,63 @@ def _why_not(
     return None
 
 
-def _ceiling(above: DelegationRecord | None) -> Authority | None:
-    """The ceiling the asking task itself runs under, or None for a task
-    nobody delegated. One that is not valid stops the delegation: its task
-    should not be running at all."""
-    if above is None:
-        return None
+def _ceiling_of(above: DelegationRecord) -> Authority:
+    """The ceiling a delegated task runs under. One that is not valid stops
+    the delegation: its task should not be running at all."""
     try:
         return above.ceiling()
     except ValueError as exc:
         raise StorageError(str(exc)) from exc
 
 
+def _ceiling(above: DelegationRecord | None) -> Authority | None:
+    """The same, or None for a task nobody delegated."""
+    return None if above is None else _ceiling_of(above)
+
+
+def _recorded_name(name: str) -> str:
+    """An agent's name as an audit record holds it: itself when it looks
+    like one, and its hash otherwise."""
+    if re.fullmatch(IDENTIFIER_PATTERN, name) is not None:
+        return name
+    return "sha256:" + hashlib.sha256(name.encode("utf-8", "replace")).hexdigest()[:32]
+
+
 # ---------------------------------------------------------------- reading rows
+def _shown_id(value: object) -> str:
+    """A stored ID of a row that may not be valid, safe to show."""
+    text = value if isinstance(value, str) else ""
+    return text if re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", text) is not None else "?"
+
+
+def _shown_count(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def _delegation_for_view(row: tuple[object, ...]) -> tuple[DelegationRecord, bool]:
+    """A stored delegation for a person to look at, and whether it is
+    valid. One that is not is shown with what of it can be: never used to
+    decide anything."""
+    try:
+        return _delegation(row), True
+    except StorageError:
+        return (
+            DelegationRecord(
+                task_id=_shown_id(row[0]),
+                agent_id=_shown_id(row[1]),
+                parent_task_id=_shown_id(row[2]),
+                parent_agent_id=_shown_id(row[3]),
+                parent_run=max(1, _shown_count(row[4])),
+                root_task_id=_shown_id(row[5]),
+                depth=min(max(1, _shown_count(row[6])), MAX_DELEGATION_DEPTH),
+                payer_agent_id=_shown_id(row[7]),
+                authority="",
+                created_at=datetime.fromtimestamp(0, tz=UTC),
+            ),
+            False,
+        )
+
+
 def _get_delegation(connection: Connection, scope: Scope, task_id: str) -> DelegationRecord | None:
     row = connection.execute(
         _SQL_GET_DELEGATION, (scope.user_id, scope.workspace_id, task_id)

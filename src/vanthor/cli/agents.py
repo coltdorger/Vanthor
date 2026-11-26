@@ -434,14 +434,21 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
             raise StorageError(f"there is no task {args.task} for {scope}")
         runs = store.list_runs(scope, task_id=task.id, limit=100)
         delegations = worker.read_delegations(settings.database_path())
-        origin = delegations.delegation_of(scope, task.id)
+        # A look shows what is there. A delegation row that can't be read
+        # is said to be that, with the task it belongs to still shown: the
+        # row a person is looking for is likely that one.
+        unreadable = ""
+        try:
+            origin = delegations.delegation_of(scope, task.id)
+        except StorageError as exc:
+            origin, unreadable = None, exc.message
         children = delegations.results_for(scope, task.id)
         if args.json:
             shown = {
                 **_task_json(task, full=True),
                 "runs": [_run_json(run) for run in runs],
                 "delegated_by": (
-                    None
+                    ({"unreadable": True, "message": unreadable} if unreadable else None)
                     if origin is None
                     else {
                         "task": origin.parent_task_id,
@@ -483,7 +490,15 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
                 ),
                 file=out,
             )
-        if origin is not None or children:
+        if unreadable:
+            print(
+                terminal_safe(
+                    f"  delegated by: not known: {unreadable}. A worker fails this task "
+                    f"({worker.INVALID_DELEGATION}) instead of running it"
+                ),
+                file=out,
+            )
+        if origin is not None or children or unreadable:
             print(terminal_safe(f"  `vanthor agents tree {task.id}` shows the tree"), file=out)
         return EXIT_OK
     if not 1 <= getattr(args, "limit", 1) <= 1000:
@@ -590,6 +605,7 @@ def _tree(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
                     "delegated_by_task": node.parent_task_id or None,
                     "delegated_by_run": node.parent_run or None,
                     "depth": node.depth,
+                    "unreadable": node.unreadable,
                     "error_code": node.error_code or None,
                     "created_at": _iso(node.created_at),
                     "finished_at": _iso(node.finished_at),
@@ -622,6 +638,8 @@ def _tree(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
         elif node.error_code and node.status != "completed":
             state += f" ({node.error_code})"
         by = f"  <- run {node.parent_run} of {node.parent_task_id}" if node.parent_task_id else ""
+        if node.unreadable:
+            by += "  (its stored delegation can't be read: where it hangs is a guess)"
         marker = "*" if node.task_id == args.task else " "
         return (
             f"{marker} {'  ' * node.depth}{node.task_id}  {node.agent_id or '?'}  {state}  "
@@ -1233,6 +1251,30 @@ def _delegation_lines(settings: Settings, agent_id: str, config: AgentConfig) ->
             f"    {name}: tools {', '.join(usable.tools) or 'none'}; approved beforehand: "
             f"{approved}{note}"
         )
+        # Reach is transitive: what this agent asks of `name`, a run of
+        # `name` may hand on to the agents in *its* list, as deep as a
+        # delegation goes. A person who lists `name` is shown where that
+        # leads, with what would be left of each agent's authority there.
+        reached = {agent_id, name}
+        level = [(name, usable)]
+        for _ in range(MAX_DELEGATION_DEPTH - 1):
+            following: list[tuple[str, AgentConfig]] = []
+            for via, via_config in level:
+                if DELEGATE_TOOL not in via_config.tools:
+                    continue
+                for further in via_config.delegates:
+                    onward = None if store is None else store.get_agent(scope, further)
+                    if onward is None or further in reached:
+                        continue
+                    reached.add(further)
+                    left = narrowed(onward.config, authority_of(via_config))
+                    lines.append(
+                        f"      and through {via}, whose own list names it: {further}, with "
+                        f"tools {', '.join(left.tools) or 'none'}; approved beforehand: "
+                        f"{', '.join(_approved(tool, left) for tool in left.preapproved) or 'none'}"
+                    )
+                    following.append((further, left))
+            level = following
     if DELEGATE_TOOL not in config.tools:
         lines.append(
             f"    note: without the tool `{DELEGATE_TOOL}` (--tool {DELEGATE_TOOL}) its runs "
@@ -1420,7 +1462,11 @@ def _run_line(run: RunRecord) -> str:
     seconds = run.seconds
     took = "-" if seconds is None else f"{seconds:.1f}s"
     detail = f" ({run.error_code})" if run.error_code else ""
-    counted = "" if run.counted else " [handed back]"
+    # Not counted as an attempt: handed back before a first model call, or
+    # (a run that completed) it delegated and its task was queued again.
+    counted = (
+        "" if run.counted else " [delegated]" if run.outcome == "completed" else " [handed back]"
+    )
     return (
         f"{_stamp(run.started_at)}  {run.task_id} #{run.run}  {run.agent_id:<16} "
         f"{run.outcome + detail + counted:<32} {took:>8}  {run.model_calls} model, "

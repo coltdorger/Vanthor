@@ -24,11 +24,17 @@ import sys
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
-from vanthor.agents.delegation import DelegateArguments, delegate_tool
+from vanthor.agents.delegation import DelegateArguments, DelegationRefused, delegate_tool
 from vanthor.cli.main import build_parser
 from vanthor.memory import Scope
-from vanthor.memory.delegation import DELEGATE_TOOL, Delegated, Delegations
+from vanthor.memory.delegation import (
+    DELEGATE_TOOL,
+    MAX_DELEGATED_OBJECTIVE_CHARS,
+    Delegated,
+    Delegations,
+)
 from vanthor.security.secrets import RESERVED_VARIABLES
 from vanthor.tools.base import ToolContext
 from vanthor.tools.builtin import builtin_registry
@@ -142,9 +148,10 @@ def test_two_agents_collaborate_in_processes_nobody_watches_and_leave_a_history(
     types = [r["type"] for r in records]
     assert types.count("task.claimed") == 3 and types.count("task.finished") == 3
     # No objective and no answer in it.
-    assert "calculate 25" not in json.dumps(records) and "425" not in json.dumps(
-        [r["data"] for r in records]
-    )
+    # Words, not digits: the records are full of random hex (task IDs,
+    # digests, tokens), and three digits turn up in them by chance.
+    assert "calculate 25" not in json.dumps(records)
+    assert "The result is" not in json.dumps(records)
     assert vanthor("audit", "verify").returncode == 0
 
 
@@ -309,6 +316,47 @@ def test_a_refusal_reaches_the_model_as_an_error_in_the_harnesss_words():
         tool.handler(DelegateArguments(agent="math", task="x"), context)
     assert refused.value.code == "delegation_refused"
     assert refused.value.message == "nothing was delegated: the bound"
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["", "../math", "math\n", " math", "\x1b[2J\x1b[31mmath\r\nFAKE", "m" * 65, "math lead"],
+)
+def test_the_agent_a_model_names_must_look_like_a_name(name):
+    """Review, L6. What a model writes here goes into a refusal's audit
+    record and onto a terminal, so the tool takes a name and nothing else."""
+    with pytest.raises(ValidationError):
+        DelegateArguments(agent=name, task="x")
+    assert DelegateArguments(agent="math.v2_b-1", task="x").agent == "math.v2_b-1"
+
+
+def test_an_objective_that_grows_past_the_bound_when_cleaned_is_refused_in_plain_words():
+    """Review, L5. 4,000 characters are within the bound a model is told.
+    Cleaning can make them longer (a secret becomes a longer marker), and
+    the refusal then spoke of a bound the model had kept to."""
+    port = _Recorder(Delegated(accepted=True, task_id="tsk_child", agent_id="math", depth=1))
+    tool = delegate_tool(
+        port,
+        SCOPE,
+        task_id="tsk_parent",
+        lease_token="t" * 32,
+        delegates={"math": ""},
+        clean=lambda text: text.replace("k", "[secret removed]"),
+        digest=lambda text: "",
+    )
+    context = ToolContext(execution_id="e", tool_call_id="c", user_id="u", workspace_id="w")
+    with pytest.raises(DelegationRefused) as refused:
+        tool.handler(
+            DelegateArguments(agent="math", task="k" * MAX_DELEGATED_OBJECTIVE_CHARS), context
+        )
+    assert "once the secrets in it are replaced by their markers" in refused.value.message
+    # Nothing was queued, and nothing was cut to make it fit.
+    assert port.calls == []
+    with pytest.raises(ValidationError):
+        DelegateArguments(agent="math", task="x" * (MAX_DELEGATED_OBJECTIVE_CHARS + 1))
+    # A text that is as long as it may be and has nothing to clean goes through whole.
+    tool.handler(DelegateArguments(agent="math", task="x" * MAX_DELEGATED_OBJECTIVE_CHARS), context)
+    assert port.calls[0][1]["objective"] == "x" * MAX_DELEGATED_OBJECTIVE_CHARS
 
 
 def test_the_delegation_statements_are_constants_that_name_the_scope():
