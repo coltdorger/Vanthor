@@ -21,13 +21,21 @@ nothing else. There is no tool for any of it, and no run reads these rows.
   cancelled: the audit records and other rows name them.
 * **One assignment per checkout.** Checked here with a readable refusal,
   and held by SQLite itself (a unique index over the rows that hold a
-  checkout), across workspaces.
+  checkout), across workspaces. A checkout inside another one is the same
+  directory for this: it is refused when it is registered, and looked for
+  again, among every assignment that holds a checkout, when one is
+  approved.
+* **An approval names the agents as they were shown.** Their revisions
+  are compared under the write lock, like the registration's.
 * **Reading is separate from changing.** ``read_only=True`` is the store of
   a command that only looks: it creates and migrates nothing, and a
   database from before migration 15 has no repository and no assignment.
 * **One bad row stops nothing.** A list names a row that can't be read as
   not valid and goes on, and ``remove`` and ``cancel`` work by the name
-  alone.
+  alone. That includes a cell whose bytes are not text: every column of
+  text is selected as its bytes (``CAST(... AS BLOB)``) and decoded here,
+  row by row, because SQLite's driver would otherwise fail the whole
+  statement on the first such cell.
 """
 
 from __future__ import annotations
@@ -35,7 +43,7 @@ from __future__ import annotations
 import re
 import secrets
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from pathlib import Path
 
@@ -64,6 +72,7 @@ from vanthor.memory.forge import (
     RefusalReason,
     RepoConfig,
     may_move,
+    paths_overlap,
     requirement_hash,
     requirement_text,
     why_not_requirement,
@@ -88,7 +97,12 @@ _NAME = re.compile(IDENTIFIER_PATTERN)
 _ASSIGNMENT_ID = re.compile(r"fa_[0-9a-f]{12}")
 _SQL_TABLE_EXISTS = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?"
 
-_SQL_REPO_COLUMNS = "name, status, path, config, revision, created_at, updated_at"
+# Text is selected as bytes and decoded by ``_cells``: see the module's
+# last point.
+_SQL_REPO_COLUMNS = (
+    "CAST(name AS BLOB), CAST(status AS BLOB), CAST(path AS BLOB), CAST(config AS BLOB), "
+    "CAST(revision AS BLOB), CAST(created_at AS BLOB), CAST(updated_at AS BLOB)"
+)
 _SQL_GET_REPO = (
     f"SELECT {_SQL_REPO_COLUMNS} FROM forge_repos "  # noqa: S608 - constants only
     "WHERE user_id = ? AND workspace_id = ? AND name = ?"
@@ -97,9 +111,16 @@ _SQL_LIST_REPOS = (
     f"SELECT {_SQL_REPO_COLUMNS} FROM forge_repos "  # noqa: S608 - constants only
     "WHERE user_id = ? AND workspace_id = ? ORDER BY name LIMIT ?"
 )
-_SQL_REPO_AT_PATH = (
-    "SELECT name FROM forge_repos "
-    "WHERE user_id = ? AND workspace_id = ? AND path = ? AND status = 'registered' AND name != ?"
+# Whether a name is taken, and by what: nothing else of the row is read,
+# so a row that can't be read can still be removed and registered again.
+_SQL_REPO_STATUS = (
+    "SELECT CAST(status AS BLOB) FROM forge_repos "
+    "WHERE user_id = ? AND workspace_id = ? AND name = ?"
+)
+# Where the other registered repositories of the workspace are.
+_SQL_REGISTERED_PATHS = (
+    "SELECT CAST(path AS BLOB) FROM forge_repos "
+    "WHERE user_id = ? AND workspace_id = ? AND status = 'registered' AND name != ?"
 )
 _SQL_INSERT_REPO = (
     "INSERT INTO forge_repos "
@@ -119,8 +140,11 @@ _SQL_REMOVE_REPO = (
 )
 
 _SQL_ASSIGNMENT_COLUMNS = (
-    "id, repo, title, requirement, requirement_sha256, status, config, approval, "
-    "created_at, created_by, approved_at, approved_by, cancelled_at, cancelled_by"
+    "CAST(id AS BLOB), CAST(repo AS BLOB), CAST(title AS BLOB), CAST(requirement AS BLOB), "
+    "CAST(requirement_sha256 AS BLOB), CAST(status AS BLOB), CAST(config AS BLOB), "
+    "CAST(approval AS BLOB), CAST(created_at AS BLOB), CAST(created_by AS BLOB), "
+    "CAST(approved_at AS BLOB), CAST(approved_by AS BLOB), CAST(cancelled_at AS BLOB), "
+    "CAST(cancelled_by AS BLOB)"
 )
 _SQL_GET_ASSIGNMENT = (
     f"SELECT {_SQL_ASSIGNMENT_COLUMNS} FROM forge_assignments "  # noqa: S608 - constants only
@@ -148,13 +172,18 @@ _SQL_INSERT_ASSIGNMENT = (
     "(user_id, workspace_id, id, repo, title, requirement, requirement_sha256, status, config, "
     "created_at, created_by, seq) VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?)"
 )
-# Who holds a checkout in this workspace. The states are those of
-# ``memory.forge.FREE_OF_CHECKOUT`` (a test holds the two equal), and of
-# the unique index of migration 15.
-_SQL_HOLDER = (
-    "SELECT id FROM forge_assignments "
-    "WHERE user_id = ? AND workspace_id = ? AND checkout = ? AND id != ? "
-    "AND status NOT IN ('draft', 'cancelled')"
+# Every assignment that holds a checkout, with where, and whether it is of
+# the workspace that asks. **The one statement here that is not scoped**,
+# and on purpose: a directory on this machine is one directory whichever
+# workspace registered it, and two assignments in it, or in one inside the
+# other, are two agents in one place. Nothing of another workspace's row is
+# shown: its ID is used only when the third column says it is ours. The
+# states are those of ``memory.forge.FREE_OF_CHECKOUT`` (a test holds the
+# two equal), and of the unique index of migration 15.
+_SQL_HOLDERS = (
+    "SELECT CAST(id AS BLOB), CAST(checkout AS BLOB), (user_id = ? AND workspace_id = ?) "
+    "FROM forge_assignments "
+    "WHERE checkout != '' AND status NOT IN ('draft', 'cancelled')"
 )
 # The one statement that approves. It names ``draft`` itself: an assignment
 # is approved once, whatever the code around this checked.
@@ -164,7 +193,8 @@ _SQL_APPROVE = (
     "WHERE user_id = ? AND workspace_id = ? AND id = ? AND status = 'draft'"
 )
 _SQL_ASSIGNMENT_STATE = (
-    "SELECT status, repo FROM forge_assignments WHERE user_id = ? AND workspace_id = ? AND id = ?"
+    "SELECT CAST(status AS BLOB), CAST(repo AS BLOB) FROM forge_assignments "
+    "WHERE user_id = ? AND workspace_id = ? AND id = ?"
 )
 # Any state but the last one: cancelling only takes away. By the ID alone,
 # so that a row that can't be read can still be cancelled.
@@ -293,18 +323,21 @@ class SQLiteForgeStore:
         document = config.model_dump_json()
         with self._database.transaction(write=True) as connection:
             now = self._clock()
-            existing = connection.execute(_SQL_GET_REPO, (*key, name)).fetchone()
-            if existing is not None and str(existing[1]) != "removed":
+            existing = connection.execute(_SQL_REPO_STATUS, (*key, name)).fetchone()
+            if existing is not None and _shown(existing[0]) != "removed":
                 raise StorageError(
                     f"there already is a repository {name} for {scope}: `vanthor forge repo "
                     f"remove {name}` takes it away, and then it can be registered again"
                 )
-            other = connection.execute(_SQL_REPO_AT_PATH, (*key, path, name)).fetchone()
-            if other is not None:
-                raise StorageError(
-                    "that checkout is already registered in this workspace under another "
-                    "name: one directory is one repository"
-                )
+            for (other,) in connection.execute(_SQL_REGISTERED_PATHS, (*key, name)).fetchall():
+                # A path that is not text is one no assignment can be
+                # approved on: it is compared as far as it can be read.
+                if paths_overlap(path, _shown(other)):
+                    raise StorageError(
+                        "that checkout is, is inside, or holds a checkout that is already "
+                        "registered in this workspace under another name: one directory is "
+                        "one repository, and a checkout inside another is not one of its own"
+                    )
             for _role, agent in config.roles.named():
                 if agent and _get_agent(connection, scope, agent) is None:
                     raise StorageError(f"there is no agent {agent} for {scope}")
@@ -363,7 +396,7 @@ class SQLiteForgeStore:
         key = (scope.user_id, scope.workspace_id, name)
         with self._database.transaction(write=True) as connection:
             now = self._clock()
-            if connection.execute(_SQL_GET_REPO, key).fetchone() is None:
+            if connection.execute(_SQL_REPO_STATUS, key).fetchone() is None:
                 raise StorageError(f"there is no repository {name} for {scope}")
             changed = connection.execute(
                 _SQL_REMOVE_REPO, (uuid.uuid4().hex, _stamp(now), *key)
@@ -500,6 +533,7 @@ class SQLiteForgeStore:
         *,
         expected_hash: str,
         expected_repo_revision: str,
+        expected_agent_revisions: Mapping[str, str],
         base_commit: str,
         base_branch: str = "",
         actor: str,
@@ -509,12 +543,13 @@ class SQLiteForgeStore:
         """Approve a draft, by a person's decision.
 
         ``expected_hash`` is the SHA-256 the person was shown with the
-        requirement, and ``expected_repo_revision`` the revision of the
-        registration they were shown. Both are compared under the write
-        lock with the rows as they are then, and the text with its own
-        hash: a row changed since the person read it, in any of these,
-        approves nothing. ``base_commit`` is what the command line read
-        from the checkout and showed.
+        requirement, ``expected_repo_revision`` the revision of the
+        registration they were shown, and ``expected_agent_revisions`` the
+        revision of each agent they were shown, by its name. All are
+        compared under the write lock with the rows as they are then, and
+        the text with its own hash: a row changed since the person read
+        it, in any of these, approves nothing. ``base_commit`` is what the
+        command line read from the checkout and showed.
 
         The approval, what it copies from the registration and the audit
         record are one transaction. Raises :class:`ForgeRefused` when a
@@ -542,6 +577,7 @@ class SQLiteForgeStore:
                         assignment_id,
                         expected_hash=expected_hash,
                         expected_repo_revision=expected_repo_revision,
+                        expected_agent_revisions=expected_agent_revisions,
                         base_commit=base_commit,
                         base_branch=base_branch,
                         actor=actor,
@@ -571,6 +607,7 @@ class SQLiteForgeStore:
         *,
         expected_hash: str,
         expected_repo_revision: str,
+        expected_agent_revisions: Mapping[str, str],
         base_commit: str,
         base_branch: str,
         actor: str,
@@ -641,6 +678,14 @@ class SQLiteForgeStore:
                     + ("does not exist" if found is None else "is disabled")
                     + ": nothing was approved",
                 )
+            if found.revision != expected_agent_revisions.get(agent):
+                # Its tools, its model or its limits were changed after
+                # the person read them (or it was never shown at all).
+                raise ForgeRefused(
+                    "agents_changed",
+                    f"agent {agent} (the {role} of {what}) is not as it was shown: nothing "
+                    "was approved. Look at it again",
+                )
         try:
             approval = Approval(
                 base_commit=base_commit,
@@ -657,11 +702,17 @@ class SQLiteForgeStore:
             ) from exc
         key = (scope.user_id, scope.workspace_id)
         busy = f"another assignment holds the checkout of repository {repo.name}"
-        holder = connection.execute(_SQL_HOLDER, (*key, repo.path, assignment_id)).fetchone()
-        if holder is not None:
+        for holder, held, ours in connection.execute(_SQL_HOLDERS, key).fetchall():
+            # The same directory, or one inside the other: registrations
+            # are kept apart within a workspace, and this looks again,
+            # across all of them.
+            if not paths_overlap(repo.path, _shown(held)):
+                continue
+            where = f" ({_shown(holder)})" if ours else ", in another workspace"
             raise ForgeRefused(
                 "checkout_busy",
-                f"{busy} ({holder[0]}): one assignment per checkout. Nothing was approved",
+                f"{busy}, or of one inside or around it{where}: one assignment per checkout. "
+                "Nothing was approved",
             )
         try:
             with self._database.step(connection):
@@ -736,7 +787,7 @@ class SQLiteForgeStore:
             changed = connection.execute(_SQL_CANCEL, (_stamp(now), actor, *key)).rowcount
             if changed != 1:
                 return False
-            before, repo = str(state[0]), str(state[1])
+            before, repo = _shown(state[0]), _shown(state[1])
             append_record(
                 connection,
                 scope,
@@ -832,20 +883,40 @@ def _get_repo(connection: Connection, scope: Scope, name: str) -> ForgeRepo | No
     return None if row is None else _repo(scope, row)
 
 
+def _shown(cell: object) -> str:
+    """One cell as text for a comparison or a name in a message, whatever
+    it holds: bytes that are not UTF-8 become the replacement character.
+    Never what a row is built from."""
+    if isinstance(cell, bytes):
+        return cell.decode("utf-8", errors="replace")
+    return "" if cell is None else str(cell)
+
+
+def _cells(row: tuple[object, ...]) -> tuple[str | None, ...]:
+    """A row that was selected as bytes, as text. Raises
+    :class:`ValueError` for a cell that is not UTF-8."""
+    return tuple(
+        cell.decode("utf-8") if isinstance(cell, bytes) else None if cell is None else str(cell)
+        for cell in row
+    )
+
+
 def _repo(scope: Scope, row: tuple[object, ...]) -> ForgeRepo:
-    what = f"the stored repository {row[0]}"
+    what = f"the stored repository {_shown(row[0])}"
     try:
+        cells = _cells(row)
         return ForgeRepo(
-            name=str(row[0]),
+            name=cells[0],  # type: ignore[arg-type]  # validated by the model
             scope=scope,
-            status=row[1],  # type: ignore[arg-type]  # validated by the model
-            path=str(row[2]),
-            config=RepoConfig.model_validate_json(str(row[3])),
-            revision=str(row[4]),
-            created_at=_moment(row[5], what),
-            updated_at=_moment(row[6], what),
+            status=cells[1],  # type: ignore[arg-type]
+            path=cells[2],  # type: ignore[arg-type]
+            config=RepoConfig.model_validate_json(cells[3] or ""),
+            revision=cells[4],  # type: ignore[arg-type]
+            created_at=_moment(cells[5], what),
+            updated_at=_moment(cells[6], what),
         )
-    except ValidationError as exc:
+    except ValueError as exc:
+        # A ValidationError and a UnicodeDecodeError are both one.
         raise StorageError(f"{what} is not valid and can't be used") from exc
 
 
@@ -853,7 +924,7 @@ def _stored_repo(scope: Scope, row: tuple[object, ...]) -> ForgeRepo | InvalidRo
     try:
         return _repo(scope, row)
     except StorageError:
-        return InvalidRow(id=str(row[0]), status=str(row[1]))
+        return InvalidRow(id=_shown(row[0]), status=_shown(row[1]))
 
 
 def _get_assignment(connection: Connection, scope: Scope, assignment_id: str) -> Assignment | None:
@@ -871,26 +942,27 @@ def _existing(connection: Connection, scope: Scope, assignment_id: str) -> Assig
 
 
 def _assignment(scope: Scope, row: tuple[object, ...]) -> Assignment:
-    what = f"the stored assignment {row[0]}"
+    what = f"the stored assignment {_shown(row[0])}"
     try:
+        cells = _cells(row)
         return Assignment(
-            id=str(row[0]),
+            id=cells[0],  # type: ignore[arg-type]  # validated by the model
             scope=scope,
-            repo=str(row[1]),
-            title=str(row[2]),
-            requirement=row[3],  # type: ignore[arg-type]  # validated by the model
-            requirement_sha256=str(row[4]),
-            status=row[5],  # type: ignore[arg-type]
-            config=AssignmentConfig.model_validate_json(str(row[6])),
-            approval=None if not row[7] else Approval.model_validate_json(str(row[7])),
-            created_at=_moment(row[8], what),
-            created_by=str(row[9]),
-            approved_at=_optional_moment(row[10], what),
-            approved_by=str(row[11]),
-            cancelled_at=_optional_moment(row[12], what),
-            cancelled_by=str(row[13]),
+            repo=cells[1],  # type: ignore[arg-type]
+            title=cells[2],  # type: ignore[arg-type]
+            requirement=cells[3],  # type: ignore[arg-type]
+            requirement_sha256=cells[4],  # type: ignore[arg-type]
+            status=cells[5],  # type: ignore[arg-type]
+            config=AssignmentConfig.model_validate_json(cells[6] or ""),
+            approval=None if not cells[7] else Approval.model_validate_json(cells[7]),
+            created_at=_moment(cells[8], what),
+            created_by=cells[9] or "",
+            approved_at=_optional_moment(cells[10], what),
+            approved_by=cells[11] or "",
+            cancelled_at=_optional_moment(cells[12], what),
+            cancelled_by=cells[13] or "",
         )
-    except ValidationError as exc:
+    except ValueError as exc:
         raise StorageError(f"{what} is not valid and can't be used") from exc
 
 
@@ -898,4 +970,4 @@ def _stored_assignment(scope: Scope, row: tuple[object, ...]) -> Assignment | In
     try:
         return _assignment(scope, row)
     except StorageError:
-        return InvalidRow(id=str(row[0]), status=str(row[5]))
+        return InvalidRow(id=_shown(row[0]), status=_shown(row[5]))

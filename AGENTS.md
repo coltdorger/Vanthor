@@ -231,14 +231,26 @@ any of them. `forge` imports only `memory` and `core` (and `tools`, from the sli
 file tools), and only `cli` imports it. A requirement is written once, by one `INSERT`: no
 statement changes it, and no statement is handed a status (each names the state it sets
 and the state it leaves). Approving is checked under the write lock against what the
-person was shown (the text's SHA-256, the registration's revision), `--yes` needs the whole
+person was shown (the text's SHA-256, the registration's revision, each agent's revision), `--yes` needs the whole
 `--sha256`, which only `assign show` prints, with the text: never print the hash without
 the text, and never add a way to approve several. A refused approval undoes its step and
 leaves a `forge.refused` record. Nothing of Forge is deleted, audit records hold no
 requirement text, no path and no pattern, and a requirement is printed as data: through
-`terminal_safe`, behind the gutter, between delimiter lines with a fresh token.
+`terminal_safe`, behind the gutter, between delimiter lines with a fresh token. The
+command breaks its lines itself (`TEXT_COLUMNS`) and puts a gutter on every row: never
+print a requirement's line whole, and never let a title or a text reach the margin by
+wrapping. Every statement of the store selects text as `CAST(... AS BLOB)` and decodes it
+row by row, so one cell that is not UTF-8 is one bad row: never select a text column bare.
+A path pattern never names `.git` at any depth or in any case, a writable pattern's `*`
+never matches a hidden name, and protected patterns are matched in any case
+(`path_matches`): the file tools of slice 2 must refuse a path with a `.git` part before
+any pattern, and ask `Approval.all_protected()`, not the copied list alone (ADR-0022,
+section 15.10). A checkout inside another is the same directory: registering refuses it
+within a workspace, and approving looks across all of them (`_SQL_HOLDERS`, the one
+statement that is not scoped).
 **VANTHOR never runs git**: `forge/checkout.py` opens files for reading only, follows no
-link, and passes on nothing it read except a commit and a branch name
+link (not in a directory on the way either, and not after the look: `O_NOFOLLOW`, then
+`fstat`), and passes on nothing it read except a commit and a branch name
 (`tests/security/test_forge_gate.py`). The bounds and `PROTECTED_PATHS` in
 `memory/forge.py` are constants: a change to one is an ADR. Who holds a checkout is said in
 three places that must agree (`FREE_OF_CHECKOUT`, the store's check, the unique index): a

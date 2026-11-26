@@ -637,12 +637,17 @@ the three agents. `repo add` checks, before the question:
   at registration, not at the first approval.
 - It does not hold, and is not inside, the directory VANTHOR keeps its database, its
   audit key and its stop file in.
+- It is not, is not inside, and does not hold another registered checkout of the
+  workspace (added by the review, section 15.10).
 - Each pattern is plain (below), and each named agent exists.
 
 **A path pattern is refused, never repaired.** Relative, `/` between parts, each part made
 of letters, digits, `.`, `_`, `-` and `*`, `**` only as a whole part. No `..`, no leading
-`/`, no `\`, no `:`, no part ending in a dot, no Windows device name, nothing under
-`.git`, and not a pattern that means "everything" (`*`, `**`, `**/*`). These are the
+`/`, no `\`, no `:`, no part ending in a dot, no Windows device name, no part that is
+`.git` (at any depth, in any case), no `*` in a part that starts with a dot, no protected
+path spelled in another case, and not a pattern that means "everything" (`*`, `**`,
+`**/*`). (The three rules about `.git`, hidden names and case were added by the review:
+section 15.10, which also states how a pattern is matched.) These are the
 spelling rules of section 5, applied to what a person stores. **Matching a path against a
 pattern is slice 2**: nothing in slice 1 decides whether a file may be written, because
 nothing writes.
@@ -692,8 +697,10 @@ later slices build: each adds the states it can move an assignment into (decisio
 What keeps this small thing safe:
 
 - **It opens files for reading only**, each with a bound (4,096 bytes, and 8 MiB for
-  `packed-refs`). A test reads the source and allows one `open`, in mode `rb`.
-- **No link is followed**, for `.git` itself and for each file read.
+  `packed-refs`). A test reads the source and allows one `os.open`, with flags that only
+  read.
+- **No link is followed**, for `.git` itself, for each file read, and for every directory
+  on the way to one (the last since the review, section 15.10).
 - **The only name that comes out of a file is the branch**, and it is held to plain
   characters before it is used as a path: `ref: refs/heads/../../etc/passwd` is refused.
 - **Nothing read is passed on except a commit and a branch.** A commit is 40 or 64
@@ -726,7 +733,7 @@ and the write, and each is closed differently:
 |---|---|
 | The requirement's text | The command computes the SHA-256 of the text it prints and hands that to the store. Under the write lock the store compares it with the hash of the stored text and with the stored hash. `forge.refused`: `requirement_changed` |
 | The registration (wider paths, another directory) | The command hands over the registration's revision as shown. The store compares it under the lock. `registration_changed` or `repo_removed` |
-| The agents | Looked up under the lock: each exists and is enabled. `agent_unavailable` |
+| The agents | Looked up under the lock: each exists and is enabled (`agent_unavailable`), and is at the revision whose tools were printed (`agents_changed`, decision 34) |
 | The commit the checkout is at | Read before the question and again after the answer. If the two differ: `checkout_moved`, and nothing is approved |
 
 The fourth is weaker than the first three, and that is worth understanding. A database
@@ -743,7 +750,8 @@ their review (ADR-0021, section 18.10), applied from the start.
 **The requirement is shown as data.** It is a person's text, and section 12 says why that
 is not the same as trusted: it may have been pasted from an issue. It is printed through
 `terminal_safe`, each line behind a gutter (`  | `), between two lines that carry a random
-token chosen for that printing. A line of the text that says
+token chosen for that printing. (Since the review the command also breaks long lines
+itself, so that a terminal never wraps one to the margin: section 15.10.) A line of the text that says
 `----- END OF REQUIREMENT ... -----` or `Assignment fa_...: approved` does not start at the
 margin and does not carry the token. And the text is held to what a terminal draws when it
 is stored and again when it is approved: a bidirectional override or a zero-width
@@ -787,7 +795,7 @@ The status columns have no `CHECK` (decision 31).
 | `forge.assignment.created` | The assignment, the repository, the agents' names, the cost limit, the requirement's length, an HMAC of the requirement |
 | `forge.assignment.approved` | The same, and the base commit, the pattern counts, how it was confirmed |
 | `forge.assignment.cancelled` | The assignment, the repository, the state it was in |
-| `forge.refused` | The assignment, and one of: `not_draft`, `requirement_changed`, `requirement_invalid`, `repo_removed`, `registration_changed`, `roles_incomplete`, `agent_unavailable`, `checkout_busy`, `checkout_moved`, `invalid`, `failed` |
+| `forge.refused` | The assignment, and one of: `not_draft`, `requirement_changed`, `requirement_invalid`, `repo_removed`, `registration_changed`, `roles_incomplete`, `agent_unavailable`, `agents_changed`, `checkout_busy`, `checkout_moved`, `invalid`, `failed` |
 
 Never the requirement's text, never a path, never a pattern, and not the plain SHA-256 of
 the requirement: a short text's plain hash can be guessed by hashing candidates, and the
@@ -816,11 +824,123 @@ the approval's own record fails, the unique index across two workspaces, rows th
 not valid. The commands in one process, and the gate once through real processes with no
 terminal. The source, for who can reach the store and what its statements can do.
 
+(The review fixes and their tests are in 15.10.)
+
 Not tested, and stated: the reader against a repository made by a real `git` in CI (I
 checked it by hand against a real worktree with packed refs, once, on Linux). Windows
 junctions, which are not symbolic links to `lstat`. Two paths that name one directory on
 a file system that ignores case. And nothing here has met a model, because no model is
 involved.
+
+#### 15.10 Review fixes (slice 1)
+
+An independent review of the slice at `ec9f125` found no High issue, four Medium and four
+Low. All eight are fixed, each with a regression test. Three of them change what a later
+slice must do, and those rules are stated here so that slice 2 inherits them.
+
+| | What was wrong | What it is now |
+|---|---|---|
+| M1 | A cell whose bytes are not UTF-8 made SQLite's driver fail the whole statement. One such row stopped `assign list`, `repo add`, `repo remove` and `assign cancel` with a stack trace. | Every column of text is selected as `CAST(... AS BLOB)` and decoded row by row, inside the `try` that turns a bad row into "not valid". `repo add`, `repo remove` and `cancel` read only the status of the row they are about. A test holds that no statement of the store hands a text column to the driver. |
+| M2 | A pattern was refused only if its **first** part was `.git`. `sub/.git/**`, `.gi*/**`, `.GitHub/**` and `PYPROJECT.TOML` were stored. | See "Patterns" below. |
+| M3 | One assignment per checkout compared path text for equality. A checkout inside another registered one was a second repository, and both could be held at once. | See "Nested checkouts" below. |
+| M4 | A long line of a requirement was wrapped by the terminal, and the rest started at the margin with no gutter. After enough spaces a pasted text could draw its own `END OF REQUIREMENT` line and its own `base commit:` line there. A title could do the same. | See "What a terminal draws" below. |
+| L1 | The `.git` reader refused a link only in the last place of a path. `refs` or `refs/heads` as a link read a file outside the repository, a `.git` file could lead through a link, a FIFO would have held the command for ever, and the error told apart a directory that exists from one that does not. | See "The reader" below. |
+| L2 | An empty directory where a branch's ref file would be (git leaves one) was an error, though the branch was in `packed-refs`. | A directory in that one place is "no ref file", and `packed-refs` is read. |
+| L3 | The approval sheet printed each agent's tools, and the store checked only that the agents existed and were enabled. An agent given another tool while the person read was approved as shown. | Decision 34. |
+| L4 | `--cost-limit` took whatever `Decimal` reads: Arabic-Indic digits, `1_0`, `1e3`. | It must match `[0-9]+(\.[0-9]+)?` in ASCII before `Decimal` sees it. |
+
+**Patterns (M2).** `why_not_pattern` now refuses, for all three lists:
+
+- any part that is `.git` in any case, at any depth (`sub/.git/**`, `src/**/.git/**`,
+  `.GIT/x`): a nested checkout or a submodule has hooks and a configuration too;
+- a part that starts with a dot and has `*` in it (`.gi*`, `.*`): a hidden name is spelled
+  out in full;
+- a pattern that spells the fixed start of a built-in protected path in another case
+  (`.GitHub/**`, `PYPROJECT.TOML`, `Tests/Security/x`): on a file system that ignores case
+  it is that path.
+
+`*/hooks/*`, `**/config` and `*git/**` are **not** refused. They can't reach `.git`
+because of how a writable pattern is matched, and that rule is now written and tested
+(`part_matches` and `path_matches` in `memory/forge.py`, which nothing calls yet):
+
+> A part of a **writable** pattern with `*` in it, and `**`, never matches a name that
+> starts with a dot. Case must match exactly.
+> A **protected** or **unreadable** pattern is matched in any case, and its `*` and `**`
+> match hidden names too.
+
+The two halves differ on purpose. A list that allows is read as narrowly as it can be, and
+a list that takes away as widely. The cost: `--writable 'src/**'` does not make
+`src/.env.example` writable. A person who wants that names it.
+
+**Binding rules for slice 2** (the file tools). They are the enforcement the stored
+patterns assume, and a slice that builds the tools without them reopens M2:
+
+1. **`.git` first.** A path with a part that is `.git` in any case is refused before any
+   pattern is looked at, for reading and for writing.
+2. **Protected paths are matched in any case** (`path_matches(..., deny=True)`), and
+   before the writable list.
+3. **Today's built-in list applies, not only the copy.** An approval copies the protected
+   list so that a registration changed later can't widen it. A path this VANTHOR protects
+   must also be protected for an assignment approved by an older one, so whatever enforces
+   an approval asks `Approval.all_protected()`, which is the current `PROTECTED_PATHS` and
+   then the copy.
+4. **Writable patterns are matched with `path_matches(pattern, path)`**, exact case, with
+   the hidden-name rule above.
+
+**Nested checkouts (M3).** `register_repo` refuses, under its write lock, a path that is,
+is inside, or holds the path of another registered repository of the workspace
+(`paths_overlap`). The command says the same before its question. Across workspaces
+nothing keeps registrations apart (decision 30: a workspace does not read another's
+rows), so `approve` looks again: one statement reads every assignment that holds a
+checkout, in every workspace, and the approval is refused if any is in the same directory
+or in one inside or around it. That statement, `_SQL_HOLDERS`, is the second thing about
+Forge that is not scoped, beside the unique index, and for the same reason. Of another
+workspace's row nothing is shown: the refusal says "in another workspace". The unique
+index stays as it is, behind this check. Still not covered: two spellings of one directory
+on a file system that ignores case, and two database files.
+
+**What a terminal draws (M4).** I chose to break lines in the harness over refusing long
+lines, because a requirement pasted from an issue often has a long line and refusing it
+would push people to edit the text they mean to approve. `assign show` and `approve` now
+break every line of a requirement after 72 columns themselves, wherever that falls, and
+print each row behind a gutter: `  | ` where a line of the text starts and `  : ` where
+one goes on. With the gutter a row is at most 76 columns, so a terminal 80 columns wide
+never wraps one, and no row of the text starts at the margin. Wide and "ambiguous"
+characters count as two columns, and a tab is drawn as the spaces to its next stop. The
+first delimiter line says how many lines the text has, a new `length:` line says it again
+with the character count, and the `sha256:` line holds the hash alone (80 columns). The
+hash is of the stored text, never of the rows. A title is at most 60 characters (it was
+120) and is cut to the columns its row has left, in `show` and in `list`
+(decision 35).
+
+What this does not cover: a terminal narrower than 80 columns wraps these rows, and the
+gutter is then not on every row. The lines of the approval sheet that the harness writes
+itself (`protected:`, `bounds:`) can be longer than 80 columns. They hold patterns and
+names, which can't hold a space or a colon.
+
+**The reader (L1, L2).** `forge/checkout.py` now:
+
+- looks at every name between the git directory and a file without following it
+  (`refs`, `heads`, each part of a branch's name), and each must be a directory;
+- opens a file with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` (each where the platform has it)
+  and reads only what `fstat` says is a regular file, so a name swapped for a link or a
+  FIFO after it was looked at is not read either;
+- refuses a directory named by a `.git` file or by `commondir` when its real path is not
+  its plain path, that is, when a link is on the way;
+- takes from `commondir` only a directory the git directory is in (git writes `../..`);
+- answers every failure of a checkout whose `.git` is a file with one sentence, until a
+  `HEAD` that is a commit or a plainly named branch was read there. A `.git` file can name
+  any directory on the machine, and the sentence does not say whether it exists.
+
+A consequence for a real setup: a worktree whose main repository is reached through a
+symbolic link (a linked home directory, `/tmp` on macOS when git wrote the unresolved
+path) is refused. git writes resolved paths into `.git` files, so I expect this to be
+rare, and the error says what is required.
+
+Tested for these fixes: each finding above, at the store and through the command where
+both exist, and the reviewer's probes run against the result. Not tested: Windows
+(`O_NOFOLLOW` and `O_NONBLOCK` do not exist there and the look before the open is what
+holds), and a real terminal: the wrapping test counts columns the way the command does.
 
 ## Alternatives considered
 
@@ -908,6 +1028,7 @@ the recommended way when their slice is built, and are easy to change.
    `assign create --no-plan-approval`.
 10. **The protected paths**: `.github/**`, `pyproject.toml`, `uv.lock`, the root
     `conftest.py`, `AGENTS.md`, `CLAUDE.md`, `SECURITY.md`, `tests/security/**`.
+    (Decision 33 adds four more.)
     **Recommendation:** keep the list, and let a person add to it but not remove from it
     per repository. An assignment that needs a new dependency is then one a person
     finishes by hand. **Revert:** the constant `PROTECTED_PATHS` in `memory/forge.py`.
@@ -1015,6 +1136,33 @@ the recommended way when their slice is built, and are easy to change.
     requirement's `--sha256`"), and decide in slice 3, when an approval starts work,
     whether an unattended approval must also name `--base-commit`. **Revert:** one more
     required option in `cli/forge.py`.
+
+### Added by the review of slice 1: built the recommended way, easy to change
+
+33. **QUESTION FOR THE FOUNDER: four more protected paths.** The review asked whether
+    `.claude/**`, `.gitmodules`, `.gitattributes` and `tests/conftest.py` belong in
+    `PROTECTED_PATHS` (amends decision 10). `.claude/**` is what a coding agent working in
+    the checkout is told and allowed. `.gitmodules` names repositories git fetches, and
+    `.gitattributes` names filters and merge drivers git runs. `tests/conftest.py` is code
+    pytest runs before every test under `tests/`, which decision 10's root `conftest.py`
+    does not cover. **Recommendation:** yes, and they are added. The cost is that an
+    assignment which needs a new fixture in `tests/conftest.py` is one a person finishes
+    by hand. **Revert:** delete the four lines from `PROTECTED_PATHS` in `memory/forge.py`.
+34. **An approval names the agents as they were shown** (amends section 10). `approve` is
+    handed the revision of each agent whose tools it printed, and the store compares them
+    under its write lock, as it does the registration's. An agent changed in between
+    approves nothing (`forge.refused`, reason `agents_changed`). It binds the approval to
+    the agents as they were at that moment and no further: nothing stops a person from
+    changing an agent after the approval, and slice 3, which queues the first run, decides
+    whether a run checks the revision again. **Recommendation:** keep it. **Revert:** the
+    comparison in `SQLiteForgeStore._approve` and the argument.
+35. **The command breaks a requirement's lines at 72 columns, and a title is at most 60
+    characters** (amends decision 27 and section 15.5). The other choice was to refuse a
+    requirement with a line over about 200 characters or a long run of spaces. Breaking
+    was chosen because it changes no stored character and refuses no text a person could
+    reasonably paste. It assumes a terminal at least 80 columns wide. **Recommendation:**
+    keep it. **Revert:** `TEXT_COLUMNS` in `cli/forge.py` (a larger number breaks later)
+    and `MAX_ASSIGNMENT_TITLE_CHARS` in `memory/forge.py`.
 
 ## Consequences
 

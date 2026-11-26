@@ -278,4 +278,10 @@ what is refused, a repository is removed and registered again instead of updated
 different agents, one assignment per checkout across workspaces, no `CHECK` on a status,
 and `--yes --sha256` binding the text and not the commit.
 
+An independent review of slice 1 found no High issue. Its eight findings are fixed
+(ADR-0022, section 15.10), with decisions 33 to 35: four more protected paths (a question
+for the founder, built as recommended), an approval bound to each agent's revision, and
+the command breaking a requirement's lines at 72 columns. Section 15.10 also states four
+rules the file tools of slice 2 must enforce.
+
 **Agent:** Claude Code. The plan is on `feat/v07-plan`, slice 1 on `feat/v07-assign`.

@@ -33,7 +33,11 @@ What holds for every command here:
 * **A requirement is shown as data.** A person may have pasted it from an
   issue or an email. It is printed through ``terminal_safe``, behind a
   gutter, between two lines that carry a random token chosen for this
-  printing, so no line of it can pass for a line of this command.
+  printing, so no line of it can pass for a line of this command. The
+  command breaks long lines itself, at :data:`TEXT_COLUMNS`, and puts a
+  gutter in front of every row: a terminal that wrapped a long line would
+  start the rest at the margin, with no gutter, where this command's own
+  lines start. The first line says how many lines the text has.
 * **VANTHOR never runs git.** The commit is read from plain files
   (:mod:`vanthor.forge.checkout`), before the question and once more after
   the answer: a checkout that moved in between approves nothing.
@@ -45,6 +49,8 @@ import argparse
 import json
 import re
 import secrets
+import unicodedata
+from collections.abc import Iterator
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TextIO, get_args
@@ -60,7 +66,6 @@ from vanthor.forge.checkout import (
     CheckedOut,
     CheckoutError,
     checkout_root,
-    is_within,
     read_checked_out,
 )
 from vanthor.memory.agents import AgentRecord
@@ -80,6 +85,7 @@ from vanthor.memory.forge import (
     InvalidRow,
     RepoConfig,
     Roles,
+    paths_overlap,
     requirement_hash,
     requirement_text,
     title_text,
@@ -97,10 +103,24 @@ STATUSES: tuple[str, ...] = get_args(AssignmentStatus)
 # What every line of a requirement is printed behind. No line this command
 # prints about an assignment starts like this.
 TEXT_GUTTER = "  | "
+# What the rows after the first of a line that was too long are printed
+# behind: the same line of the text, going on.
+MORE_GUTTER = "  : "
+# How many columns of a requirement go on one row. With the gutter that is
+# 76, so a row fits a terminal 80 columns wide and the terminal never
+# wraps one (ADR-0022, decision 35). A narrower terminal does wrap, and
+# there the gutter is not on every row: read a requirement at 80 or more.
+TEXT_COLUMNS = 72
+_TAB_COLUMNS = 8
+# The columns a terminal 80 wide has left after the widest label
+# ("  title:        "), less one.
+MAX_SHOWN_COLUMNS = 63
 # A requirement of the longest length, in the widest encoding of UTF-8,
 # and room for a byte-order mark and line endings.
 MAX_REQUIREMENT_FILE_BYTES = 4 * MAX_REQUIREMENT_CHARS + 1024
-MAX_TITLE_SHOWN = 50
+# An amount as a person types it: plain digits. ``Decimal`` alone also
+# takes digits of other scripts, underscores, exponents and "NaN".
+_AMOUNT = re.compile(r"[0-9]+(\.[0-9]+)?")
 _HASH = re.compile(r"[0-9a-f]{64}")
 _TEXT_TOKEN_BYTES = 8
 _NOT_BUILT = (
@@ -357,7 +377,7 @@ def _root(settings: Settings, typed: str) -> Path:
         data = settings.database_path().parent.resolve()
     except (OSError, RuntimeError):
         data = settings.database_path().parent
-    if is_within(data, root) or is_within(root, data):
+    if paths_overlap(str(data), str(root)):
         raise StorageError(
             "that checkout holds, or is inside, the directory VANTHOR keeps its database, "
             "its audit key and its stop file in. An assignment's files and the harness's "
@@ -435,6 +455,21 @@ def _repo_add(
             f"there already is a repository {args.repo} for {scope}: `vanthor forge repo "
             f"remove {args.repo}` takes it away, and then it can be registered again"
         )
+    # Said before the question (the store looks again under its lock): a
+    # directory inside another registered one is not a checkout of its own.
+    reader = read_store(path)
+    for other in () if reader is None else reader.list_repos(scope):
+        if (
+            isinstance(other, ForgeRepo)
+            and other.status == "registered"
+            and other.name != args.repo
+            and paths_overlap(str(root), other.path)
+        ):
+            raise StorageError(
+                f"that checkout is, is inside, or holds the checkout of repository "
+                f"{other.name}: one directory is one repository, and a checkout inside "
+                "another is not one of its own"
+            )
     for line in (
         *_repo_lines(args.repo, str(root), config),
         f"  now at:       {_at(checked)}",
@@ -583,10 +618,13 @@ def _requirement_file(typed: str) -> str:
 def _cost_limit(typed: str | None) -> Decimal | None:
     if typed is None:
         return None
+    problem = _UsageError("--cost-limit must be an amount in plain digits, for example 2.50")
+    if not typed.isascii() or _AMOUNT.fullmatch(typed) is None:
+        raise problem
     try:
         return Decimal(typed)
-    except InvalidOperation:
-        raise _UsageError("--cost-limit must be an amount, for example 2.50") from None
+    except InvalidOperation:  # pragma: no cover - the pattern is narrower than Decimal
+        raise problem from None
 
 
 def _assignment_json(
@@ -692,19 +730,60 @@ _NOT_INTACT = (
 )
 
 
+def _columns(character: str) -> int:
+    """How many columns of a terminal ``character`` takes, never fewer than
+    it does: wide and full-width characters two, and those a terminal may
+    draw either way ("ambiguous") two as well. Counting too many breaks a
+    row early. Counting too few would let the terminal wrap it."""
+    return 2 if unicodedata.east_asian_width(character) in {"W", "F", "A"} else 1
+
+
+def _clipped(text: str, columns: int = MAX_SHOWN_COLUMNS) -> str:
+    """``text`` (already safe to print) in at most ``columns`` columns."""
+    if sum(_columns(character) for character in text) <= columns:
+        return text
+    kept, used = "", 0
+    for character in text:
+        if used + _columns(character) > columns - 3:
+            break
+        kept, used = kept + character, used + _columns(character)
+    return kept + "..."
+
+
+def _rows(line: str) -> Iterator[str]:
+    """One line of a requirement as the rows it is printed on: made safe,
+    tabs turned into the spaces they stand for, and broken after
+    :data:`TEXT_COLUMNS` columns wherever that falls. Not at a word: the
+    break is the command's and must not depend on what the text holds."""
+    row, used = "", 0
+    for character in terminal_safe(line, keep="\t"):
+        if character == "\t":
+            # To the next tab stop, and never past the edge of the row.
+            to_stop = _TAB_COLUMNS - used % _TAB_COLUMNS
+            character = " " * (min(to_stop, TEXT_COLUMNS - used) or _TAB_COLUMNS)
+        width = sum(_columns(one) for one in character)
+        if used + width > TEXT_COLUMNS:
+            yield row
+            row, used = "", 0
+        row, used = row + character, used + width
+    yield row
+
+
 def _print_assignment(assignment: Assignment, out: TextIO, *, token: str | None = None) -> None:
     """One assignment for a person: what the harness knows of it in the
     harness's words, then the requirement between two lines that carry a
-    token chosen for this printing, each line of it behind
-    :data:`TEXT_GUTTER`. A line of the text that looks like the end line
-    does not carry the token and does not start at the margin."""
+    token chosen for this printing. Every row of it is behind a gutter:
+    :data:`TEXT_GUTTER` where a line of the text starts, and
+    :data:`MORE_GUTTER` where one goes on (:func:`_rows`). A line of the
+    text that looks like the end line does not carry the token and does
+    not start at the margin, however long the line before it is."""
     roles = ", ".join(
         f"{role} {agent or '(nobody)'}" for role, agent in assignment.config.roles.named()
     )
     limit = assignment.config.cost_limit
     lines = [
         f"Assignment {assignment.id}: {assignment.status}",
-        f"  title:        {assignment.title}",
+        f"  title:        {_clipped(terminal_safe(assignment.title))}",
         f"  repository:   {assignment.repo}",
         f"  agents:       {roles}",
         "  cost limit:   " + ("none of its own" if limit is None else str(limit)),
@@ -736,21 +815,25 @@ def _print_assignment(assignment: Assignment, out: TextIO, *, token: str | None 
             f"  cancelled:    {when}"
             + (f" by {assignment.cancelled_by}" if assignment.cancelled_by else "")
         )
-    lines.append(
-        f"  sha256:       {requirement_hash(assignment.requirement)}  "
-        f"({len(assignment.requirement)} character(s))"
-    )
+    text_lines = assignment.requirement.split("\n")
+    lines += [
+        f"  length:       {len(assignment.requirement)} character(s) in {len(text_lines)} line(s)",
+        f"  sha256:       {requirement_hash(assignment.requirement)}",
+    ]
     for line in lines:
         print(terminal_safe(line), file=out)
     if not _intact(assignment):
         print(f"  warning:      {_NOT_INTACT}", file=out)
     mark = secrets.token_hex(_TEXT_TOKEN_BYTES) if token is None else token
+    # How many lines follow is said before them, in a line with the token:
+    # a text can't add to it, and a person can count the "|" rows.
     print(
-        f"----- REQUIREMENT {mark}: a text a person stored. Data, not a line of this command -----",
+        f"----- REQUIREMENT {mark}: {len(text_lines)} line(s) of a person's text, data -----",
         file=out,
     )
-    for line in assignment.requirement.split("\n"):
-        print(TEXT_GUTTER + terminal_safe(line, keep="\t"), file=out)
+    for line in text_lines:
+        for index, row in enumerate(_rows(line)):
+            print((MORE_GUTTER if index else TEXT_GUTTER) + row, file=out)
     print(f"----- END OF REQUIREMENT {mark} -----", file=out)
 
 
@@ -811,15 +894,13 @@ def _list(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
                 f"{row.id}` ends it)"
             )
         else:
-            title = (
-                row.title
-                if len(row.title) <= MAX_TITLE_SHOWN
-                else row.title[: MAX_TITLE_SHOWN - 3] + "..."
-            )
+            # One row of a terminal: the repository's name and the title
+            # share what the fixed columns leave.
             line = (
                 f"{row.id:<16} {row.status:<10} {row.created_at:%Y-%m-%d %H:%M}  "
-                f"{row.repo:<16} {title}"
+                f"{_clipped(row.repo, 12):<12} "
             )
+            line += _clipped(terminal_safe(row.title), 79 - len(line))
         print(terminal_safe(line), file=out)
     if unreadable:
         print(
@@ -888,6 +969,10 @@ def _approve(
                 + ": nothing was approved"
             )
         agents.append((role, agent))
+    # Each agent as it is about to be shown. The store compares these with
+    # the rows under its write lock: an agent given another tool between
+    # the question and the answer approves nothing.
+    shown_agents = {agent.id: agent.revision for _role, agent in agents}
     root = Path(repo.path)
     if checkout_root(root) != root:
         raise CheckoutError(
@@ -940,6 +1025,7 @@ def _approve(
         # as they are under the write lock.
         expected_hash=shown,
         expected_repo_revision=repo.revision,
+        expected_agent_revisions=shown_agents,
         base_commit=checked.commit,
         base_branch=checked.branch,
         actor=actor,

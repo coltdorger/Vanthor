@@ -27,6 +27,7 @@ import sys
 from pathlib import Path
 
 from tests.forge_helpers import COMMIT, make_checkout
+from vanthor.cli import forge as forge_cli
 from vanthor.cli.main import build_parser
 from vanthor.forge import checkout as forge_checkout
 from vanthor.memory import sqlite_forge
@@ -280,9 +281,20 @@ def test_approving_needs_a_question_or_the_hash_and_binds_the_write_to_what_was_
     # What the store is told was shown is worked out from the printed text.
     assert "shown = requirement_hash(assignment.requirement)" in approve
     assert "expected_hash=shown" in approve
+    # And so are the agents: the ones whose tools were printed.
+    assert "shown_agents = {agent.id: agent.revision for _role, agent in agents}" in approve
+    assert "expected_agent_revisions=shown_agents" in approve
+    assert approve.index("shown_agents = ") < approve.index("_print_assignment(assignment, err)")
     # The store takes no default for what was shown.
     parameters = inspect.signature(sqlite_forge.SQLiteForgeStore.approve).parameters
-    for name in ("expected_hash", "expected_repo_revision", "base_commit", "actor", "confirmation"):
+    for name in (
+        "expected_hash",
+        "expected_repo_revision",
+        "expected_agent_revisions",
+        "base_commit",
+        "actor",
+        "confirmation",
+    ):
         assert parameters[name].default is inspect.Parameter.empty, name
         assert parameters[name].kind is inspect.Parameter.KEYWORD_ONLY, name
     # No option approves several, and none approves by a name other than an ID.
@@ -304,10 +316,31 @@ def test_the_statements_are_constants_that_name_the_scope_and_delete_nothing():
         assert not sql.startswith(("DELETE", "DROP", "ALTER", "REPLACE")), name
         if name == "_SQL_TABLE_EXISTS":
             continue
+        if name == "_SQL_HOLDERS":
+            # The one statement that looks across workspaces, on purpose: a
+            # directory is one directory whoever registered it. It only
+            # reads, and it says of each row whether it is the asker's.
+            assert sql.startswith("SELECT CAST(id AS BLOB), CAST(checkout AS BLOB), ")
+            assert "(user_id = ? AND workspace_id = ?) FROM forge_assignments WHERE" in sql
+            continue
         if sql.startswith("INSERT"):
             assert "(user_id, workspace_id, " in sql, name
         else:
             assert "WHERE user_id = ? AND workspace_id = ?" in sql, name
+    # No statement hands a column of text to the driver to decode: a cell
+    # whose bytes are not text would fail the whole statement, and with it
+    # a list, or a removal by name.
+    for name, sql in statements.items():
+        if name == "_SQL_TABLE_EXISTS" or not sql.startswith("SELECT"):
+            continue
+        selected = sql[len("SELECT ") : sql.index(" FROM ")]
+        for column in re.split(r", (?![^(]*\))", selected):
+            assert column.startswith(("CAST(", "COUNT(", "COALESCE(MAX(seq)", "(user_id = ?")), (
+                name,
+                column,
+            )
+            if column.startswith("CAST("):
+                assert column.endswith(" AS BLOB)"), (name, column)
     # Every execute is handed one of them, by name.
     tree = ast.parse((SRC / "memory" / "sqlite_forge.py").read_text(encoding="utf-8"))
     executed = [
@@ -368,7 +401,9 @@ def test_one_statement_approves_and_it_names_the_state_it_leaves():
         "expected_hash != actual",
         "repo.revision != expected_repo_revision",
         'found.status != "enabled"',
-        "_SQL_HOLDER",
+        "found.revision != expected_agent_revisions.get(agent)",
+        "_SQL_HOLDERS",
+        "paths_overlap(repo.path, ",
     ):
         assert check in approve and approve.index(check) < approve.index("_SQL_APPROVE,"), check
     outer = inspect.getsource(sqlite_forge.SQLiteForgeStore.approve)
@@ -387,7 +422,7 @@ def test_who_holds_a_checkout_is_said_the_same_way_three_times():
     a second agent in a directory."""
     clause = "status NOT IN (" + ", ".join(f"'{state}'" for state in ("draft", "cancelled")) + ")"
     assert set(FREE_OF_CHECKOUT) == {"draft", "cancelled"}
-    assert clause in _statements()["_SQL_HOLDER"]
+    assert _statements()["_SQL_HOLDERS"].endswith(f"WHERE checkout != '' AND {clause}")
     migration = next(migration for migration in MIGRATIONS if migration.version == 15)
     index = next(
         " ".join(statement.split())
@@ -428,13 +463,34 @@ def test_the_checkout_reader_only_reads_and_starts_nothing():
                 "read_text", "read_bytes", "iterdir", "glob", "rglob", "walk", "scandir", "listdir",
             }, (path.name, called)  # fmt: skip
             if called == "open":
-                # Binary, for reading, and nothing else.
-                assert [ast.literal_eval(arg) for arg in node.args[1:]] == ["rb"], path.name
-                assert not node.keywords, path.name
+                # One way to open: the flags below, and nothing else.
+                assert ast.unparse(node) == "os.open(path, _READ_ONLY)", path.name
     source = inspect.getsource(forge_checkout)
     assert source.count("open(") == 1
+    # For reading, without following a link and without waiting. No flag
+    # that creates, writes, appends or cuts a file is named anywhere.
+    assert set(re.findall(r"\bO_[A-Z]+", source)) == {
+        "O_RDONLY",
+        "O_NOFOLLOW",
+        "O_NONBLOCK",
+        "O_CLOEXEC",
+        "O_BINARY",
+    }
+    assert forge_checkout._READ_ONLY & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC) == 0
+    for flag in ("O_NOFOLLOW", "O_NONBLOCK"):
+        assert forge_checkout._READ_ONLY & getattr(os, flag, 0) == getattr(os, flag, 0)
+    # What was opened is looked at before it is read.
+    reading = inspect.getsource(forge_checkout._read)
+    assert reading.index("os.open(") < reading.index("stat.S_ISREG(os.fstat(descriptor)")
+    assert reading.index("stat.S_ISREG(os.fstat(descriptor)") < reading.index("os.read(")
     # The only things read are files with fixed names, and one ref.
-    assert set(re.findall(r'/ "([A-Za-z-]+)"', source)) == {"HEAD", "commondir", "packed-refs"}
+    assert set(re.findall(r'_read\(\w+, \("([^"]+)",\)', source)) == {
+        ".git",
+        "HEAD",
+        "commondir",
+        "packed-refs",
+    }
+    assert source.count("_read(") == 6 and "tuple(ref.split" in source
     # Nothing it read is put into an error message.
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
@@ -451,6 +507,14 @@ def test_the_forge_command_never_prints_a_hash_without_the_text():
     assert "with_hash=True" in show
     # The printing that shows the hash is the one that prints the text.
     printing = source[source.index("def _print_assignment(") : source.index("def _show(")]
-    assert "sha256:" in printing and "TEXT_GUTTER + terminal_safe(line" in printing
+    assert "sha256:" in printing
+    # Every row of the text is printed behind one of the two gutters, and
+    # the rows are the command's own (broken at a fixed width).
+    assert "print((MORE_GUTTER if index else TEXT_GUTTER) + row, file=out)" in printing
+    assert "for index, row in enumerate(_rows(line))" in printing
+    assert 'terminal_safe(line, keep="\\t")' in inspect.getsource(forge_cli._rows)
+    assert len(forge_cli.TEXT_GUTTER) == len(forge_cli.MORE_GUTTER) == 4
+    assert forge_cli.TEXT_GUTTER != forge_cli.MORE_GUTTER
+    assert len(forge_cli.TEXT_GUTTER) + forge_cli.TEXT_COLUMNS < 80
     assert "secrets.token_hex(_TEXT_TOKEN_BYTES)" in printing
     assert source.count("sha256:") == 1

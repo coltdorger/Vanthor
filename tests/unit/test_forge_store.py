@@ -45,6 +45,9 @@ from vanthor.memory.forge import (
     RepoConfig,
     Roles,
     may_move,
+    part_matches,
+    path_matches,
+    paths_overlap,
     requirement_hash,
     requirement_text,
     title_text,
@@ -144,8 +147,23 @@ def approve(store: SQLiteForgeStore, assignment: Assignment, **changes: object) 
         "confirmation": "interactive",
         "digest_key": KEY,
     }
+    if "expected_agent_revisions" not in changes:
+        # Every agent as it is now: what a person who just looked was shown.
+        changes["expected_agent_revisions"] = revisions(store.path, assignment.scope)
     arguments.update(changes)
     return store.approve(assignment.scope, assignment.id, **arguments)  # type: ignore[arg-type]
+
+
+def revisions(db: Path, scope: Scope = SCOPE) -> dict[str, str]:
+    """Each agent's revision, read from the rows: also of a row that is
+    not a valid agent."""
+    rows = raw(
+        db,
+        "SELECT id, revision FROM agents WHERE user_id = ? AND workspace_id = ?",
+        scope.user_id,
+        scope.workspace_id,
+    )
+    return {str(name): str(revision) for name, revision in rows}
 
 
 def records(db: Path, scope: Scope = SCOPE, prefix: str = "forge.") -> list[tuple[str, dict]]:
@@ -339,7 +357,7 @@ def test_a_registered_name_a_second_name_for_one_path_and_an_unknown_agent_are_r
     register(store)
     with pytest.raises(StorageError, match="already is a repository"):
         register(store, path="/srv/elsewhere")
-    with pytest.raises(StorageError, match="already registered"):
+    with pytest.raises(StorageError, match=r"already\s+registered"):
         register(store, "second")
     with pytest.raises(StorageError, match="no agent ghost"):
         register(store, "third", path="/srv/third", config=RepoConfig(roles=Roles(coder="ghost")))
@@ -661,6 +679,7 @@ def test_an_assignment_is_approved_once(store, db):
             "fa_ffffffffffff",
             expected_hash="0" * 64,
             expected_repo_revision="r",
+            expected_agent_revisions={},
             base_commit=COMMIT,
             actor=ACTOR,
             confirmation="interactive",
@@ -679,9 +698,10 @@ def test_one_assignment_per_checkout(store, db):
     assert approve(store, second).status == "approved"
 
 
-def test_one_assignment_per_checkout_across_workspaces_is_sqlites_own_rule(store, db):
+def test_one_assignment_per_checkout_across_workspaces(store, db):
     """Two workspaces can register the same directory: neither reads the
-    other's rows. The unique index refuses the second approval."""
+    other's rows. The second approval is refused, without naming anything
+    of the other workspace, and the unique index stands behind that."""
     team(db, OTHER)
     register(store)
     register(store, scope=OTHER)
@@ -899,3 +919,259 @@ def test_an_id_that_was_not_made_in_the_form_of_one_is_not_stored(db, clock):
     with pytest.raises(StorageError, match="form of one"):
         draft(store)
     assert store.list_assignments(SCOPE) == ()
+
+
+# ================================================================ review fixes (ADR-0022, 15.10)
+# ---------------------------------------------------------------- M1: bytes that are not text
+def test_an_assignment_cell_that_is_not_text_is_one_bad_row_and_stops_nothing(store, db):
+    register(store)
+    good, bad, worse = draft(store), draft(store), draft(store)
+    raw(db, "UPDATE forge_assignments SET title = CAST(x'ff41' AS TEXT) WHERE id = ?", bad.id)
+    raw(db, "UPDATE forge_assignments SET repo = CAST(x'ff41' AS TEXT) WHERE id = ?", worse.id)
+    listed = store.list_assignments(SCOPE)
+    assert listed == (
+        InvalidRow(id=worse.id, status="draft"),
+        InvalidRow(id=bad.id, status="draft"),
+        good,
+    )
+    assert store.list_assignments(SCOPE, status="draft")[2] == good
+    with pytest.raises(StorageError, match="not valid"):
+        store.get_assignment(SCOPE, bad.id)
+    with pytest.raises(ForgeRefused) as caught:
+        approve(store, bad)
+    assert caught.value.reason == "invalid"
+    # Both are ended by their IDs, and what is not a name is not put in the log.
+    assert store.cancel(SCOPE, bad.id, actor=ACTOR) is True
+    assert store.cancel(SCOPE, worse.id, actor=ACTOR) is True
+    assert records(db)[-1] == (
+        FORGE_ASSIGNMENT_CANCELLED,
+        {"assignment": worse.id, "repo": "(not a name)", "was": "draft"},
+    )
+    assert approve(store, good).status == "approved"
+
+
+def test_a_status_or_an_id_that_is_not_text_is_shown_and_not_trusted(store, db):
+    register(store)
+    bad = draft(store)
+    raw(db, "UPDATE forge_assignments SET status = CAST(x'ff' AS TEXT) WHERE id = ?", bad.id)
+    assert store.list_assignments(SCOPE) == (InvalidRow(id=bad.id, status="\ufffd"),)
+    assert store.cancel(SCOPE, bad.id, actor=ACTOR) is True
+    assert records(db)[-1][1]["was"] == "(not a status)"
+
+
+def test_a_repository_cell_that_is_not_text_is_one_bad_row_and_stops_nothing(store, db):
+    register(store)
+    register(store, "second", path="/srv/second")
+    raw(db, "UPDATE forge_repos SET config = CAST(x'ff41' AS TEXT) WHERE name = 'sandbox'")
+    raw(db, "UPDATE forge_repos SET path = CAST(x'ff41' AS TEXT) WHERE name = 'sandbox'")
+    listed = store.list_repos(SCOPE)
+    assert listed[0] == InvalidRow(id="sandbox", status="registered")
+    assert not isinstance(listed[1], InvalidRow) and listed[1].name == "second"
+    # Registering beside it, on it, removing it and registering over it all work.
+    assert register(store, "third", path="/srv/third").name == "third"
+    with pytest.raises(StorageError, match="already is a repository"):
+        register(store)
+    assert store.remove_repo(SCOPE, "sandbox", actor=ACTOR) is True
+    assert store.remove_repo(SCOPE, "sandbox", actor=ACTOR) is False
+    assert register(store, path="/srv/again").config == CONFIG
+
+
+# ---------------------------------------------------------------- M2: .git, hidden names, case
+@pytest.mark.parametrize(
+    ("pattern", "said"),
+    [
+        ("sub/.git/hooks/*", ".git"),
+        ("sub/.git/**", ".git"),
+        ("src/**/.git/**", ".git"),
+        ("vendor/lib/.GIT/config", ".git"),
+        (".Git", ".git"),
+        (".gi*/**", "starts with a dot"),
+        (".g*/config", "starts with a dot"),
+        (".*", "starts with a dot"),
+        (".*/**", "starts with a dot"),
+        ("src/.*", "starts with a dot"),
+        (".GitHub/**", "another case"),
+        (".github/Workflows/x", None),
+        ("PYPROJECT.TOML", "another case"),
+        ("Uv.lock", "another case"),
+        ("agents.md", "another case"),
+        ("Tests/Security/x.py", "another case"),
+        ("tests/SECURITY/**", "another case"),
+        ("Tests/conftest.py", "another case"),
+        (".Claude/settings.json", "another case"),
+        (".GITMODULES", "another case"),
+    ],
+)
+def test_git_at_any_depth_a_hidden_wildcard_and_another_case_are_refused(pattern, said):
+    problem = why_not_pattern(pattern)
+    if said is None:
+        # Below a protected directory, spelled as it is: stored, and never writable.
+        assert problem is None
+        return
+    assert problem is not None and said in problem
+    for field in ("writable", "protected", "unreadable"):
+        with pytest.raises(ValidationError):
+            RepoConfig(**{field: (pattern,)})
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["*/hooks/*", "**/config", "*git/**", "tests/Other/**", ".github/**", ".env", "a/.hidden/x"],
+)
+def test_a_pattern_the_matching_rule_keeps_out_of_git_is_stored(pattern):
+    """These are not refused: they can't reach ``.git``, because of how a
+    writable pattern is matched (the next test)."""
+    assert why_not_pattern(pattern) is None
+
+
+def test_a_wildcard_never_allows_a_hidden_name_and_a_deny_list_is_read_widely():
+    # Allowing: * and ** stop at a name that starts with a dot.
+    assert part_matches("*", "hooks") and not part_matches("*", ".git")
+    assert part_matches("*git", "legit") and not part_matches("*git", ".git")
+    assert not part_matches("**", ".github") and part_matches(".env", ".env")
+    assert not part_matches("src", "SRC") and not part_matches("*.py", ".py")
+    for pattern, path in (
+        ("*/hooks/*", ".git/hooks/pre-commit"),
+        ("**/config", ".git/config"),
+        ("*git/**", ".git/config"),
+        ("**/hooks/**", ".git/hooks/pre-commit"),
+        ("src/**", "src/vendor/.git/config"),
+        ("src/**", "src/.env"),
+        ("src/**/config", "src/.git/config"),
+        ("**/*.py", ".github/x.py"),
+        ("src/**", "SRC/a.py"),
+        ("src/**", "src"),
+    ):
+        assert not path_matches(pattern, path), (pattern, path)
+    for pattern, path in (
+        ("src/**", "src/a.py"),
+        ("src/**", "src/a/b/c.py"),
+        ("src/**/c.py", "src/c.py"),
+        ("src/**/c.py", "src/a/b/c.py"),
+        ("tests/*.py", "tests/test_a.py"),
+        ("**/*.py", "a/b.py"),
+        ("a/.hidden/x", "a/.hidden/x"),
+    ):
+        assert path_matches(pattern, path), (pattern, path)
+    assert not path_matches("tests/*.py", "tests/unit/test_a.py")
+    # Denying: any case, and hidden names too.
+    assert part_matches("*", ".git", deny=True) and part_matches(
+        "AGENTS.md", "agents.MD", deny=True
+    )
+    for pattern, path in (
+        (".github/**", ".GitHub/workflows/ci.yml"),
+        (".github/**", ".github/.hidden"),
+        ("pyproject.toml", "PYPROJECT.TOML"),
+        ("tests/security/**", "Tests/Security/.x/y"),
+        ("secrets/**", "secrets/.env"),
+    ):
+        assert path_matches(pattern, path, deny=True), (pattern, path)
+    assert not path_matches("pyproject.toml", "sub/pyproject.toml", deny=True)
+    # Many ** in a long pattern is still answered at once.
+    assert not path_matches("/".join(["**"] * 60) + "/x", "/".join(["a"] * 60) + "/y")
+
+
+def test_what_agents_git_and_pytest_are_told_is_protected_now_and_for_older_approvals():
+    """Decision 33, and the rule for slice 2: what enforces an approval
+    asks for today's built-in list, not only for what the approval copied."""
+    assert {".claude/**", ".gitmodules", ".gitattributes", "tests/conftest.py"} <= set(
+        PROTECTED_PATHS
+    )
+    older = Approval(
+        base_commit=COMMIT,
+        checkout=CHECKOUT,
+        repo_revision="r",
+        protected=(".github/**", "deploy/**"),
+    )
+    assert older.all_protected() == (*PROTECTED_PATHS, "deploy/**")
+    assert any(path_matches(p, ".claude/settings.json", deny=True) for p in older.all_protected())
+
+
+# ---------------------------------------------------------------- M3: a checkout inside another
+def test_paths_overlap():
+    assert paths_overlap("/srv/a", "/srv/a") and paths_overlap("/srv/a", "/srv/a/vendor/lib")
+    assert paths_overlap("/srv/a/vendor/lib", "/srv/a")
+    assert not paths_overlap("/srv/a", "/srv/ab") and not paths_overlap("/srv/a", "/srv/b")
+
+
+def test_a_checkout_inside_or_around_a_registered_one_is_not_registered(store, db):
+    register(store)
+    for path in (CHECKOUT, f"{CHECKOUT}/vendor/lib", "/srv"):
+        with pytest.raises(StorageError, match=r"one directory is\s+one repository"):
+            register(store, "second", path=path)
+    assert [kind for kind, _ in records(db)] == [FORGE_REPO_REGISTERED]
+    # A sibling whose name starts the same is another directory.
+    assert register(store, "second", path=f"{CHECKOUT}-2").name == "second"
+    # A removed registration holds no directory.
+    store.remove_repo(SCOPE, "sandbox", actor=ACTOR)
+    assert register(store, "third", path=f"{CHECKOUT}/vendor/lib").name == "third"
+    with pytest.raises(StorageError, match="one repository"):
+        register(store)
+
+
+def test_an_assignment_in_a_checkout_inside_or_around_a_held_one_is_not_approved(store, db):
+    """Registrations are kept apart inside a workspace. Across workspaces
+    nothing keeps them apart, so approving looks at every assignment that
+    holds a checkout, and says nothing of another workspace's."""
+    team(db, OTHER)
+    register(store)
+    register(store, scope=OTHER, path=f"{CHECKOUT}/vendor/lib")
+    outer, inner = draft(store), draft(store, scope=OTHER)
+    held = approve(store, inner)
+    with pytest.raises(ForgeRefused, match="in another workspace") as caught:
+        approve(store, outer)
+    assert caught.value.reason == "checkout_busy" and held.id not in caught.value.message
+    assert f"{CHECKOUT}/vendor" not in caught.value.message
+    assert store.get_assignment(SCOPE, outer.id) == outer
+    assert records(db)[-1] == (
+        FORGE_REFUSED,
+        {"assignment": outer.id, "what": "approve", "reason": "checkout_busy"},
+    )
+    # The other way round, and it ends with the cancellation.
+    store.cancel(OTHER, inner.id, actor=ACTOR)
+    approve(store, outer)
+    again = draft(store, scope=OTHER)
+    with pytest.raises(ForgeRefused, match="in another workspace"):
+        approve(store, again)
+    store.cancel(SCOPE, outer.id, actor=ACTOR)
+    assert approve(store, again).status == "approved"
+
+
+def test_a_holder_whose_checkout_is_not_text_stops_no_approval(store, db):
+    team(db, OTHER)
+    register(store)
+    register(store, scope=OTHER, path="/srv/other")
+    there = approve(store, draft(store, scope=OTHER))
+    raw(db, "UPDATE forge_assignments SET checkout = CAST(x'ff41' AS TEXT) WHERE id = ?", there.id)
+    assert approve(store, draft(store)).status == "approved"
+
+
+# ---------------------------------------------------------------- L3: the agents as shown
+def test_an_agent_changed_since_it_was_shown_approves_nothing(store, db):
+    register(store)
+    created = draft(store)
+    shown = revisions(db)
+    # While the person reads, the coder is given another configuration.
+    agents = SQLiteAgentStore(db, clock=lambda: START)
+    agents.update_agent(
+        SCOPE,
+        "coder",
+        config=AgentConfig(description="another agent than the one that was shown"),
+        expected_revision=shown["coder"],
+        actor=ACTOR,
+        confirmation="interactive",
+    )
+    error = refused(store, db, created, "agents_changed", expected_agent_revisions=shown)
+    assert "coder" in error.message and "not as it was shown" in error.message
+    # An agent that was not shown at all is not as it was shown either.
+    partly = {name: revision for name, revision in revisions(db).items() if name != "reviewer"}
+    refused(store, db, created, "agents_changed", expected_agent_revisions=partly)
+    refused(store, db, created, "agents_changed", expected_agent_revisions={})
+    assert approve(store, created).status == "approved"
+
+
+# ---------------------------------------------------------------- M4: a title fits one row
+def test_a_title_fits_one_row_of_a_terminal_after_its_label():
+    assert MAX_ASSIGNMENT_TITLE_CHARS == 60
+    assert len("  title:        ") + MAX_ASSIGNMENT_TITLE_CHARS < 80
+    assert why_not_title("a" * 60) is None and why_not_title("a" * 61) is not None

@@ -874,11 +874,19 @@ vanthor forge assign approve ID                                a person         
   command, and each statement names the state it sets and the state it leaves. The later
   slices add states (`planning`, `working`, ...), which is why the column has no `CHECK`.
 - **A requirement is written once**, held to what a terminal draws, and printed between
-  token-carrying delimiters behind a gutter. An approval is bound to the SHA-256 of the
-  text that was printed.
+  token-carrying delimiters behind a gutter, in rows the command breaks itself at 72
+  columns. An approval is bound to the SHA-256 of the text that was printed, to the
+  registration's revision and to each agent's revision.
 - **One assignment per checkout**, by the store's check and by a unique index SQLite
-  itself holds, across workspaces.
-- **No git.** Which commit is checked out is read from `HEAD`, a ref file or `packed-refs`.
+  itself holds, across workspaces. A checkout inside another counts as the same one.
+- **Patterns are matched two ways** (`path_matches` in `memory/forge.py`, called by
+  nothing until slice 2): a writable pattern in exact case, with `*` never matching a
+  hidden name, and a protected or unreadable pattern in any case, hidden names included.
+- **Text is read as bytes.** Every statement of the store selects text columns as
+  `CAST(... AS BLOB)` and decodes row by row, so one cell that is not UTF-8 is one row
+  that is not valid.
+- **No git.** Which commit is checked out is read from `HEAD`, a ref file or `packed-refs`,
+  through plain directories only.
 
 ## 13. Deliberately not built yet
 

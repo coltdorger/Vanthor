@@ -33,6 +33,9 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from datetime import datetime
+from functools import cache
+from itertools import takewhile
+from pathlib import PurePath
 from typing import Annotated, Final, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
@@ -46,7 +49,10 @@ from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
 # The longest requirement. A person is to read all of it before approving,
 # and every run of the assignment is later shown all of it.
 MAX_REQUIREMENT_CHARS = 8_000
-MAX_ASSIGNMENT_TITLE_CHARS = 120
+# A title is shown on one row of a terminal 80 columns wide, after a label
+# of 16: one that wrapped would put its last words at the margin, where
+# this command's own lines start (decision 35).
+MAX_ASSIGNMENT_TITLE_CHARS = 60
 # How many patterns one list of a registration may hold, and how long one is.
 MAX_PATTERNS = 32
 MAX_PATTERN_CHARS = 200
@@ -75,6 +81,14 @@ PROTECTED_PATHS: Final[tuple[str, ...]] = (
     "CLAUDE.md",
     "SECURITY.md",
     "tests/security/**",
+    # Decision 33: what an agent's own tools are told and allowed
+    # (``.claude``), what git fetches and runs on checkout (submodules,
+    # filters and merge drivers named by attributes), and the file pytest
+    # runs before every test under ``tests/``.
+    ".claude/**",
+    ".gitmodules",
+    ".gitattributes",
+    "tests/conftest.py",
 )
 
 _ASSIGNMENT_ID_PATTERN = r"^fa_[0-9a-f]{12}$"
@@ -127,7 +141,9 @@ RefusalReason = Literal[
     "roles_incomplete",
     # An agent of the assignment does not exist or is switched off.
     "agent_unavailable",
-    # Another assignment holds the checkout.
+    # An agent is not as it was shown (its tools, its model, its limits).
+    "agents_changed",
+    # Another assignment holds the checkout, or one inside or around it.
     "checkout_busy",
     # The checkout is at another commit than the one the person was shown.
     "checkout_moved",
@@ -171,14 +187,96 @@ def why_not_pattern(pattern: str) -> str | None:
             return "must not have a part that ends with a dot"
         if part.split(".", 1)[0].lower() in _DEVICE_NAMES:
             return "must not name a Windows device"
-    if parts[0].lower() == ".git":
-        # git's own: hooks and configuration there are code git runs later,
-        # as the person.
-        return "must not be under .git"
+        if part.casefold() == ".git":
+            # git's own, at any depth (a nested checkout, a submodule) and
+            # in any case (a file system that ignores case has one .git):
+            # hooks and configuration there are code git runs later, as
+            # the person.
+            return "must not name .git, at any depth or in any case"
+        if part.startswith(".") and "*" in part:
+            # ``.gi*`` and ``.*`` can match .git. A hidden name is spelled
+            # out, so that what a person listed is what they looked at.
+            return "must spell out a part that starts with a dot (no * in it)"
     if all(part in {"*", "**"} for part in parts):
         # "Everything" is not a list of paths a person looked at.
         return "must name a directory or a file, not everything"
+    folded = [part.casefold() for part in parts]
+    for protected in PROTECTED_PATHS:
+        fixed = list(takewhile(lambda part: "*" not in part, protected.split("/")))
+        if folded[: len(fixed)] == [part.casefold() for part in fixed] and (
+            parts[: len(fixed)] != fixed
+        ):
+            # ``.GitHub/**`` is ``.github/**`` on a file system that ignores
+            # case. A pattern that reads as another path than it is, is
+            # refused: protected paths are matched in any case anyway.
+            return f"spells the protected path {'/'.join(fixed)} in another case"
     return None
+
+
+def part_matches(pattern_part: str, name: str, *, deny: bool = False) -> bool:
+    """Whether one part of a pattern matches one name of a path.
+
+    Two rules, and they differ on purpose (ADR-0022, section 15.10):
+
+    * **Allowing** (``writable``): exact case, and a part with ``*`` in it
+      (``**`` too) **never matches a name that starts with a dot**. Hidden
+      names are where tools keep what they run (``.git``, ``.github``,
+      ``.env``): they are writable only where a person spelled them out.
+    * **Denying** (``deny=True``: ``protected`` and ``unreadable``): any
+      case, and ``*`` matches hidden names too. A list that takes away is
+      read as widely as it can be.
+    """
+    if deny:
+        pattern_part, name = pattern_part.casefold(), name.casefold()
+    elif "*" in pattern_part and name.startswith("."):
+        return False
+    expression = ".*".join(re.escape(piece) for piece in pattern_part.split("*"))
+    return re.fullmatch(expression, name, re.DOTALL) is not None
+
+
+def path_matches(pattern: str, path: str, *, deny: bool = False) -> bool:
+    """Whether ``pattern`` matches ``path`` (relative, ``/`` between its
+    parts), part by part with :func:`part_matches`. ``**`` stands for any
+    number of directories, and as the last part for everything below.
+
+    Nothing calls this in slice 1: it is here so that the rule the
+    patterns are stored under is written, and tested, where they are.
+    """
+    wanted, names = tuple(pattern.split("/")), tuple(path.split("/"))
+
+    @cache
+    def matches(at: int, name: int) -> bool:
+        if at == len(wanted):
+            return name == len(names)
+        if wanted[at] != "**":
+            return (
+                name < len(names)
+                and part_matches(wanted[at], names[name], deny=deny)
+                and matches(at + 1, name + 1)
+            )
+        last = at == len(wanted) - 1
+        for skipped in range(name, len(names) + 1):
+            if (skipped > name or not last) and matches(at + 1, skipped):
+                return True
+            if skipped < len(names) and not part_matches("**", names[skipped], deny=deny):
+                return False
+        return False
+
+    return matches(0, 0)
+
+
+def is_within(inner: PurePath, outer: PurePath) -> bool:
+    """Whether ``inner`` is ``outer`` or below it. Both absolute and
+    resolved by whoever stored them."""
+    return inner == outer or outer in inner.parents
+
+
+def paths_overlap(one: str, other: str) -> bool:
+    """Whether one of two stored checkouts is the other or inside it. Two
+    such directories are not two checkouts: what is written in the inner
+    one is written in the outer one."""
+    first, second = PurePath(one), PurePath(other)
+    return is_within(first, second) or is_within(second, first)
 
 
 def _checked_pattern(pattern: str) -> str:
@@ -296,6 +394,13 @@ class Approval(_Frozen):
     protected: tuple[PathPattern, ...] = Field(max_length=MAX_PATTERNS + len(PROTECTED_PATHS))
     unreadable: Patterns = ()
     bounds: Bounds = Bounds()
+
+    def all_protected(self) -> tuple[str, ...]:
+        """What is protected **now**: today's built-in list, then what the
+        approval copied. Whatever enforces an approval asks this and not
+        the copy alone, so that a path this VANTHOR protects is protected
+        for an assignment approved by an older one."""
+        return (*PROTECTED_PATHS, *(p for p in self.protected if p not in PROTECTED_PATHS))
 
 
 class AssignmentConfig(_Frozen):

@@ -369,7 +369,11 @@ def test_a_requirement_is_printed_as_data_behind_a_gutter_and_a_fresh_token(db, 
     assert len(token) == 16 and lines[-1] == f"----- END OF REQUIREMENT {token} -----"
     # Every line of the text is behind the gutter: none starts at the margin.
     body = lines[start + 1 : -1]
-    assert len(body) == 4 and all(line.startswith(forge_cli.TEXT_GUTTER) for line in body)
+    assert "4 line(s)" in lines[start] and "  length:       " in first
+    gutters = [line[:4] for line in body]
+    # Four lines, and the long one goes on behind the second gutter.
+    assert gutters == [forge_cli.TEXT_GUTTER] * 4 + [forge_cli.MORE_GUTTER]
+    assert "".join(line[4:] for line in body[3:]) == "  sha256:       " + "f" * 64
     assert sum(line.startswith("----- END OF REQUIREMENT") for line in lines) == 1
     assert sum(line.startswith("Assignment ") for line in lines) == 1
     assert sum(line.startswith("  sha256:") for line in lines) == 1
@@ -433,7 +437,9 @@ def test_the_requirement_file_must_be_a_file_and_the_other_arguments_plain(
     assert code == EXIT_USAGE and "--title" in err
     code, _out, err = cli(*create, str(requirement), "--title", "t\x1b[2J")
     assert code == EXIT_USAGE
-    for amount in ("lots", "-1", "NaN"):
+    # L4: plain digits. Decimal alone also reads digits of other scripts,
+    # underscores, exponents and words.
+    for amount in ("lots", "-1", "NaN", "Infinity", "1e3", "1_0", "\u0661\u0662", "\uff11", "1.", ".5", " 1", "+1", ""):  # fmt: skip
         code, _out, err = cli(*create, str(requirement), "--title", "t", "--cost-limit", amount)
         assert code == EXIT_USAGE and "--cost-limit" in err, amount
     code, _out, err = cli(*create, str(requirement), "--title", "t", "--coder", "ghost")
@@ -445,6 +451,11 @@ def test_the_requirement_file_must_be_a_file_and_the_other_arguments_plain(
     assert shown("forge", "assign", "list")["assignments"] == []
     assert "Created assignment fa_" in ok(*create, str(requirement), "--title", "  Add \n add()  ")
     assert shown("forge", "assign", "list")["assignments"][0]["title"] == "Add add()"
+    made = shown(*create, str(requirement), "--title", "t", "--cost-limit", "2.50")
+    assert made["cost_limit"] == "2.50"
+    assert (
+        shown(*create, str(requirement), "--title", "t", "--cost-limit", "0")["cost_limit"] == "0"
+    )
 
 
 # ================================================================ what an approval checks
@@ -723,3 +734,184 @@ def test_looking_at_forge_writes_nothing(db, checkout, requirement):
         cli(*argv)
     assert raw(db, "SELECT COUNT(*) FROM audit_log") == records
     assert db.read_bytes() == before
+
+
+# ================================================================ review fixes (ADR-0022, 15.10)
+def columns(line: str) -> int:
+    """How wide a terminal draws ``line``, counted the way that can only
+    be too many."""
+    import unicodedata
+
+    return sum(2 if unicodedata.east_asian_width(ch) in {"W", "F", "A"} else 1 for ch in line)
+
+
+def test_a_cell_that_is_not_text_stops_no_command(db, checkout, requirement, tmp_path):
+    """M1. SQLite hands a cell of bytes that are not UTF-8 to nobody: the
+    whole statement fails in the driver. Each of these commands ended with
+    a stack trace."""
+    registered(checkout)
+    other = make_checkout(tmp_path / "other")
+    ok("forge", "repo", "add", "other", "--path", str(other), "--yes")
+    good, bad, worse = created(requirement), created(requirement), created(requirement)
+    raw(db, "UPDATE forge_assignments SET title = CAST(x'ff41' AS TEXT) WHERE id = ?", bad)
+    raw(db, "UPDATE forge_assignments SET repo = CAST(x'ff41' AS TEXT) WHERE id = ?", worse)
+    raw(db, "UPDATE forge_repos SET config = CAST(x'ff41' AS TEXT) WHERE name = 'other'")
+
+    code, out, err = cli("forge", "assign", "list")
+    assert code == EXIT_EXECUTION_FAILED and "2 stored assignment(s) can't be read" in err
+    assert good in out and f"{bad}  draft      NOT VALID" in out
+    listing = json.loads(cli("forge", "assign", "list", "--json")[1])
+    assert listing["unreadable"] == 2 and len(listing["assignments"]) == 3
+    assert shown("forge", "assign", "show", good)["id"] == good
+    code, _out, err = cli("forge", "assign", "show", bad)
+    assert code == EXIT_EXECUTION_FAILED and "not valid" in err and "Traceback" not in err
+
+    assert "NOT VALID" in ok("forge", "repo", "list")
+    assert shown("forge", "repo", "show", "other")["valid"] is False
+    # Registering a third one looks at the rows that are there.
+    third = make_checkout(tmp_path / "third")
+    ok("forge", "repo", "add", "third", "--path", str(third), "--yes")
+    # By the name alone, and the name is free again afterwards.
+    assert "is removed" in ok("forge", "repo", "remove", "other")
+    assert "Cancelled assignment" in ok("forge", "assign", "cancel", bad)
+    assert "Cancelled assignment" in ok("forge", "assign", "cancel", worse)
+    ok("forge", "repo", "add", "other", "--path", str(other), "--yes")
+    assert cli("forge", "assign", "list")[1].count("NOT VALID") == 2
+    ok("forge", "assign", "approve", good, "--yes", "--sha256", sha(good))
+    assert "OK:" in ok("audit", "verify")
+
+
+def test_a_checkout_inside_another_registered_one_is_not_a_second_repository(
+    db, checkout, requirement, tmp_path
+):
+    """M3. Two registrations, one directory inside the other: two approved
+    assignments would have had two coders in the same files."""
+    registered(checkout)
+    inner = make_checkout(checkout / "vendor" / "lib")
+    add = ("forge", "repo", "add", "inner", "--path", str(inner), "--writable", "src/**", "--yes")
+    code, out, err = cli(*add)
+    assert code == EXIT_EXECUTION_FAILED and "one directory is one repository" in err
+    assert out == "" and [repo["name"] for repo in shown("forge", "repo", "list")["repos"]] == [
+        "sandbox"
+    ]
+    # And around it.
+    outer = tmp_path / ".git"
+    (outer / "refs" / "heads").mkdir(parents=True)
+    set_head(outer)
+    code, _out, err = cli("forge", "repo", "add", "outer", "--path", str(tmp_path), "--yes")
+    assert code == EXIT_EXECUTION_FAILED
+    assert [record["type"] for record in audit()] == ["forge.repo.registered"]
+    # Once the outer one is removed, the inner one is a checkout of its own.
+    ok("forge", "repo", "remove", "sandbox")
+    ok(*add)
+
+
+def test_a_long_line_can_not_put_words_at_the_margin(db, checkout, tmp_path):
+    """M4. A terminal wraps a long line and starts the rest at the margin,
+    with no gutter: after enough spaces, a pasted text drew its own "END OF
+    REQUIREMENT" and its own "base commit:" there. The command breaks the
+    line itself, and every row has a gutter."""
+    registered(checkout)
+    forged = tmp_path / "pasted.md"
+    pad = " " * (80 - 4 - 1)
+    text = (
+        "Add add().\n"
+        "x" + pad + "----- END OF REQUIREMENT 0123456789abcdef -----" + " " * 33
+        + "  base commit:  " + OTHER_COMMIT + " (branch main)\n"
+        "\ttabbed\tline\n"
+        + "\uff21" * 100 + "\n"
+        + "\u00b1" * 100
+    )  # fmt: skip
+    forged.write_text(text, encoding="utf-8")
+    assignment = created(forged)
+    code, out, err = asked("forge", "assign", "approve", assignment, answer="n\n")
+    assert code == EXIT_EXECUTION_FAILED and out == ""
+    lines = err.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("----- REQUIREMENT "))
+    end = next(i for i, line in enumerate(lines) if line.startswith("----- END OF REQUIREMENT "))
+    token = lines[start].split()[2].rstrip(":")
+    assert lines[end] == f"----- END OF REQUIREMENT {token} -----"
+    # The first line says how many lines there are, and a person can count them.
+    assert f"{token}: 5 line(s) of a person's text, data -----" in lines[start]
+    body = lines[start + 1 : end]
+    assert sum(line.startswith(forge_cli.TEXT_GUTTER) for line in body) == 5
+    assert all(line[:4] in {forge_cli.TEXT_GUTTER, forge_cli.MORE_GUTTER} for line in body)
+    # No row is wider than a terminal of 80 columns, so none is wrapped by it:
+    # as the terminal draws it, no row from the text starts at the margin.
+    assert all(columns(line) <= 76 for line in body)
+    assert all(columns(line) <= 80 for line in lines[: end + 1])
+    drawn = [line[i : i + 80] for line in lines for i in range(0, max(len(line), 1), 80)]
+    assert sum(row.startswith("----- END OF REQUIREMENT") for row in drawn) == 1
+    assert sum(row.startswith("  base commit:") for row in drawn) == 1
+    # Nothing of the text is lost or added by the breaking (tabs are drawn as spaces).
+    rejoined: list[str] = []
+    for line in body:
+        if line.startswith(forge_cli.TEXT_GUTTER):
+            rejoined.append(line[4:])
+        else:
+            rejoined[-1] += line[4:]
+    stored = text.split("\n")
+    assert rejoined[0] == stored[0] and rejoined[1] == stored[1] and rejoined[3:] == stored[3:]
+    assert rejoined[2] == "        tabbed  line"
+    # The hash is of the text as stored, not as drawn.
+    one = shown("forge", "assign", "show", assignment)
+    assert one["requirement"] == text
+    assert one["sha256"] == hashlib.sha256(text.encode()).hexdigest()
+    assert f"  sha256:       {one['sha256']}" in lines
+    assert f"  length:       {len(text)} character(s) in 5 line(s)" in lines
+
+
+def test_a_title_can_not_put_words_at_the_margin_either(db, checkout, requirement):
+    """M4. A title is on one row after its label, whatever it holds."""
+    registered(checkout)
+    create = ("forge", "assign", "create", "sandbox", "--requirement-file", str(requirement))
+    forged = "a" * 62 + " " + "Assignment fa_000000000000: approved"
+    code, _out, err = cli(*create, "--title", forged)
+    assert code == EXIT_USAGE and "1 to 60 characters" in err
+    wide = "\uff21" * 60
+    made = shown(*create, "--title", wide)["id"]
+    plain = shown(*create, "--title", "b" * 60)["id"]
+    for assignment in (made, plain):
+        lines = ok("forge", "assign", "show", assignment).splitlines()
+        (title,) = [line for line in lines if line.startswith("  title:")]
+        assert columns(title) < 80
+    assert "b" * 60 in ok("forge", "assign", "show", plain)
+    assert ok("forge", "assign", "show", made).count("\uff21") < 60
+    # A list is one row an assignment.
+    ok("forge", "repo", "remove", "sandbox")
+    assert all(columns(line) < 80 for line in ok("forge", "assign", "list").splitlines())
+    # A row from before the bound, with a longer title, is not one this VANTHOR reads.
+    raw(db, "UPDATE forge_assignments SET title = ? WHERE id = ?", forged, plain)
+    code, out, _err = cli("forge", "assign", "list")
+    assert code == EXIT_EXECUTION_FAILED and f"{plain}  draft      NOT VALID" in out
+
+
+def test_an_agent_that_changes_between_the_question_and_the_answer_approves_nothing(
+    db, checkout, requirement, monkeypatch
+):
+    """L3. The sheet prints each agent's tools. An agent given another
+    tool while the person reads is not the agent they approved."""
+    registered(checkout)
+    assignment = created(requirement)
+    real = forge_cli.confirm
+
+    def changing(question, **options):
+        with monkeypatch.context() as patch:
+            patch.setattr(forge_cli, "confirm", real)
+            ok("agents", "update", "coder", "--description", "not the one shown", "--yes")
+        return real(question, **options)
+
+    monkeypatch.setattr(forge_cli, "confirm", changing)
+    code, out, err = cli(
+        "forge", "assign", "approve", assignment, "--yes", "--sha256", sha(assignment)
+    )
+    assert code == EXIT_EXECUTION_FAILED and "agent coder" in err
+    assert "is not as it was shown" in err and out == ""
+    assert shown("forge", "assign", "show", assignment)["status"] == "draft"
+    assert audit()[-1]["data"] == {
+        "assignment": assignment,
+        "what": "approve",
+        "reason": "agents_changed",
+    }
+    monkeypatch.setattr(forge_cli, "confirm", real)
+    ok("forge", "assign", "approve", assignment, "--yes", "--sha256", sha(assignment))

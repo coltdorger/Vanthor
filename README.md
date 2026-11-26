@@ -520,13 +520,26 @@ vanthor forge repo remove sandbox          # no draft on it can be approved
 - **Only you approve.** No tool and no model can create, approve, cancel or change an
   assignment. Without a terminal, `approve` needs `--yes` and `--sha256` with all 64
   characters that `show` printed with the text.
-- **What you approve is what you were shown.** The store compares the text's hash and the
-  registration again under its write lock, and the commit is read once more after your
-  answer. If anything changed, nothing is approved and the audit log says why
+- **What you approve is what you were shown.** The store compares the text's hash, the
+  registration and each agent again under its write lock, and the commit is read once
+  more after your answer. If anything changed, nothing is approved and the audit log says why
   (`forge.refused`).
 - **A requirement is written once.** To change it, cancel the assignment and create
   another. It is at most 8,000 characters and may hold only what a terminal draws: a file
-  with control or invisible characters is refused, not tidied.
+  with control or invisible characters is refused, not tidied. A title is at most 60
+  characters.
+- **Read it on a terminal at least 80 columns wide.** `show` and `approve` break long
+  lines themselves: a row that starts with `  | ` begins a line of your text, and one
+  that starts with `  : ` continues it. Nothing of the text is ever at the left margin.
+  The first line says how many lines there are.
+- **Never writable, whatever you list:** `.github/**`, `pyproject.toml`, `uv.lock`,
+  `conftest.py`, `tests/conftest.py`, `AGENTS.md`, `CLAUDE.md`, `SECURITY.md`,
+  `tests/security/**`, `.claude/**`, `.gitmodules` and `.gitattributes`, in any case. A
+  pattern can't name `.git` at any depth, and a `*` in a `--writable` pattern never
+  matches a name that starts with a dot: `--writable 'src/**'` does not cover
+  `src/.env`. Name a hidden file in full if you mean it.
+- **One directory is one repository.** A checkout inside another registered one is
+  refused.
 - **VANTHOR never runs git.** It reads which commit the checkout is at from the plain
   files under `.git`, and writes nothing there.
 - **Never writable, whatever you list:** `.github/**`, `pyproject.toml`, `uv.lock`,
