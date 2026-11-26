@@ -90,6 +90,7 @@ from vanthor.memory.agents import (
     MAX_RESULT_CHARS,
     MIN_LEASE_SECONDS,
     STOPPED_CODE,
+    TREE_CANCELLED,
     AgentConfig,
     AgentRecord,
     Claim,
@@ -189,6 +190,20 @@ class TreeUnavailable(RunUnavailable):
     (ADR-0021): an agent above it is switched off or gone, or the agent
     that pays for it has no room. Nothing was claimed and the task waits.
     It says nothing about the task's own agent, whose other tasks go on."""
+
+
+class TreeSwitchedOff(TreeUnavailable):
+    """The reason is a switch a person turned: an agent above the task, or
+    the agent that pays for it, is disabled (ADR-0021, section 15.5). The
+    task waits like any task of a disabled agent, which is not due and is
+    no problem of the start: it is said, and the exit code is not 1."""
+
+
+class SpecialistOverBudget(AgentOverBudget):
+    """A delegated task's own agent has no room in *its own* budget
+    (ADR-0021, section 15.4: a delegated run is counted against the agent
+    that pays and the agent that runs it). That is a matter of the agent,
+    not of the tree: none of its tasks would be admitted."""
 
 
 class _Revoked(Exception):
@@ -457,6 +472,9 @@ class _Report:
     trigger_notices: list[dict[str, object]] = field(default_factory=list)
     # The agents that were passed over because their own budget has no room.
     over_budget: list[dict[str, object]] = field(default_factory=list)
+    # Delegated tasks that wait because an agent above them is switched off
+    # (ADR-0021, section 15.5). Not a problem: a person turned that switch.
+    held: list[dict[str, object]] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     # What a worker that loops has already said about agents it passed over
     # for their budget. One set for all its looks: the same sentence is a
@@ -464,6 +482,9 @@ class _Report:
     said: set[str] = field(default_factory=set)
     # The message of the last run's error, for a line that explains it.
     last_error: str = ""
+    # For a last run that an agent's budget refused: which agent's, as the
+    # reservation said ("" when it did not say).
+    last_refused: str = ""
     interrupted: bool = False
     # True: nothing more is claimed in this start (``problems`` says why).
     halted: bool = False
@@ -474,7 +495,14 @@ class _Report:
     def failed(self) -> bool:
         return (
             bool(self.problems)
-            or any(task["status"] not in {COMPLETED, DELEGATED} for task in self.tasks)
+            or any(
+                task["status"] not in {COMPLETED, DELEGATED}
+                # A run that completed, and whose task was cancelled instead
+                # of queued again because nobody waits for it any more, did
+                # not fail (ADR-0021, "Review fixes (slice 2)").
+                and not (task["status"] == "cancelled" and task["state"] == COMPLETED)
+                for task in self.tasks
+            )
             # A task that was taken back and has no attempts left has failed,
             # in this start, even though this worker never ran it.
             or any(task["status"] == "failed" for task in self.recovered)
@@ -483,7 +511,7 @@ class _Report:
     @property
     def idle(self) -> bool:
         """Nothing happened in this start, so there is nothing to say."""
-        return not (self.tasks or self.recovered or self.fired or self.problems)
+        return not (self.tasks or self.recovered or self.fired or self.problems or self.held)
 
 
 def _usable(args: argparse.Namespace, settings: Settings, err: TextIO) -> bool:
@@ -741,14 +769,24 @@ def _work(
             report.interrupted = True
             return
         for lost in queue.recover_expired(scope):
-            what = "back in the queue" if lost.requeued else "failed: it has no attempts left"
+            what = (
+                "back in the queue"
+                if lost.requeued
+                else f"cancelled, not queued again: {_orphan_text(lost.orphaned)}"
+                if lost.orphaned
+                else "failed: it has no attempts left"
+            )
             say(
                 f"Task {lost.task.id} of agent {lost.task.agent_id} was taken back from worker "
                 f"{lost.worker}, whose lease ran out ({what})"
             )
-            report.recovered.append(
-                {"task": lost.task.id, "agent": lost.task.agent_id, "status": lost.task.status}
-            )
+            taken: dict[str, object] = {
+                "task": lost.task.id,
+                "agent": lost.task.agent_id,
+                "status": lost.task.status,
+            }
+            report.recovered.append(taken)
+            _report_below(say, taken, lost.task.id, lost.abandoned, lost.left_running)
             _report_triggers(report, say, lost.fired, lost.trigger_notices)
         # What the schedules owe becomes tasks before the queue is looked
         # at, so a firing that is due runs in the start that notices it.
@@ -810,19 +848,30 @@ def _work(
                 if origin is not None and origin.payer_agent_id in no_room:
                     raise AgentOverBudget(no_room[origin.payer_agent_id])
                 billed = _billed(queue, scope, agent, origin)
+                # A delegated run is counted against two agents: the one
+                # that pays (``billed``) and the one that runs it, if that
+                # is another (ADR-0021, section 15.4).
+                also = agent if origin is not None and billed.id != agent.id else None
                 # First what costs nothing: an agent whose budget has no
                 # room is passed over before a provider is built, a plugin
                 # is started or anything is opened for it.
                 _look_at_budget(settings, scope, billed)
-                parts = _for_agent(
-                    open_run(
-                        _agent_settings(settings, agent),
-                        err,
-                        announce=verbose,
-                        agent_budget=_allowance(billed).limited,
-                    ),
-                    scope,
-                    billed,
+                if also is not None:
+                    try:
+                        _look_at_budget(settings, scope, also)
+                    except AgentOverBudget as exc:
+                        raise SpecialistOverBudget(str(exc)) from exc
+                opened = open_run(
+                    _agent_settings(settings, agent),
+                    err,
+                    announce=verbose,
+                    agent_budget=_allowance(billed).limited
+                    or (also is not None and _allowance(also).limited),
+                )
+                parts = (
+                    _for_agent(opened, scope, billed)
+                    if also is None
+                    else _for_agent(opened, scope, billed, also=also)
                 )
             except StorageError as exc:
                 # The payer's record or a budget can't be read. Nothing was
@@ -846,8 +895,18 @@ def _work(
                 # other agents go on, and the exit code still says that
                 # something was not started.
                 security.close_plugin_hosts()
+                if isinstance(exc, TreeSwitchedOff):
+                    # A person switched off an agent this task was
+                    # delegated for. It waits, like the tasks of a disabled
+                    # agent, which are not due. Said once, and not a
+                    # problem: the start does not exit with 1 for it.
+                    skipped_tasks.add(due.id)
+                    _switched_off(report, say, due.id, agent.id, str(exc))
+                    continue
                 if isinstance(exc, TreeUnavailable) or (
-                    origin is not None and isinstance(exc, AgentOverBudget)
+                    origin is not None
+                    and isinstance(exc, AgentOverBudget)
+                    and not isinstance(exc, SpecialistOverBudget)
                 ):
                     # The cause is in the task's tree, not in its agent:
                     # this one task waits, and the agent's others are
@@ -917,7 +976,17 @@ def _work(
                         why = report.last_error or (
                             "the reservation refused it for the agent's budget"
                         )
-                        if origin is None:
+                        # Whose budget it was is what the reservation
+                        # said (``AgentBudgetExceeded.agent_id``, carried by
+                        # the outcome), not a second look at the ledger: by
+                        # now another run may have settled and both may have
+                        # room. A refusal that names nobody is taken to be
+                        # the payer's.
+                        if origin is None or report.last_refused == agent.id:
+                            # The agent's own budget (for a delegated task:
+                            # the one of the agent that runs it, which is
+                            # counted too). None of its tasks would be
+                            # admitted.
                             skipped.add(agent.id)
                             _passed_over(
                                 report, agent.id, why, handed_back=str(report.tasks[-1]["task"])
@@ -959,6 +1028,51 @@ def _passed_over(report: _Report, agent_id: str, why: str, *, handed_back: str =
         report.problems.append(problem)
 
 
+def _switched_off(
+    report: _Report, say: Callable[[str], None], task_id: str, agent_id: str, why: str
+) -> None:
+    """Record that one delegated task waits for a switch a person turned.
+    In ``held``, with a line, the first time this worker has it to say. Not
+    a problem: the start's exit code does not count it (ADR-0021, 15.5)."""
+    if f"held {task_id}: {why}" not in report.said:
+        report.said.add(f"held {task_id}: {why}")
+        report.held.append({"task": task_id, "agent": agent_id, "message": why})
+        say(f"Task {task_id} of agent {agent_id} waits and was not started: {why}")
+
+
+def _orphan_text(reason: str) -> str:
+    """Why a task was cancelled instead of queued again, for a line."""
+    if reason == TREE_CANCELLED:
+        return "its tree was cancelled while it was running"
+    return "the task that delegated it completed without waiting for it any longer"
+
+
+def _report_below(
+    say: Callable[[str], None],
+    entry: dict[str, object],
+    task_id: str,
+    abandoned: tuple[str, ...],
+    left_running: tuple[str, ...],
+) -> None:
+    """Say what the end of ``task_id`` did to the tasks below it. The task
+    stopped waiting for them, so nobody would read what they answer: the
+    queued ones were cancelled in the same write, and the running ones,
+    which can't be stopped from the store, will not be queued again."""
+    if abandoned:
+        entry["abandoned"] = list(abandoned)
+        say(
+            f"Task {task_id} ended while {len(abandoned)} task(s) below it were still "
+            f"queued and nobody waits for them: cancelled with it ({', '.join(abandoned)})"
+        )
+    if left_running:
+        entry["left_running"] = list(left_running)
+        say(
+            f"Task {task_id} ended while {len(left_running)} task(s) below it were running "
+            f"({', '.join(left_running)}): a running task can't be stopped, so each ends "
+            "its run, and is cancelled instead of queued again if that run does not finish it"
+        )
+
+
 def _held_back(report: _Report, task_id: str, agent_id: str, why: str) -> None:
     """Record that one delegated task waits for something in its tree. A
     problem (a line, and exit 1) the first time this worker has it to say
@@ -992,15 +1106,17 @@ def _lineage(
 
     * :class:`_Revoked`: an agent above no longer lists the agent below it,
       or no longer has the ``delegate`` tool. The task is to be failed.
-    * :class:`TreeUnavailable`: an agent above is switched off (with
-      ``waiting``) or gone. The task waits, like one whose payer is off: a
-      switch is expected to be turned on again.
+    * :class:`TreeUnavailable`: an agent above is gone. The task waits, and
+      that is a problem a person has to see.
+    * :class:`TreeSwitchedOff`: an agent above is switched off (only with
+      ``waiting``). The task waits, like one whose payer is off: a switch
+      is expected to be turned on again.
     * :class:`StorageError`: a row can't be read.
     """
     rows = delegations.lineage(scope, task_id)
     if not rows:
         return None, ()
-    revoked = unavailable = ""
+    revoked = unavailable = switched_off = ""
     above: list[AgentConfig] = []
     for row in rows:
         upper = agents.get_agent(scope, row.parent_agent_id)
@@ -1016,7 +1132,7 @@ def _lineage(
                 "delegation was withdrawn after this task was queued"
             )
         if waiting and upper.status != "enabled":
-            unavailable = unavailable or (
+            switched_off = switched_off or (
                 f"its work was delegated on behalf of agent {upper.id}, which is switched "
                 "off: delegated work does not run while an agent it was delegated for is off"
             )
@@ -1025,6 +1141,8 @@ def _lineage(
         raise _Revoked(revoked)
     if unavailable:
         raise TreeUnavailable(unavailable)
+    if switched_off:
+        raise TreeSwitchedOff(switched_off)
     return rows[0], tuple(above)
 
 
@@ -1141,24 +1259,25 @@ def _billed(
 
     Fails closed, as :class:`TreeUnavailable` (nothing is claimed, the task
     stays queued, and its agent's other tasks go on): the payer is gone or
-    switched off, or this agent was given a budget of its own after the
-    task was delegated. One run can't
-    be counted against two agents yet, and running it against one would
-    ignore the other's limit.
+    switched off.
+
+    An agent with a budget of its own was not run here in slice 1. Since
+    slice 2 its run is counted against **both** budgets: the caller binds
+    the ledger to the payer and, as the second agent, to this one
+    (:func:`_for_agent`, ADR-0021, section 15.4).
     """
     if origin is None:
         return agent
     payer = queue.get_agent(scope, origin.payer_agent_id)
-    if payer is None or payer.status != "enabled":
+    if payer is None:
         raise TreeUnavailable(
             f"its work was delegated on behalf of agent {origin.payer_agent_id}, which is "
-            "switched off or gone: delegated work does not run without the agent that pays "
-            "for it"
+            "gone: delegated work does not run without the agent that pays for it"
         )
-    if (agent.config.budget_day, agent.config.budget_month) != (None, None):
-        raise TreeUnavailable(
-            f"agent {agent.id} has a spending budget of its own, and this task was delegated "
-            f"on behalf of agent {payer.id}: one run can't be counted against two budgets"
+    if payer.status != "enabled":
+        raise TreeSwitchedOff(
+            f"its work was delegated on behalf of agent {origin.payer_agent_id}, which is "
+            "switched off: delegated work does not run without the agent that pays for it"
         )
     # The payer's configuration (its name and its budget), answered by this
     # agent's provider and model and bounded by this agent's cost per run.
@@ -1175,7 +1294,9 @@ def _billed(
     )
 
 
-def _for_agent(parts: RunParts, scope: Scope, agent: AgentRecord) -> RunParts:
+def _for_agent(
+    parts: RunParts, scope: Scope, agent: AgentRecord, *, also: AgentRecord | None = None
+) -> RunParts:
     """``parts`` with a ledger that records the run under the agent's name
     and holds it to the agent's own budget (ADR-0020, slice 4).
 
@@ -1187,28 +1308,40 @@ def _for_agent(parts: RunParts, scope: Scope, agent: AgentRecord) -> RunParts:
     claimed still reserves under the write lock, and that is what holds two
     workers that looked at the same moment.
 
+    ``also`` is the agent that runs a delegated task, when ``agent`` is the
+    one that pays for it: the run is counted against both, and is admitted
+    only if both have room (ADR-0021, section 15.4). Its own budget with no
+    room is :class:`SpecialistOverBudget`.
+
     Fails closed: an agent with a budget and no ledger that can enforce it
     is not run.
     """
     allowance, ledger = _allowance(agent), parts.spending
+    second = None if also is None else _allowance(also)
     if not isinstance(ledger, AgentSpending):
-        if allowance.limited:
-            raise RunUnavailable(
-                f"agent {agent.id} has a spending budget, and the usage ledger that would "
-                "enforce it is not available"
-            )
+        for record, limits in ((agent, allowance), (also, second)):
+            if record is not None and limits is not None and limits.limited:
+                raise RunUnavailable(
+                    f"agent {record.id} has a spending budget, and the usage ledger that "
+                    "would enforce it is not available"
+                )
         return parts
-    if allowance.limited:
+    for record, limits, over in (
+        (agent, allowance, AgentOverBudget),
+        (also, second, SpecialistOverBudget),
+    ):
+        if record is None or limits is None or not limits.limited:
+            continue
         try:
-            periods = ledger.agent_periods(scope, allowance, currency=parts.prices.currency)
+            periods = ledger.agent_periods(scope, limits, currency=parts.prices.currency)
         except StorageError as exc:
             raise RunUnavailable(
-                f"the budget of agent {agent.id} can't be read: {exc.message}"
+                f"the budget of agent {record.id} can't be read: {exc.message}"
             ) from exc
-        problem = _why_over_budget(agent, periods, _spends_nothing(parts))
+        problem = _why_over_budget(record, periods, _spends_nothing(parts))
         if problem is not None:
-            raise AgentOverBudget(problem)
-    return replace(parts, spending=ledger.for_agent(allowance))
+            raise over(problem)
+    return replace(parts, spending=ledger.for_agent(allowance, also=second))
 
 
 def _spends_nothing(parts: RunParts) -> bool:
@@ -1410,6 +1543,7 @@ def _run_claim(
         keeper.stop()
     report.interrupted = token.source == "interrupt" or handler.count > 0 or late_interrupt
     report.last_error = outcome.error_message or ""
+    report.last_refused = outcome.refused_agent
     entry: dict[str, object] = {
         "task": task.id,
         "agent": claim.agent.id,
@@ -1453,9 +1587,18 @@ def _run_claim(
             f"({outcome.state}): nothing was recorded for it"
         )
         return
-    entry["status"] = DELEGATED if finished.delegated else finished.task.status
+    entry["status"] = (
+        DELEGATED if finished.delegated and not finished.orphaned else finished.task.status
+    )
     report.tasks.append(entry)
-    if finished.delegated:
+    if finished.orphaned:
+        # It would have gone back to the queue, and nobody waits for it.
+        entry["cancelled_because"] = finished.orphaned
+        say(
+            f"Task {task.id} was cancelled instead of queued again "
+            f"({outcome.state}): {_orphan_text(finished.orphaned)}"
+        )
+    elif finished.delegated:
         say(
             f"Task {task.id} delegated {finished.delegated} task(s) and is back in the queue: "
             "it is run again when they are over, and is shown what they answered "
@@ -1463,6 +1606,7 @@ def _run_claim(
         )
     else:
         say(_ending(finished.task, outcome, handed_back=finished.handed_back))
+    _report_below(say, entry, task.id, finished.abandoned, finished.left_running)
     _report_triggers(report, say, finished.fired, finished.trigger_notices)
     if finished.handed_back and outcome.error_code in _HALTING_CODES:
         # The budget has no room, or the stop file is there. The next task
@@ -1667,6 +1811,7 @@ def _outcome(execution: Execution) -> TaskOutcome:
         result=None if execution.result is None else execution.result[:MAX_RESULT_CHARS],
         error_code=(execution.error_code or "")[:64],
         error_message=(execution.error_message or "")[:MAX_ERROR_CHARS],
+        refused_agent=(execution.refused_agent or "")[:64],
         iterations=execution.iterations,
         tool_calls=execution.tool_calls,
         model_calls=execution.model_calls,
@@ -1727,6 +1872,7 @@ def _summarize(
             "triggered": report.triggered,
             "trigger_notices": report.trigger_notices,
             "over_budget": report.over_budget,
+            "held": report.held,
             "problems": report.problems,
             "interrupted": report.interrupted,
         }
@@ -1751,6 +1897,9 @@ def _summarize(
                 f"{queued['task']}  {queued['agent']}  queued by trigger {queued['trigger']} "
                 f"after {queued['after']}"
             )
+            print(terminal_safe(line), file=out)
+        for held in report.held:
+            line = f"{held['task']}  {held['agent']}  waits (not started): {held['message']}"
             print(terminal_safe(line), file=out)
     for problem in report.problems:
         print(indented(f"error: {problem}", "       "), file=err)

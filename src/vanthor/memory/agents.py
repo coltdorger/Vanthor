@@ -90,6 +90,15 @@ RUNNING = "running"
 ABANDONED = "abandoned"
 COMPLETED = "completed"
 LEASE_EXPIRED = "lease_expired"
+# Why a delegated task was cancelled without a person naming it (ADR-0021,
+# section 15 and "Review fixes (slice 2)"): the task that delegated it
+# completed without waiting for it any longer, or a person cancelled its
+# tree. The ``because`` of its ``task.cancelled`` record, and its
+# ``error_code`` when it was cancelled at the end of a run instead of being
+# queued again.
+PARENT_COMPLETED = "parent_completed"
+TREE_CANCELLED = "tree_cancelled"
+ORPHAN_REASONS = (PARENT_COMPLETED, TREE_CANCELLED)
 
 MAX_OBJECTIVE_CHARS = 20_000
 MAX_RESULT_CHARS = 100_000
@@ -179,6 +188,11 @@ ToolName = Annotated[str, Field(pattern=TOOL_NAME_PATTERN)]
 AgentId = Annotated[str, Field(pattern=IDENTIFIER_PATTERN)]
 # How many agents one agent may be allowed to delegate to (ADR-0021).
 MAX_DELEGATES = 8
+# The bounds of how long a task may wait for what it delegated (ADR-0021,
+# section 15). A minute at least: the finest step of a worker is one start.
+# A week at most: a task that waits longer is waiting for a person.
+MIN_WAIT_SECONDS = 60.0
+MAX_WAIT_SECONDS = 7 * 24 * 3600.0
 
 
 class _Frozen(BaseModel):
@@ -241,6 +255,13 @@ class AgentConfig(_Frozen):
     # It needs the ``delegate`` tool among ``tools`` as well, and the
     # workspace policy decides every call.
     delegates: tuple[AgentId, ...] = Field(default=(), max_length=MAX_DELEGATES)
+    # How long a task of this agent waits for a task it delegated, counted
+    # from the moment it was delegated (ADR-0021, section 15). After that
+    # the task is run again and is shown the child as not finished. None:
+    # it waits until every child is over, however long (decision 11).
+    wait_at_most_seconds: float | None = Field(
+        default=None, ge=MIN_WAIT_SECONDS, le=MAX_WAIT_SECONDS, allow_inf_nan=False
+    )
 
     @model_serializer(mode="wrap")
     def _document(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
@@ -251,6 +272,10 @@ class AgentConfig(_Frozen):
         document: dict[str, object] = handler(self)
         if not self.delegates:
             document.pop("delegates", None)
+        # The same for an agent with no wait deadline: one stored by slice 1
+        # must still hash to what its records hold.
+        if self.wait_at_most_seconds is None:
+            document.pop("wait_at_most_seconds", None)
         return document
 
     @model_validator(mode="after")
@@ -375,6 +400,10 @@ class TaskOutcome(_Frozen):
     currency: str = Field(default="", pattern=r"^([A-Z]{3})?$")
     # None when the run's cost can't be computed.
     cost: Amount | None = None
+    # For ``error_code`` ``agent_budget``: the agent whose budget refused
+    # the run, as the reservation named it (a delegated run is counted
+    # against two). Told to the worker, and not stored with the task.
+    refused_agent: str = Field(default="", max_length=64)
 
 
 class DedupeKeyPruned(StorageError):
@@ -453,10 +482,36 @@ class Finished(_Frozen):
     # How many tasks the run delegated (ADR-0021). More than 0 for a run
     # that completed: its task is back in the queue and waits for them.
     delegated: int = Field(default=0, ge=0)
+    # The queued tasks below this one that were cancelled in the same write,
+    # because it completed without waiting for them any longer (ADR-0021,
+    # section 15): nobody would read what they answer.
+    abandoned: tuple[str, ...] = ()
+    # Tasks below it that were running then. They can't be stopped from the
+    # store: they are marked, and are cancelled instead of queued again if
+    # their run does not end them.
+    left_running: tuple[str, ...] = ()
+    # Not empty: the task itself would have gone back to the queue, and was
+    # cancelled instead because nobody waits for it any more. The reason,
+    # one of ORPHAN_REASONS.
+    orphaned: str = ""
     # What the task's ending set off, in the same write: the tasks triggers
     # queued, and the triggers that were due and queued nothing.
     fired: tuple[Fired, ...] = ()
     trigger_notices: tuple[TriggerNotice, ...] = ()
+
+
+class TreeCancelled(_Frozen):
+    """What ``cancel_tree`` did. IDs only."""
+
+    task: TaskRecord
+    # The tasks that were queued and are cancelled now, the one named first
+    # if it was one of them.
+    cancelled: tuple[str, ...] = ()
+    # Tasks below that are running: they were not stopped, and nothing
+    # below them was touched (their run may still be about to use it). Each
+    # is marked: when its run ends it is not queued again, and what is
+    # queued below it is cancelled then.
+    running: tuple[str, ...] = ()
 
 
 class RunRecord(_Frozen):
@@ -497,8 +552,14 @@ class Recovered(_Frozen):
 
     task: TaskRecord
     worker: str
-    # True: back in the queue, it has attempts left. False: failed.
+    # True: back in the queue, it has attempts left. False: failed, or
+    # cancelled (``orphaned`` says why).
     requeued: bool
+    # As in :class:`Finished`: why it was cancelled instead of queued again,
+    # and what went with it.
+    orphaned: str = ""
+    abandoned: tuple[str, ...] = ()
+    left_running: tuple[str, ...] = ()
     # A task that failed here has ended, and its ending sets off triggers
     # like any other: see :class:`Finished`.
     fired: tuple[Fired, ...] = ()
@@ -764,6 +825,15 @@ class TaskQueue(Protocol):
 
     def cancel_task(self, scope: Scope, task_id: str, *, actor: str) -> TaskRecord:
         """Take a queued task out of the queue. Any other task is an error."""
+        ...
+
+    def cancel_tree(self, scope: Scope, task_id: str, *, actor: str) -> TreeCancelled:
+        """Take a task and every queued task below it in its delegation tree
+        out of the queue, in one write (ADR-0021, section 15). The task
+        named may be over already: what it delegated is cancelled all the
+        same. A task that is running is an error when it is the one named,
+        and is left alone, with everything below it, when it is further
+        down."""
         ...
 
     def retry_task(self, scope: Scope, task_id: str, *, actor: str) -> TaskRecord:

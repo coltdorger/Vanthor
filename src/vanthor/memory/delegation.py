@@ -47,6 +47,15 @@ once more by what every agent above it in the tree may do *now*
 (:func:`narrowed_by_tree`): a tool, an approval or a limit a person has
 taken away since is taken away from work that is still queued.
 
+**Several children, and how long they are waited for** (slice 2, section
+15 of the ADR). One run may queue up to :data:`MAX_DELEGATIONS_PER_RUN`
+children. Its task waits for all of them. With a deadline stored for the
+delegating agent (``AgentConfig.wait_at_most_seconds``), each child's row
+carries the moment until which it is waited for (``wait_until``), worked
+out by the store when the child is queued and never changed afterwards.
+Past it the child no longer holds its parent: the parent is run again and
+is shown that child as not finished.
+
 **A task that delegated is not over.** The runtime can't suspend a run
 (ADR-0020, section 12.6), so the run *ends*, and its task goes back to the
 queue instead of being completed. It is not due while a child of it is
@@ -83,10 +92,12 @@ DELEGATION_ACTOR = "delegation"
 # A task a person, a schedule or a trigger queued is at depth 0. A task it
 # delegates is at 1, and that one's at 2. Nothing is delegated deeper.
 MAX_DELEGATION_DEPTH = 2
-# How many children one run may queue. One, in slice 1: several children at
-# once is "parallel work", which needs its own answers (what the parent is
-# shown when one of three never ends) and is slice 2.
-MAX_DELEGATIONS_PER_RUN = 1
+# How many children one run may queue. It was 1 in slice 1. Slice 2
+# (ADR-0021, section 15) made it 3: "parallel work" is one run handing out
+# several pieces that do not depend on each other. Three and not four, so
+# that a task which used a whole run's worth can still ask once more
+# (``MAX_DELEGATIONS_PER_TASK``), and well inside ``MAX_TREE_TASKS``.
+MAX_DELEGATIONS_PER_RUN = 3
 # How many children one task may have over all its runs. Every delegating
 # run puts its task back in the queue for one more run, so this is also how
 # often delegation can make a task run again.
@@ -225,6 +236,10 @@ class DelegationRecord(_Frozen):
     # :meth:`ceiling`: a row is readable even when this is not valid.
     authority: str
     created_at: datetime
+    # Until when the delegating task waits for this one. None: until it is
+    # over. Written with the row and never changed: a deadline that a retry
+    # or a change of the agent could move would not be one.
+    wait_until: datetime | None = None
 
     def ceiling(self) -> Authority:
         """The stored ceiling. Raises ``ValueError`` when it is not valid:
@@ -240,7 +255,9 @@ class DelegationRecord(_Frozen):
 # not exist: a model is not told which names do). ``target_unavailable``:
 # it is disabled. ``cycle``: it is the delegating agent itself, or an agent
 # already above this task in its tree. ``target_budget``: it has a budget
-# of its own, and one run can't be counted against two agents yet.
+# of its own. Not given any more since slice 2, where a delegated run is
+# counted against both agents: the word stays because audit records of
+# slice 1 hold it.
 # ``depth_limit``, ``run_limit``, ``task_limit``, ``tree_limit``: a bound.
 # ``chain_limit``: the chain this task belongs to (follow-ups a trigger
 # queued and tasks that were delegated, counted together) is full.
@@ -292,6 +309,9 @@ class TreeNode(_Frozen):
     error_code: str = ""
     created_at: datetime | None = None
     finished_at: datetime | None = None
+    # Until when the task that delegated this one waits for it. None: until
+    # it is over, and always for the tree's first task.
+    wait_until: datetime | None = None
 
 
 @runtime_checkable

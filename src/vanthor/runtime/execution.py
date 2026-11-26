@@ -148,6 +148,9 @@ class Execution:
     result: str | None = None
     error_code: str | None = None
     error_message: str | None = None
+    # For a run that an *agent's* budget refused (``agent_budget``): which
+    # agent's, as the reservation said. None otherwise.
+    refused_agent: str | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     finished_at: datetime | None = None
 

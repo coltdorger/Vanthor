@@ -305,12 +305,21 @@ class AgentSpending(Protocol):
     agent, and is changed where an agent is changed.
     """
 
-    def for_agent(self, allowance: AgentAllowance) -> SpendingLedger:
+    def for_agent(
+        self, allowance: AgentAllowance, *, also: AgentAllowance | None = None
+    ) -> SpendingLedger:
         """This ledger, for the runs of one agent: every run it admits is
         recorded under the agent's name and is admitted only if the agent's
         own budgets have room too, in the same transaction as the
         workspace's check. A refusal for the agent's budget is an
-        :class:`~vanthor.core.errors.AgentBudgetExceeded`."""
+        :class:`~vanthor.core.errors.AgentBudgetExceeded`.
+
+        ``also`` is a second agent the same runs are counted against
+        (ADR-0021, section 15.4): for delegated work ``allowance`` is the
+        agent that pays and ``also`` the agent that runs it. A run is
+        admitted only if **both** have room, gets the smallest of what
+        they leave, and its one row carries both names. A second agent can
+        only narrow."""
         ...
 
     def agent_periods(

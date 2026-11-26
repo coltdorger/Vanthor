@@ -86,8 +86,12 @@ _EXCERPT = re.compile(
 _MAX_QUOTE_CHARS = 300
 # Delegation (ADR-0021). "Ask NAME to ..." is handed to the agent NAME when
 # the request offers a ``delegate`` tool, and a request that carries what a
-# delegated task answered is answered by quoting that. Like everything in
-# this provider it is a fixed rule: nothing in a result changes what it does.
+# delegated task answered is answered by quoting that. Several such parts
+# joined by "and also" ("Ask A to ... and also ask B to ...") are handed
+# over in one turn, one call each (slice 2: parallel children), and are
+# answered by quoting each. Like everything in this provider it is a fixed
+# rule: nothing in a result changes what it does.
+_ALSO = re.compile(r"\s+and\s+also\s+(?=ask\s)", re.IGNORECASE)
 _DELEGATE = re.compile(
     r"\bask\s+([A-Za-z0-9][A-Za-z0-9._-]{0,63})\s+to\s+(.+)", re.IGNORECASE | re.DOTALL
 )
@@ -152,18 +156,22 @@ def _answer_from_reference(messages: Sequence[Message], objective: str) -> str |
 
 
 def _answer_from_delegated(messages: Sequence[Message]) -> str | None:
-    """What the first delegated task answered, quoted, or None without one."""
+    """What the delegated tasks answered, each quoted, in the order they
+    are shown, or None without any."""
     for message in messages:
         if message.role is not Role.USER or not message.text:
             continue
-        block = _DELEGATED.search(message.text)
-        if block is None:
-            continue
-        number, token, agent, task, status, body = block.groups()
-        answer = re.search(_DELEGATED_ANSWER.format(number, token), body, re.DOTALL)
-        if answer is None:
-            return f"Agent {agent} gave no answer (task {task} is {status})."
-        return f"Agent {agent} answered (task {task}): {answer.group(1)[:_MAX_QUOTE_CHARS]}"
+        said: list[str] = []
+        for block in _DELEGATED.finditer(message.text):
+            number, token, agent, task, status, body = block.groups()
+            answer = re.search(_DELEGATED_ANSWER.format(number, token), body, re.DOTALL)
+            said.append(
+                f"Agent {agent} gave no answer (task {task} is {status})."
+                if answer is None
+                else f"Agent {agent} answered (task {task}): {answer.group(1)[:_MAX_QUOTE_CHARS]}"
+            )
+        if said:
+            return " ".join(said)
     return None
 
 
@@ -208,14 +216,21 @@ class ArithmeticMockProvider:
             # not, hand it over, once.
             if (answered := _answer_from_delegated(request.messages)) is not None:
                 return self._final(answered, usage_in)
-            self._call_counter += 1
-            call = ToolCall(
-                id=f"mock_call_{self._call_counter}",
-                name="delegate",
-                arguments={"agent": handing.group(1), "task": handing.group(2).strip()},
-            )
+            calls: list[ToolCall] = []
+            for part in _ALSO.split(objective[handing.start() :]):
+                piece = _DELEGATE.match(part.strip())
+                if piece is None:
+                    continue
+                self._call_counter += 1
+                calls.append(
+                    ToolCall(
+                        id=f"mock_call_{self._call_counter}",
+                        name="delegate",
+                        arguments={"agent": piece.group(1), "task": piece.group(2).strip()},
+                    )
+                )
             return ModelResponse(
-                message=Message.assistant(tool_calls=(call,)),
+                message=Message.assistant(tool_calls=tuple(calls)),
                 stop_reason=StopReason.TOOL_USE,
                 usage=Usage(input_tokens=usage_in, output_tokens=12),
                 model=self._model,

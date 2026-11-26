@@ -1,7 +1,8 @@
-"""The ``delegate`` tool (ADR-0021, slice 1).
+"""The ``delegate`` tool (ADR-0021, slices 1 and 2).
 
-A run that is shown this tool can hand one bounded piece of work to another
-agent. The tool is built for **one claimed task**: it holds that task's ID
+A run that is shown this tool can hand a bounded piece of work to another
+agent, and up to ``MAX_DELEGATIONS_PER_RUN`` such pieces in one run, each
+with a call of its own. The tool is built for **one claimed task**: it holds that task's ID
 and the claim's lease token, and nothing a model sends can make it speak for
 another task.
 
@@ -39,6 +40,7 @@ from vanthor.core.errors import ToolExecutionError
 from vanthor.memory.delegation import (
     DELEGATE_TOOL,
     MAX_DELEGATED_OBJECTIVE_CHARS,
+    MAX_DELEGATIONS_PER_RUN,
     Delegations,
 )
 from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
@@ -79,9 +81,12 @@ def _description(delegates: Mapping[str, str]) -> str:
     what the operator stored: configuration, like an agent's instructions."""
     lines = [
         "Hand one self-contained piece of work to another agent. The work is queued and "
-        "done later: its answer is NOT returned by this call. After a successful call, end "
-        "your run with a short note. This task is then run again from the start, and that "
-        "run is shown the other agent's answer as data. You may delegate to:",
+        "done later: its answer is NOT returned by this call. Pieces of work that do not "
+        f"depend on each other can each be handed over with a call of their own, at most "
+        f"{MAX_DELEGATIONS_PER_RUN} in one run. After your last successful call, end your "
+        "run with a short note. This task is then run again from the start, and that run "
+        "is shown each agent's answer as data, or that it has not finished. You may "
+        "delegate to:",
     ]
     for name, role in sorted(delegates.items()):
         flat = " ".join(role.split())[:_MAX_ROLE_CHARS]

@@ -101,6 +101,7 @@ from types import MappingProxyType
 from vanthor.context.builder import ContextBuilder
 from vanthor.core.errors import (
     AccountingError,
+    AgentBudgetExceeded,
     BudgetExceeded,
     InvalidModelResponse,
     ProviderError,
@@ -516,6 +517,8 @@ class AgentRuntime:
         try:
             reservation = await asyncio.shield(write)
         except BudgetExceeded as exc:
+            if isinstance(exc, AgentBudgetExceeded):
+                execution.refused_agent = exc.agent_id or None
             self._limit(execution, exc.code, exc.message)
             raise _Terminate(_S.BUDGET_EXHAUSTED, exc.code, exc.message) from exc
         except StorageError as exc:

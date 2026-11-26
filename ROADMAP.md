@@ -167,20 +167,21 @@ review (ADR-0020, section 12.9).
 The plan is [ADR-0021](docs/decisions/0021-v06-plan-multi-agent-orchestration.md), in four
 slices. Slice 1 (the release-gate core: delegation) is implemented on `feat/v06-plan`, with
 its own test through the real CLI in separate processes
-(`tests/security/test_delegation_gate.py`), with the mock provider. **Nothing has been tried
+(`tests/security/test_delegation_gate.py`), with the mock provider. Slice 2 (parallel
+children and waiting, ADR-0021 section 15) is implemented on `feat/v06-parallel`. **Nothing has been tried
 with a real model**, and that matters more here than in any earlier milestone: whether a
 model ends its run after delegating, and what it does with another agent's answer, is
 behaviour the mock provider can't show (ADR-0021, section 13 and decision 16).
 
 | Objective (FOUNDATION §6.9) | Status |
 |---|---|
-| Task delegation | 🟡 slice 1. A `delegate` tool, built by the worker for one claimed task. An agent may ask only the agents a person listed for it (`agents create \| update --delegate-to`, confirmed and audited). The queue decides, in one transaction with the audit record. At most 2 deep, 1 per run, 4 per task, 8 tasks per tree, and never an agent already above the task. Triggers and delegations share one chain: one queued task leads to at most 10 more (review fix, ADR-0021 section 14) |
-| Parent and child executions | 🟡 slice 1. A delegated task names the task and the run that asked. The asking run ends, its task goes back to the queue, is not due while a child is unfinished, and is run again from the beginning with each child's answer as marked, cleaned and bounded data. No run is suspended: the runtime can't do that (ADR-0021, section 8) |
+| Task delegation | 🟡 slice 1. A `delegate` tool, built by the worker for one claimed task. An agent may ask only the agents a person listed for it (`agents create \| update --delegate-to`, confirmed and audited). The queue decides, in one transaction with the audit record. At most 2 deep, 3 per run (1 in slice 1), 4 per task, 8 tasks per tree, and never an agent already above the task. Triggers and delegations share one chain: one queued task leads to at most 10 more (review fix, ADR-0021 section 14) |
+| Parent and child executions | 🟡 slice 1. A delegated task names the task and the run that asked. The asking run ends, its task goes back to the queue, is not due while a child is unfinished, and is run again from the beginning with each child's answer as marked, cleaned and bounded data. No run is suspended: the runtime can't do that (ADR-0021, section 8). Slice 2: a person can store how long an agent's tasks wait (`--wait-at-most`, off by default). Past it the task is run again and is shown the child as not finished, and if it completes then, what it left queued is cancelled. `agents cancel --tree` cancels a task and every queued task below it in one write |
 | Specialized agents | 🟡 slice 1: an agent's description is its role, shown to the model that chooses. Its tools, instructions, model and limits make it a specialist. Templates: planned |
-| Resource allocation | 🟡 slice 1. Delegated work gets the tools and approvals both agents have and the smaller of every limit, stored on the child as a ceiling. The agent the tree began with pays for every run in it. An agent with a budget of its own can't be delegated to yet. Shares per child: slice 2 |
+| Resource allocation | 🟡 slice 1. Delegated work gets the tools and approvals both agents have and the smaller of every limit, stored on the child as a ceiling. The agent the tree began with pays for every run in it. Slice 2: an agent with a budget of its own can be delegated to, and its delegated run is counted against both budgets (one ledger row, two names, room needed in both). A share of the budget per child is deferred: ADR-0021, section 15.6 recommends a cost limit per tree instead |
 | Controlled communication | 🟡 slice 1. One channel: an objective down, an answer up. No agent-to-agent message, no shared scratchpad |
 | Observable histories (the release gate) | 🟡 slice 1. `vanthor agents tree TASK`, `agents task` (who delegated it, what it delegated), the stored log of every run (`agents log`, with a `delegation.results` event for what a run was shown), and audit records (`task.enqueued` by `delegation`, `delegation.refused`) |
-| Parallel independent work | ⬜ slice 2. Two workers already run two tasks at once (v0.5). One run asking several agents is not built |
+| Parallel independent work | 🟡 slice 2. One run can hand work to up to 3 agents, each with a call of its own. Its task waits for all of them (or for the stored deadline) and its next run is shown every child, in the order they were asked. How many run at the same moment is the number of workers, as for any tasks (v0.5) |
 | Independent verification | ⬜ slice 3 |
 | Shared project context | ⬜ slice 4. Agents of a workspace already read the same project knowledge (v0.3). Writing to it is not built |
 | Conflict resolution | ⬜ slice 4 |
@@ -196,9 +197,16 @@ templates later, what a prune does to a delegation's row, **a delegated task set
 agent's triggers**, a waiting parent having no deadline, a failed parent not cancelling its
 children, a refusal being an audit record, how verification should be built, `vanthor run`
 not being able to delegate, and **trying slice 1 with a real model before slice 2**.
+From slice 2 (decisions 19 to 28, the last two from its review): 3 children per run, **the
+wait deadline being opt-in per agent**, **whether a parent that failed should cancel its
+queued children too** (built only for one that completed past a deadline, and only for what
+it stopped waiting for), `agents cancel` cascading only with `--tree`, **a
+delegated run counted against two budgets** (this lifts slice 1's refusal of a specialist
+with a budget), **exit 0 for a task that waits for a disabled agent** (was 1), a cost limit
+per tree instead of budget shares, and **a real model before slice 3**.
 
 **Agent:** Claude Code. The plan and slice 1 are on `feat/v06-plan` (PR #70), with the fixes
 of its review (ADR-0021, section 14: an unbounded loop of a trigger and a delegation list,
 a held task holding its agent's queue, authority revoked after a delegation, an unreadable
 delegation row, and two flaky tests). Two more decisions for the founder came out of it
-(17 and 18).
+(17 and 18). Slice 2 is on `feat/v06-parallel`, not yet reviewed.

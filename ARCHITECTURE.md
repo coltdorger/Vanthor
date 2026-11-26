@@ -755,6 +755,37 @@ vanthor agents run-due                                  (cli/worker.py)
   outlive a pruned task (shown as `removed`).
 - **Schema.** Migration 11 adds the one table. A read-only store reads a version 10
   database as it is: the due query without the child condition, and no delegations.
+- **Several children, and waiting (slice 2, ADR-0021 section 15).** One run may queue up to
+  3 children (`MAX_DELEGATIONS_PER_RUN`). The bounds per task, tree and chain are unchanged.
+  A delegation's row can carry `wait_until`: the store works it out from the asking agent's
+  `wait_at_most_seconds` when the child is queued, and nothing updates the row afterwards.
+  The due query and the claim hold a parent only for a child that is unfinished *and* still
+  waited for. Nothing wakes a parent: the question returns it once the moment has passed.
+  Past the deadline the look (`next_due`) still hands out a queued task below the parent
+  first if it could start it: a deadline is for work that is stuck or running, not for
+  work that stands behind its parent in the queue (section 16, M2). That is an order of
+  the look, not a rule of the claim.
+- **Cancelling down a tree.** `cancel_queued_below` (`memory/sqlite_agents.py`) walks
+  `agent_delegations` from a task and cancels queued tasks, each with its audit record. A
+  running task can't be stopped: it is marked (`_SQL_MARK_RUNNING` writes the reason into
+  its `error_code` for as long as the run lasts), and nothing below it is touched yet.
+  Two callers, both in that module. `cancel_tree` (a person's `agents cancel --tree`)
+  walks everything, through tasks that are over. `_end_below`, called by `finish` and
+  `recover_expired`, is narrow: for a task that completed, only the tasks it delegated
+  itself whose deadline has passed and that nobody wrote to since its run was claimed,
+  and never through a task that is over. A task that failed leaves its children
+  (decision 12).
+- **Not queued again for nobody.** When `finish` or `recover_expired` would put a
+  delegated task back in the queue, it is cancelled instead, in the same write and with a
+  `task.cancelled` record, if it carries a mark or if the task that delegated it has
+  completed and its deadline has passed. What it delegated is cancelled with it (section
+  16, M1).
+- **Two names on a ledger row.** A delegated run's row has the paying agent in `agent_id`
+  and the agent that ran it in `also_agent_id` (migration 12). An agent's budget is the sum
+  of the rows that name it in either column, and the reservation admits a run against both
+  in its one transaction (`for_agent(payer, also=runner)`, bound only by `cli/worker.py`).
+- **Schema, again.** Migration 12 adds the two columns. A read-only store reads a version
+  11 database as it is, with the statements of before the columns.
 - **Why a package.** The tool needs `tools` (to be a tool) and `memory` (to reach the
   queue). `memory` may not import `tools`, and `cli` is wiring. `agents/` sits beside
   `runtime` and `plugins`, imports neither, and only `cli` imports it
@@ -775,8 +806,8 @@ passing a task's result to the task a trigger queues, a rate limit for triggers,
 of stored events, per-agent budgets and policy
 rules, an agent's own memory across tasks, an approval inbox for calls that need a person,
 task retention, and a check of stored agents against the audit log. From the v0.6 plan
-(ADR-0021): more than one delegation per run, a deadline for a waiting parent, cancelling a
-tree, a share of the budget per child, delegating to an agent with a budget of its own,
-verification by another agent, an agent writing to project knowledge, conflict
+(ADR-0021): a share of the budget per child or a cost limit per tree, cancelling the
+children of a parent that failed, stopping a child that is running when its parent stops
+waiting, verification by another agent, an agent writing to project knowledge, conflict
 resolution, agent templates, agent-to-agent messages, and delegation from `vanthor run`. Each has a home in the
 roadmap, and none of them requires changing the loop's contract.

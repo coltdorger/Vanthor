@@ -606,6 +606,33 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 11",
         ),
     ),
+    Migration(
+        # Parallel children and waiting (ADR-0021, slice 2, section 15). Two
+        # columns, each with a default that means "as before":
+        # * agent_delegations.wait_until: until when the delegating task
+        #   waits for this child. NULL: until the child is over, which is
+        #   what every row written before this migration means.
+        # * usage_runs.also_agent_id: the second agent a run is counted
+        #   against. For a delegated run ``agent_id`` is the agent that pays
+        #   (the one its tree began with) and this is the agent that ran it,
+        #   so that a budget of its own holds what it runs for others too.
+        #   '': nobody else, which is true of every row written before.
+        # Neither changes what an existing column means. A store that only
+        # looks reads a version 11 database with the statements of before
+        # these columns (sqlite_agents.READABLE_VERSIONS).
+        version=12,
+        name="a deadline for waiting, and a second agent on a ledger row",
+        statements=(
+            "ALTER TABLE agent_delegations ADD COLUMN wait_until TEXT",
+            "ALTER TABLE usage_runs ADD COLUMN also_agent_id TEXT NOT NULL DEFAULT ''",
+            """
+            CREATE INDEX usage_runs_by_also_agent
+                ON usage_runs (user_id, workspace_id, also_agent_id, month)
+                WHERE also_agent_id != ''
+            """,
+            "PRAGMA user_version = 12",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 
