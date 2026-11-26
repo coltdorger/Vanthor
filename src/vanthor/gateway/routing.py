@@ -138,6 +138,19 @@ class RoutingProvider:
                     yield event
 
 
+def candidate_models(provider: ModelProvider, model: str) -> tuple[tuple[str, str], ...]:
+    """The provider and model pairs a call to ``provider`` may be answered by.
+
+    For a router that is every route, because a retry may fall back to any of
+    them. For anything else it is the provider itself and the model asked
+    for. The runtime uses it to decide, before a call, whether the call could
+    cost anything (ADR-0018, section 11).
+    """
+    if isinstance(provider, RoutingProvider):
+        return tuple((route.provider.name, route.model) for route in provider.routes)
+    return ((provider.name, model),)
+
+
 @contextmanager
 def _route_errors(route: Route) -> Iterator[None]:
     """Re-raise a route's failure with the route named, classification unchanged."""

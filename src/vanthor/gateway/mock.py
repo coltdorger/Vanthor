@@ -27,6 +27,7 @@ what a consumer has to cope with from a real model.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import AsyncIterator, Sequence
@@ -260,6 +261,9 @@ class ScriptedMockProvider:
     ``complete()`` and ``stream()`` consume the same script, one step per
     call. A :class:`ModelResponse` step is streamed in fixed-size pieces, and
     a :class:`ScriptedStream` step is accumulated when ``complete()`` gets it.
+
+    ``delay_seconds`` makes every step take that long to arrive, like a model
+    that is thinking. It is what makes a run long enough to interrupt.
     """
 
     def __init__(
@@ -268,9 +272,13 @@ class ScriptedMockProvider:
         *,
         repeat_last: bool = False,
         model: str = "mock-scripted-1",
+        delay_seconds: float = 0.0,
     ) -> None:
         if not steps:
             raise ValueError("a script needs at least one step")
+        if delay_seconds < 0:
+            raise ValueError("delay_seconds must not be negative")
+        self._delay = delay_seconds
         self._steps = list(steps)
         self._repeat_last = repeat_last
         self._model = model
@@ -295,6 +303,8 @@ class ScriptedMockProvider:
 
     async def complete(self, request: ModelRequest) -> ModelResponse:
         step = self._next_step(request)
+        if self._delay:
+            await asyncio.sleep(self._delay)
         if isinstance(step, Exception):
             raise step
         if isinstance(step, ScriptedStream):
@@ -308,6 +318,8 @@ class ScriptedMockProvider:
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         step = self._next_step(request)
+        if self._delay:
+            await asyncio.sleep(self._delay)
         if isinstance(step, Exception):
             raise step
         if isinstance(step, ScriptedStream):

@@ -10,7 +10,7 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 | v0.1 | **Genesis** | Nov 24 – Dec 6, 2026 | Complete model → tool → model cycle on our own harness | 🟡 |
 | v0.2 | Intelligence gateway | Dec 2026 | Same workflows across multiple providers with no core changes | 🟡 |
 | v0.3 | Persistent memory | Jan 2027 | Resume conversations and retrieve project knowledge across sessions | 🟡 |
-| v0.4 | Extensibility & security | Feb 2027 | Controlled plugins, enforceable permissions across isolated workspaces | ⬜ |
+| v0.4 | Extensibility & security | Feb 2027 | Controlled plugins, enforceable permissions across isolated workspaces | 🟡 |
 | v0.5 | Persistent agents | Mar 2027 | A background agent completes bounded tasks without an interactive session | ⬜ |
 | v0.6 | Multi-agent orchestration | Apr 2027 | Specialized agents collaborate with observable histories | ⬜ |
 | v0.7 | Forge | May 2027 | Approved engineering assignment, from requirements to tested PR | ⬜ |
@@ -71,3 +71,34 @@ mock provider. Nothing has been verified yet with a real model or a real embeddi
 | Semantic retrieval (FTS5/BM25, plus optional Ollama embeddings) | ✅ ADR-0017. Needs a real-model smoke test and floor tuning |
 | PostgreSQL integration | ⬜ deferred: SQLite first (founder's choice, 2026-11-25), Postgres needs a dependency approval |
 | User profiles | ⬜ only a `VANTHOR_USER_ID` scope so far |
+
+## v0.4 Extensibility and security: progress
+
+The plan is [ADR-0018](docs/decisions/0018-v04-plan-plugins-permissions-and-audit.md), in four
+slices. Slice 1 (the release-gate core), slice 2 (limits, stopping, secrets) and slice 3 (the plugin host process and the security evaluation, [ADR-0019](docs/decisions/0019-plugin-host-process.md)) are implemented. Slice 4 (authentication) waits for the HTTP API. The release gate has an end-to-end
+test that runs the real CLI in separate processes for two workspaces
+(`tests/security/test_plugin_security.py`), with the mock provider and the in-repo example
+plugin. Nothing has been tried yet with a real model or a third-party plugin.
+
+| Objective | Status |
+|---|---|
+| Plugin framework (manifest, discovery, per-workspace enable, loader checks, example plugin) | ✅ slice 1. Tools only: event handlers and integrations are not built |
+| Tool permission policies (per-workspace document, `vanthor policy`) | ✅ slice 1 |
+| Authorization | 🟡 slice 1: the workspace policy. Roles and per-agent rules wait for agents and the API |
+| Human approval checkpoints (terminal prompt, `--approve`, every decision recorded) | ✅ slice 1 |
+| Audit logs (per-workspace, append-only, hash-chained, `vanthor audit`) | ✅ slice 1. Tamper-evident, not tamper-proof |
+| Authentication | 🟡 slice 1 records the OS account and claims nothing more. Real authentication needs a founder decision and the API |
+| Spending limits | ✅ slice 2. Per run, per UTC day and per UTC month for a workspace, by reservation (`vanthor budget`, `vanthor usage`). Limits honest use: the ledger is a local file |
+| Cancellation | ✅ slice 2 and 3. Ctrl-C ends a run cleanly, a stop file stops every run (`vanthor stop`). A plugin's tool is ended with its process, at its timeout, on Ctrl-C and on the stop file. A built-in tool's thread still can't be killed |
+| Secure secret management | 🟡 slice 2: named secret references and a broker over environment variables (`vanthor secrets`), values kept out of events, audit, sessions and context. A secret store (keyring) needs a founder decision |
+| Execution isolation | 🟡 slice 3: each enabled plugin runs in its own child process (the founder's decision of 2026-11-26, one recorded exception to the no-subprocess rule). A process boundary: no access to the harness's memory, no inherited API key, killable. **Not a sandbox:** files and network are not confined, which needs a further decision (ADR-0019) |
+| Security evaluation | ✅ slice 3: `tests/security/evaluation/`, in CI. Hostile plugins, an injection corpus and policy fuzzing, each test marked as guaranteed or as a documented limit. Mock provider only: nothing has been tried against a real model |
+
+**Waiting on the founder** (ADR-0018, "Decisions for the founder"): where secrets live, authentication before the API, whether every run is audited,
+anchoring the audit log, where plugins may come from, audit retention. From slice 2: UTC or
+local days for budgets, whether a per-run limit should be required with a budget, and whether
+usage is always recorded. From slice 3 (ADR-0019): whether argument
+validation after the policy decision is acceptable for hosted plugins, a real sandbox for the
+child, Windows process trees, whether `in_process` should survive, and resource limits.
+
+**Agent:** Claude Code. Slices 1 to 3 are merged into `milestone/v0.4` (PRs #54, #56, #58), and go to `main` together. Slice 4 starts with the HTTP API. Deferred review findings: #55, #57, #59.

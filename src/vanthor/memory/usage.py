@@ -1,0 +1,323 @@
+"""The spending ledger interface: budgets, reservations and usage (ADR-0018, slice 2).
+
+A run's limits (``ExecutionLimits``, ADR-0012) bound one run. This module is
+about what several runs spend together: a workspace's budget for a day and
+for a month, and the record of what each run used. It says *what* a ledger
+does and has no SQL in it. The SQLite adapter is
+:mod:`vanthor.memory.sqlite_usage`.
+
+**Reserve, then settle.** Checking "is there budget left?" and then running
+is a race: two runs that start together both see the same remainder and both
+spend it. So a run does not look at the remainder, it takes part of it:
+
+1. Before the first model call the run *reserves* the most it may spend: the
+   smallest of its own ``max_cost``, the workspace's per-run budget, and what
+   is left of the day's and the month's budget. The reservation is written
+   under the database's write lock, and it counts against the budget from
+   that moment, exactly as if it had been spent.
+2. That amount becomes the run's ``max_cost``, which the runtime already
+   enforces after every model response.
+3. When the run ends, however it ends, it *settles*: the reservation is
+   replaced by what the run actually cost.
+
+Runs that are admitted at the same time therefore hold reservations that add
+up to no more than the budget, and each is held to its own. What a budget can
+still be passed by is what ``max_cost`` can be passed by: the one model call
+that crosses the line, because a call's cost is known only when it is over.
+
+**Unknown is never zero** (ADR-0012), here too:
+
+* A run whose cost can't be computed is charged what it reserved, the most
+  it was allowed to spend, not the part that happens to be known. The one
+  exception is a run that can say what it cost *at most*
+  (``RunUsage.cost_ceiling``): a model call that was lost has a worst case,
+  and that is charged instead when it is less than the reservation.
+* A reservation that was never settled (the process was killed) keeps
+  counting in full.
+* A budget in another currency than the run's price table admits nothing,
+  and neither does a period that already holds spending in another currency
+  than its budget: amounts in two currencies are never added.
+* A limit of exactly 0 admits only a run that says it can spend nothing
+  (every model that may answer it is priced at 0). "The cost is checked
+  after the call" would let each of N runs make one paid call first.
+
+Both of the first two are estimates in the cautious direction, and a person
+can replace one by the known amount (:meth:`SpendingLedger.release`).
+
+**A day is a UTC day.** Every period key is computed from a UTC timestamp, so
+"today" is the same day for every process that shares the database, whatever
+its time zone setting, and it never has 23 or 25 hours.
+
+Amounts are :class:`~decimal.Decimal` here and text in storage. They are
+never floats.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Annotated, Literal, Protocol, runtime_checkable
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from vanthor.memory.audit import AuditEntry, AuditRecord
+from vanthor.memory.store import Scope
+
+# What a budget is for. ``run`` caps every single run of the workspace (and
+# so the size of its reservation), ``day`` and ``month`` cap what all runs
+# that started in that UTC day or month spend together.
+BudgetPeriod = Literal["run", "day", "month"]
+BUDGET_PERIODS: tuple[BudgetPeriod, ...] = ("run", "day", "month")
+CURRENCY_PATTERN = r"^[A-Z]{3}$"
+MAX_NAME_CHARS = 128
+# How long after its run's time limit a reservation is still taken to belong
+# to a living run. After that it is "abandoned": it still counts, and a
+# person may release it.
+RESERVATION_GRACE_SECONDS = 60.0
+
+# A run's row in the ledger. ``open``: reserved (or just started, when there
+# is no budget) and not settled yet. ``settled``: the run reported what it
+# used. ``released``: a person replaced an estimated charge by the known one.
+RunStatus = Literal["open", "settled", "released"]
+
+Amount = Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
+
+
+class _Frozen(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+def day_key(moment: datetime) -> str:
+    """The UTC day ``moment`` falls in, as ``YYYY-MM-DD``."""
+    return moment.astimezone(UTC).strftime("%Y-%m-%d")
+
+
+def month_key(moment: datetime) -> str:
+    """The UTC month ``moment`` falls in, as ``YYYY-MM``."""
+    return moment.astimezone(UTC).strftime("%Y-%m")
+
+
+class Budget(_Frozen):
+    """One spending limit of one workspace."""
+
+    period: BudgetPeriod
+    amount: Amount
+    currency: str = Field(pattern=CURRENCY_PATTERN)
+    updated_at: datetime
+
+
+class UsageLine(_Frozen):
+    """What one provider and model used in one run."""
+
+    provider: str = Field(max_length=MAX_NAME_CHARS)
+    model: str = Field(max_length=MAX_NAME_CHARS)
+    calls: int = Field(default=0, ge=0)
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    unmetered_calls: int = Field(default=0, ge=0)
+    # None when it can't be computed (no price, or token counts missing).
+    cost: Amount | None = None
+
+
+class RunUsage(_Frozen):
+    """What a run reports when it ends."""
+
+    # The execution's terminal state (``completed``, ``cancelled``, ...).
+    state: str = Field(pattern=r"^[a-z_]{1,32}$")
+    currency: str = Field(pattern=CURRENCY_PATTERN)
+    # None unless the cost of every model that answered is known.
+    cost: Amount | None
+    # The part that is known: a lower bound.
+    known_cost: Amount
+    # When ``cost`` is None: the most the run can have cost, if the run can
+    # say. None means "no idea", and the whole reservation is charged.
+    cost_ceiling: Amount | None = None
+    lines: tuple[UsageLine, ...] = ()
+
+
+class Reservation(_Frozen):
+    """What a run was admitted with."""
+
+    execution_id: str
+    # The most the run may spend, to be enforced as its ``max_cost``. None
+    # when the workspace has no budget: the run is recorded and not limited
+    # by the ledger.
+    cap: Amount | None
+    currency: str
+
+
+class RunRecord(_Frozen):
+    """One run in the ledger."""
+
+    execution_id: str
+    started_at: datetime
+    finished_at: datetime | None
+    status: RunStatus
+    # The execution's terminal state, or "" while the run is open.
+    state: str
+    currency: str
+    reserved: Amount | None
+    # Until when the reservation is taken to belong to a living run.
+    expires_at: datetime
+    cost: Amount | None
+    known_cost: Amount
+    # What counts against the budgets: the cost, or an estimate in the
+    # cautious direction when the cost is unknown.
+    charged: Amount
+    model_calls: int = Field(ge=0)
+    input_tokens: int = Field(ge=0)
+    output_tokens: int = Field(ge=0)
+
+    def counted(self) -> Decimal:
+        """What this run takes out of a budget right now."""
+        if self.status == "open":
+            return self.reserved if self.reserved is not None else Decimal(0)
+        return self.charged
+
+    def is_estimate(self, now: datetime) -> bool:
+        """Whether what is counted is an estimate a person may release:
+        a reservation whose run is taken to be dead, or a settled run of
+        unknown cost that was charged more than is known."""
+        if self.status == "open":
+            return self.reserved is not None and self.expires_at <= now
+        return self.status == "settled" and self.cost is None and self.charged > self.known_cost
+
+
+class PeriodStatus(_Frozen):
+    """One budget, and what has been taken out of it."""
+
+    period: BudgetPeriod
+    # The day or month the figures are for (``2026-11-26``), or "" for ``run``.
+    key: str
+    amount: Amount
+    currency: str
+    # Settled and released runs.
+    spent: Amount = Decimal(0)
+    # Reservations of runs that have not settled.
+    reserved: Amount = Decimal(0)
+    # Currencies other than the budget's that runs of this period were
+    # counted in. Their amounts are in neither sum, and while there are any
+    # the period admits nothing.
+    other_currencies: tuple[str, ...] = ()
+
+    @property
+    def available(self) -> Decimal:
+        """What is left. Negative after a run passed the budget on its last call."""
+        return self.amount - self.spent - self.reserved
+
+
+class BudgetStatus(_Frozen):
+    scope: Scope
+    now: datetime
+    periods: tuple[PeriodStatus, ...] = ()
+    # Runs that have not settled, and settled runs counted by an estimate.
+    open_runs: tuple[RunRecord, ...] = ()
+    estimates: tuple[RunRecord, ...] = ()
+
+
+class UsageRow(_Frozen):
+    """One line of a usage report: a day, or a day and a model."""
+
+    day: str
+    provider: str = ""
+    model: str = ""
+    runs: int = Field(default=0, ge=0)
+    calls: int = Field(default=0, ge=0)
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    # The known part of the cost, per currency: a report never adds two
+    # currencies together.
+    currency: str = ""
+    known_cost: Amount = Decimal(0)
+    # How many of the runs (or of the model's entries) have an unknown cost.
+    # When it is not 0, ``known_cost`` is a lower bound.
+    unknown: int = Field(default=0, ge=0)
+
+
+@runtime_checkable
+class SpendingLedger(Protocol):
+    """What a run needs from the ledger: admission and settlement. Nothing
+    here changes a budget.
+
+    Both methods raise :class:`~vanthor.core.errors.StorageError` when the
+    storage fails.
+    """
+
+    def reserve(
+        self,
+        scope: Scope,
+        *,
+        execution_id: str,
+        currency: str,
+        max_cost: Decimal | None,
+        timeout_seconds: float,
+        spends_nothing: bool = False,
+    ) -> Reservation:
+        """Admit a run and reserve what it may spend, in one transaction.
+
+        ``spends_nothing`` is the caller's statement that every model that
+        may answer this run is priced at 0. Only such a run is admitted when
+        what it may spend is exactly 0.
+
+        Raises :class:`~vanthor.core.errors.BudgetExceeded` when a budget has
+        nothing left, is in another currency than ``currency``, or allows 0
+        and the run might spend something.
+        """
+        ...
+
+    def settle(self, scope: Scope, execution_id: str, usage: RunUsage) -> RunRecord:
+        """Replace the run's reservation by what it used."""
+        ...
+
+
+@runtime_checkable
+class BudgetStore(Protocol):
+    """What a person's commands need: budgets, their state, and reports.
+
+    A budget change and the audit record that explains it are one write.
+    """
+
+    def budgets(self, scope: Scope) -> tuple[Budget, ...]: ...
+
+    def set_budget(
+        self,
+        scope: Scope,
+        period: BudgetPeriod,
+        amount: Decimal,
+        currency: str,
+        *,
+        expected: Budget | None,
+        audit: AuditEntry,
+    ) -> AuditRecord:
+        """Set one budget, if it is still what the caller saw.
+
+        ``expected`` is the budget the caller read before deciding (None:
+        there was none). It is compared with what is stored inside the
+        transaction that writes. If they differ nothing is written and a
+        ``StorageError`` says so: the question a person answered, and the
+        ``from`` in the audit record, were about a budget that is gone.
+        """
+        ...
+
+    def clear_budget(
+        self, scope: Scope, period: BudgetPeriod, *, expected: Budget, audit: AuditEntry
+    ) -> AuditRecord:
+        """Remove one budget, if it is still ``expected``. Raises
+        ``StorageError`` if there is none or it has changed."""
+        ...
+
+    def release(self, scope: Scope, execution_id: str, *, audit: AuditEntry) -> RunRecord:
+        """Count a run by its known cost instead of an estimate.
+
+        Only for a run whose counted amount *is* an estimate
+        (:meth:`RunRecord.is_estimate`). Anything else is a ``StorageError``.
+        """
+        ...
+
+    def status(self, scope: Scope) -> BudgetStatus: ...
+
+    def report(
+        self, scope: Scope, *, by: Literal["day", "model"], since_day: str
+    ) -> tuple[UsageRow, ...]:
+        """Usage of the runs that started on or after ``since_day`` (UTC)."""
+        ...

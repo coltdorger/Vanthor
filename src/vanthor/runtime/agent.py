@@ -59,20 +59,49 @@ Design notes:
   and retrieval each run in a worker thread. A save that has started can't
   be recalled, so the run waits for its outcome even when it is being
   cancelled, and the record says truthfully whether the turn was stored.
+* **A decision that can't be recorded isn't acted on.** With ``audit=`` set,
+  every policy decision and every approval is appended to the audit log
+  before the tool runs. If the record can't be written, the call gets an
+  ``audit_unavailable`` error result instead of running. The record holds the
+  tool's name and a keyed digest of its arguments, never the arguments, and
+  no free text the model chose (ADR-0018).
+* **A workspace's budget is reserved, then settled.** With ``spending=`` set,
+  a run asks the ledger for admission before anything else. What it is
+  granted becomes its ``max_cost``. However the run ends, it reports what it
+  used. A run the ledger refuses, or that the ledger can't be asked about,
+  makes no model call (ADR-0018, slice 2).
+* **A run can be stopped from outside, three ways.** A cancelled token is
+  seen between steps. An *interrupted* token (Ctrl-C) also abandons the
+  model call or tool the run is waiting for. ``stop_check`` is a question
+  the harness asks before every model call and every tool call ("has a
+  person asked for everything to stop?"). All three end the run as
+  ``CANCELLED``, with its events, its usage and an audit record, and a
+  cancelled run saves no session.
+* **Secrets are handed over, never fetched.** With ``secrets=`` set, a tool
+  whose policy decision carries the ``secrets`` capability gets the values
+  its workspace mapped, for that one call. Every value handed out during a
+  run is removed from every tool result of that run before the result goes
+  anywhere: events, the conversation, the session.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
+import re
+from collections.abc import Callable, Coroutine, Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
 from re import fullmatch
+from secrets import token_bytes
+from types import MappingProxyType
 
 from vanthor.context.builder import ContextBuilder
 from vanthor.core.errors import (
     AccountingError,
+    BudgetExceeded,
     InvalidModelResponse,
     ProviderError,
     StorageError,
@@ -80,9 +109,23 @@ from vanthor.core.errors import (
 from vanthor.core.messages import Message, ToolCall, ToolResult, Usage
 from vanthor.gateway.accounting import CostReport, ModelUsage, PriceTable, format_money
 from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse, StopReason
+from vanthor.gateway.routing import candidate_models
 from vanthor.gateway.streaming import StreamAccumulator, StreamingModelProvider, TextDelta
+from vanthor.memory.audit import (
+    APPROVAL_DECLINED,
+    APPROVAL_GRANTED,
+    ARGUMENT_KEY_BYTES,
+    POLICY_ALLOWED,
+    POLICY_DENIED,
+    RUN_CANCELLED,
+    TOOL_REJECTED,
+    AuditEntry,
+    AuditLog,
+    arguments_digest,
+)
 from vanthor.memory.retrieval import Retriever
 from vanthor.memory.store import IDENTIFIER_PATTERN, Scope, SessionRecord, SessionStore
+from vanthor.memory.usage import Reservation, RunRecord, RunUsage, SpendingLedger, UsageLine
 from vanthor.observability.events import Event, EventBus, EventType
 from vanthor.runtime.execution import (
     CancellationToken,
@@ -93,6 +136,7 @@ from vanthor.runtime.execution import (
 from vanthor.runtime.state import ExecutionState
 from vanthor.security.policy import (
     ApprovalRequest,
+    ApprovalResponse,
     Approver,
     Decision,
     DenyingApprover,
@@ -100,13 +144,37 @@ from vanthor.security.policy import (
     PolicyDecision,
     PolicyRequest,
 )
-from vanthor.tools.base import ToolContext
-from vanthor.tools.registry import ToolRegistry
+from vanthor.security.secrets import MIN_SECRET_CHARS, SecretBroker, redact
+from vanthor.tools.base import NO_SECRETS, TOOL_NAME_PATTERN, SecretValue, Tool, ToolContext
+from vanthor.tools.registry import ExecutionOutcome, ToolRegistry
 
 _S = ExecutionState
 
 # The code of an execution that ended because the harness itself failed.
 INTERNAL_ERROR = "internal_error"
+# The error result of a tool call whose decision could not be written to the
+# audit log, and so was not carried out.
+AUDIT_UNAVAILABLE = "audit_unavailable"
+# Who the audit log names for a decision the policy made during a run.
+RUNTIME_ACTOR = "runtime"
+# A tool call ID a provider would plausibly mint. An ID is the model's (or
+# the provider's) text. The audit log stores it only if it looks like this,
+# and a marker and a hash of it otherwise.
+_RECORDABLE_CALL_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+UNRECORDABLE_PREFIX = "unrecognized:sha256:"
+# The error code of a run that a stop check ended (a stop file, for the CLI).
+STOPPED = "stopped"
+STOP_SOURCE = "stop_file"
+# How often the stop check is asked while a tool is running.
+STOP_POLL_SECONDS = 0.25
+# Added to the size of a request in bytes to bound the input tokens of a
+# model call nobody saw the usage of: room for what a provider adds around
+# the request (a chat template, its own instructions for tool use).
+LOST_CALL_TOKEN_ALLOWANCE = 2048
+# What a stop check is: asked before every model call and every tool call,
+# it returns why everything must stop, or None. It is the harness's own
+# question to its operator. Nothing a model produces is passed to it.
+StopCheck = Callable[[], str | None]
 
 
 class _Terminate(Exception):
@@ -115,6 +183,38 @@ class _Terminate(Exception):
     def __init__(self, state: ExecutionState, code: str, message: str) -> None:
         super().__init__(message)
         self.state, self.code, self.message = state, code, message
+
+
+class _Interrupt:
+    """Turns ``CancellationToken.interrupt()`` into a cancellation of the run's
+    own task, and knows afterwards that it was the one who did it.
+
+    A task that is cancelled from outside must stay cancelled: the caller
+    asked for it and expects ``CancelledError``. A task this object cancelled
+    is different. Nobody outside asked, so ``run()`` takes the cancellation
+    back (``uncancel``) and returns the execution record normally, the way
+    ``asyncio.timeout`` turns its own cancellation into a ``TimeoutError``.
+    """
+
+    def __init__(self, task: asyncio.Task[object] | None) -> None:
+        self._task = task
+        self.active = True
+        self._fired = False
+
+    def fire(self) -> None:
+        """Runs on the event loop. Does nothing once the run is past the
+        point where it can be interrupted."""
+        if self.active and not self._fired and self._task is not None and not self._task.done():
+            self._fired = True
+            self._task.cancel()
+
+    def absorb(self) -> bool:
+        """True if the cancellation being handled is this object's, and only
+        this object's. It is then withdrawn."""
+        if not self._fired or self._task is None:
+            return False
+        self._fired = False
+        return self._task.uncancel() == 0
 
 
 class AgentRuntime:
@@ -133,6 +233,11 @@ class AgentRuntime:
         stream: bool = False,
         sessions: SessionStore | None = None,
         knowledge: Retriever | None = None,
+        audit: AuditLog | None = None,
+        audit_key: bytes | None = None,
+        spending: SpendingLedger | None = None,
+        stop_check: StopCheck | None = None,
+        secrets: SecretBroker | None = None,
     ) -> None:
         self._provider = provider
         self._registry = registry
@@ -153,7 +258,36 @@ class AgentRuntime:
         # With a retriever, every run looks up stored project knowledge for
         # its objective and shows the model what it finds, as reference data.
         self._knowledge = knowledge
+        # With an audit log, every policy decision and approval is recorded
+        # before it takes effect, and a tool call that can't be recorded is
+        # not run.
+        self._audit = audit
+        # The key for the digest of a call's arguments in an audit record
+        # (vanthor.memory.audit.arguments_digest). Without one, a key that exists only in
+        # this object is used: the digests are then unlinkable to anything
+        # once the process ends, which is the safe direction to fail in.
+        if audit_key is not None and len(audit_key) < ARGUMENT_KEY_BYTES:
+            raise ValueError(f"audit_key must be at least {ARGUMENT_KEY_BYTES} bytes")
+        self._audit_key = audit_key if audit_key is not None else token_bytes(ARGUMENT_KEY_BYTES)
         self._sequence: dict[str, int] = {}
+        # With a spending ledger, every run is admitted by it first and
+        # reports its usage to it last. Without one, only the run's own
+        # limits apply.
+        self._spending = spending
+        self._stop_check = stop_check
+        # With a broker, a tool whose decision carries the ``secrets``
+        # capability is handed what its workspace mapped. Without one no
+        # tool is handed anything.
+        self._secrets = secrets
+        # Every secret value handed out during a run, per execution, so that
+        # it can be removed from that run's tool results. Kept here and not
+        # on the execution record, which callers print and serialize.
+        self._handed: dict[str, set[str]] = {}
+        # For every model call of a run whose usage is not known, the most
+        # it can have cost, or None when that can't be said (ADR-0018,
+        # section 11). What the run reports to the spending ledger when its
+        # cost is unknown is built from these.
+        self._worst_cases: dict[str, list[Decimal | None]] = {}
 
     # ================================================================ public API
     async def run(
@@ -198,9 +332,22 @@ class AgentRuntime:
         execution.messages.append(Message.user(objective))
         self._transition(execution, _S.RUNNING)
 
+        # From here until the run has reached its end, an interrupt of the
+        # token cancels this task. The wake-up is scheduled on the loop, so
+        # interrupt() itself may be called from a signal handler or a thread.
+        loop = asyncio.get_running_loop()
+        interrupt = _Interrupt(asyncio.current_task())
+
+        def wake() -> None:
+            with contextlib.suppress(RuntimeError):  # the loop is already closed
+                loop.call_soon_threadsafe(interrupt.fire)
+
+        unsubscribe = token.subscribe(wake)
         try:
             try:
                 async with asyncio.timeout(execution.limits.timeout_seconds) as deadline:
+                    self._check_cancel(execution, token, stop=True)
+                    await self._reserve_spending(execution)
                     await self._load_session(execution)
                     await self._retrieve_knowledge(execution)
                     await self._loop(execution, token)
@@ -219,8 +366,10 @@ class AgentRuntime:
                     # A TimeoutError from deeper code is a bug, not the limit.
                     self._abort(execution, exc)
             except asyncio.CancelledError:
-                self._finish(execution, _S.CANCELLED, "cancelled", "task cancelled")
-                raise
+                reason = (token.reason if token.cancelled else None) or "task cancelled"
+                self._finish(execution, _S.CANCELLED, "cancelled", reason)
+                if not interrupt.absorb():
+                    raise
         except Exception as exc:
             # The last resort. Nothing above is supposed to let an exception
             # out, and this is here for the day something does (including a
@@ -228,8 +377,32 @@ class AgentRuntime:
             # in a terminal state and the event log still gets its last event.
             self._abort(execution, exc)
         finally:
-            self._sequence.pop(execution.id, None)
+            interrupt.active = False
+            unsubscribe()
+            try:
+                await self._after_run(execution, token)
+            finally:
+                self._sequence.pop(execution.id, None)
+                self._handed.pop(execution.id, None)
+                self._worst_cases.pop(execution.id, None)
         return execution
+
+    async def _after_run(self, execution: Execution, token: CancellationToken) -> None:
+        """What a run owes after it has ended, however it ended.
+
+        A cancelled run gets its audit record, and a run that was admitted by
+        the spending ledger reports what it used. Neither can change the
+        outcome any more, so nothing here raises, except a cancellation of
+        the task from outside, which is passed on once the ledger write that
+        may be in flight has ended.
+        """
+        if execution.state is _S.CANCELLED:
+            if execution.cancel_source is None:
+                execution.cancel_source = (token.source if token.cancelled else None) or "task"
+            # Only a short word chosen by the harness: the reason text can be
+            # a caller's, and the log is forever.
+            await self._record(execution, RUN_CANCELLED, source=execution.cancel_source)
+        await self._settle_spending(execution)
 
     def run_sync(self, objective: str, **kwargs: object) -> Execution:
         """Convenience wrapper for synchronous callers such as the CLI."""
@@ -239,7 +412,7 @@ class AgentRuntime:
     async def _loop(self, execution: Execution, cancel: CancellationToken) -> None:
         limits = execution.limits
         while True:
-            self._check_cancel(execution, cancel)
+            self._check_cancel(execution, cancel, stop=True)
             if execution.iterations >= limits.max_iterations:
                 self._limit(execution, "max_iterations", str(limits.max_iterations))
                 raise _Terminate(
@@ -278,10 +451,206 @@ class AgentRuntime:
                 return
 
             self._transition(execution, _S.AWAITING_TOOL)
-            results = [await self._handle_tool_call(execution, call) for call in calls]
+            results = [await self._handle_tool_call(execution, call, cancel) for call in calls]
             execution.messages.append(Message.tool(tuple(results)))
             self._emit(execution, EventType.CONTEXT_APPENDED, count=len(results))
             self._transition(execution, _S.RUNNING)
+
+    # ================================================================ spending
+    async def _reserve_spending(self, execution: Execution) -> None:
+        """Ask the spending ledger to admit this run, before anything is spent.
+
+        What the ledger grants becomes the run's ``max_cost``: the smallest
+        of the run's own limit and what the workspace's budgets have left.
+        A refusal ends the run as ``BUDGET_EXHAUSTED``. A ledger that can't
+        be asked ends it as ``FAILED``: running without the budget check
+        would be running without the budget.
+
+        The write runs in a worker thread and can't be recalled. If the run
+        is cancelled while it is in flight, this waits for it, so the run
+        knows whether it holds a reservation it must settle.
+        """
+        if self._spending is None:
+            return
+        ledger, scope = self._spending, self._session_scope(execution)
+        currency, limits = self._prices.currency, execution.limits
+        # A limit of 0 is only ever checked after a call, when the call is
+        # paid for. So the ledger is told whether this run can spend at all,
+        # and refuses one that can when 0 is all there is.
+        free = self._spends_nothing(execution)
+
+        def reserve() -> Reservation:
+            return ledger.reserve(
+                scope,
+                execution_id=execution.id,
+                currency=currency,
+                max_cost=limits.max_cost,
+                timeout_seconds=limits.timeout_seconds,
+                spends_nothing=free,
+            )
+
+        write = asyncio.ensure_future(asyncio.to_thread(reserve))
+        try:
+            reservation = await asyncio.shield(write)
+        except BudgetExceeded as exc:
+            self._limit(execution, exc.code, exc.message)
+            raise _Terminate(_S.BUDGET_EXHAUSTED, exc.code, exc.message) from exc
+        except StorageError as exc:
+            raise _Terminate(
+                _S.FAILED,
+                exc.code,
+                f"the run was not started because its spending can't be recorded: {exc.message}",
+            ) from exc
+        except asyncio.CancelledError:
+            await asyncio.wait([write])
+            if not write.cancelled() and write.exception() is None:
+                execution.spending_reserved = True
+            raise
+        execution.spending_reserved = True
+        if reservation.cap is not None:
+            execution.budget_cap = reservation.cap
+            execution.limits = limits.model_copy(update={"max_cost": reservation.cap})
+        self._emit(
+            execution,
+            EventType.BUDGET_RESERVED,
+            cap=None if reservation.cap is None else format_money(reservation.cap),
+            currency=reservation.currency,
+        )
+
+    def _spends_nothing(self, execution: Execution) -> bool:
+        """Whether every model that may answer this run is priced at 0.
+
+        A model with no price is not free: unknown is never zero.
+        """
+        try:
+            candidates = candidate_models(self._provider, execution.model)
+            prices = [self._prices.price_for(provider, model) for provider, model in candidates]
+        except Exception:
+            return False
+        return bool(prices) and all(price is not None and price.is_free for price in prices)
+
+    def _worst_case(
+        self, execution: Execution, request: ModelRequest | None, provider: str, model: str
+    ) -> Decimal | None:
+        """The most one model call can have cost, or None if that can't be said.
+
+        The output is bounded by the request's ``max_output_tokens``, which
+        every adapter sends as the provider's own limit. The input is bounded
+        by the size of the request: a token is at least one byte of it, and
+        the serialized request is longer than what is sent. Both at the
+        highest price among the models that may have answered, and the model
+        the call was attributed to. With a router an interrupted call is
+        attributed to no route at all, and a name is not proof of a price.
+        One model without a price, and nothing is claimed.
+        """
+        if request is None:
+            return None
+        try:
+            prices = [
+                self._prices.price_for(*pair)
+                for pair in candidate_models(self._provider, execution.model)
+            ]
+            attributed = self._prices.price_for(provider, model)
+            if attributed is not None:
+                prices.append(attributed)
+            size = len(request.model_dump_json().encode("utf-8", "surrogatepass"))
+            lost = ModelUsage(
+                provider=provider,
+                model=model,
+                input_tokens=size + LOST_CALL_TOKEN_ALLOWANCE,
+                output_tokens=request.max_output_tokens,
+            )
+            if not prices or any(known is None for known in prices):
+                return None
+            return max(known.cost(lost) for known in prices if known is not None)
+        except Exception:
+            return None
+
+    def _cost_ceiling(self, execution: Execution) -> Decimal | None:
+        """The most this run can have cost, when its cost is unknown and that
+        can still be said. None otherwise, and the ledger then charges the
+        whole reservation.
+
+        It can be said when every call with unknown usage has a worst case
+        (:meth:`_worst_case`) and everything else has a price. Tokens that
+        were reported are counted at their price as well, so a call that
+        reported part of its usage is counted twice rather than too little.
+        """
+        if execution.cost.total is not None:
+            return None
+        try:
+            entries = execution.ledger.by_model()
+            bounds = self._worst_cases.get(execution.id, [])
+            if len(bounds) != sum(entry.unmetered_calls for entry in entries):
+                return None  # a call went unrecorded somewhere: no claim is made
+            ceiling = Decimal(0)
+            for bound in bounds:
+                if bound is None:
+                    return None
+                ceiling += bound
+            for entry in entries:
+                price = self._prices.price_for(entry.provider, entry.model)
+                if price is not None:
+                    ceiling += price.cost(entry)
+                elif entry.calls or entry.input_tokens or entry.output_tokens:
+                    return None  # something answered that has no price
+            return ceiling
+        except Exception:
+            return None
+
+    async def _settle_spending(self, execution: Execution) -> None:
+        """Report what this run used to the ledger that admitted it.
+
+        If this fails, the reservation stays in the ledger and keeps counting
+        in full, which is the cautious direction, and an event says so.
+        """
+        if self._spending is None or not execution.spending_reserved:
+            return
+        ledger = self._spending
+        try:
+            scope = Scope(user_id=execution.user_id, workspace_id=execution.workspace_id)
+            costs = {(entry.provider, entry.model): entry.cost for entry in execution.cost.by_model}
+            usage = RunUsage(
+                state=execution.state.value,
+                currency=execution.cost.currency,
+                cost=execution.cost.total,
+                known_cost=execution.cost.known_subtotal,
+                cost_ceiling=self._cost_ceiling(execution),
+                lines=tuple(
+                    UsageLine(
+                        provider=entry.provider,
+                        model=entry.model,
+                        calls=entry.calls,
+                        input_tokens=entry.input_tokens,
+                        output_tokens=entry.output_tokens,
+                        unmetered_calls=entry.unmetered_calls,
+                        cost=costs.get((entry.provider, entry.model)),
+                    )
+                    for entry in execution.ledger.by_model()
+                ),
+            )
+        except Exception as exc:
+            self._emit(execution, EventType.BUDGET_FAILED, error=type(exc).__name__)
+            return
+        write: asyncio.Future[RunRecord] = asyncio.ensure_future(
+            asyncio.to_thread(ledger.settle, scope, execution.id, usage)
+        )
+        try:
+            record = await asyncio.shield(write)
+        except asyncio.CancelledError:
+            await asyncio.wait([write])
+            raise
+        except Exception as exc:
+            message = exc.message if isinstance(exc, StorageError) else type(exc).__name__
+            self._emit(execution, EventType.BUDGET_FAILED, error=message)
+            return
+        self._emit(
+            execution,
+            EventType.BUDGET_SETTLED,
+            charged=format_money(record.charged),
+            currency=record.currency,
+            cost_known=record.cost is not None,
+        )
 
     # ================================================================ sessions
     def _session_scope(self, execution: Execution) -> Scope:
@@ -458,6 +827,11 @@ class AgentRuntime:
         provider = self._provider
         streaming = self._stream and isinstance(provider, StreamingModelProvider)
         for attempt in range(1, attempts + 1):
+            if attempt > 1:
+                # A retry starts a new model call (with a router, to another
+                # model), so it is asked about like the first one, which the
+                # loop checked just before it got here.
+                self._check_cancel(execution, cancel, stop=True)
             self._emit(
                 execution,
                 EventType.MODEL_INVOKED,
@@ -483,7 +857,7 @@ class AgentRuntime:
                 except BaseException as exc:
                     # Whatever happens to this attempt next (retry, failure,
                     # cancellation), what it may have cost is settled first.
-                    self._record_lost_call(execution, exc, accumulator)
+                    self._record_lost_call(execution, exc, accumulator, attempt_request)
                     raise
             except _Terminate:
                 raise  # cancelled between two stream events
@@ -513,6 +887,7 @@ class AgentRuntime:
                     model=execution.model,
                     usage=Usage(),
                     complete=False,
+                    request=attempt_request,
                 )
                 raise _Terminate(
                     _S.FAILED, InvalidModelResponse.code, "provider returned a non-ModelResponse"
@@ -524,6 +899,7 @@ class AgentRuntime:
                 provider=response.provider or self._provider.name,
                 model=response.model,
                 usage=response.usage,
+                request=attempt_request,
             )
             self._emit(
                 execution,
@@ -611,17 +987,26 @@ class AgentRuntime:
         model: str,
         usage: Usage,
         complete: bool = True,
+        request: ModelRequest | None = None,
     ) -> ModelUsage:
         """Record one call in the ledger and re-price the execution.
 
         The only place the runtime does accounting. If it fails, the run ends
         as ``FAILED`` with the code ``accounting_error``: carrying on would
         mean budgets and a cost report built on numbers known to be wrong.
+
+        ``request`` is what the call was asked with. When the call's usage
+        turns out to be unknown, its worst case is worked out from it.
         """
         try:
+            unmetered = sum(entry.unmetered_calls for entry in execution.ledger.by_model())
             entry = execution.ledger.record(
                 provider=provider, model=model, usage=usage, complete=complete
             )
+            if sum(each.unmetered_calls for each in execution.ledger.by_model()) > unmetered:
+                self._worst_cases.setdefault(execution.id, []).append(
+                    self._worst_case(execution, request, entry.provider, entry.model)
+                )
             execution.cost = self._prices.cost_of(execution.ledger.by_model())
         except Exception as exc:
             # Whatever the last good report said, it no longer covers the run.
@@ -636,7 +1021,11 @@ class AgentRuntime:
         return entry
 
     def _record_lost_call(
-        self, execution: Execution, error: BaseException, accumulator: StreamAccumulator | None
+        self,
+        execution: Execution,
+        error: BaseException,
+        accumulator: StreamAccumulator | None,
+        request: ModelRequest | None = None,
     ) -> None:
         """Account for a model call that ended in ``error`` instead of a response.
 
@@ -662,7 +1051,14 @@ class AgentRuntime:
                 return
             name, model = error.provider or name, error.model or model
         try:
-            self._account(execution, provider=name, model=model, usage=usage, complete=False)
+            self._account(
+                execution,
+                provider=name,
+                model=model,
+                usage=usage,
+                complete=False,
+                request=request,
+            )
         except _Terminate:
             if isinstance(error, Exception):
                 raise
@@ -670,7 +1066,12 @@ class AgentRuntime:
             # marked the cost as unknown, so nothing is being hidden.
 
     # ================================================================ tools
-    async def _handle_tool_call(self, execution: Execution, call: ToolCall) -> ToolResult:
+    async def _handle_tool_call(
+        self, execution: Execution, call: ToolCall, cancel: CancellationToken
+    ) -> ToolResult:
+        # A stop that was asked for while an earlier call of this response
+        # ran applies before the next one starts.
+        self._check_cancel(execution, cancel, stop=True)
         self._emit(
             execution,
             EventType.TOOL_REQUESTED,
@@ -697,6 +1098,19 @@ class AgentRuntime:
         validation = self._registry.validate(call.name, call.arguments, execution.available_tools)
         tool, arguments = validation.tool, validation.arguments
         if not validation.ok or tool is None or arguments is None:
+            if validation.error_code == "unknown_tool":
+                # A model reaching for a tool it was never shown is worth a
+                # record: it is what an injected instruction looks like, and
+                # what a plugin's tool looks like from another workspace.
+                # The name is the model's text and the log is forever, so
+                # it is stored only if it has the shape of a tool name.
+                await self._record(
+                    execution,
+                    TOOL_REJECTED,
+                    code="unknown_tool",
+                    tool=_recordable(call.name, TOOL_NAME_PATTERN),
+                    tool_call_id=_recordable(call.id, _RECORDABLE_CALL_ID),
+                )
             return self._reject(
                 execution,
                 call,
@@ -723,8 +1137,17 @@ class AgentRuntime:
         # forget it.
         if decision.decision is Decision.ALLOW and tool.requires_approval:
             decision = PolicyDecision(
-                Decision.REQUIRE_APPROVAL, f"tool {tool.name!r} requires approval"
+                Decision.REQUIRE_APPROVAL,
+                f"tool {tool.name!r} requires approval",
+                decision.capabilities,
             )
+        subject, described = _audit_subject(
+            self._audit_key, call, tool, arguments.model_dump(mode="json")
+        )
+        # Which secrets this call would be handed, by name. Decided from the
+        # policy's decision, and written into the record of that decision.
+        secret_names = self._secret_names(execution, tool, decision)
+        granted = {**subject, "secrets": list(secret_names)} if secret_names else subject
         if decision.decision is Decision.DENY:
             self._emit(
                 execution,
@@ -733,7 +1156,20 @@ class AgentRuntime:
                 tool=tool.name,
                 reason=decision.reason,
             )
+            # Denied whether or not the record could be written.
+            await self._record(execution, POLICY_DENIED, reason=decision.reason, **subject)
             return _error_result(call, "permission_denied", decision.reason)
+        if not described and self._audit is not None:
+            # The arguments have no digest (a NaN has no canonical JSON), so
+            # the record a person would later check against would be missing
+            # its subject. Not recorded in full means not run.
+            self._emit(
+                execution,
+                EventType.AUDIT_FAILED,
+                record=POLICY_ALLOWED,
+                error="the arguments can't be given a digest",
+            )
+            return self._unrecorded(execution, call)
 
         # 3. Human approval, when required.
         if decision.decision is Decision.REQUIRE_APPROVAL:
@@ -753,38 +1189,77 @@ class AgentRuntime:
                         tool_name=tool.name,
                         arguments=arguments.model_dump(mode="json"),
                         reason=decision.reason,
+                        plugin=tool.plugin,
+                        risk=tool.risk.value,
                     )
                 )
             except Exception:
                 answer = False  # a broken approval channel declines
-            approved = answer is True  # only an explicit True approves
+            # Only an explicit True approves, bare or inside a response.
+            if isinstance(answer, ApprovalResponse):
+                approved, method = answer.approved is True, str(answer.method)[:40]
+            else:
+                approved, method = answer is True, "unspecified"
             self._emit(
-                execution, EventType.APPROVAL_RESOLVED, tool_call_id=call.id, approved=approved
+                execution,
+                EventType.APPROVAL_RESOLVED,
+                tool_call_id=call.id,
+                approved=approved,
+                method=method,
             )
             self._transition(execution, _S.AWAITING_TOOL)
+            recorded = await self._record(
+                execution,
+                APPROVAL_GRANTED if approved else APPROVAL_DECLINED,
+                method=method,
+                **(granted if approved else subject),
+            )
             if not approved:
                 return _error_result(call, "approval_declined", "a human declined this tool call")
+            if not recorded:
+                return self._unrecorded(execution, call)
         else:
+            if not await self._record(
+                execution,
+                POLICY_ALLOWED,
+                capabilities=sorted(decision.capabilities),
+                **granted,
+            ):
+                return self._unrecorded(execution, call)
             self._emit(execution, EventType.POLICY_ALLOWED, tool_call_id=call.id, tool=tool.name)
 
-        # 4. Execute.
-        outcome = await self._registry.execute(
-            tool,
-            arguments,
-            ToolContext(
-                execution_id=execution.id,
-                tool_call_id=call.id,
-                user_id=execution.user_id,
-                workspace_id=execution.workspace_id,
+        # 4. Execute. The last look at the stop check is here, after the
+        # wait for a person that step 3 may have been.
+        self._check_cancel(execution, cancel, stop=True)
+        outcome = await self._until_stopped(
+            execution,
+            cancel,
+            self._registry.execute(
+                tool,
+                arguments,
+                ToolContext(
+                    execution_id=execution.id,
+                    tool_call_id=call.id,
+                    user_id=execution.user_id,
+                    workspace_id=execution.workspace_id,
+                    capabilities=decision.capabilities,
+                    secrets=self._hand_secrets(execution, call, tool, decision, secret_names),
+                ),
             ),
         )
+        # Before the result goes anywhere at all: no secret this run handed
+        # to a tool leaves in a tool's result. The whole result is searched,
+        # and only then cut to size: a result that was cut first could end
+        # in the first half of a secret, which nothing would recognise.
+        whole = outcome.content if outcome.complete is None else outcome.complete
+        content = self._registry.bound(redact(whole, self._handed.get(execution.id, ())))
         if outcome.ok:
             self._emit(
                 execution,
                 EventType.TOOL_COMPLETED,
                 tool_call_id=call.id,
                 tool=tool.name,
-                content=outcome.content,
+                content=content,
             )
         else:
             self._emit(
@@ -793,14 +1268,116 @@ class AgentRuntime:
                 tool_call_id=call.id,
                 tool=tool.name,
                 code=outcome.error_code,
-                content=outcome.content,
+                content=content,
             )
         return ToolResult(
             tool_call_id=call.id,
             tool_name=tool.name,
-            content=outcome.content,
+            content=content,
             is_error=not outcome.ok,
         )
+
+    async def _until_stopped(
+        self,
+        execution: Execution,
+        cancel: CancellationToken,
+        running: Coroutine[object, object, ExecutionOutcome],
+    ) -> ExecutionOutcome:
+        """Wait for a tool, and keep asking the stop check while waiting.
+
+        Without this a stop file would only be seen when the tool returns,
+        which for a tool that hangs is its whole timeout. When the stop
+        check says stop, the tool's task is cancelled and waited for. A
+        plugin tool's handler ends its host process when it is cancelled
+        (ADR-0019), so the tool is really over when the run says it is. A
+        synchronous in-process tool can only be abandoned, as with Ctrl-C.
+        """
+        if self._stop_check is None:
+            return await running
+        task = asyncio.ensure_future(running)
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=STOP_POLL_SECONDS)
+                if done:
+                    return task.result()
+                self._check_cancel(execution, cancel, stop=True)
+        finally:
+            if not task.done():
+                task.cancel()
+                # wait() returns when the task has ended and raises nothing
+                # of the task's own. A cancellation of this run that arrives
+                # meanwhile still comes through, as it must.
+                await asyncio.wait({task})
+
+    # ================================================================ secrets
+    def _secret_names(
+        self, execution: Execution, tool: Tool, decision: PolicyDecision
+    ) -> tuple[str, ...]:
+        if self._secrets is None or decision.decision is Decision.DENY:
+            return ()
+        try:
+            return tuple(
+                self._secrets.names_for(
+                    tool,
+                    capabilities=decision.capabilities,
+                    user_id=execution.user_id,
+                    workspace_id=execution.workspace_id,
+                )
+            )
+        except Exception:
+            return ()  # a broken broker hands out nothing
+
+    def _hand_secrets(
+        self,
+        execution: Execution,
+        call: ToolCall,
+        tool: Tool,
+        decision: PolicyDecision,
+        names: tuple[str, ...],
+    ) -> Mapping[str, SecretValue]:
+        """The secrets for this one call, resolved now, and remembered for
+        redaction. The event names them. It never holds a value."""
+        if self._secrets is None or not names:
+            return NO_SECRETS
+        try:
+            handed = self._secrets.resolve(
+                tool,
+                capabilities=decision.capabilities,
+                user_id=execution.user_id,
+                workspace_id=execution.workspace_id,
+            )
+            # Only what the record of this decision named.
+            handed = {name: value for name, value in handed.items() if name in names}
+            values = {name: value.reveal() for name, value in handed.items()}
+            # A value too short to be removed from a result without shredding
+            # it is not handed out, whatever the broker did. The broker says
+            # which names it held back for the same reason.
+            short = {name for name, value in values.items() if len(value) < MIN_SECRET_CHARS}
+            handed = {name: value for name, value in handed.items() if name not in short}
+            short |= set(names) & set(
+                self._secrets.too_short(
+                    tool,
+                    capabilities=decision.capabilities,
+                    user_id=execution.user_id,
+                    workspace_id=execution.workspace_id,
+                )
+            )
+        except Exception:
+            handed, values, short = {}, {}, set()
+        short -= set(handed)
+        self._handed.setdefault(execution.id, set()).update(
+            value for name, value in values.items() if name in handed
+        )
+        self._emit(
+            execution,
+            EventType.SECRETS_PROVIDED,
+            tool_call_id=call.id,
+            tool=tool.name,
+            names=sorted(handed),
+            missing=sorted(set(names) - set(handed) - short),
+            too_short=sorted(short),
+        )
+        return MappingProxyType(dict(handed)) if handed else NO_SECRETS
 
     def _reject(self, execution: Execution, call: ToolCall, code: str, error: str) -> ToolResult:
         self._emit(
@@ -842,15 +1419,38 @@ class AgentRuntime:
         if cost.total > cap:
             spent, allowed = format_money(cost.total), format_money(cap)
             self._limit(execution, "max_cost", f"{spent} > {allowed} {cost.currency}")
+            whose = (
+                " (what the workspace's budget had left for this run)"
+                if execution.budget_cap is not None and cap == execution.budget_cap
+                else ""
+            )
             raise _Terminate(
                 _S.BUDGET_EXHAUSTED,
                 "max_cost",
-                f"cost budget of {allowed} {cost.currency} exceeded",
+                f"cost budget of {allowed} {cost.currency} exceeded{whose}",
             )
 
-    def _check_cancel(self, execution: Execution, cancel: CancellationToken) -> None:
+    def _check_cancel(
+        self, execution: Execution, cancel: CancellationToken, *, stop: bool = False
+    ) -> None:
+        """End the run if it was cancelled. With ``stop``, ask the stop check too.
+
+        The stop check is asked at the points that start something: a model
+        call or a tool call. A check that fails counts as a stop: "can't
+        tell whether a person asked for everything to halt" is not "go on".
+        """
         if cancel.cancelled:
+            execution.cancel_source = cancel.source or "caller"
             raise _Terminate(_S.CANCELLED, "cancelled", cancel.reason or "cancelled")
+        if stop and self._stop_check is not None:
+            try:
+                reason = self._stop_check()
+            except Exception as exc:
+                reason = f"the stop check failed ({type(exc).__name__})"
+            if reason:
+                execution.cancel_source = STOP_SOURCE
+                self._limit(execution, "stop", reason)
+                raise _Terminate(_S.CANCELLED, STOPPED, reason)
 
     def _limit(self, execution: Execution, limit: str, detail: str) -> None:
         self._emit(execution, EventType.LIMIT_REACHED, limit=limit, detail=detail)
@@ -929,10 +1529,81 @@ class AgentRuntime:
                     **counters,
                 )
 
+    # ================================================================ audit
+    async def _record(self, execution: Execution, type_: str, **data: object) -> bool:
+        """Append one record to the audit log. False if it could not be written.
+
+        True without a log: there is nothing to fail. The write runs in a
+        worker thread, like every other storage call. Any failure, including
+        a scope the store refuses, is "not recorded": the caller decides what
+        that means, and for a call that was about to run it means it doesn't.
+        """
+        if self._audit is None:
+            return True
+        audit = self._audit
+        try:
+            scope = Scope(user_id=execution.user_id, workspace_id=execution.workspace_id)
+            entry = AuditEntry(
+                type=type_, actor=RUNTIME_ACTOR, execution_id=execution.id, data=dict(data)
+            )
+            await asyncio.to_thread(audit.append, scope, entry)
+        except Exception as exc:
+            message = exc.message if isinstance(exc, StorageError) else type(exc).__name__
+            self._emit(execution, EventType.AUDIT_FAILED, record=type_, error=message)
+            return False
+        return True
+
+    def _unrecorded(self, execution: Execution, call: ToolCall) -> ToolResult:
+        return self._reject(
+            execution,
+            call,
+            AUDIT_UNAVAILABLE,
+            "the decision could not be written to the audit log, so the tool was not run",
+        )
+
     def _emit(self, execution: Execution, type_: EventType, **data: object) -> None:
         seq = self._sequence.get(execution.id, 0)
         self._sequence[execution.id] = seq + 1
         self.events.publish(Event(type=type_, execution_id=execution.id, sequence=seq, data=data))
+
+
+def _recordable(text: str, pattern: re.Pattern[str]) -> str:
+    """``text`` if it has the expected shape, otherwise a marker and its SHA-256.
+
+    For text the model chose that would otherwise go into the audit log as it
+    is. A record can't be deleted, so free text does not go in: a name that
+    is not a name is stored as its hash, which can still confirm a guess
+    ("did it ask for ``shell``?") and can't carry a message.
+    """
+    if pattern.fullmatch(text):
+        return text
+    return UNRECORDABLE_PREFIX + hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _audit_subject(
+    key: bytes, call: ToolCall, tool: Tool, arguments: dict[str, object]
+) -> tuple[dict[str, object], bool]:
+    """What an audit record says about a tool call: which, and a digest of with what.
+
+    The arguments are validated data by now, and still not written down: the
+    log can't be deleted from. It gets an HMAC-SHA256 of them under ``key``.
+    With the key, "were these the arguments?" can be answered. Without it the
+    digest reveals nothing, which a plain hash would not manage for small
+    arguments: there are few enough of those to try them all.
+
+    The second value is False when the arguments have no digest.
+    """
+    subject: dict[str, object] = {
+        "tool": tool.name,
+        "plugin": tool.plugin,
+        "risk": tool.risk.value,
+        "tool_call_id": _recordable(call.id, _RECORDABLE_CALL_ID),
+    }
+    try:
+        subject["arguments_hmac_sha256"] = arguments_digest(key, arguments)
+    except (TypeError, ValueError):
+        return subject, False
+    return subject, True
 
 
 def _error_result(call: ToolCall, code: str, message: str) -> ToolResult:

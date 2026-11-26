@@ -9,6 +9,7 @@ Secrets will never have defaults and will never be logged.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from decimal import Decimal
 from pathlib import Path
@@ -24,7 +25,7 @@ from pydantic import (
     model_validator,
 )
 
-from vanthor.config.paths import DATABASE_FILE_NAME, default_data_dir
+from vanthor.config.paths import DATABASE_FILE_NAME, STOP_FILE_NAME, default_data_dir
 from vanthor.context.budget import (
     DEFAULT_MAX_CHARS,
     DEFAULT_MAX_KNOWLEDGE_CHARS,
@@ -50,6 +51,9 @@ from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
 from vanthor.runtime.execution import ExecutionLimits
 
 ENV_PREFIX = "VANTHOR_"
+# The same shape the plugin loader accepts. Written out here because config/
+# sits below cli/ and beside plugins/, and has no reason to import it.
+PLUGIN_MODULE_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 # Settings that are read from a variable without the VANTHOR_ prefix. A
 # provider's API key keeps the name the provider's own tools and docs use, so
 # there is one variable to set and one to rotate (ADR-0014).
@@ -138,6 +142,33 @@ class Settings(BaseModel):
     embedding_timeout_seconds: float = Field(
         default=DEFAULT_EMBEDDING_TIMEOUT_SECONDS, gt=0, le=600
     )
+    # --- Plugins, policy and audit (ADR-0018).
+    # Top-level Python packages that may be offered as plugins, besides the
+    # ones installed distributions advertise. Naming a package here makes it
+    # *available*. It is not imported until a person enables it in a
+    # workspace with `vanthor plugins enable`.
+    plugin_modules: tuple[str, ...] = ()
+    # Where an enabled plugin's code runs (ADR-0019). "process": in a child
+    # process of its own, which is the default and what the security
+    # documentation describes. "in_process": inside VANTHOR's own process,
+    # where the plugin can read the provider's API key and a tool that hangs
+    # can't be ended. That mode exists for debugging a plugin and for tests.
+    plugin_isolation: Literal["process", "in_process"] = "process"
+    # Whether `vanthor run` records security decisions in the audit log even
+    # in a workspace with no stored policy. A workspace that has one (after
+    # the first `plugins enable` or `policy` change) is always recorded, and
+    # there is no setting that turns that off.
+    audit: bool = False
+    # --- Spending limits, stopping and secrets (ADR-0018, slice 2).
+    # Whether `vanthor run` writes each run's token usage and cost to the
+    # usage ledger even in a workspace with no budget. A workspace that has
+    # a budget (`vanthor budget set`) is always recorded: the budget is
+    # computed from the ledger.
+    record_usage: bool = False
+    # The emergency stop file. While anything exists at this path, no run
+    # starts and every running one ends before its next model or tool call.
+    # Unset means a file named STOP next to the database.
+    stop_file: Path | None = None
 
     @model_validator(mode="after")
     def _max_cost_needs_prices(self) -> Self:
@@ -146,6 +177,16 @@ class Settings(BaseModel):
             # run that has a cost limit. Say so now instead of after one call.
             raise ValueError("VANTHOR_MAX_COST needs VANTHOR_PRICE_TABLE: no prices are known")
         return self
+
+    @field_validator("plugin_modules")
+    @classmethod
+    def _check_plugin_modules(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for name in value:
+            if PLUGIN_MODULE_PATTERN.fullmatch(name) is None:
+                raise ValueError(
+                    f"{name!r} is not a top-level Python package name (one identifier, no dots)"
+                )
+        return value
 
     @field_validator("ollama_base_url")
     @classmethod
@@ -191,6 +232,12 @@ class Settings(BaseModel):
             path = (self.data_dir or default_data_dir(environ)) / DATABASE_FILE_NAME
         return path.expanduser().absolute()
 
+    def stop_file_path(self, environ: Mapping[str, str] | None = None) -> Path:
+        """Where the emergency stop file is looked for. Nothing is created."""
+        if self.stop_file is not None:
+            return self.stop_file.expanduser().absolute()
+        return self.database_path(environ).parent / STOP_FILE_NAME
+
     def context_budget(self) -> ContextBudget:
         return ContextBudget(
             max_messages=self.max_context_messages,
@@ -216,7 +263,7 @@ class Settings(BaseModel):
             value = env.get(env_name(field_name))
             if value is None or value == "":
                 continue
-            if field_name == "allowed_tools":
+            if field_name in {"allowed_tools", "plugin_modules"}:
                 raw[field_name] = tuple(t.strip() for t in value.split(",") if t.strip())
             else:
                 raw[field_name] = value

@@ -167,6 +167,139 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 3",
         ),
     ),
+    Migration(
+        # Workspace policies and the audit log (ADR-0018). The triggers make
+        # the log append-only for anything that goes through SQL without
+        # first dropping them: an UPDATE or DELETE on it is an error.
+        version=4,
+        name="workspace policies and the audit log",
+        statements=(
+            """
+            CREATE TABLE workspace_policies (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                document     TEXT NOT NULL,
+                revision     TEXT NOT NULL,
+                updated_at   TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id)
+            )
+            """,
+            """
+            CREATE TABLE audit_log (
+                user_id       TEXT    NOT NULL,
+                workspace_id  TEXT    NOT NULL,
+                sequence      INTEGER NOT NULL CHECK (sequence >= 1),
+                created_at    TEXT    NOT NULL,
+                type          TEXT    NOT NULL,
+                actor         TEXT    NOT NULL,
+                execution_id  TEXT    NOT NULL,
+                data          TEXT    NOT NULL,
+                previous_hash TEXT    NOT NULL,
+                hash          TEXT    NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, sequence)
+            )
+            """,
+            """
+            CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log
+            BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END
+            """,
+            """
+            CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
+            BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END
+            """,
+            "PRAGMA user_version = 4",
+        ),
+    ),
+    Migration(
+        # Append-only, third trigger (ADR-0018, review fixes). ``INSERT OR
+        # REPLACE`` resolves a primary-key conflict by removing the old row,
+        # and SQLite does not run DELETE triggers for that removal (unless
+        # recursive triggers are on). So a record could be replaced in place
+        # by an insert. A BEFORE INSERT trigger runs before the conflict is
+        # resolved and sees the row that is about to be replaced.
+        version=5,
+        name="the audit log refuses an insert over an existing record",
+        statements=(
+            """
+            CREATE TRIGGER audit_log_no_replace BEFORE INSERT ON audit_log
+            WHEN EXISTS (
+                SELECT 1 FROM audit_log
+                WHERE user_id = NEW.user_id
+                  AND workspace_id = NEW.workspace_id
+                  AND sequence = NEW.sequence
+            )
+            BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END
+            """,
+            "PRAGMA user_version = 5",
+        ),
+    ),
+    Migration(
+        # Spending budgets and the usage ledger (ADR-0018, slice 2). Amounts
+        # are TEXT: they are decimals, and SQLite's numbers are floats. The
+        # ledger is ordinary data, not a log: a run's row is written when it
+        # reserves and rewritten when it settles.
+        version=6,
+        name="workspace budgets and the usage ledger",
+        statements=(
+            """
+            CREATE TABLE workspace_budgets (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                period       TEXT NOT NULL CHECK (period IN ('run', 'day', 'month')),
+                amount       TEXT NOT NULL,
+                currency     TEXT NOT NULL,
+                updated_at   TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, period)
+            )
+            """,
+            """
+            CREATE TABLE usage_runs (
+                user_id       TEXT    NOT NULL,
+                workspace_id  TEXT    NOT NULL,
+                execution_id  TEXT    NOT NULL,
+                started_at    TEXT    NOT NULL,
+                day           TEXT    NOT NULL,
+                month         TEXT    NOT NULL,
+                expires_at    TEXT    NOT NULL,
+                status        TEXT    NOT NULL CHECK (status IN ('open', 'settled', 'released')),
+                state         TEXT    NOT NULL,
+                currency      TEXT    NOT NULL,
+                reserved      TEXT,
+                cost          TEXT,
+                known_cost    TEXT    NOT NULL,
+                charged       TEXT    NOT NULL,
+                model_calls   INTEGER NOT NULL CHECK (model_calls >= 0),
+                input_tokens  INTEGER NOT NULL CHECK (input_tokens >= 0),
+                output_tokens INTEGER NOT NULL CHECK (output_tokens >= 0),
+                finished_at   TEXT,
+                PRIMARY KEY (user_id, workspace_id, execution_id)
+            )
+            """,
+            """
+            CREATE INDEX usage_runs_by_period
+                ON usage_runs (user_id, workspace_id, month, day)
+            """,
+            """
+            CREATE TABLE usage_models (
+                user_id         TEXT    NOT NULL,
+                workspace_id    TEXT    NOT NULL,
+                execution_id    TEXT    NOT NULL,
+                provider        TEXT    NOT NULL,
+                model           TEXT    NOT NULL,
+                calls           INTEGER NOT NULL CHECK (calls >= 0),
+                input_tokens    INTEGER NOT NULL CHECK (input_tokens >= 0),
+                output_tokens   INTEGER NOT NULL CHECK (output_tokens >= 0),
+                unmetered_calls INTEGER NOT NULL CHECK (unmetered_calls >= 0),
+                cost            TEXT,
+                PRIMARY KEY (user_id, workspace_id, execution_id, provider, model),
+                FOREIGN KEY (user_id, workspace_id, execution_id)
+                    REFERENCES usage_runs (user_id, workspace_id, execution_id)
+                    ON DELETE CASCADE
+            )
+            """,
+            "PRAGMA user_version = 6",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

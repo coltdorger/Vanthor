@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections.abc import Callable, Coroutine, Sequence
 from typing import Any
 
@@ -9,13 +10,60 @@ import pytest
 from vanthor.context.builder import ContextBuilder
 from vanthor.core.errors import EmbeddingError
 from vanthor.gateway.provider import ModelProvider
-from vanthor.memory import Retriever, SessionStore
+from vanthor.memory import AuditLog, Retriever, SessionStore
 from vanthor.observability.events import EventBus, MemorySink
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import Execution, ExecutionLimits
 from vanthor.security.policy import AllowlistPolicy, Approver, PermissionPolicy
 from vanthor.tools.builtin import builtin_registry
 from vanthor.tools.registry import ToolRegistry
+
+
+@pytest.fixture
+def plugin_factory(tmp_path, monkeypatch):
+    """Throwaway plugin packages in a directory that is on ``sys.path``."""
+    import importlib
+
+    from tests.plugin_helpers import PluginFactory
+
+    root = tmp_path / "plugin_packages"
+    root.mkdir()
+    monkeypatch.syspath_prepend(str(root))
+    factory = PluginFactory(root, monkeypatch)
+    yield factory
+    for module in factory.modules:
+        sys.modules.pop(module, None)
+    importlib.invalidate_caches()
+
+
+@pytest.fixture(autouse=True)
+def no_plugin_host_outlives_its_test(monkeypatch):
+    """Every plugin host process a test starts is gone when the test is over.
+
+    ADR-0019: a host is ended and reaped when its command ends. This records
+    every child the host module starts during a test, closes whatever the
+    test itself left open (a test that builds a registry by hand has no
+    command to end), and then requires that each child has been reaped: not
+    running, and not a zombie.
+    """
+    from vanthor.plugins import host_process
+
+    started: list[Any] = []
+    real = host_process.subprocess.Popen
+
+    class Recorded(real):  # type: ignore[type-arg,misc,valid-type]
+        def __init__(self, *args: Any, **options: Any) -> None:
+            super().__init__(*args, **options)
+            command = self.args
+            if isinstance(command, list) and str(command[-1]).endswith("host_child.py"):
+                started.append(self)
+
+    monkeypatch.setattr(host_process.subprocess, "Popen", Recorded)
+    yield started
+    host_process.close_all()
+    assert host_process.live_hosts() == ()
+    left = [process.pid for process in started if process.returncode is None]
+    assert left == [], f"plugin host processes were left running or unreaped: {left}"
 
 
 def run(coro: Coroutine[Any, Any, Any]) -> Any:
@@ -37,6 +85,9 @@ class Harness:
         sessions: SessionStore | None = None,
         context: ContextBuilder | None = None,
         knowledge: Retriever | None = None,
+        audit: AuditLog | None = None,
+        audit_key: bytes | None = None,
+        **runtime_options: Any,
     ) -> None:
         self.sink = MemorySink()
         self.runtime = AgentRuntime(
@@ -50,6 +101,10 @@ class Harness:
             sessions=sessions,
             context=context,
             knowledge=knowledge,
+            audit=audit,
+            audit_key=audit_key,
+            # prices=, spending=, stop_check=, secrets= (ADR-0018, slice 2).
+            **runtime_options,
         )
 
     def run(self, objective: str = "Calculate 25 multiplied by 17", **kw: Any) -> Execution:

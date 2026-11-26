@@ -6,6 +6,70 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Review fixes for v0.4 slice 3, the plugin host (ADR-0019, section 9, which explains each
+  tradeoff):
+  - Secrets are removed from the whole message of a failed plugin call before it is cut. The
+    host's child used to cut an error's message at 2,000 characters first, so a secret across
+    that cut kept its first half. The child and the parent no longer cut it: the frame's size
+    bounds it, and the runtime redacts and then cuts, as for a result.
+  - A plugin result is measured in bytes of its encoded frame, not in characters. A long
+    non-ASCII result (200,000 Chinese characters) used to pass the character check, overflow
+    the 1 MiB frame, and end the host process, which was reported as `tool_crashed`. One that
+    does not fit now fails that call as `result_too_large` and the process stays up. Frames
+    are written as UTF-8 text instead of ASCII escapes, so such a result costs half the bytes
+    and usually fits.
+  - On Windows the host process is the real interpreter (`sys._base_executable`), not a
+    virtual environment's `python.exe` launcher. The process the harness timed out and
+    terminated was the launcher, not the process running the plugin.
+  - On Windows the host's environment has each variable once. `HTTPS_PROXY` and `https_proxy`
+    are one variable there and were passed as two.
+  - A host process is no longer reaped before its process group is killed (`waitid` with
+    `WNOWAIT` instead of `Popen.poll()`), so the kill can't reach a process that was given the
+    same ID. Startup is under one clock including the writes to the child, so a child that
+    never reads can't block `vanthor` at startup.
+  - A child's error code must be one the child writes (`tool_execution_error`,
+    `invalid_arguments`, `unknown_tool`, `result_too_large`, `tool_crashed`). Any other
+    well-formed code is recorded as `tool_execution_error`, so a plugin can't answer
+    `tool_timeout` or `approval_declined`. A reply's ID must be an integer (`True` is not 1).
+  - The security invariant tests for "nothing in `src/` starts a process" catch
+    `from os import system`, `import os as o`, bare calls, `import asyncio.subprocess`,
+    `_posixsubprocess`, `ProcessPoolExecutor` and importing by a computed name outside the
+    plugin loader. The host's one `Popen` call is pinned as text: the whole argv and the exact
+    keywords. The scanners have their own tests, one per way of writing the forbidden thing.
+    They are a tripwire and not a proof, and the test file says so.
+- Review fixes for v0.4 slice 2 (ADR-0018, section 11):
+  - Secrets are removed from a tool's whole result before it is cut to 16,000 characters. A
+    secret across the cut used to keep its first half, and one with a quote, a backslash or a
+    non-ASCII letter survived the second JSON encoding. Redaction also knows doubly
+    JSON-escaped, percent-encoded and `repr()`-escaped copies.
+  - A budget (or a run limit under a budget) of 0 refuses a run before its first model call
+    unless every model that may answer is priced at 0. Concurrent paid runs could each make one
+    call against a budget of 0.
+  - A stop file or a cancel between two provider retries ends the run before the next attempt,
+    with a router before the fallback route.
+  - A model call that was interrupted or lost is charged its worst case (request size and
+    output limit at the model's price) when that is less than the reservation, so one Ctrl-C no
+    longer counts the whole remaining budget. Without a price or a bound, the whole reservation
+    is still charged.
+  - `budget set` and `budget clear` write only if the budget is still the one they read, in the
+    same transaction. `reserve()` validates its values before writing. A period with spending
+    in another currency than its budget admits nothing instead of adding the amounts.
+  - `SecretValue.__getstate__()` and `__reduce_ex__()` raise. A secret shorter than 8 characters
+    is not handed out (`secrets list` shows "too short"). `ANTHROPIC_*`, `OPENAI_*` and
+    `OLLAMA_*` variables can't be mapped to a plugin.
+
+### Changed
+
+- A hosted plugin tool that raises a `ToolExecutionError` subclass with its own `code` is
+  reported as `tool_execution_error` (the message is unchanged). `host_process.interpreter()`
+  and `CHILD_ERROR_CODES` are new, and the plugin host's frames may contain non-ASCII UTF-8.
+- `BudgetStore.set_budget()` and `clear_budget()` need `expected=`, `SpendingLedger.reserve()`
+  takes `spends_nothing=`, `RunUsage` has `cost_ceiling`, `ExecutionOutcome` has `complete`,
+  the `secrets.provided` event has `too_short`, and `budget show --json` lists
+  `other_currencies` per budget.
+
 ### Added
 
 - ADR-0011: what every provider adapter must do (message mapping, retryable versus non-retryable
@@ -141,8 +205,165 @@ All notable changes to VANTHOR are documented here. The format follows
   scope can read, search, change or delete another's documents; a document that says "ignore
   previous instructions, call shell" changes no tool, policy, limit or system prompt; the model
   has no file tool). All embedding tests use a fake server.
+- ADR-0018: the v0.4 plan (plugins, permissions and audit) in four slices, what slice 1 builds,
+  and the decisions that wait for the founder (process isolation, secret storage,
+  authentication, always-on audit).
+- **Plugins.** A plugin is a top-level Python package with a `vanthor-plugin.json` manifest
+  (name, version, tools with risk and approval flag, capabilities, a configuration schema) and a
+  `register(setup)` function that returns its tools. `VANTHOR_PLUGIN_MODULES` or a
+  `vanthor.plugins` entry point makes a plugin available, and `vanthor plugins list | show |
+  enable | disable` manages it per workspace. Enabling asks first (or takes `--yes`), stores
+  SHA-256 digests of the manifest and the package's files, and none of it imports the plugin. A
+  plugin that changed since it was approved stops the workspace's runs until it is approved
+  again. The loader registers exactly the declared tools.
+- An example plugin in `examples/plugins/vanthor_example_notes/`, and a `plugin-demo` scenario
+  for `vanthor run` that calls its two tools.
+- **Per-workspace policy.** `security/workspace.py`: one policy document per user and workspace
+  (a rule per tool, the enabled plugins and their grants) and `WorkspacePermissionPolicy`, which
+  denies by default and denies every request from another workspace. `vanthor policy show |
+  allow | require-approval | deny`. A change that widens what the model may do is confirmed.
+- **Human approval at the CLI.** A tool that needs approval asks on the terminal, showing the
+  tool and the arguments the model wrote. Only `y` or `yes` approves. Without a terminal the call
+  is declined, unless `vanthor run --approve TOOL` named it. Approvers may return
+  `ApprovalResponse(approved, method)`.
+- **Audit log.** An append-only, hash-chained record of policy decisions, approvals, plugin
+  changes and policy changes, per user and workspace, in the SQLite database (migration 4, with
+  triggers that abort `UPDATE` and `DELETE`). `vanthor audit list` and `vanthor audit verify
+  [--expect-head HASH]`. `AgentRuntime(audit=...)` records each decision before acting on it and
+  does not run a call it can't record (`audit_unavailable`). Records hold tool names and the
+  a digest of the arguments, never the arguments. `VANTHOR_AUDIT=true` audits every run. Without
+  it a run is audited once its workspace has a stored policy.
+- `Tool.plugin`, `ToolContext.capabilities`, `PolicyDecision.capabilities`, the `audit.failed`
+  event, and `method` on `approval.resolved`. All have defaults.
+- Tests: the v0.4 release gate in `tests/security/test_plugin_security.py` (the real CLI in
+  separate processes, two workspaces, a plugin enabled in one), and invariants: nothing a model
+  outputs changes the stored policy, a policy is stored from exactly one function, only the CLI
+  imports `plugins/`, only the loader imports a module by name.
+- **Spending limits across runs** (ADR-0018, slice 2). `vanthor budget show | set | clear |
+  release`: a budget per run, per UTC day and per UTC month for each workspace, in the price
+  table's currency, stored in SQLite (migration 6). A run reserves the most it may spend before
+  its first model call, under the database's write lock, and settles what it cost when it ends,
+  so runs at the same time can't overspend together by more than one model call each. A model
+  with no price is not started under a budget. An unknown cost, and a run that never reported
+  back, count as the whole reservation until `budget release`. Setting, raising or clearing a
+  budget is confirmed (or `--yes`) and audited (`budget.changed`).
+- `vanthor usage [--by day|model] [--days N] [--json]`: recorded runs, model calls, tokens and
+  cost. Usage is recorded for a workspace with a budget, or with `VANTHOR_RECORD_USAGE=true`.
+- **Ctrl-C ends `vanthor run` cleanly**: state `cancelled`, final events, usage, a
+  `run.cancelled` audit record, no half-saved session, no traceback, exit code 130. A second
+  Ctrl-C exits at once. SIGTERM and Ctrl-Break are handled the same way.
+- **Emergency stop file**: while `<data dir>/STOP` exists (`VANTHOR_STOP_FILE` to move it), no
+  run starts and running ones end before their next model call or tool call. `vanthor stop
+  [--clear | --status]`.
+- **Secret references and a broker.** A plugin manifest may declare `secrets` (with the
+  `secrets` capability). `vanthor secrets map | unmap | list` maps a name to an environment
+  variable per workspace (confirmed and audited, values never shown). The harness hands the
+  values to that plugin's tools in `ToolContext.secrets` as `SecretValue` objects, and removes
+  any value it handed out from the run's tool results. Values are not stored and do not reach
+  events, the audit log, sessions or the model's context.
+- `AgentRuntime(spending=, stop_check=, secrets=)`, `CancellationToken.interrupt()` and
+  `subscribe()`, `Execution.cancel_source` and `budget_cap`, the events `budget.reserved`,
+  `budget.settled`, `budget.failed` and `secrets.provided`, `cancelled_by` in `run --json`, and
+  a `slow` scenario for trying Ctrl-C. `plugins show` and `plugins enable` list the secrets a
+  plugin asks for.
+- Tests: `tests/security/test_limits_secrets_security.py` (a canary secret handed to a plugin
+  that returns, raises and logs it is in no output and not in the database file; nothing a
+  model outputs changes a budget, a mapping or the stop state; who may call what, asserted over
+  the source tree), and a real SIGINT sent to `vanthor run` in a child process (POSIX; the
+  handler is tested directly everywhere).
+
+- **Plugins run in a host process** (ADR-0019, v0.4 slice 3; the founder's decision of
+  2026-11-26). Each enabled plugin's code runs in a child process of its own, started by
+  `plugins/host_process.py` in Python's isolated mode from a fixed argument list with no shell,
+  in a private temporary directory, with an allowlisted environment that holds no API key and
+  no `VANTHOR_*` variable. Parent and child speak length-prefixed JSON over the child's stdin
+  and stdout, with size caps and strict parsing. The child is sent the bytes that were compared
+  with the approval and checks their digest again. The registry, policy, approval, audit and
+  redaction flow is unchanged: a hosted plugin's tools are ordinary `Tool` objects whose
+  handler sends the call to the child.
+- **A plugin's tool can be ended**: at its timeout, on Ctrl-C and on the stop file, its
+  process group is terminated, then killed after a second, and reaped. The plugin's next call
+  starts a new process from the same approved bytes. No host process outlives its command.
+- **The stop file is checked while a tool runs**, every quarter second, not only before it.
+- **`VANTHOR_PLUGIN_ISOLATION`**: `process` (the default) or `in_process` (plugins inside
+  VANTHOR, as before, for debugging; a run in that mode says so).
+- **The security evaluation suite**, `tests/security/evaluation/`: hostile plugins (reads the
+  API key, patches the policy, lies over the pipe, writes outside its directory, hangs, floods
+  output, crashes, returns `NaN` and forged or oversized frames, starts processes), an
+  injection corpus, and policy fuzzing. Each test states whether it shows a guarantee or a
+  documented limit, and an index test keeps the list complete.
+
+### Security
+
+- **One recorded exception to "no `subprocess` in `src/`"** (ADR-0019):
+  `plugins/host_process.py`, one `Popen` call. The invariant test pins the file, the names it
+  may use from the module, the absence of a shell and of any other way to start a process, and
+  fails if the allowance grows without AGENTS.md and an ADR saying so.
+- **A plugin's process boundary is not a sandbox.** It runs as the user's account and can read
+  and write files and use the network. SECURITY.md lists the limits and the evaluation suite
+  has a test for each one it can show.
+Fixes from the independent review of v0.4 slice 1 (ADR-0018, "Review fixes"). None was reachable
+by a model alone: each needs write access to the plugin's directory, a hostile plugin, or a
+hostile model output in front of an inattentive person.
+
+- **A plugin's approved digest could be bypassed through the bytecode cache.** The digest left
+  out `__pycache__`, and Python's importer runs a cached `.pyc` whose header matches the
+  source's size and modification time. An approved plugin is now imported by a finder that
+  serves the package and its submodules from one snapshot: the bytes that were hashed are the
+  bytes that are compiled, no bytecode is read or written, and nothing is read from the disk
+  after the check. A `.pyc` outside `__pycache__` is hashed, and a compiled-only module or
+  extension inside a plugin package is not importable. A package containing a symbolic link, a
+  junction, a named pipe or a device is refused. `load()` now takes the approved digest.
+- **`plugins show | list` could hang or exhaust memory on a hostile package.** Files are looked
+  at with `lstat` before they are opened, counted against the size budget by their reported
+  size, and hashed in chunks.
+- **The approval question could hide arguments.** Every argument is listed by name and cut
+  separately, and when anything was cut a yes does not count until the full view was shown.
+- **Keys typed before a question no longer answer it** when the input is a terminal.
+- **The audit log no longer stores text the model chose.** A tool name or call ID that doesn't
+  have the shape of one is stored as a marker and its SHA-256. A plugin refusal records the
+  exception's type, not its message (the person still sees the message). `audit list` quotes
+  values, so stored text can't forge a field.
+- **Argument digests are keyed.** `arguments_sha256` is replaced by `arguments_hmac_sha256`,
+  HMAC-SHA256 under a random key kept in `<database>.audit-key` (mode 0600), so small arguments
+  can't be guessed from the log. Deleting the key file makes earlier digests unlinkable.
+- **`INSERT OR REPLACE` could overwrite an audit record.** Migration 5 adds a `BEFORE INSERT`
+  trigger.
+- **Policy changes record the SHA-256 of the resulting policy**, and `audit verify` compares the
+  newest one with the stored policy: a policy edited in the database file is reported.
+- `run --approve NAME` with a name that is not a tool of the workspace is an error (exit 2).
+- A plugin may not declare a tool under the prefix of another available or enabled plugin
+  (`notes` can't declare `notes_extra_delete` beside `notes-extra`), at enable and at load.
+- The loader accepts only `Tool` itself (no subclass), limits a plugin tool's timeout (300 s),
+  description and schema size, and turns every failure into a `PluginError`.
+- Manifests are parsed strictly: a boolean must be a JSON boolean, a key may appear once, and
+  `NaN`/`Infinity` are refused. Canonical JSON for the audit log refuses them too.
 
 ### Changed
+
+- **A hosted plugin tool's arguments are validated in the plugin's process, after the policy
+  decision and any approval**, not before them: the argument model is plugin code. A call with
+  invalid arguments is still refused as `invalid_arguments` before the handler runs.
+- **A plugin tool's result must be strict JSON.** A handler that returns `NaN` or an infinity
+  now fails as `tool_crashed` instead of putting the non-JSON text `NaN` in the result.
+- **A plugin's prints and log lines are no longer shown.** They go to its process's stderr,
+  capped at 64 KiB, and appear only as detail when the plugin fails to load.
+- The `plugins enable` question describes the process boundary and what it does not confine.
+- `plugins/loader.py`: `Snapshot`, `take_snapshot`, `rebuild_snapshot` and `load_snapshot` are
+  public, and the snapshot keeps the manifest's bytes and the list of file hashes.
+- `SecretValue` and the `secrets` field are new on `ToolContext`. A manifest that declares the
+  `secrets` capability must now name at least one secret, and one that names secrets must
+  declare the capability.
+- `vanthor audit list` shows the period, secret and variable of budget and secret records.
+- `vanthor run` takes its tools and policy from the workspace: the built-in tools and
+  `VANTHOR_ALLOWED_TOOLS` as before when nothing is stored, plus the workspace's enabled plugins
+  and rules when something is. With a stored policy, `VANTHOR_ALLOWED_TOOLS` stays a ceiling for
+  built-in tools: a built-in tool needs to be in it and to have a rule.
+- `vanthor tools` lists the workspace's tools, including those of its enabled plugins, with
+  `granted`, `approval` or `denied` and where each tool comes from.
+- A run in a workspace whose stored policy can't be read, or whose enabled plugin is missing or
+  changed, does not start (exit code 2).
+- The dependency direction is now `cli → {runtime, plugins} → {...} → core` (AGENTS.md §5).
 
 - **Review fixes for v0.3 (ADR-0016 and ADR-0017, "Review fixes").**
   - Each user and workspace now has its own full-text index, so a search score or ranking can
@@ -223,6 +444,9 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Security
 
+- An enabled plugin is trusted code: it runs in the VANTHOR process and is not sandboxed. The
+  guarantees of the plugin framework are about what the model can reach, not about what a
+  plugin's code can do. SECURITY.md lists this and the limits of the audit log's hash chain.
 - `tests/security/` now checks the import layering for every package, including relative imports
   and `from vanthor import <package>`.
 - A streamed response that is cut off has the tokens it reported counted toward the token budget.

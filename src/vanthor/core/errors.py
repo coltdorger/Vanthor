@@ -99,6 +99,51 @@ class SessionConflict(StorageError):
     code = "session_conflict"
 
 
+class PolicyConflict(StorageError):
+    """A workspace policy changed between the moment a command read it and the
+    moment the command tried to store its change (ADR-0018)."""
+
+    code = "policy_conflict"
+
+
+class BudgetExceeded(VanthorError):
+    """A run was not admitted: the workspace's spending budget has no room for
+    it, or the budget can't be evaluated for it (ADR-0018, slice 2).
+
+    Raised before any model call. The message holds amounts, periods and
+    counts, never conversation text.
+    """
+
+    code = "workspace_budget"
+
+
+class SecretUnavailable(VanthorError):
+    """A secret a tool asked for is not available to it (ADR-0018, slice 2).
+
+    The message names the secret, never a value and never the environment
+    variable it is mapped to.
+    """
+
+    code = "secret_unavailable"
+
+
+class PluginError(VanthorError):
+    """A plugin can't be used: its manifest is invalid, it is not the plugin
+    that was approved, or what it registered is not what it declared
+    (ADR-0018).
+
+    ``message`` is the harness's own sentence and is safe to record. Text
+    that came from the plugin (the message of an exception it raised) goes in
+    ``detail``: a person at the terminal is shown it, and nothing stores it.
+    """
+
+    code = "plugin_error"
+
+    def __init__(self, message: str, *, detail: str = "") -> None:
+        super().__init__(message)
+        self.detail = detail
+
+
 class EmbeddingError(VanthorError):
     """An embedding could not be computed (ADR-0017).
 

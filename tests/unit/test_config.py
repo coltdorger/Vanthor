@@ -179,3 +179,41 @@ def test_the_routes_file_is_ignored_unless_the_router_is_selected(tmp_path):
     # Leaving VANTHOR_ROUTES_FILE set while switching back to one provider is fine.
     settings = Settings.from_env({"VANTHOR_ROUTES_FILE": str(tmp_path / "absent.json")})
     assert settings.provider_config().routes == ()
+
+
+def test_plugin_modules_and_audit_come_from_the_environment():
+    settings = Settings.from_env({})
+    assert settings.plugin_modules == () and settings.audit is False
+    settings = Settings.from_env(
+        {"VANTHOR_PLUGIN_MODULES": "one_plugin, another_plugin ,", "VANTHOR_AUDIT": "true"}
+    )
+    assert settings.plugin_modules == ("one_plugin", "another_plugin") and settings.audit is True
+
+
+def test_a_plugin_module_must_be_a_top_level_package_name():
+    for bad in ("os.path", "../evil", "a b", "9lives", "x" * 65):
+        with pytest.raises(ConfigurationError, match="VANTHOR_PLUGIN_MODULES"):
+            Settings.from_env({"VANTHOR_PLUGIN_MODULES": bad})
+
+
+def test_usage_recording_and_the_stop_file_are_off_and_beside_the_database_by_default(tmp_path):
+    settings = Settings.from_env({"VANTHOR_DB_PATH": str(tmp_path / "d" / "vanthor.db")})
+    assert settings.record_usage is False and settings.stop_file is None
+    assert settings.stop_file_path() == tmp_path / "d" / "STOP"
+
+    chosen = Settings.from_env(
+        {"VANTHOR_RECORD_USAGE": "true", "VANTHOR_STOP_FILE": str(tmp_path / "halt")}
+    )
+    assert chosen.record_usage is True and chosen.stop_file_path() == tmp_path / "halt"
+    with pytest.raises(ConfigurationError):
+        Settings.from_env({"VANTHOR_RECORD_USAGE": "sometimes"})
+
+
+def test_plugins_run_in_a_host_process_unless_the_operator_says_otherwise():
+    # ADR-0019: the default is the isolated one, and the other must be asked for by name.
+    assert Settings.from_env({}).plugin_isolation == "process"
+    chosen = Settings.from_env({"VANTHOR_PLUGIN_ISOLATION": "in_process"})
+    assert chosen.plugin_isolation == "in_process"
+    for value in ("none", "off", "In_Process", "thread"):
+        with pytest.raises(ConfigurationError, match="VANTHOR_PLUGIN_ISOLATION"):
+            Settings.from_env({"VANTHOR_PLUGIN_ISOLATION": value})

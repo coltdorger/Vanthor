@@ -1,0 +1,683 @@
+"""The SQLite spending ledger (ADR-0018, slice 2).
+
+Budgets and the usage of every recorded run, in the same file as sessions,
+knowledge, policies and the audit log (migration 6 in
+:mod:`vanthor.memory.sqlite`). The connection rules are that module's: one
+connection per operation, explicit transactions, bound parameters only, the
+scope in every key and every statement.
+
+What is specific to this store:
+
+* **Admission happens under the write lock.** :meth:`SQLiteUsageStore.reserve`
+  begins with ``BEGIN IMMEDIATE``, then reads the budgets and everything
+  already counted against them, then writes its reservation. Two runs that
+  start together are admitted one after the other, and the second one sees
+  the first one's reservation.
+* **Amounts are text.** They are parsed into ``Decimal`` and added in Python.
+  A ``SUM()`` in SQL would add floats.
+* **Rows are untrusted when read back.** A stored amount that is not a
+  non-negative decimal is a storage error, never a zero.
+* **A budget change is written with its audit record**, in one transaction,
+  by the same function that extends the chain for a policy change.
+
+The ledger itself is not a log and is not hash-chained: a run's row is
+written when it reserves and rewritten when it settles. What must leave a
+trace (a budget being set, raised, cleared, or an estimate released) is in
+the audit log.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Literal
+
+from pydantic import ValidationError
+
+from vanthor.core.errors import BudgetExceeded, StorageError
+from vanthor.memory.audit import AuditEntry, AuditRecord
+from vanthor.memory.sqlite import DEFAULT_BUSY_TIMEOUT_SECONDS, Connection, SQLiteDatabase
+from vanthor.memory.sqlite_security import append_record
+from vanthor.memory.store import Scope
+from vanthor.memory.usage import (
+    BUDGET_PERIODS,
+    CURRENCY_PATTERN,
+    RESERVATION_GRACE_SECONDS,
+    Budget,
+    BudgetPeriod,
+    BudgetStatus,
+    PeriodStatus,
+    Reservation,
+    RunRecord,
+    RunUsage,
+    UsageRow,
+    day_key,
+    month_key,
+)
+
+_SQL_TABLE_EXISTS = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?"
+_SQL_GET_BUDGETS = (
+    "SELECT period, amount, currency, updated_at FROM workspace_budgets "
+    "WHERE user_id = ? AND workspace_id = ? ORDER BY period"
+)
+_SQL_UPSERT_BUDGET = (
+    "INSERT INTO workspace_budgets (user_id, workspace_id, period, amount, currency, updated_at) "
+    "VALUES (?, ?, ?, ?, ?, ?) "
+    "ON CONFLICT (user_id, workspace_id, period) DO UPDATE SET "
+    "amount = excluded.amount, currency = excluded.currency, updated_at = excluded.updated_at"
+)
+_SQL_DELETE_BUDGET = (
+    "DELETE FROM workspace_budgets WHERE user_id = ? AND workspace_id = ? AND period = ?"
+)
+_SQL_RUN_COLUMNS = (
+    "execution_id, started_at, finished_at, status, state, currency, reserved, expires_at, "
+    "cost, known_cost, charged, model_calls, input_tokens, output_tokens, day"
+)
+_SQL_GET_RUN = (
+    f"SELECT {_SQL_RUN_COLUMNS} FROM usage_runs "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND execution_id = ?"
+)
+_SQL_RUNS_OF_MONTH = (
+    f"SELECT {_SQL_RUN_COLUMNS} FROM usage_runs "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND month = ? ORDER BY started_at, execution_id"
+)
+_SQL_OPEN_RUNS = (
+    f"SELECT {_SQL_RUN_COLUMNS} FROM usage_runs "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND status = 'open' "
+    "ORDER BY started_at, execution_id"
+)
+_SQL_RUNS_SINCE = (
+    f"SELECT {_SQL_RUN_COLUMNS} FROM usage_runs "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND day >= ? ORDER BY day, started_at, execution_id"
+)
+_SQL_INSERT_RUN = (
+    "INSERT INTO usage_runs (user_id, workspace_id, execution_id, started_at, day, month, "
+    "expires_at, status, state, currency, reserved, cost, known_cost, charged, model_calls, "
+    "input_tokens, output_tokens, finished_at) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, 'open', '', ?, ?, NULL, '0', '0', 0, 0, 0, NULL)"
+)
+_SQL_SETTLE_RUN = (
+    "UPDATE usage_runs SET status = ?, state = ?, cost = ?, known_cost = ?, charged = ?, "
+    "model_calls = ?, input_tokens = ?, output_tokens = ?, finished_at = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND execution_id = ?"
+)
+_SQL_RELEASE_RUN = (
+    "UPDATE usage_runs SET status = 'released', charged = ?, finished_at = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND execution_id = ?"
+)
+_SQL_INSERT_MODEL = (
+    "INSERT INTO usage_models (user_id, workspace_id, execution_id, provider, model, calls, "
+    "input_tokens, output_tokens, unmetered_calls, cost) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+_SQL_MODELS_SINCE = (
+    "SELECT r.day, r.currency, m.provider, m.model, m.calls, m.input_tokens, m.output_tokens, "
+    "m.cost, m.execution_id FROM usage_models AS m JOIN usage_runs AS r "
+    "ON r.user_id = m.user_id AND r.workspace_id = m.workspace_id "
+    "AND r.execution_id = m.execution_id "
+    "WHERE m.user_id = ? AND m.workspace_id = ? AND r.day >= ? "
+    "ORDER BY r.day, m.provider, m.model"
+)
+
+_ZERO = Decimal(0)
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _text(amount: Decimal) -> str:
+    """Fixed-point text with no exponent: what is stored for an amount."""
+    return format(amount.normalize(), "f") if amount else "0"
+
+
+def _amount(value: object, what: str) -> Decimal:
+    try:
+        amount = Decimal(str(value))
+    except InvalidOperation:
+        raise StorageError(f"{what} is not a stored amount") from None
+    if not amount.is_finite() or amount < 0:
+        raise StorageError(f"{what} is not a stored amount")
+    return amount
+
+
+def _optional(value: object, what: str) -> Decimal | None:
+    return None if value is None else _amount(value, what)
+
+
+class SQLiteUsageStore:
+    """A :class:`~vanthor.memory.usage.SpendingLedger` and
+    :class:`~vanthor.memory.usage.BudgetStore` in one SQLite file.
+
+    Creating the store creates the file (and its directory) if needed and
+    brings the schema up to date. It never keeps a connection open.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        busy_timeout_seconds: float = DEFAULT_BUSY_TIMEOUT_SECONDS,
+        clock: Callable[[], datetime] = _now,
+    ) -> None:
+        self._database = SQLiteDatabase(
+            path, busy_timeout_seconds=busy_timeout_seconds, label="usage database"
+        )
+        self._clock = clock
+        self._database.prepare()
+
+    @property
+    def path(self) -> Path:
+        return self._database.path
+
+    # ================================================================ runs
+    def reserve(
+        self,
+        scope: Scope,
+        *,
+        execution_id: str,
+        currency: str,
+        max_cost: Decimal | None,
+        timeout_seconds: float,
+        spends_nothing: bool = False,
+    ) -> Reservation:
+        # Before anything is read or written: a row made from a bad value
+        # could not be read back, and one unreadable row stops every run.
+        _check_reservation(execution_id, currency, max_cost, timeout_seconds)
+        key = (scope.user_id, scope.workspace_id)
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            if connection.execute(_SQL_GET_RUN, (*key, execution_id)).fetchone() is not None:
+                raise StorageError(f"execution {execution_id} is already in the usage ledger")
+            budgets = _budgets(connection, scope)
+            cap = (
+                _admit(connection, scope, budgets, currency, max_cost, now, spends_nothing)
+                if budgets
+                else None
+            )
+            expires = now + timedelta(seconds=timeout_seconds + RESERVATION_GRACE_SECONDS)
+            connection.execute(
+                _SQL_INSERT_RUN,
+                (
+                    *key,
+                    execution_id,
+                    now.isoformat(),
+                    day_key(now),
+                    month_key(now),
+                    expires.isoformat(),
+                    currency,
+                    None if cap is None else _text(cap),
+                ),
+            )
+        return Reservation(execution_id=execution_id, cap=cap, currency=currency)
+
+    def settle(self, scope: Scope, execution_id: str, usage: RunUsage) -> RunRecord:
+        key = (scope.user_id, scope.workspace_id)
+        with self._database.transaction(write=True) as connection:
+            run = _get_run(connection, scope, execution_id)
+            if run is None:
+                raise StorageError(f"execution {execution_id} has no reservation to settle")
+            if run.status == "settled":
+                raise StorageError(f"execution {execution_id} was already settled")
+            if usage.cost is not None:
+                charged = usage.cost
+            elif run.reserved is None:
+                # No budget, so no reservation: only the known part can be
+                # written down.
+                charged = usage.known_cost
+            else:
+                # Unknown is never zero: the run is charged the most it was
+                # allowed to spend, or the known part if that is more. A run
+                # that can bound what it does not know (a lost model call
+                # has a worst case) is charged that bound instead, when it
+                # is the smaller of the two.
+                most = run.reserved
+                if usage.cost_ceiling is not None:
+                    most = min(most, usage.cost_ceiling)
+                charged = max(usage.known_cost, most)
+            connection.execute(
+                _SQL_SETTLE_RUN,
+                (
+                    "settled",
+                    usage.state,
+                    None if usage.cost is None else _text(usage.cost),
+                    _text(usage.known_cost),
+                    _text(charged),
+                    sum(line.calls for line in usage.lines),
+                    sum(line.input_tokens for line in usage.lines),
+                    sum(line.output_tokens for line in usage.lines),
+                    self._clock().isoformat(),
+                    *key,
+                    execution_id,
+                ),
+            )
+            for line in usage.lines:
+                connection.execute(
+                    _SQL_INSERT_MODEL,
+                    (
+                        *key,
+                        execution_id,
+                        line.provider,
+                        line.model,
+                        line.calls,
+                        line.input_tokens,
+                        line.output_tokens,
+                        line.unmetered_calls,
+                        None if line.cost is None else _text(line.cost),
+                    ),
+                )
+            settled = _get_run(connection, scope, execution_id)
+        if settled is None:  # pragma: no cover - it was written in this transaction
+            raise StorageError(f"execution {execution_id} disappeared while it was being settled")
+        return settled
+
+    def release(self, scope: Scope, execution_id: str, *, audit: AuditEntry) -> RunRecord:
+        key = (scope.user_id, scope.workspace_id)
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            run = _get_run(connection, scope, execution_id)
+            if run is None:
+                raise StorageError(f"no run {execution_id} in the usage ledger for {scope}")
+            if not run.is_estimate(now):
+                if run.status == "open" and run.reserved is not None:
+                    raise StorageError(
+                        f"run {execution_id} may still be running: its reservation can be "
+                        f"released after {run.expires_at:%Y-%m-%d %H:%M:%S} UTC"
+                    )
+                raise StorageError(
+                    f"run {execution_id} is counted by what it cost, not by an estimate: "
+                    "there is nothing to release"
+                )
+            connection.execute(
+                _SQL_RELEASE_RUN, (_text(run.known_cost), now.isoformat(), *key, execution_id)
+            )
+            append_record(connection, scope, audit, now)
+            released = _get_run(connection, scope, execution_id)
+        if released is None:  # pragma: no cover - it was written in this transaction
+            raise StorageError(f"run {execution_id} disappeared while it was being released")
+        return released
+
+    # ================================================================ budgets
+    def budgets(self, scope: Scope) -> tuple[Budget, ...]:
+        with self._database.transaction(write=False) as connection:
+            return _budgets(connection, scope)
+
+    def set_budget(
+        self,
+        scope: Scope,
+        period: BudgetPeriod,
+        amount: Decimal,
+        currency: str,
+        *,
+        expected: Budget | None,
+        audit: AuditEntry,
+    ) -> AuditRecord:
+        try:
+            budget = Budget(period=period, amount=amount, currency=currency, updated_at=_now())
+        except ValidationError as exc:
+            raise StorageError(
+                "a budget needs a period, a non-negative amount and a currency"
+            ) from exc
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            _unchanged(connection, scope, budget.period, expected)
+            connection.execute(
+                _SQL_UPSERT_BUDGET,
+                (
+                    scope.user_id,
+                    scope.workspace_id,
+                    budget.period,
+                    _text(budget.amount),
+                    budget.currency,
+                    now.isoformat(),
+                ),
+            )
+            return append_record(connection, scope, audit, now)
+
+    def clear_budget(
+        self, scope: Scope, period: BudgetPeriod, *, expected: Budget, audit: AuditEntry
+    ) -> AuditRecord:
+        with self._database.transaction(write=True) as connection:
+            if not any(budget.period == period for budget in _budgets(connection, scope)):
+                raise StorageError(f"there is no {period} budget for {scope}")
+            _unchanged(connection, scope, period, expected)
+            connection.execute(_SQL_DELETE_BUDGET, (scope.user_id, scope.workspace_id, period))
+            return append_record(connection, scope, audit, self._clock())
+
+    # ================================================================ reading
+    def status(self, scope: Scope) -> BudgetStatus:
+        key = (scope.user_id, scope.workspace_id)
+        with self._database.transaction(write=False) as connection:
+            now = self._clock()
+            budgets = _budgets(connection, scope)
+            month = _runs(connection.execute(_SQL_RUNS_OF_MONTH, (*key, month_key(now))).fetchall())
+            open_runs = _runs(connection.execute(_SQL_OPEN_RUNS, key).fetchall())
+        periods = tuple(_period_status(budget, month, now) for budget in budgets)
+        return BudgetStatus(
+            scope=scope,
+            now=now,
+            periods=periods,
+            open_runs=tuple(run for run, _day in open_runs),
+            estimates=tuple(
+                run for run, _day in month if run.status != "open" and run.is_estimate(now)
+            ),
+        )
+
+    def report(
+        self, scope: Scope, *, by: Literal["day", "model"], since_day: str
+    ) -> tuple[UsageRow, ...]:
+        key = (scope.user_id, scope.workspace_id, since_day)
+        with self._database.transaction(write=False) as connection:
+            if by == "day":
+                return _report_by_day(_runs(connection.execute(_SQL_RUNS_SINCE, key).fetchall()))
+            return _report_by_model(connection.execute(_SQL_MODELS_SINCE, key).fetchall())
+
+
+def has_usage_tables(path: Path) -> bool:
+    """Whether the database at ``path`` exists and has the ledger's tables.
+    Changes nothing: a reader treats a missing or older database as empty."""
+    if not path.is_file():
+        return False
+    database = SQLiteDatabase(path, label="usage database")
+    with database.transaction(write=False) as connection:
+        return connection.execute(_SQL_TABLE_EXISTS, ("usage_runs",)).fetchone() is not None
+
+
+def read_budgets(path: Path, scope: Scope) -> tuple[Budget, ...]:
+    """The scope's budgets in the database at ``path``, changing nothing.
+
+    Creates no file and runs no migration. It is how ``vanthor run`` finds
+    out whether a workspace has a budget before it touches a database that
+    may not exist. A database from before budgets existed has none.
+    """
+    if not path.is_file():
+        return ()
+    database = SQLiteDatabase(path, label="usage database")
+    with database.transaction(write=False) as connection:
+        if connection.execute(_SQL_TABLE_EXISTS, ("workspace_budgets",)).fetchone() is None:
+            return ()
+        return _budgets(connection, scope)
+
+
+# ---------------------------------------------------------------- admission
+def _check_reservation(
+    execution_id: object, currency: object, max_cost: object, timeout_seconds: object
+) -> None:
+    """Refuse a reservation whose values could not be stored and read back."""
+    if not isinstance(execution_id, str) or not execution_id:
+        raise StorageError("a reservation needs the ID of its execution")
+    if not isinstance(currency, str) or re.fullmatch(CURRENCY_PATTERN, currency) is None:
+        raise StorageError("a reservation needs a currency of three capital letters")
+    if max_cost is not None and (
+        not isinstance(max_cost, Decimal) or not max_cost.is_finite() or max_cost < 0
+    ):
+        # Not a float either: an amount is exact or it is not an amount.
+        raise StorageError("a run's cost limit must be a finite, non-negative Decimal")
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, int | float)
+        or not math.isfinite(timeout_seconds)
+        or timeout_seconds < 0
+    ):
+        raise StorageError("a reservation needs its run's time limit in seconds")
+
+
+def _unchanged(
+    connection: Connection, scope: Scope, period: BudgetPeriod, expected: Budget | None
+) -> None:
+    """Raise unless the stored ``period`` budget is the one the caller saw.
+
+    Called with the write lock held, so the budget can't change between this
+    comparison and the write that follows it.
+    """
+    stored = {budget.period: budget for budget in _budgets(connection, scope)}.get(period)
+    seen = None if expected is None else (expected.amount, expected.currency)
+    now = None if stored is None else (stored.amount, stored.currency)
+    if seen != now:
+        raise StorageError(
+            f"the {period} budget for {scope} was changed by another command in the "
+            "meantime: nothing was written, run the command again"
+        )
+
+
+def _admit(
+    connection: Connection,
+    scope: Scope,
+    budgets: tuple[Budget, ...],
+    currency: str,
+    max_cost: Decimal | None,
+    now: datetime,
+    spends_nothing: bool,
+) -> Decimal:
+    """The most a run that starts ``now`` may spend, or :class:`BudgetExceeded`.
+
+    Called with the write lock held, so what is read here can't change before
+    the reservation is written.
+    """
+    for budget in budgets:
+        if budget.currency != currency:
+            # Comparing amounts in two currencies would be a guess.
+            raise BudgetExceeded(
+                f"the {budget.period} budget for {scope} is in {budget.currency} and this "
+                f"run's prices are in {currency}: nothing can be compared, so nothing is "
+                "admitted"
+            )
+    rows = connection.execute(
+        _SQL_RUNS_OF_MONTH, (scope.user_id, scope.workspace_id, month_key(now))
+    ).fetchall()
+    month = _runs(rows)
+    caps: list[Decimal] = [] if max_cost is None else [max_cost]
+    for budget in budgets:
+        if budget.period == "run":
+            caps.append(budget.amount)
+            continue
+        status = _period_status(budget, month, now)
+        if status.other_currencies:
+            # Not added, not converted, and not ignored: what was spent in
+            # another currency is spending this budget can't measure.
+            raise BudgetExceeded(
+                f"the {budget.period} budget for {scope} is in {budget.currency}, and runs "
+                f"of {status.key} (UTC) were counted in {', '.join(status.other_currencies)}: "
+                "amounts in two currencies can't be added, so nothing is admitted until "
+                f"that {budget.period} is over (or the budget is cleared)"
+            )
+        available = status.available
+        # A budget of exactly 0 admits runs with a cap of 0: free models
+        # only, as with max_cost=0 (ADR-0012). Any other budget with nothing
+        # left admits nothing, or every further run could overspend it by
+        # one more model call.
+        if available < 0 or (available == 0 and budget.amount > 0):
+            held = (
+                f", {_text(status.reserved)} reserved by runs that have not finished"
+                if status.reserved
+                else ""
+            )
+            raise BudgetExceeded(
+                f"the {budget.period} budget of {_text(budget.amount)} {budget.currency} for "
+                f"{scope} has nothing left for {status.key} (UTC): "
+                f"{_text(status.spent)} spent{held}"
+            )
+        caps.append(available)
+    cap = min(caps)
+    if cap == 0 and spends_nothing is not True:
+        # A cap of 0 is only checked after a model call, and by then the
+        # call is paid for: N runs at once would make N paid calls against
+        # a budget of nothing. So a run that might spend is not started.
+        zero = [f"the {b.period} budget" for b in budgets if b.amount == 0]
+        if max_cost == 0:
+            zero.append("the run's own cost limit")
+        raise BudgetExceeded(
+            f"{' and '.join(zero)} for {scope} is 0 {currency}, which admits only a run "
+            "whose every model is priced at 0, and a model that may answer this run has a "
+            "price above 0 or no price"
+        )
+    return cap
+
+
+def _period_status(
+    budget: Budget, month: list[tuple[RunRecord, str]], now: datetime
+) -> PeriodStatus:
+    if budget.period == "run":
+        return PeriodStatus(period="run", key="", amount=budget.amount, currency=budget.currency)
+    today = day_key(now)
+    key = today if budget.period == "day" else month_key(now)
+    spent = reserved = _ZERO
+    others: set[str] = set()
+    for run, day in month:
+        if budget.period == "day" and day != today:
+            continue
+        counted = run.counted()
+        if run.currency != budget.currency:
+            # Never added to an amount in the budget's currency. A run that
+            # counts for nothing says nothing in any currency.
+            if counted:
+                others.add(run.currency)
+        elif run.status == "open":
+            reserved += counted
+        else:
+            spent += counted
+    return PeriodStatus(
+        period=budget.period,
+        key=key,
+        amount=budget.amount,
+        currency=budget.currency,
+        spent=spent,
+        reserved=reserved,
+        other_currencies=tuple(sorted(others)),
+    )
+
+
+# ---------------------------------------------------------------- rows
+def _budgets(connection: Connection, scope: Scope) -> tuple[Budget, ...]:
+    rows = connection.execute(_SQL_GET_BUDGETS, (scope.user_id, scope.workspace_id)).fetchall()
+    found: dict[str, Budget] = {}
+    for period, amount, currency, updated_at in rows:
+        try:
+            found[str(period)] = Budget(
+                period=period,
+                amount=_amount(amount, f"the {period} budget for {scope}"),
+                currency=str(currency),
+                updated_at=datetime.fromisoformat(str(updated_at)),
+            )
+        except (ValidationError, ValueError) as exc:
+            # Never "no budget": that would lift a limit because a row is bad.
+            raise StorageError(f"a stored budget for {scope} is not valid") from exc
+    return tuple(found[period] for period in BUDGET_PERIODS if period in found)
+
+
+def _get_run(connection: Connection, scope: Scope, execution_id: str) -> RunRecord | None:
+    row = connection.execute(
+        _SQL_GET_RUN, (scope.user_id, scope.workspace_id, execution_id)
+    ).fetchone()
+    return None if row is None else _run(row)[0]
+
+
+def _runs(rows: list[tuple[object, ...]]) -> list[tuple[RunRecord, str]]:
+    return [_run(row) for row in rows]
+
+
+def _run(row: tuple[object, ...]) -> tuple[RunRecord, str]:
+    """One ledger row and the UTC day it is counted in."""
+    (
+        execution_id,
+        started_at,
+        finished_at,
+        status,
+        state,
+        currency,
+        reserved,
+        expires_at,
+        cost,
+        known_cost,
+        charged,
+        model_calls,
+        input_tokens,
+        output_tokens,
+        day,
+    ) = row
+    where = f"the usage record of run {execution_id}"
+    try:
+        record = RunRecord(
+            execution_id=str(execution_id),
+            started_at=datetime.fromisoformat(str(started_at)),
+            finished_at=None if finished_at is None else datetime.fromisoformat(str(finished_at)),
+            status=status,  # type: ignore[arg-type]  # validated by the model
+            state=str(state),
+            currency=str(currency),
+            reserved=_optional(reserved, where),
+            expires_at=datetime.fromisoformat(str(expires_at)),
+            cost=_optional(cost, where),
+            known_cost=_amount(known_cost, where),
+            charged=_amount(charged, where),
+            model_calls=model_calls,  # type: ignore[arg-type]  # validated by the model
+            input_tokens=input_tokens,  # type: ignore[arg-type]
+            output_tokens=output_tokens,  # type: ignore[arg-type]
+        )
+    except (ValidationError, ValueError) as exc:
+        raise StorageError(f"{where} is not a valid stored record") from exc
+    return record, str(day)
+
+
+# ---------------------------------------------------------------- reports
+@dataclass
+class _Total:
+    runs: set[str] = field(default_factory=set)
+    calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    known_cost: Decimal = _ZERO
+    unknown: int = 0
+
+
+def _report_by_day(runs: list[tuple[RunRecord, str]]) -> tuple[UsageRow, ...]:
+    totals: dict[tuple[str, str, str, str], _Total] = {}
+    for run, day in runs:
+        if run.status == "open":
+            continue  # nothing is known about it yet
+        total = totals.setdefault((day, "", "", run.currency), _Total())
+        total.runs.add(run.execution_id)
+        total.calls += run.model_calls
+        total.input_tokens += run.input_tokens
+        total.output_tokens += run.output_tokens
+        total.known_cost += run.known_cost
+        total.unknown += 1 if run.cost is None else 0
+    return _rows(totals)
+
+
+def _report_by_model(rows: list[tuple[object, ...]]) -> tuple[UsageRow, ...]:
+    totals: dict[tuple[str, str, str, str], _Total] = {}
+    for day, currency, provider, model, calls, input_tokens, output_tokens, cost, run in rows:
+        total = totals.setdefault((str(day), str(provider), str(model), str(currency)), _Total())
+        known = _optional(cost, f"the usage record of run {run}")
+        try:
+            total.calls += int(str(calls))
+            total.input_tokens += int(str(input_tokens))
+            total.output_tokens += int(str(output_tokens))
+        except ValueError as exc:
+            raise StorageError(f"the usage record of run {run} is not valid") from exc
+        total.runs.add(str(run))
+        total.known_cost += known if known is not None else _ZERO
+        total.unknown += 1 if known is None else 0
+    return _rows(totals)
+
+
+def _rows(totals: dict[tuple[str, str, str, str], _Total]) -> tuple[UsageRow, ...]:
+    return tuple(
+        UsageRow(
+            day=day,
+            provider=provider,
+            model=model,
+            currency=currency,
+            runs=len(total.runs),
+            calls=total.calls,
+            input_tokens=total.input_tokens,
+            output_tokens=total.output_tokens,
+            known_cost=total.known_cost,
+            unknown=total.unknown,
+        )
+        for (day, provider, model, currency), total in sorted(totals.items())
+    )

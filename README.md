@@ -55,7 +55,12 @@ demonstrated too:
 | `vanthor run "Calculate 25 multiplied by 17" --save` then `vanthor run "Now multiply that by 2" --resume` | A second, separate process continues the first one's conversation (see below) |
 | `vanthor sessions list` | Stored conversations, which can be shown, renamed, rewound and deleted |
 | `vanthor knowledge add notes.md` then `vanthor run "a question about the notes"` | A later, separate process is shown the relevant part of a stored document, as untrusted reference data (see below) |
-| `vanthor tools` | Registered tools, their risk level and whether policy grants them |
+| `vanthor tools` | The tools of this workspace, their risk level and what its policy says about them |
+| `vanthor plugins enable example-notes` then `vanthor run x --scenario plugin-demo` | A plugin's tool runs only in the workspace where a person enabled it, and a tool that needs approval waits for one (see below) |
+| `vanthor budget set day 2.00` then `vanthor budget show` and `vanthor usage` | A spending limit for all runs of a workspace per UTC day, what is spent and reserved, and usage by day or model (see below) |
+| `vanthor run x --scenario slow`, then Ctrl-C | The run ends as `cancelled`, cleanly, with exit code 130. `vanthor stop` from another terminal does the same for every run |
+| `vanthor secrets map PLUGIN NAME VARIABLE` and `vanthor secrets list` | A plugin is handed one named secret from an environment variable. Values are never shown or stored |
+| `vanthor audit list` and `vanthor audit verify` | Every policy decision, approval and policy change of this workspace, in a hash-chained log |
 
 ## Quick start
 
@@ -222,6 +227,96 @@ uv run vanthor knowledge remove <id>               # delete it, with its chunks 
 Knowledge lives in the same database as sessions and belongs to the same user and workspace. The
 reasoning is in [ADR-0017](docs/decisions/0017-project-knowledge-ingestion-and-retrieval.md).
 
+### Plugins, permissions and the audit log
+
+A plugin adds tools without editing VANTHOR. The repository ships a harmless example:
+
+```bash
+export PYTHONPATH=examples/plugins                      # a plugin must be importable...
+export VANTHOR_PLUGIN_MODULES=vanthor_example_notes     # ...and named. That makes it available
+uv run vanthor plugins list                             # example-notes   available   0.1.0   2 tool(s)
+uv run vanthor plugins show example-notes               # what it declares, read without running it
+uv run vanthor plugins enable example-notes             # asks first. Enables it for this workspace only
+uv run vanthor run x --scenario plugin-demo             # its read-only tool runs, the other asks you
+uv run vanthor run x --scenario plugin-demo --approve example_notes_remember   # approved in advance
+VANTHOR_WORKSPACE_ID=household uv run vanthor run x --scenario plugin-demo     # unknown tool: not enabled there
+
+uv run vanthor policy show                              # this workspace's rules
+uv run vanthor policy require-approval calculator       # allow | require-approval | deny
+uv run vanthor audit list                               # who decided what, in order
+uv run vanthor audit verify                             # recompute the hash chain
+```
+
+- **Enabling a plugin means trusting its code.** `plugins enable` says so before it asks. What
+  VANTHOR enforces is everything around the code: the plugin registers exactly the tools its
+  manifest declares, the model can reach them only in a workspace where a person enabled the
+  plugin, and only as that workspace's policy allows.
+- **A plugin runs in a process of its own**
+  ([ADR-0019](docs/decisions/0019-plugin-host-process.md)). It can't reach into VANTHOR's
+  memory, it is not handed your API key or any `VANTHOR_*` setting, and a tool that hangs is
+  ended at its timeout, on Ctrl-C and on `vanthor stop`. **It is not a sandbox:** the plugin
+  still runs as you and can read and write your files and use the network.
+  [SECURITY.md](SECURITY.md) lists what is and is not prevented, and
+  `tests/security/evaluation/` tests both lists. `VANTHOR_PLUGIN_ISOLATION=in_process` runs
+  plugins inside VANTHOR instead, for debugging one.
+- **An approval is for what was on disk.** The grant pins the manifest and every file of the
+  plugin's package by SHA-256. If either changes, runs in that workspace stop until you approve
+  it again with `plugins enable`.
+- **Each workspace has its own policy** (`VANTHOR_USER_ID`, `VANTHOR_WORKSPACE_ID`). A tool has
+  a rule (`allow` or `approval`) or it is denied. Until you change something, the policy is "the
+  built-in tools in `VANTHOR_ALLOWED_TOOLS`", and nothing is stored.
+- **Only a person changes policy**, with `vanthor policy` and `vanthor plugins`. A change that
+  widens what the model may do is confirmed on the terminal, or with `--yes` where there is none.
+  No tool edits policy and nothing a model writes can.
+- **Approval** is asked on the terminal, showing the tool and the arguments the model wrote.
+  Only `y` or `yes` approves. Without a terminal the call is declined, unless `--approve TOOL`
+  named it for that run. The run's timeout keeps counting while it waits, so give interactive
+  runs a larger `--timeout`.
+- **The audit log** records every policy decision, approval, plugin change and policy change of
+  a workspace that has a stored policy (or of every run with `VANTHOR_AUDIT=true`). It holds
+  tool names and a keyed digest of the arguments, never the arguments (the key is in
+  `<database>.audit-key`: delete it and the old digests match nothing any more). It is append-only and
+  hash-chained: `audit verify` finds a record that was edited, removed or reordered. It can't
+  stop someone who can write the database file from rewriting the whole chain, and it can't see
+  the newest records being cut off unless you kept the head hash it prints
+  (`audit verify --expect-head HASH`).
+
+### Spending limits, stopping a run, and secrets
+
+```bash
+export VANTHOR_PRICE_TABLE=prices.json     # a budget is in the price table's currency
+vanthor budget set run 0.25                # the most any single run may spend
+vanthor budget set day 2.00                # all runs of this workspace, per UTC day
+vanthor budget set month 20
+vanthor budget show                        # spent, reserved, left, and when it resets
+vanthor usage --by model --days 7
+
+vanthor stop                               # no run starts, running ones end at their next step
+vanthor stop --clear
+
+vanthor secrets map weather api_token WEATHER_TOKEN   # the NAME of a variable, never a value
+vanthor secrets list                                  # names, and whether each is set
+```
+
+- **A budget is shared by every run of a workspace, and two runs can't spend the same money.**
+  Each run reserves its share before it calls a model and reports what it cost when it ends.
+  Without a `run` budget (or `VANTHOR_MAX_COST`) a run reserves everything that is left, so set
+  one. A model with no price is not started under a budget, and a cost that can't be computed
+  counts as the whole reservation until you run `vanthor budget release RUN_ID`.
+- **Setting, raising or clearing a budget asks first** (or takes `--yes`) and is written to the
+  audit log. Lowering one is not asked about.
+- **Ctrl-C ends the run as `cancelled`**: events, usage and an audit record are written, no
+  session is half-saved, exit code 130. A second Ctrl-C exits at once. A file named `STOP` in
+  the data directory (`vanthor stop`, or `touch`) stops every run that shares it.
+- **A plugin gets a secret by name.** Its manifest declares the name, you map it to an
+  environment variable for one workspace, and the plugin's tools receive the value at call time
+  wrapped so that printing it shows `**********`. The value is not stored, logged, sent to the
+  model or kept in a session. The plugin's own process has no secret in its environment: the
+  value arrives with the one call it was resolved for (see [SECURITY.md](SECURITY.md)).
+
+The reasoning, and the plan for the rest of v0.4 (a secret store, authentication), are in
+[ADR-0018](docs/decisions/0018-v04-plan-plugins-permissions-and-audit.md).
+
 ### Quality checks (the same ones CI runs)
 
 ```bash
@@ -237,8 +332,8 @@ A **modular monolith** in `src/vanthor/`. The **runtime** (`runtime/`) drives an
 machine and a bounded loop. It can load an earlier conversation from the **session store** (`memory/`) and save its own turn there, look up stored **project knowledge** for the objective (`memory/`), asks the **context builder** (`context/`) what the model should see,
 calls a **provider** (the mock, Ollama, Anthropic, or a router that picks between them) through a provider-independent interface
 (`gateway/`), optionally as a stream, validates any requested tool call against the **tool registry** (`tools/`), asks the
-**permission policy** (`security/`) whether it may run (default deny), executes it with a timeout,
-and feeds the result back. Every
+**permission policy** (`security/`) of the workspace whether it may run (default deny), asks a person when the policy says so, writes the decision to the **audit log** (`memory/`), executes it with a timeout,
+and feeds the result back. Tools come from the built-ins and from the **plugins** (`plugins/`) a person enabled in that workspace. Every
 step is a structured **event** (`observability/`). Details: [ARCHITECTURE.md](ARCHITECTURE.md)
 and the decision records in [docs/decisions/](docs/decisions/).
 

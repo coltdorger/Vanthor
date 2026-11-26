@@ -17,6 +17,8 @@ from pathlib import Path
 
 APP_DIR_NAME = "vanthor"
 DATABASE_FILE_NAME = "vanthor.db"
+# The emergency stop file, next to the database (ADR-0018, slice 2).
+STOP_FILE_NAME = "STOP"
 
 
 def default_data_dir(

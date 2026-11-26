@@ -8,40 +8,149 @@ This is a private repository. Report suspected vulnerabilities **privately** to 
 owner, either through GitHub's *Report a vulnerability* (Security → Advisories) or by direct
 message. Don't open a public issue. Include reproduction steps and the affected commit.
 
-## Security model (v0.1)
+## Security model
 
 | Principle | How it is enforced today |
 |---|---|
 | **Least privilege / default deny** | Tools run only if a `PermissionPolicy` grants them. `AllowlistPolicy()` grants nothing. The runtime requires an explicit policy |
 | **Exposure ≠ permission** | A tool must be registered, exposed to the execution, *and* granted. Unexposed tools are invisible to the model |
-| **Human approval** | `REQUIRE_APPROVAL` decisions go to an `Approver`. With none configured, every request is declined. Destructive tools must require approval |
+| **Human approval** | `REQUIRE_APPROVAL` decisions go to an `Approver`. The CLI's asks on the terminal, shows the tool and the arguments the model wrote (sanitized), and takes only `y` or `yes`. Without a terminal every request is declined, unless the operator named the tool with `run --approve`. Destructive tools must require approval, and a tool that declares `requires_approval` asks whatever the policy says. Every argument is listed by name and a long value is cut on its own, so one argument can't push another off the screen. If anything was cut, a yes does not count until the arguments were shown in full. Keys typed before the question appeared are discarded |
+| **Per-workspace policy** | Each user and workspace has its own policy document: a rule per tool (`allow`, `approval`, or none, which denies) and the plugins enabled there. The evaluator denies any request that names another workspace. Only `vanthor policy` and `vanthor plugins` change a policy, a widening change is confirmed by a person, and every change is written to the audit log in the same transaction (ADR-0018) |
+| **Plugins** | A plugin's tools exist only in a workspace where a person enabled it, after being shown its manifest. The grant pins the manifest and the package's files by SHA-256, and a plugin that changed is not loaded until it is approved again. The loader registers exactly the declared tools, with the declared risk and approval flag. A plugin's `register` gets its name and configuration, never the registry, the policy or the runtime. **What is hashed is what runs:** an approved plugin is compiled from the bytes that were hashed, never from a bytecode cache, and a package with a link, a named pipe or a device in it is refused. A tool name under another known plugin's prefix is refused. **An enabled plugin is trusted code:** see the limitations below |
+| **Plugin host process** | An enabled plugin's code runs in a child process of its own, never inside VANTHOR (ADR-0019). The child is started from an argument list with no shell, in Python's isolated mode, in a private temporary directory, with an environment built from a short allowlist: no API key, no `VANTHOR_*` variable, and proxy settings only for a plugin granted `network`. It is sent the bytes that were compared with the approval and checks their digest itself. Everything it sends back is size-limited and strictly parsed, and a tool's name, risk and approval flag come from the approved manifest, not from the child. A tool that passes its timeout, or is running at Ctrl-C or when a stop file appears, is ended with its whole process group. The registry, policy, approval, audit log and redaction are unchanged: the host is only where the handler runs. **It is a process boundary, not a sandbox:** see the limitations below |
+| **Audit log** | Policy decisions, approvals, plugin changes and policy changes are appended to a per-workspace, hash-chained log in the database (`vanthor audit list`, `vanthor audit verify`). It holds tool names and a keyed digest (HMAC-SHA256) of the arguments, never arguments or results, and no free text the model chose: a tool name or call ID that doesn't look like one is stored as its hash. `audit verify` also checks that the stored policy is the one the log last recorded. With a log configured, a tool call whose decision can't be recorded is not run |
 | **No self-escalation** | Policies, limits and exposed tools are fixed when the execution starts. Nothing the model or a tool emits can change them |
 | **Untrusted content** | Model output is validated, and tool arguments are schema-checked. Tool results are returned as data, and the system prompt says so |
+| **Spending limits** | A workspace can have a budget per run, per UTC day and per UTC month (`vanthor budget`). A run reserves its share before it calls a model, under the database's write lock, and is held to it, so runs at the same time can't spend the same remainder. A model without a price is not started under a budget, and an unknown cost counts as the whole reservation: unknown is never zero. Setting, raising or clearing a budget is confirmed by a person and audited |
+| **Stopping** | Ctrl-C ends a run as `cancelled` with its events, usage and an audit record, and no half-saved session. A second Ctrl-C ends the process. While a file named `STOP` is in the data directory (`vanthor stop`), no run starts and running ones end before their next model or tool call, and a tool that is running is cancelled within a moment. A plugin's tool is then really ended: its process is killed. A stop check that can't be made counts as a stop |
 | **Bounded execution** | Iteration, tool-call, token and wall-clock limits, per-tool timeouts and bounded retries |
-| **No dangerous primitives** | No `eval`/`exec`/`subprocess`/`pickle` in `src/` (enforced by `tests/security/`). No shell or filesystem tools exist: the model can't read a file, only be shown chunks a person stored |
+| **No dangerous primitives** | No `eval`/`exec`/`pickle` in `src/`, and no `subprocess` except in the one file that starts a plugin's host process (ADR-0019): one call, no shell, a fixed command. `tests/security/` enforces both, and pins the exception so that it can't grow unnoticed. No shell or filesystem tools exist: the model can't read a file, only be shown chunks a person stored |
 | **Contained failures** | Tool crashes return a generic error to the model, so internal details aren't leaked |
-| **Auditability** | Every decision (validated, allowed, denied, approval) is a structured event, and can be written to JSONL |
+| **Observability** | Every step (validated, allowed, denied, approval) is also a structured event, and can be written to JSONL. That stream is for watching a run. The audit log above is the durable record |
 | **Stored conversations** | Saved only when asked. Every record is keyed by user and workspace and no query crosses them. Stored rows are validated on load, system messages are never stored or replayed, and only conversation content is written (ADR-0016) |
 | **Stored knowledge** | Only `vanthor knowledge add` stores documents, from files a person names: text and Markdown, UTF-8, size-capped, no symbolic links followed (inside a directory never, a named link only with `--follow-symlinks`), stored NFKC-normalized without invisible characters. Each user and workspace has its own full-text index, so search scores say nothing about anyone else's documents. Keyed by user and workspace like sessions. Retrieved chunks reach the model as a delimited, attributed reference message, never the system prompt, and nothing else reads them: tools, policy and limits are fixed before retrieval. Events carry document IDs and scores, not text. Embeddings are float arrays, never pickle (ADR-0017) |
-| **Secrets** | Only from environment variables. `.env` is git-ignored, and `.env.example` holds placeholders only |
+| **Secrets** | Only from environment variables. `.env` is git-ignored, and `.env.example` holds placeholders only. A plugin is handed a secret by name: its manifest declares the name (and the `secrets` capability), a person maps the name to an environment variable for one workspace (`vanthor secrets map`, confirmed and audited), and the harness passes the value to that plugin's tools at call time as a `SecretValue` that masks itself when printed. Values are not stored and are not written to events, the audit log, sessions or the model's context. Values a run handed out are removed from its tool results. `VANTHOR_*` and a model provider's variables (`ANTHROPIC_*`, `OPENAI_*`, `OLLAMA_*`) can't be mapped |
 
 ## Hard rules for contributors and agents
 
 - Never commit secrets, tokens, personal data or employer data. If one is committed, rotate it
   immediately. Removing it from history is not enough.
 - Agents must not grant themselves permissions, modify security policies, or bypass approvals.
+- Budgets, secret mappings and the stop file are changed by a person at the command line and by
+  nothing else: no tool exists for any of them, and the runtime can only reserve and settle
+  spending, ask whether to stop, and ask the broker for a call's secrets.
+  `tests/security/test_limits_secrets_security.py` holds this.
+- Policy is changed by a person at the command line and by nothing else. Don't add a tool, an
+  event handler or a code path in `runtime/`, `tools/`, `context/` or `gateway/` that stores a
+  policy, enables a plugin or writes to the audit log other than by appending a decision.
+  `tests/security/test_plugin_security.py` holds this.
 - Explicit founder approval is required for: spending money, new external systems, external
   communications, destructive operations, production deployments, security-policy changes,
   untrusted plugins, and new permissions.
 - No unrestricted shell or filesystem access. Future command execution will run in a sandbox
   (see the roadmap, v0.4).
+- `subprocess` is allowed in `src/vanthor/plugins/host_process.py` and nowhere else in `src/`
+  (ADR-0019). Don't add a second place, a shell, or a command built from anything but
+  constants. `tests/security/test_security_invariants.py` holds this.
 - Household and enterprise environments stay strictly isolated. Employer systems are out of scope
   until a separate authorization and security review.
 
-## Known limitations (v0.1)
+## Known limitations
 
-- No authentication yet. `user_id`/`workspace_id` separate stored sessions and knowledge from each
-  other, but nothing checks who may use which ID (v0.4).
+- **An enabled plugin runs in its own process, which is not a sandbox** (ADR-0019). The process
+  boundary keeps a plugin out of VANTHOR's memory (it can't patch the policy or the registry)
+  and out of its environment (`os.environ` in a plugin has no API key), and lets VANTHOR end a
+  tool. It does not confine what the plugin's code does as *you*. `tests/security/evaluation/`
+  shows each of these limits to be real, so that this list can't claim more than is true:
+  - **Files.** A plugin can read and write whatever your account can, wherever it is: your
+    project, `~/.ssh`, VANTHOR's database and the audit key file. Its private directory is
+    where it starts, not a cage. `filesystem.read` and `filesystem.write` in a manifest are
+    declarations you consent to, not limits.
+  - **The API key, if it goes looking.** On Linux a process may read `/proc/<pid>/environ` of
+    another process of the same account, VANTHOR's included. Not inheriting the key stops a
+    careless plugin and a casual one, not a determined one.
+  - **The network.** Any plugin can open a connection, whatever it declared.
+  - **Other processes.** A plugin can start processes. On POSIX they are ended with it, unless
+    one leaves the process group (starts its own session). On Windows only the host process is
+    ended and what it started is not. A plugin can also signal other processes of your account.
+  - **Resources.** There is no memory or CPU limit. A tool is ended at its timeout, not before.
+  - **A secret it was handed.** It has the string, for as long as its process lives (one
+    command), and can send it anywhere.
+  - **Its dependencies.** What a plugin imports from outside its own package is not hashed.
+
+  Enable only plugins whose code you would run yourself. Confining files and the network needs
+  an operating-system sandbox, which is a pending decision (ADR-0019).
+- **`VANTHOR_PLUGIN_ISOLATION=in_process` gives up the process boundary.** Plugins then run
+  inside VANTHOR, can read the API key and change VANTHOR's own modules, and a tool that hangs
+  can't be ended. It is for debugging a plugin. A run in that mode says so when it starts.
+- **A hosted plugin tool's arguments are checked after the policy decision, not before.** The
+  plugin's argument model is plugin code, so it runs in the plugin's process, and only once the
+  call was allowed. You can therefore be asked to approve a call that the tool then refuses as
+  `invalid_arguments`, and the audit log can record a call as allowed that never ran.
+- **A plugin's own output is not shown.** What it prints or logs goes to its process's stderr,
+  of which 64 KiB is kept and shown only if the plugin fails to load.
+- **The digest check covers the plugin's own package.** Not what that package imports from
+  elsewhere. Inside the package, the code that runs is the code that was hashed: it is compiled
+  from the same bytes, no `.pyc` is read, and a compiled-only module or extension inside the
+  package is not importable. Data files a plugin opens itself are read from the disk when it
+  opens them, not from what was hashed.
+- **The argument digest is only as private as its key file.** The key is in
+  `<database>.audit-key`, readable by the owning account, and so by an enabled plugin. It keeps
+  someone who has a copy of the log from guessing small arguments. Deleting the file makes all
+  earlier digests unlinkable for good, which is the one way to make the log "forget".
+- **`run --approve TOOL` approves every call of that tool in the run**, whatever the arguments.
+- **The audit log is tamper-evident, not tamper-proof.** The chain has no secret. Someone who
+  can write the database file (which is anyone running as you, an enabled plugin included) can
+  rewrite a record and every hash after it, or replace the file with an older copy. Cutting off
+  the newest records is only noticed if you kept the head hash that `audit verify` prints.
+- **A plain run is not audited.** A workspace is audited once it has a stored policy (the first
+  `plugins enable` or `policy` change), or always with `VANTHOR_AUDIT=true`.
+- **No authentication.** The OS account is the authentication. `user_id`/`workspace_id` are
+  claims that separate stored sessions, knowledge, policies and audit logs from each other, and
+  nothing checks who may use which ID. The audit log's actor is the OS account name as the
+  environment reports it. Real authentication comes with the first networked interface.
+- **Approval shows what the model wrote.** The arguments are sanitized for the terminal and can
+  still be misleading text. The tool name, plugin and risk above them are the harness's own.
+  Text in a plugin's manifest, or text the model streams just before a question, can still
+  imitate one of the harness's lines (to be filed as an issue).
+- **The run's timeout counts the time a person takes to answer.** A run that times out while
+  waiting ends as `timed_out` and the tool is not run.
+- Plugin configuration (`plugins enable --set`) is stored as text in the database. It is not
+  for secrets: use `vanthor secrets map`.
+- **The secrets broker does not confine a plugin.** In its host process a plugin's environment
+  holds no secret, so the broker is the way one arrives (and the limits above apply to a plugin
+  that goes looking). With `in_process`, code can read the whole environment itself. The broker
+  is the supported way to get a secret, and it leaves a record.
+  Redaction removes copies of values a run handed out from tool results: plain, JSON-escaped
+  (once or twice), percent-encoded and `repr()`-escaped, searched in the whole result before
+  it is cut to size. It does not catch a value transformed another way (base64, split,
+  reversed), a value a tool sends over the network itself, or a secret the harness never
+  handed out. A value shorter than 8 characters is not handed out at all. A tool that calls
+  `reveal()` holds the string.
+- **Secrets come from the environment only.** They are visible to the process, its children
+  and, on most systems, the same user's other processes. There is no keyring or encrypted store
+  yet (a founder decision in ADR-0018).
+- **A budget is enforced by the `vanthor run` that reads it.** The ledger is a file the OS user
+  can edit and it limits honest use: a looping model, a script that runs too often, a mistake.
+  It can be passed by one model call per run that is running at the time, because a call's
+  cost is known only afterwards. Budgets follow the price table you supply: a wrong price is a
+  wrong budget.
+- **A run with no per-run limit reserves the whole remaining budget**, so other runs in that
+  workspace wait. A model call that was interrupted (Ctrl-C, a timeout, a lost answer) is
+  counted by its worst case: the request's size and output limit at the model's price. That is
+  a careful estimate, not a measurement. A run that was killed, or whose model has no price,
+  has no such bound, and everything it reserved stays counted until
+  `vanthor budget release`. Set `vanthor budget set run`.
+- **A budget of 0 starts only runs whose every model is priced at 0.** A period that holds
+  spending in another currency than its budget admits nothing until it is over.
+- **Days and months are UTC**, so a budget does not reset at your local midnight.
+- **Ctrl-C can't kill a running built-in tool.** A synchronous built-in tool (and any plugin
+  tool with `in_process`) runs in a thread. The run ends and its result is discarded, but the
+  tool's code runs on to its end (and the process waits for it at exit, unless you press Ctrl-C
+  again). A plugin tool in its host process is ended.
+- **The stop file is only a file.** Anything that can write the data directory can create or
+  remove it, creating and clearing it is not audited, and it is checked between steps: a model
+  call already sent is finished or timed out first.
 - The session database is not encrypted. It is protected by the OS account that owns it, and
   anything typed into a saved conversation, including a secret, is stored as text. The same file
   holds the text of every document added with `vanthor knowledge add`, twice (table and index).
@@ -53,7 +162,9 @@ message. Don't open a public issue. Include reproduction steps and the affected 
   matters, and remove documents you don't trust.
 - Full-text ranking statistics are shared by all scopes in one database, so another scope's
   documents can slightly change the order of your results. They can never appear in them.
-- Synchronous tool handlers can't be forcibly stopped after a timeout (a Python thread limitation).
-  Long-running tools must be async.
-- The approval channel is a programmatic interface only. There's no interactive UI yet.
+- Synchronous built-in tool handlers can't be forcibly stopped after a timeout (a Python thread
+  limitation). A plugin's tool, in its host process, is ended at its timeout.
+- The plugin host was developed and tested on Linux. Its Windows and macOS paths are written
+  and guarded, and have not been run by the author.
+- The approval channel is the terminal. There's no remote or asynchronous approval yet.
 - Prompt-injection defense is structural (no self-escalation, data marking), not classifier-based.

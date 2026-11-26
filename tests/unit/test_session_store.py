@@ -444,8 +444,21 @@ def test_a_locked_database_is_a_storage_error_not_a_hang(db):
 def test_a_new_database_is_at_the_latest_version(store, db):
     assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)]
     tables = {name for (name,) in raw(db, "SELECT name FROM sqlite_master WHERE type = 'table'")}
-    # Sessions (migration 1) and project knowledge (migration 2, ADR-0017).
-    assert tables == {"sessions", "messages", "documents", "chunks", "chunk_vectors"}
+    # Sessions (migration 1), project knowledge (migration 2, ADR-0017), and
+    # workspace policies with the audit log (migration 4, ADR-0018), budgets and
+    # the usage ledger (migration 6, ADR-0018 slice 2).
+    assert tables == {
+        "sessions",
+        "messages",
+        "documents",
+        "chunks",
+        "chunk_vectors",
+        "workspace_policies",
+        "audit_log",
+        "workspace_budgets",
+        "usage_runs",
+        "usage_models",
+    }
 
 
 def test_migrations_are_ordered_and_each_sets_its_own_version():

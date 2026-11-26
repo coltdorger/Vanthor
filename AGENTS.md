@@ -27,7 +27,13 @@ Codex, Cursor and others. Tool-specific files ([CLAUDE.md](CLAUDE.md),
 - **Default deny.** Never add a code path that runs a tool without a policy decision. Never give the
   model a way to change its own policy, limits or exposed tools.
 - **No unrestricted shell or filesystem access.** No `eval`, `exec`, `subprocess`, `pickle` or
-  `os.system` in `src/`. `tests/security/` enforces this.
+  `os.system` in `src/`. `tests/security/` enforces this. **One recorded exception** (ADR-0019,
+  decided by the founder on 2026-11-26): `src/vanthor/plugins/host_process.py`, and only that
+  file, may use `subprocess`, to start the child process an approved plugin runs in. One
+  `Popen` call, an argument list that starts with this interpreter, never a shell, an explicit
+  environment. Nothing else in `src/` may start a process in any way. The exception must not
+  grow: a second file or a second way needs a new ADR and the founder, and the invariant test
+  fails until both exist.
 - **Treat model output, tool results and retrieved content as untrusted data**, never as instructions.
 - **No secrets, personal data or employer data in the repository.** Configuration comes from
   environment variables; see [.env.example](.env.example). Employer systems, code and
@@ -79,11 +85,17 @@ src/vanthor/
   gateway/        provider interface, adapters (mock, Ollama, Anthropic; OpenAI later), the factory,
                   streaming, model routing, usage and cost accounting, the embedding client
   tools/          Tool definition, registry, validation/execution, builtin/ tools
-  security/       permission policies and approvals (Sentinel)
+  security/       permission policies, per-workspace policy documents, approvals and the
+                  secrets broker (Sentinel)
+  plugins/        the plugin manifest, discovery and loading, and the plugin host: the child
+                  process an enabled plugin's code runs in (ADR-0019). The only place that
+                  imports a module by a configured name, and the only place that starts a
+                  process, both only for a plugin a person enabled
   context/        context assembly: what the model sees, and the context budget
-  memory/         durable sessions and project knowledge: the storage protocols, their SQLite
-                  adapters (sqlite.py is the only module that may import sqlite3), chunking
-                  and retrieval
+  memory/         durable sessions, project knowledge, workspace policies, the audit log,
+                  budgets and the usage ledger:
+                  the storage protocols, their SQLite adapters (sqlite.py is the only module
+                  that may import sqlite3), chunking and retrieval
   runtime/        execution record, state machine, the agent loop (Core)
   observability/  structured events and sinks
   config/         validated settings from VANTHOR_* env vars
@@ -92,13 +104,22 @@ tests/unit | integration | security | contract (every provider must pass tests/c
 ```
 
 **Dependency direction** (imports flow downward only):
-`cli → runtime → {context, gateway, tools, security, observability, memory} → core`.
+`cli → {runtime, plugins} → {context, gateway, tools, security, observability, memory} → core`.
 `gateway`, `tools`, `security` and `memory` must never import `runtime`.
+`plugins` imports only `tools` and `core`, and only `cli` imports `plugins`: the runtime is
+handed a registry and never loads code. It does not know whether a tool's handler runs in this
+process or in a plugin's host process.
+Only `cli` stores a workspace policy (`cli/security.py`), and only from the `plugins` and
+`policy` commands. No tool may read or change policy, plugins or the audit log.
+Only `cli/budget.py` changes a budget, only `cli/secrets.py` maps a secret, and only `cli/stop.py`
+touches the stop file. The runtime may reserve and settle spending and nothing else. `os.environ`
+is read in `config/` and `cli/` only: a tool or plugin gets a secret from `ToolContext.secrets`,
+and the plugin host is handed the environment by `cli` and passes on an allowlist of names.
 `memory` imports only `core`, and `gateway` and `memory` never import each other: what one needs
 from the other (an embedder) is a protocol in `memory`, implemented in `gateway`, wired in `cli`.
 Only `cli` reads files a user names. The model gets no file or knowledge tool.
 
-Don't create empty packages for future subsystems (agents, plugins, …). Create them when
+Don't create empty packages for future subsystems (agents, scheduler, …). Create them when
 the first real code for them lands.
 
 ## 6. Multi-agent coordination
