@@ -30,12 +30,13 @@ from __future__ import annotations
 import argparse
 import json
 import re
+from collections.abc import Collection
 from datetime import UTC, datetime
 from typing import TextIO
 
 from vanthor.cli import security
 from vanthor.cli.approval import confirm
-from vanthor.cli.worker import indented, open_schedule_store, open_store
+from vanthor.cli.worker import indented, open_schedule_store, read_schedule_store, read_store
 from vanthor.config.settings import Settings
 from vanthor.core.errors import StorageError
 from vanthor.memory.agents import MAX_ATTEMPTS
@@ -48,6 +49,7 @@ from vanthor.memory.schedules import (
     ScheduleSyntaxError,
     parse_schedule,
 )
+from vanthor.memory.sqlite_agents import has_agent_tables
 from vanthor.memory.sqlite_schedules import SQLiteScheduleStore, has_schedule_table
 from vanthor.memory.store import IDENTIFIER_PATTERN
 from vanthor.observability.events import terminal_safe
@@ -142,29 +144,59 @@ def run(
 
 # ---------------------------------------------------------------- reading
 def _store(settings: Settings) -> SQLiteScheduleStore | None:
-    """The store, or None when there is nothing to read. Looking must not
-    create a database."""
+    """The store to look with, or None when there is nothing to read.
+
+    Opened for reading only: looking creates no database and brings no older
+    one up to date, and this store can't write (ADR-0020, section 11.7).
+    ``add``, ``update`` and ``enable`` look with it too, for what they check
+    and show before their question. The store that writes
+    (:func:`open_schedule_store`) is opened after the answer.
+    """
     path = settings.database_path()
-    return open_schedule_store(path) if has_schedule_table(path) else None
+    return read_schedule_store(path) if has_schedule_table(path) else None
 
 
-def _for_agent(settings: Settings, agent_id: str) -> SQLiteScheduleStore:
-    """The store, for a new schedule of ``agent_id``. A database that only
-    has slice 1's tables is brought up to date here. One that does not
-    exist is not created: there is no agent in it to schedule anything for."""
+def _check_agent(settings: Settings, agent_id: str) -> None:
+    """Refuse a schedule for an agent that is not there, without changing
+    anything: no database is created for it and none is migrated."""
     path, scope = settings.database_path(), settings.scope()
-    if not path.is_file() or open_store(path).get_agent(scope, agent_id) is None:
+    if not has_agent_tables(path) or read_store(path).get_agent(scope, agent_id) is None:
         raise StorageError(f"there is no agent {agent_id} for {scope}")
-    return open_schedule_store(path)
 
 
-def _schedule(settings: Settings, schedule_id: str) -> tuple[SQLiteScheduleStore, ScheduleRecord]:
-    path = settings.database_path()
-    store = open_schedule_store(path) if path.is_file() else None
+def _schedule(settings: Settings, schedule_id: str) -> ScheduleRecord:
+    """A stored schedule, looked up without changing anything. A database
+    without the schedules' table has none."""
+    store = _store(settings)
     schedule = None if store is None else store.get_schedule(settings.scope(), schedule_id)
-    if store is None or schedule is None:
+    if schedule is None:
         raise StorageError(f"there is no schedule {schedule_id} for {settings.scope()}")
-    return store, schedule
+    return schedule
+
+
+def queuing_for(settings: Settings, agent_id: str, *, owed: Collection[str] = ()) -> list[str]:
+    """One line for each enabled schedule of ``agent_id``, the ones that are
+    due (``owed``) first. For the question of ``agents enable`` and ``agents
+    update``: what the agent may do is what these tasks run with. Reads
+    only, and leaves out a stored row that is not valid (it queues nothing)."""
+    store = _store(settings)
+    if store is None:
+        return []
+    enabled = [
+        schedule
+        for schedule in store.list_stored(settings.scope(), agent_id=agent_id)
+        if isinstance(schedule, ScheduleRecord) and schedule.status == "enabled"
+    ]
+    return [
+        f"  schedule {schedule.id} ({schedule.spec.describe()}) "
+        + (
+            "is due: it queues a task at the next look"
+            if schedule.id in owed
+            else "is enabled: it queues a task for this agent each time it is due"
+        )
+        # The ones that are due first: they are what the question counts.
+        for schedule in sorted(enabled, key=lambda schedule: schedule.id not in owed)
+    ]
 
 
 def _digest_key(settings: Settings, *, required: bool = True) -> bytes | None:
@@ -273,8 +305,12 @@ def _add(
     spec, attempts = _spec(args.when), _attempts(args)
     if not args.objective.strip():
         raise ScheduleUsageError("the objective must not be empty")
-    store = _for_agent(settings, args.agent)
-    if store.get_schedule(scope, args.schedule) is not None:
+    _check_agent(settings, args.agent)
+    # Looked up with the store that only reads. A database of slice 1 has no
+    # schedules, and is brought up to date by the write below, after the
+    # question: a typo or a "no" leaves it as it was.
+    reader = _store(settings)
+    if reader is not None and reader.get_schedule(scope, args.schedule) is not None:
         raise StorageError(
             f"there already is a schedule {args.schedule} for {scope}: "
             f"`vanthor agents schedule update {args.schedule}` changes it"
@@ -285,7 +321,7 @@ def _add(
     print(f"  each task:      {_attempts_text(attempts)}", file=err)
     # When it would first run, before the question: "daily 03:00" is in
     # UTC, and this line is where a person sees what that means today.
-    first = f"{_stamp(store.first_firing(spec))} UTC"
+    first = f"{_stamp(read_schedule_store(settings.database_path()).first_firing(spec))} UTC"
     print(
         "  first firing:   "
         + (
@@ -305,7 +341,7 @@ def _add(
     )
     if method is None:
         return EXIT_FAILED
-    created = store.create_schedule(
+    created = open_schedule_store(settings.database_path()).create_schedule(
         scope,
         args.schedule,
         agent_id=args.agent,
@@ -332,7 +368,7 @@ def _update(
     args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
 ) -> int:
     scope = settings.scope()
-    store, existing = _schedule(settings, args.schedule)
+    existing = _schedule(settings, args.schedule)
     spec = existing.spec if args.when is None else _spec(args.when)
     attempts = _attempts(args)
     objective = existing.objective if args.objective is None else args.objective
@@ -356,7 +392,7 @@ def _update(
     method = _confirmed(f"Change schedule {existing.id} for {scope} to this?", args, stdin, err)
     if method is None:
         return EXIT_FAILED
-    updated = store.update_schedule(
+    updated = open_schedule_store(settings.database_path()).update_schedule(
         scope,
         existing.id,
         expected_revision=existing.revision,
@@ -380,7 +416,7 @@ def _enable(
     args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
 ) -> int:
     scope = settings.scope()
-    store, schedule = _schedule(settings, args.schedule)
+    schedule = _schedule(settings, args.schedule)
     if schedule.status == "enabled":
         print(
             terminal_safe(f"Nothing to change: schedule {schedule.id} is already enabled."),
@@ -406,7 +442,7 @@ def _enable(
     )
     if method is None:
         return EXIT_FAILED
-    updated = store.update_schedule(
+    updated = open_schedule_store(settings.database_path()).update_schedule(
         scope,
         schedule.id,
         expected_revision=schedule.revision,

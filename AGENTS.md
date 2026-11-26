@@ -128,7 +128,11 @@ changes a trigger, and only the queue fires one, in the write that ends a task
 (`memory/sqlite_agents.py`): nothing of that task may go into the follow-up. Only
 `cli/runlog.py` writes a run's stored events, and only through `memory.runlog.stored_data`,
 which cleans a text of secrets before it cuts it. `memory` gets the cleaning function handed
-in: it does not import `security`. Nothing below `cli` imports the
+in: it does not import `security`. What a run writes outside the database
+(`--events-file`, a background run's console lines) goes through the same cleaning, in
+`cli/runlog.py`. A command that only looks opens its store with `read_only=True`: such a
+store migrates nothing and can't write, and a command that changes something opens the
+writing store only after its checks and its question. Nothing below `cli` imports the
 agent registry, the queue, the schedules, the triggers or the run log. The worker never asks a person anything and has no
 flag that approves a tool: an approval for unattended work is stored with the agent. It starts
 no process and opens no listener, also when it loops (`agents work` is a foreground command,

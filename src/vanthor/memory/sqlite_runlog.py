@@ -15,6 +15,9 @@ What is specific to this store:
   every policy decision of the run and of its end.
 * **A run's log has an end.** The store refuses a row past the bound of one
   run, whatever its caller counted.
+* **One refused row does not cost the others.** A row whose sequence number
+  is already in the run's log is left out and the rest of the write is
+  kept. The caller is told which (``RowsRefused``).
 * **Rows are untrusted when read back.** One that is not an event is
   returned as that, and does not keep the others from being read.
 
@@ -30,7 +33,14 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from vanthor.core.errors import StorageError
-from vanthor.memory.runlog import MAX_RUN_EVENTS, EventRow, InvalidEvent, StoredEvent
+from vanthor.memory.runlog import (
+    MAX_RUN_EVENTS,
+    EventRow,
+    InvalidEvent,
+    RowsRefused,
+    StoredEvent,
+    json_safe,
+)
 from vanthor.memory.sqlite import DEFAULT_BUSY_TIMEOUT_SECONDS, SQLiteDatabase
 from vanthor.memory.sqlite_agents import _held, _moment, _stamp
 from vanthor.memory.store import Scope
@@ -44,8 +54,13 @@ _SQL_COUNT_EVENTS = (
     "SELECT COUNT(*) FROM agent_run_events "
     "WHERE user_id = ? AND workspace_id = ? AND task_id = ? AND run = ?"
 )
+# OR IGNORE: a row whose place in the log is taken is left out by SQLite
+# itself and the statement goes on to succeed, so one such row does not undo
+# the rows written with it. ``append`` counts what each statement changed
+# and says which rows were left out.
 _SQL_INSERT_EVENT = (
-    "INSERT INTO agent_run_events (user_id, workspace_id, task_id, run, seq, at, type, data, cut) "
+    "INSERT OR IGNORE INTO agent_run_events "
+    "(user_id, workspace_id, task_id, run, seq, at, type, data, cut) "
     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 _SQL_LIST_EVENTS = (
@@ -57,15 +72,24 @@ _SQL_LIST_EVENTS = (
 
 class SQLiteRunLog:
     """A :class:`~vanthor.memory.runlog.RunLog` in the SQLite file the tasks
-    are in. It never keeps a connection open."""
+    are in. It never keeps a connection open. ``read_only=True`` is the log
+    of a command that only looks: it migrates nothing and can't append."""
 
     def __init__(
-        self, path: Path, *, busy_timeout_seconds: float = DEFAULT_BUSY_TIMEOUT_SECONDS
+        self,
+        path: Path,
+        *,
+        busy_timeout_seconds: float = DEFAULT_BUSY_TIMEOUT_SECONDS,
+        read_only: bool = False,
     ) -> None:
         self._database = SQLiteDatabase(
-            path, busy_timeout_seconds=busy_timeout_seconds, label="agent database"
+            path,
+            busy_timeout_seconds=busy_timeout_seconds,
+            label="agent database",
+            read_only=read_only,
         )
-        self._database.prepare()
+        if not read_only:
+            self._database.prepare()
 
     @property
     def path(self) -> Path:
@@ -87,8 +111,9 @@ class SQLiteRunLog:
                     f"the event log of run {run} of task {task_id} is full "
                     f"({MAX_RUN_EVENTS} events)"
                 )
+            refused: list[int] = []
             for row in rows:
-                connection.execute(
+                written = connection.execute(
                     _SQL_INSERT_EVENT,
                     (
                         *key,
@@ -100,8 +125,17 @@ class SQLiteRunLog:
                         row.data,
                         1 if row.cut else 0,
                     ),
-                )
-            return True
+                ).rowcount
+                if written != 1:
+                    refused.append(row.seq)
+        if refused:
+            # After the transaction: the other rows are stored.
+            raise RowsRefused(
+                f"{len(refused)} event(s) of run {run} of task {task_id} were not stored: "
+                "their sequence numbers are already in the log",
+                refused,
+            )
+        return True
 
     def list_events(
         self, scope: Scope, task_id: str, *, run: int | None = None
@@ -126,7 +160,9 @@ def has_run_log_table(path: Path) -> bool:
 def _event(task_id: str, row: tuple[object, ...]) -> StoredEvent | InvalidEvent:
     run, seq, at, type_, data, cut = row
     try:
-        loaded = json.loads(str(data))
+        # A NaN or an infinity in a stored row is shown as its name: what
+        # `agents log --json` prints is JSON.
+        loaded = json_safe(json.loads(str(data)))
         if not isinstance(loaded, dict):
             raise ValueError("not an object")
         return StoredEvent(

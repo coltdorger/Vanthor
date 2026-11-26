@@ -35,7 +35,7 @@ from typing import TextIO
 
 from vanthor.cli import security
 from vanthor.cli.approval import confirm
-from vanthor.cli.worker import indented, open_store
+from vanthor.cli.worker import indented, read_store
 from vanthor.config.settings import Settings
 from vanthor.core.errors import StorageError
 from vanthor.memory.agents import (
@@ -44,6 +44,7 @@ from vanthor.memory.agents import (
     MAX_CHAIN_TASKS,
     AgentRecord,
 )
+from vanthor.memory.sqlite_agents import has_agent_tables
 from vanthor.memory.sqlite_triggers import SQLiteTriggerStore, has_trigger_table
 from vanthor.memory.store import IDENTIFIER_PATTERN
 from vanthor.memory.triggers import TRIGGER_ON, InvalidTrigger, TriggerOn, TriggerRecord
@@ -66,6 +67,12 @@ class TriggerUsageError(Exception):
 def open_trigger_store(path: Path) -> SQLiteTriggerStore:
     """The one place the CLI chooses the trigger backend."""
     return SQLiteTriggerStore(path)
+
+
+def read_trigger_store(path: Path) -> SQLiteTriggerStore:
+    """The triggers, for a look: it creates nothing, migrates nothing and
+    can't write (ADR-0020, section 11.7)."""
+    return SQLiteTriggerStore(path, read_only=True)
 
 
 def add_parser(actions: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -152,27 +159,53 @@ def run(
 
 # ---------------------------------------------------------------- reading
 def _store(settings: Settings) -> SQLiteTriggerStore | None:
-    """The store, or None when there is nothing to read. Looking must not
-    create a database, or bring an older one up to date."""
+    """The store to look with, or None when there is nothing to read.
+
+    Opened for reading only: looking creates no database and brings no older
+    one up to date, and this store can't write. ``add``, ``update`` and
+    ``enable`` look with it too, for everything they check and show before
+    their question. The store that writes (:func:`open_trigger_store`) is
+    opened after the answer, and that is what migrates an older database.
+    """
     path = settings.database_path()
-    return open_trigger_store(path) if has_trigger_table(path) else None
+    return read_trigger_store(path) if has_trigger_table(path) else None
 
 
 def _agent(settings: Settings, agent_id: str) -> AgentRecord:
+    """An agent, looked up without changing anything."""
     path, scope = settings.database_path(), settings.scope()
-    agent = open_store(path).get_agent(scope, agent_id) if path.is_file() else None
+    agent = read_store(path).get_agent(scope, agent_id) if has_agent_tables(path) else None
     if agent is None:
         raise StorageError(f"there is no agent {agent_id} for {scope}")
     return agent
 
 
-def _trigger(settings: Settings, trigger_id: str) -> tuple[SQLiteTriggerStore, TriggerRecord]:
-    path = settings.database_path()
-    store = open_trigger_store(path) if path.is_file() else None
+def _trigger(settings: Settings, trigger_id: str) -> TriggerRecord:
+    """A stored trigger, looked up without changing anything. A database
+    without the triggers' table has none."""
+    store = _store(settings)
     trigger = None if store is None else store.get_trigger(settings.scope(), trigger_id)
-    if store is None or trigger is None:
+    if trigger is None:
         raise StorageError(f"there is no trigger {trigger_id} for {settings.scope()}")
-    return store, trigger
+    return trigger
+
+
+def queuing_for(settings: Settings, agent_id: str) -> list[str]:
+    """One line for each enabled trigger that queues tasks for ``agent_id``.
+    For the question of ``agents enable`` and ``agents update``: what the
+    agent may do is what these follow-ups run with. Reads only, and leaves
+    out a stored row that is not valid (it never fires)."""
+    store = _store(settings)
+    if store is None:
+        return []
+    return [
+        f"  trigger {trigger.id} is enabled: it queues a task for this agent each time a "
+        f"task of agent {trigger.source_agent_id} ends as {_ending(trigger.on)}"
+        for trigger in store.list_stored(settings.scope(), agent_id=agent_id)
+        if isinstance(trigger, TriggerRecord)
+        and trigger.status == "enabled"
+        and trigger.target_agent_id == agent_id
+    ]
 
 
 def _digest_key(settings: Settings, *, required: bool = True) -> bytes | None:
@@ -305,8 +338,13 @@ def _add(
         )
     _agent(settings, args.source)
     target = _agent(settings, args.target)
-    store = open_trigger_store(settings.database_path())
-    if any(stored.id == args.trigger for stored in store.list_stored(scope)):
+    # Looked up with the store that only reads. A database from before
+    # triggers has none, and is brought up to date by the write below, after
+    # the question: a typo or a "no" leaves it as it was.
+    reader = _store(settings)
+    if reader is not None and any(
+        stored.id == args.trigger for stored in reader.list_stored(scope)
+    ):
         raise StorageError(
             f"there already is a trigger {args.trigger} for {scope}: "
             f"`vanthor agents trigger update {args.trigger}` changes it"
@@ -323,7 +361,7 @@ def _add(
     )
     if method is None:
         return EXIT_FAILED
-    created = store.create_trigger(
+    created = open_trigger_store(settings.database_path()).create_trigger(
         scope,
         args.trigger,
         source_agent_id=args.source,
@@ -354,8 +392,8 @@ def _update(
     args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
 ) -> int:
     scope = settings.scope()
-    store, existing = _trigger(settings, args.trigger)
     attempts = _attempts(args)
+    existing = _trigger(settings, args.trigger)
     on: TriggerOn = existing.on if args.on is None else args.on
     objective = existing.objective if args.objective is None else args.objective
     if not objective.strip():
@@ -372,7 +410,7 @@ def _update(
     method = _confirmed(f"Change trigger {existing.id} for {scope} to this?", args, stdin, err)
     if method is None:
         return EXIT_FAILED
-    updated = store.update_trigger(
+    updated = open_trigger_store(settings.database_path()).update_trigger(
         scope,
         existing.id,
         expected_revision=existing.revision,
@@ -391,7 +429,7 @@ def _enable(
     args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
 ) -> int:
     scope = settings.scope()
-    store, trigger = _trigger(settings, args.trigger)
+    trigger = _trigger(settings, args.trigger)
     if trigger.status == "enabled":
         print(
             terminal_safe(f"Nothing to change: trigger {trigger.id} is already enabled."),
@@ -420,7 +458,7 @@ def _enable(
     )
     if method is None:
         return EXIT_FAILED
-    store.update_trigger(
+    open_trigger_store(settings.database_path()).update_trigger(
         scope,
         trigger.id,
         expected_revision=trigger.revision,

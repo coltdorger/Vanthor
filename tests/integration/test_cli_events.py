@@ -37,7 +37,7 @@ from vanthor.memory.sqlite_agents import SQLiteAgentStore
 from vanthor.memory.sqlite_runlog import SQLiteRunLog
 from vanthor.memory.sqlite_schedules import SQLiteScheduleStore
 from vanthor.memory.sqlite_triggers import SQLiteTriggerStore
-from vanthor.security.secrets import REDACTED, redactor
+from vanthor.security.secrets import REDACTED, RESERVED_VARIABLES, redactor
 
 SCOPE = Scope(user_id="local", workspace_id="personal")
 SUM = "Calculate 25 multiplied by 17"
@@ -83,8 +83,12 @@ def shown(*argv: str) -> dict:
 @pytest.fixture(autouse=True)
 def db(monkeypatch, tmp_path: Path) -> Path:
     for key in list(os.environ):
-        if key.startswith(("VANTHOR_", "ANTHROPIC_", "OPENAI_")):
+        if key.startswith(("VANTHOR_", "ANTHROPIC_", "OPENAI_", "OLLAMA_")):
             monkeypatch.delenv(key)
+    # And every credential of the harness, whatever its name: each is a value
+    # a run removes from what it stores (the review's M2).
+    for name in RESERVED_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
     path = tmp_path / "data" / "vanthor.db"
     monkeypatch.setenv("VANTHOR_DB_PATH", str(path))
     return path
@@ -104,11 +108,26 @@ def clock(monkeypatch) -> Clock:
     def trigger_store(path: Path) -> SQLiteTriggerStore:
         return SQLiteTriggerStore(path, clock=clock)
 
-    for module in (worker, agents_cli, schedules_cli, triggers_cli):
+    def agent_reader(path: Path) -> SQLiteAgentStore:
+        return SQLiteAgentStore(path, clock=clock, read_only=True)
+
+    def schedule_reader(path: Path) -> SQLiteScheduleStore:
+        return SQLiteScheduleStore(path, clock=clock, read_only=True)
+
+    def trigger_reader(path: Path) -> SQLiteTriggerStore:
+        return SQLiteTriggerStore(path, clock=clock, read_only=True)
+
+    for module in (worker, agents_cli):
         monkeypatch.setattr(module, "open_store", agent_store)
-    for module in (worker, agents_cli, schedules_cli):
+    for module in (worker, schedules_cli):
         monkeypatch.setattr(module, "open_schedule_store", schedule_store)
     monkeypatch.setattr(triggers_cli, "open_trigger_store", trigger_store)
+    # The stores a command looks with (the review's M3) tell the same time.
+    for module in (worker, agents_cli, schedules_cli, triggers_cli):
+        monkeypatch.setattr(module, "read_store", agent_reader)
+    for module in (worker, agents_cli, schedules_cli):
+        monkeypatch.setattr(module, "read_schedule_store", schedule_reader)
+    monkeypatch.setattr(triggers_cli, "read_trigger_store", trigger_reader)
     return clock
 
 
@@ -404,7 +423,7 @@ def test_the_follow_up_is_queued_when_the_task_ends_and_run_by_the_same_start(db
     assert f"{second['id']}  b  completed -> completed" in out
     shown_task = ok("agents", "task", second["id"])
     assert f"trigger:    ab, after task {source} (follow-up 1" in shown_task
-    assert "7" in shown("agents", "task", second["id"])["result"]
+    assert shown("agents", "task", second["id"])["result"] == "The result is 7."
     one = shown("agents", "trigger", "show", "ab")
     assert (one["tasks_queued"], one["skipped"], one["last_task"]) == (1, 0, second["id"])
     assert one["last_fired_at"] == START.isoformat()

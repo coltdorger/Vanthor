@@ -306,6 +306,18 @@ def open_schedule_store(path: Path) -> SQLiteScheduleStore:
     return SQLiteScheduleStore(path)
 
 
+def read_store(path: Path) -> SQLiteAgentStore:
+    """The agents and the queue, for a command that only looks. It creates
+    nothing, migrates nothing and can't write: an older database is read at
+    the schema version it has (ADR-0020, section 11.7)."""
+    return SQLiteAgentStore(path, read_only=True)
+
+
+def read_schedule_store(path: Path) -> SQLiteScheduleStore:
+    """The schedules, for a command that only looks: see :func:`read_store`."""
+    return SQLiteScheduleStore(path, read_only=True)
+
+
 def add_parser(actions: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     due = actions.add_parser(
         "run-due",
@@ -419,7 +431,8 @@ def _usable(args: argparse.Namespace, settings: Settings, err: TextIO) -> bool:
         return False
     if args.agent is not None:
         path, scope = settings.database_path(), settings.scope()
-        queue = open_store(path) if has_agent_tables(path) else None
+        # A look: a mistyped name must not bring an older database up to date.
+        queue = read_store(path) if has_agent_tables(path) else None
         if queue is None or queue.get_agent(scope, args.agent) is None:
             # A name that is not an agent is a mistake in the command (a typo
             # in a crontab), not an empty queue: "nothing is due" would hide it.
@@ -809,10 +822,15 @@ def _run_claim(
             "any more: the run goes on without it"
         )
     events = EventBus()
+    # Nobody is watching this run, so what it writes about itself outside
+    # the database is cleaned like what it stores in it: the console lines
+    # (cron mails them, a service manager keeps them) and the events file.
+    # A file next to the database that held the same events raw would make
+    # the stored log's cleaning pointless.
     if verbose:
-        events.add(ConsoleSink(err))
+        events.add(runlog.CleanedSink(ConsoleSink(err), parts.stored_text_secrets))
     if args.events_file:
-        events.add(JsonlSink(args.events_file))
+        events.add(runlog.CleanedSink(JsonlSink(args.events_file), parts.stored_text_secrets))
     # What the run publishes is also stored, cleaned of secrets, for
     # `vanthor agents log`. Always: nobody is watching this run.
     stored: runlog.RunLogSink | None = None
@@ -902,7 +920,9 @@ def _run_claim(
         "state": outcome.state,
         "error_code": outcome.error_code or None,
         "recorded": finished is not None and finished.accepted,
-        "events_stored": log_problem is None,
+        # Also false for a claim that was lost while the run went on: the
+        # store refused its events from then on, so its log is not whole.
+        "events_stored": log_problem is None and not (stored is not None and stored.refused),
     }
     if stored is not None and stored.left_out:
         say(

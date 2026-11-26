@@ -96,7 +96,13 @@ from vanthor.memory.audit import (
     TRIGGER_SKIPPED,
     AuditEntry,
 )
-from vanthor.memory.sqlite import DEFAULT_BUSY_TIMEOUT_SECONDS, Connection, SQLiteDatabase
+from vanthor.memory.sqlite import (
+    DEFAULT_BUSY_TIMEOUT_SECONDS,
+    LATEST_VERSION,
+    Connection,
+    SQLiteDatabase,
+    schema_version,
+)
 from vanthor.memory.sqlite_security import append_record
 from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
 from vanthor.memory.triggers import TriggerRecord
@@ -157,6 +163,35 @@ _SQL_LIST_TASKS = (
 # person has not disabled.
 # No LIMIT: the reader takes rows until one is of an agent it does not skip,
 # and stops there. The rows come off the index in order, one at a time.
+# For a store that only looks (``read_only``): the same two statements for a
+# database that has not had a later migration. Every column a later
+# migration added has a constant default, so a reader names that default
+# where the column is not there yet, and gets the row the migration would
+# have made. Version 7 is slice 1 (no key, no schedule), version 8 is
+# slice 2 (no trigger, no chain).
+OLDEST_READABLE_VERSION = 7
+_TASK_COLUMNS_BEFORE_8 = (
+    "id, agent_id, objective, status, attempts, max_attempts, runs, available_at, created_at, "
+    "updated_at, started_at, finished_at, lease_owner, lease_expires_at, execution_id, result, "
+    "error_code, error_message, hand_backs"
+)
+_TASK_COLUMNS_OF_9 = "'' AS trigger_id, '' AS source_task_id, '' AS chain_root, 0 AS chain_depth"
+_TASK_COLUMNS_V7 = (
+    f"{_TASK_COLUMNS_BEFORE_8}, '' AS dedupe_key, '' AS schedule_id, NULL AS scheduled_for, "
+    f"{_TASK_COLUMNS_OF_9}"
+)
+_TASK_COLUMNS_V8 = (
+    f"{_TASK_COLUMNS_BEFORE_8}, dedupe_key, schedule_id, scheduled_for, {_TASK_COLUMNS_OF_9}"
+)
+_TASK_WHERE = "WHERE user_id = ? AND workspace_id = ? AND id = ?"
+_TASKS_WHERE = (
+    "WHERE user_id = ? AND workspace_id = ? AND (? IS NULL OR status = ?) "
+    "AND (? IS NULL OR agent_id = ?) ORDER BY queue_seq DESC LIMIT ?"
+)
+_SQL_GET_TASK_V7 = f"SELECT {_TASK_COLUMNS_V7} FROM agent_tasks {_TASK_WHERE}"  # noqa: S608 - constants only
+_SQL_GET_TASK_V8 = f"SELECT {_TASK_COLUMNS_V8} FROM agent_tasks {_TASK_WHERE}"  # noqa: S608 - constants only
+_SQL_LIST_TASKS_V7 = f"SELECT {_TASK_COLUMNS_V7} FROM agent_tasks {_TASKS_WHERE}"  # noqa: S608 - constants only
+_SQL_LIST_TASKS_V8 = f"SELECT {_TASK_COLUMNS_V8} FROM agent_tasks {_TASKS_WHERE}"  # noqa: S608 - constants only
 _SQL_NEXT_DUE = (
     "SELECT id, agent_id FROM agent_tasks "
     "WHERE user_id = ? AND workspace_id = ? AND status = 'queued' AND available_at <= ? "
@@ -328,6 +363,13 @@ class SQLiteAgentStore:
 
     Creating the store creates the file (and its directory) if needed and
     brings the schema up to date. It never keeps a connection open.
+
+    ``read_only=True`` is the store of a command that only looks (ADR-0020,
+    section 11.7). It creates nothing and migrates nothing: the file is read
+    at the schema version it has, from slice 1's on
+    (:data:`OLDEST_READABLE_VERSION`). Every method that writes raises
+    :class:`~vanthor.core.errors.StorageError`, and so does a read of a
+    version this code has no statement for.
     """
 
     def __init__(
@@ -336,12 +378,17 @@ class SQLiteAgentStore:
         *,
         busy_timeout_seconds: float = DEFAULT_BUSY_TIMEOUT_SECONDS,
         clock: Callable[[], datetime] = _now,
+        read_only: bool = False,
     ) -> None:
         self._database = SQLiteDatabase(
-            path, busy_timeout_seconds=busy_timeout_seconds, label="agent database"
+            path,
+            busy_timeout_seconds=busy_timeout_seconds,
+            label="agent database",
+            read_only=read_only,
         )
         self._clock = clock
-        self._database.prepare()
+        if not read_only:
+            self._database.prepare()
 
     @property
     def path(self) -> Path:
@@ -350,10 +397,12 @@ class SQLiteAgentStore:
     # ================================================================ agents
     def get_agent(self, scope: Scope, agent_id: str) -> AgentRecord | None:
         with self._database.transaction(write=False) as connection:
+            readable_version(self._database, connection)
             return _get_agent(connection, scope, agent_id)
 
     def list_agents(self, scope: Scope) -> tuple[AgentRecord, ...]:
         with self._database.transaction(write=False) as connection:
+            readable_version(self._database, connection)
             rows = connection.execute(
                 _SQL_LIST_AGENTS, (scope.user_id, scope.workspace_id)
             ).fetchall()
@@ -522,7 +571,7 @@ class SQLiteAgentStore:
 
     def get_task(self, scope: Scope, task_id: str) -> TaskRecord | None:
         with self._database.transaction(write=False) as connection:
-            return _get_task(connection, scope, task_id)
+            return read_task(self._database, connection, scope, task_id)
 
     def list_tasks(
         self,
@@ -533,11 +582,15 @@ class SQLiteAgentStore:
         limit: int = 50,
     ) -> tuple[TaskRecord, ...]:
         _check_limit(limit)
+        values = (scope.user_id, scope.workspace_id, status, status, agent_id, agent_id, limit)
         with self._database.transaction(write=False) as connection:
-            rows = connection.execute(
-                _SQL_LIST_TASKS,
-                (scope.user_id, scope.workspace_id, status, status, agent_id, agent_id, limit),
-            ).fetchall()
+            version = readable_version(self._database, connection)
+            if version == 7:
+                rows = connection.execute(_SQL_LIST_TASKS_V7, values).fetchall()
+            elif version == 8:
+                rows = connection.execute(_SQL_LIST_TASKS_V8, values).fetchall()
+            else:
+                rows = connection.execute(_SQL_LIST_TASKS, values).fetchall()
         return tuple(_task_record(scope, row) for row in rows)
 
     def next_due(
@@ -566,7 +619,9 @@ class SQLiteAgentStore:
                 None,
             )
             cursor.close()
-            return None if found is None else _get_task(connection, scope, found)
+            if found is None:
+                return None
+            return read_task(self._database, connection, scope, found)
 
     def claim(
         self,
@@ -771,9 +826,22 @@ class SQLiteAgentStore:
                 now,
             )
             ended = _get_task(connection, scope, task_id)
+            # A task that failed because it was handed back too often never
+            # ran: every start ended before a first model call (the stop
+            # file, a budget with no room). A `failed` trigger is about work
+            # that was tried and went wrong, and its follow-up would be
+            # queued into the same stop or the same empty budget. So nothing
+            # fires, and nothing is recorded as skipped: no trigger was due.
+            # A person who retries the task gets its triggers when that run
+            # ends.
+            never_ran = status == "failed" and error_code == HANDED_BACK_TOO_OFTEN
             # The ending and what it sets off are one write: a follow-up
             # can't exist without the ending it follows, or the other way.
-            fired, notices = fire_triggers(self._database, connection, scope, ended, now)
+            fired, notices = (
+                ((), ())
+                if never_ran
+                else fire_triggers(self._database, connection, scope, ended, now)
+            )
             return Finished(
                 accepted=True,
                 task=ended,
@@ -929,6 +997,7 @@ class SQLiteAgentStore:
     ) -> tuple[RunRecord, ...]:
         _check_limit(limit)
         with self._database.transaction(write=False) as connection:
+            readable_version(self._database, connection)
             rows = connection.execute(
                 _SQL_LIST_RUNS,
                 (scope.user_id, scope.workspace_id, agent_id, agent_id, task_id, task_id, limit),
@@ -938,6 +1007,7 @@ class SQLiteAgentStore:
     def metrics(self, scope: Scope, *, agent_id: str | None = None) -> tuple[AgentMetrics, ...]:
         key = (scope.user_id, scope.workspace_id)
         with self._database.transaction(write=False) as connection:
+            readable_version(self._database, connection)
             agents = [
                 str(row[0])
                 for row in connection.execute(_SQL_LIST_AGENTS, key).fetchall()
@@ -964,6 +1034,52 @@ def has_agent_tables(path: Path) -> bool:
     database = SQLiteDatabase(path, label="agent database")
     with database.transaction(write=False) as connection:
         return connection.execute(_SQL_TABLE_EXISTS, ("agent_tasks",)).fetchone() is not None
+
+
+def readable_version(database: SQLiteDatabase, connection: Connection) -> int:
+    """The schema version a look reads ``connection``'s database at.
+
+    A store that brought its database up to date reads the latest, and is
+    not asked twice. One that only looks (``read_only``) reads the file as
+    it is: this returns the version it has, and raises
+    :class:`~vanthor.core.errors.StorageError` for one this code has no
+    statements for. Asked inside the transaction that reads, so that a
+    migration by another process can't come between the question and the
+    read.
+    """
+    if not database.read_only:
+        return LATEST_VERSION
+    version = schema_version(connection)
+    if version > LATEST_VERSION:
+        raise StorageError(
+            f"the agent database at {database.path} has schema version {version}, and this "
+            f"VANTHOR only knows versions up to {LATEST_VERSION}: upgrade VANTHOR to use it"
+        )
+    if version not in {OLDEST_READABLE_VERSION, 8, LATEST_VERSION}:
+        # No statement here was written for this version. Guessing which
+        # columns it has is how a reader shows wrong rows, so it says what
+        # brings the file up to date instead.
+        raise StorageError(
+            f"the agent database at {database.path} has schema version {version}, which this "
+            "VANTHOR can't read without bringing it up to date. A command that changes "
+            "something does that, for example `vanthor agents run-due`"
+        )
+    return version
+
+
+def read_task(
+    database: SQLiteDatabase, connection: Connection, scope: Scope, task_id: str
+) -> TaskRecord | None:
+    """One task, for a look: read at the schema version the database has."""
+    version = readable_version(database, connection)
+    key = (scope.user_id, scope.workspace_id, task_id)
+    if version == 7:
+        row = connection.execute(_SQL_GET_TASK_V7, key).fetchone()
+    elif version == 8:
+        row = connection.execute(_SQL_GET_TASK_V8, key).fetchone()
+    else:
+        row = connection.execute(_SQL_GET_TASK, key).fetchone()
+    return None if row is None else _task_record(scope, row)
 
 
 # ---------------------------------------------------------------- shared with the schedules
@@ -1069,8 +1185,9 @@ def fire_triggers(
 
     A task that is ``completed`` or ``failed`` has ended. One that went back
     to the queue has not, and one a person cancelled never sets anything
-    off. For each trigger that matches, one task is queued for its agent, or
-    nothing is and a ``trigger.skipped`` record says why:
+    off. (Neither does one that failed without ever having run: ``finish``
+    does not ask for it.) For each trigger that matches, one task is queued
+    for its agent, or nothing is and a ``trigger.skipped`` record says why:
 
     * the chain is as deep as it may be, or has as many tasks as it may;
     * the agent the task would be for is disabled or gone.

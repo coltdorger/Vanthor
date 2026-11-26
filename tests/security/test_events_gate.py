@@ -32,6 +32,7 @@ import pytest
 
 from tests.plugin_helpers import EXAMPLE_PLUGIN, LEAKY_BODY, SECRET_NAME, leaky_manifest
 from vanthor.memory.agents import MAX_CHAIN_DEPTH, MAX_CHAIN_TASKS, MAX_TRIGGERS_PER_SOURCE
+from vanthor.security.secrets import RESERVED_VARIABLES
 
 REPO = Path(__file__).resolve().parents[2]
 SRC = REPO / "src" / "vanthor"
@@ -53,7 +54,11 @@ class Vanthor:
         self.env = {
             key: value
             for key, value in os.environ.items()
-            if not key.startswith(("VANTHOR_", "ANTHROPIC_", "OPENAI_"))
+            # Nothing of the harness's own configuration, and none of its
+            # credentials: each is a value the run would remove from what it
+            # stores, whatever happens to be set where the tests run.
+            if not key.startswith(("VANTHOR_", "ANTHROPIC_", "OPENAI_", "OLLAMA_"))
+            and key not in RESERVED_VARIABLES
         } | {
             "VANTHOR_DB_PATH": str(self.db),
             "VANTHOR_WORKSPACE_ID": "ops",
@@ -130,8 +135,7 @@ def test_a_chain_of_triggers_runs_to_its_end_in_processes_nobody_watches(vanthor
     assert two["chain_root"] == three["chain_root"] == first
     # Each follow-up was asked what its trigger says, and answered that.
     answers = [vanthor.shown("agents", "task", task["id"])["result"] for task in (one, two, three)]
-    assert "425" in answers[0] and "7" in answers[1] and "6" in answers[2]
-    assert "425" not in answers[1] and "425" not in answers[2]
+    assert answers == ["The result is 425.", "The result is 7.", "The result is 6."]
     # Each run left a log that a later process reads.
     for task in (one, two, three):
         log = vanthor.shown("agents", "log", task["id"])
@@ -335,7 +339,13 @@ def test_only_the_workers_sink_writes_a_run_log():
     openers = {
         relative(path) for path in sources() if "open_log(" in path.read_text(encoding="utf-8")
     }
-    assert openers == {"cli/runlog.py", "cli/worker.py", "cli/agents.py"}
+    # Only the worker opens the log that can be written. `agents log` reads
+    # with one that can't (the review's M3).
+    assert openers == {"cli/runlog.py", "cli/worker.py"}
+    readers = {
+        relative(path) for path in sources() if "read_log(" in path.read_text(encoding="utf-8")
+    }
+    assert readers == {"cli/runlog.py", "cli/agents.py"}
     # What it stores has been through the function that cleans and then cuts.
     sink = (SRC / "cli" / "runlog.py").read_text(encoding="utf-8")
     assert sink.count("stored_data(") == 1 and "redactor" in sink

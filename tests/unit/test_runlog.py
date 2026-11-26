@@ -19,6 +19,7 @@ from pydantic import SecretStr, ValidationError
 from vanthor.cli.runlog import (
     LOG_BUSY_TIMEOUT_SECONDS,
     MAX_WAITING,
+    RETRY_PAUSES_SECONDS,
     RunLogSink,
     event_line,
     open_log,
@@ -38,6 +39,7 @@ from vanthor.memory.runlog import (
     WITHHELD_NUMBER,
     EventRow,
     InvalidEvent,
+    RowsRefused,
     RunLog,
     StoredEvent,
     stored_data,
@@ -45,7 +47,7 @@ from vanthor.memory.runlog import (
 from vanthor.memory.sqlite_agents import SQLiteAgentStore
 from vanthor.memory.sqlite_runlog import SQLiteRunLog, has_run_log_table
 from vanthor.observability.events import Event, EventType
-from vanthor.security.secrets import REDACTED, redact, redactor
+from vanthor.security.secrets import REDACTED, RESERVED_VARIABLES, redact, redactor
 
 SCOPE = Scope(user_id="local", workspace_id="alpha")
 OTHER = Scope(user_id="local", workspace_id="beta")
@@ -252,7 +254,10 @@ def test_a_prepared_redactor_is_redact():
 
 
 def test_what_a_background_run_must_never_store(monkeypatch):
-    for name in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+    # All of them, not the ones this test goes on to set: whichever is set
+    # where the tests run (CLAUDE_CODE_OAUTH_TOKEN in an agent's own shell)
+    # would be one more value in the sets below.
+    for name in RESERVED_VARIABLES:
         monkeypatch.delenv(name, raising=False)
     broker = SimpleNamespace(known_values=lambda: frozenset({"broker-secret-value"}))
     settings = SimpleNamespace(anthropic_api_key=SecretStr("settings-key-value"))
@@ -345,12 +350,29 @@ def test_the_store_refuses_rows_past_the_end_of_one_runs_log(log, agents):
     assert len(log.list_events(SCOPE, held.task.id)) == MAX_RUN_EVENTS + 1
 
 
-def test_the_same_event_twice_is_a_storage_error_and_nothing_of_it_is_written(log, agents):
+def test_the_same_event_twice_is_a_storage_error_and_only_that_row_is_left_out(log, agents):
+    """L2 of slice 3's review. It used to be: the whole write is undone. One
+    row whose place is taken then cost a run every row written with it, and
+    every later write too, because the row stayed in what was tried again."""
     held = claim(agents)
-    log.append(SCOPE, held.task.id, 1, held.lease_token, [row(0)])
-    with pytest.raises(StorageError):
-        log.append(SCOPE, held.task.id, 1, held.lease_token, [row(1), row(0)])
-    assert [e.seq for e in log.list_events(SCOPE, held.task.id)] == [0]
+    log.append(SCOPE, held.task.id, 1, held.lease_token, [row(0, {"first": True})])
+    with pytest.raises(StorageError) as refused:
+        log.append(
+            SCOPE,
+            held.task.id,
+            1,
+            held.lease_token,
+            [row(1), row(0, {"first": False}), row(2), row(1), row(3)],
+        )
+    # Still a storage error, and it says which rows: the two whose sequence
+    # numbers were taken (one before this write, one by this write itself).
+    assert isinstance(refused.value, RowsRefused) and refused.value.refused == (0, 1)
+    assert refused.value.code == "run_log_rows_refused"
+    assert "2 event(s) of run 1" in refused.value.message
+    events = log.list_events(SCOPE, held.task.id)
+    assert [e.seq for e in events] == [0, 1, 2, 3]
+    # The row that was there first is the one that stays.
+    assert events[0].data == {"first": True}  # type: ignore[union-attr]
 
 
 def test_one_bad_row_does_not_keep_the_others_from_being_read(log, agents, db):
@@ -410,8 +432,18 @@ def held(agents: SQLiteAgentStore) -> Claim:
     return claim(agents)
 
 
-def sink(log: RunLog, held: Claim, *secrets: str) -> RunLogSink:
-    return RunLogSink(log, SCOPE, held, lambda: frozenset(secrets))
+class Ticks:
+    """The time a sink measures its pauses with: it passes when a test says so."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def sink(log: RunLog, held: Claim, *secrets: str, **options) -> RunLogSink:
+    return RunLogSink(log, SCOPE, held, lambda: frozenset(secrets), **options)
 
 
 def test_the_sink_writes_before_a_long_step_after_a_result_and_at_the_end(held):
@@ -466,14 +498,19 @@ def test_the_sink_cleans_with_the_secrets_of_the_moment(held):
     assert "new line" not in texts[2] and REDACTED in texts[2]
 
 
-def test_a_write_the_database_refuses_is_tried_again_with_the_next(held):
-    recording = Recording()
-    stored = sink(recording, held)
+def test_a_write_the_database_refuses_is_tried_again_later(held):
+    """It used to be tried again at the very next write point. Since L1 of
+    slice 3's review that is after a pause: here the pause has passed each
+    time (the next test is about the pause itself)."""
+    recording, time_ = Recording(), Ticks()
+    stored = sink(recording, held, monotonic=time_)
     recording.failing = True
     stored.handle(event(0, EventType.MODEL_INVOKED))
+    time_.now += RETRY_PAUSES_SECONDS[0]
     stored.handle(event(1, EventType.MODEL_INVOKED))
     assert recording.calls == 2 and recording.writes == []
     recording.failing = False
+    time_.now += RETRY_PAUSES_SECONDS[1]
     stored.handle(event(2, EventType.MODEL_INVOKED))
     assert [r.seq for r in recording.rows] == [0, 1, 2]
     assert stored.close() is None and stored.lost == 0
@@ -511,17 +548,24 @@ def test_only_so_many_events_wait_for_a_write_that_keeps_failing(held):
 
 
 def test_a_run_with_more_events_than_one_log_holds_is_cut_and_says_so(held):
+    """Since L8 of slice 3's review the last place of a log is kept for the
+    event that ends the run, so one event fewer of the others is stored than
+    before: 8 of these are left out where it used to be 7."""
     recording = Recording()
     stored = sink(recording, held)
     for seq in range(MAX_RUN_EVENTS + 7):
         stored.handle(event(seq))
-    assert stored.left_out == 7
+    assert stored.left_out == 8
+    stored.handle(event(MAX_RUN_EVENTS + 7, EventType.EXECUTION_COMPLETED, iterations=3))
+    assert stored.left_out == 8
     # Not a failure of storing: nothing is reported, the log itself says it.
     assert stored.close() is None
     rows = recording.rows
     assert len(rows) == MAX_RUN_EVENTS + 1
-    assert rows[-1].type == LOG_CUT and rows[-1].seq == MAX_RUN_EVENTS + 7
-    assert json.loads(rows[-1].data) == {"left_out": 7, "lost": 0}
+    # The log still says how its run ended, and then that it is not whole.
+    assert rows[-2].type == "execution.completed" and rows[-2].seq == MAX_RUN_EVENTS + 7
+    assert rows[-1].type == LOG_CUT and rows[-1].seq == MAX_RUN_EVENTS + 8
+    assert json.loads(rows[-1].data) == {"left_out": 8, "lost": 0}
 
 
 def test_a_run_with_more_text_than_one_log_holds_is_cut(held):

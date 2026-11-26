@@ -603,6 +603,12 @@ class SQLiteDatabase:
 
     Shared by the stores that keep their tables in the file. It never keeps a
     connection open. ``label`` is how error messages name the file.
+
+    ``read_only`` is for a command that only looks (ADR-0020, section 11.7):
+    such a database opens no write transaction, and its connections are told
+    by SQLite itself to change nothing (``PRAGMA query_only``). Its owner
+    does not call :meth:`prepare`, so the file is read at the schema version
+    it has.
     """
 
     def __init__(
@@ -611,10 +617,16 @@ class SQLiteDatabase:
         *,
         busy_timeout_seconds: float = DEFAULT_BUSY_TIMEOUT_SECONDS,
         label: str = "session database",
+        read_only: bool = False,
     ) -> None:
         self._path = Path(path)
         self._busy_timeout = busy_timeout_seconds
         self._label = label
+        self._read_only = read_only
+
+    @property
+    def read_only(self) -> bool:
+        return self._read_only
 
     @property
     def path(self) -> Path:
@@ -622,6 +634,8 @@ class SQLiteDatabase:
 
     def prepare(self) -> None:
         """Create the directory and file if needed and bring the schema up to date."""
+        if self._read_only:
+            raise StorageError(f"the {self._label} at {self._path} was opened for reading only")
         try:
             # Private to the user where the platform has file modes. An
             # existing directory keeps the mode its owner gave it.
@@ -642,6 +656,13 @@ class SQLiteDatabase:
         SQLite message is kept (``database is locked``, ``file is not a
         database``): it names the problem and never contains stored text.
         """
+        if self._read_only:
+            if write:
+                raise StorageError(f"the {self._label} at {self._path} was opened for reading only")
+            if not self._path.is_file():
+                # Connecting would create an empty file, and a look creates
+                # nothing.
+                raise StorageError(f"there is no {self._label} at {self._path}")
         try:
             # isolation_level=None is autocommit: transactions begin and end
             # only where this module says so.
@@ -649,6 +670,8 @@ class SQLiteDatabase:
                 sqlite3.connect(self._path, timeout=self._busy_timeout, isolation_level=None)
             ) as connection:
                 connection.execute("PRAGMA foreign_keys = ON")
+                if self._read_only:
+                    connection.execute("PRAGMA query_only = ON")
                 connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 try:
                     yield connection
@@ -892,6 +915,12 @@ class SQLiteSessionStore:
             # a conversation doesn't depend on a pragma being switched on.
             connection.execute(_SQL_DELETE_MESSAGES_FROM, (*key, 0))
             return connection.execute(_SQL_DELETE_SESSION, key).rowcount > 0
+
+
+def schema_version(connection: sqlite3.Connection) -> int:
+    """The schema version of the database ``connection`` is open on. For a
+    store that reads a database it has not brought up to date."""
+    return _user_version(connection)
 
 
 def _user_version(connection: sqlite3.Connection) -> int:

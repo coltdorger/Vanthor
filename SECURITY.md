@@ -86,6 +86,14 @@ message. Don't open a public issue. Include reproduction steps and the affected 
   characters, or one a tool transformed (encoded, reversed, split) is stored as it came.
   Private data that is not a secret is stored. There is no way to prune the log yet
   (slice 4).
+- **A task's objective is stored as it was typed.** The event log holds the objective with
+  known secrets removed, and `agent_tasks.objective` holds the text itself: it is what the
+  model is given. Don't paste a secret into an objective.
+- **A background run's `--events-file` and console lines are cleaned like its stored log**,
+  and not cut. So is the events file of `vanthor run`. The console and the printed answer
+  of `vanthor run` are not: a person is at that terminal. A secret that arrives split over
+  two pieces of streamed text (`vanthor run --stream`) is in the events file in two halves,
+  and whole and cleaned in the event that ends the run.
 - **The stored event log is not evidence.** It has no hash chain, and anyone who can edit
   the database can change it without a trace. What a run was allowed to do is in the audit
   log.
@@ -157,10 +165,17 @@ message. Don't open a public issue. Include reproduction steps and the affected 
   that goes looking). With `in_process`, code can read the whole environment itself. The broker
   is the supported way to get a secret, and it leaves a record.
   Redaction removes copies of values a run handed out from tool results: plain, JSON-escaped
-  (once or twice), percent-encoded and `repr()`-escaped, searched in the whole result before
-  it is cut to size. It does not catch a value transformed another way (base64, split,
-  reversed), a value a tool sends over the network itself, or a secret the harness never
-  handed out. A value shorter than 8 characters is not handed out at all. A tool that calls
+  (once or twice, also with upper case `\uXXXX` escapes and with `/` written `\/`),
+  percent-encoded and `repr()`-escaped, searched in the whole result before it is cut to
+  size. It does not catch a value transformed another way, a value a tool sends over the
+  network itself, or a secret the harness never handed out. Known forms that are **not**
+  caught:
+  - base64 or any other encoding, the value reversed, or split over two texts;
+  - HTML entities (`&amp;`, `&quot;`, `&lt;` for the characters of the value);
+  - another Unicode normalization form: a value stored composed (NFC, `ä` as one character)
+    is not found decomposed (NFD, `a` and a combining mark), and the other way around;
+  - a secret made of digits that arrives as a number with a decimal point inside it
+    (`48151.62342` for `4815162342`). A number that holds the digits unbroken is withheld. A value shorter than 8 characters is not handed out at all. A tool that calls
   `reveal()` holds the string.
 - **Secrets come from the environment only.** They are visible to the process, its children
   and, on most systems, the same user's other processes. There is no keyring or encrypted store

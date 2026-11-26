@@ -100,10 +100,20 @@ def clock(monkeypatch) -> Clock:
     def schedule_store(path: Path) -> SQLiteScheduleStore:
         return SQLiteScheduleStore(path, clock=clock)
 
-    for module in (worker, agents_cli, schedules_cli):
+    def agent_reader(path: Path) -> SQLiteAgentStore:
+        return SQLiteAgentStore(path, clock=clock, read_only=True)
+
+    def schedule_reader(path: Path) -> SQLiteScheduleStore:
+        return SQLiteScheduleStore(path, clock=clock, read_only=True)
+
+    for module in (worker, agents_cli):
         monkeypatch.setattr(module, "open_store", agent_store)
-    for module in (worker, agents_cli, schedules_cli):
+    for module in (worker, schedules_cli):
         monkeypatch.setattr(module, "open_schedule_store", schedule_store)
+    # The stores a command looks with (slice 3's review, M3) tell the same time.
+    for module in (worker, agents_cli, schedules_cli):
+        monkeypatch.setattr(module, "read_store", agent_reader)
+        monkeypatch.setattr(module, "read_schedule_store", schedule_reader)
     return clock
 
 
@@ -1045,18 +1055,33 @@ def test_enabling_an_agent_names_the_schedules_that_fire_at_the_next_look(clock)
     code, _out, err = tty("agents", "enable", "reporter", answer="no\n")
     assert code == EXIT_EXECUTION_FAILED
     before, question = err.split("Enable agent reporter", 1)
+    # Since the review of slice 3 (L4) the question also names what is enabled
+    # and not due yet. The schedule that is switched off is still not named.
     assert before.splitlines() == [
         "  schedule tick (every 15m (on the UTC grid: every multiple of it since 1970-01-01 "
-        "00:00 UTC)) is due: it queues a task at the next look"
+        "00:00 UTC)) is due: it queues a task at the next look",
+        "  schedule morning (daily 06:00 UTC) is enabled: it queues a task for this agent "
+        "each time it is due",
     ]
-    assert "the 1 schedule(s) above each queue a task the next time a worker looks" in question
+    assert (
+        "the 1 schedule(s) above that are due each queue a task the next time a worker looks"
+        in question
+    )
     assert run_due()[1]["fired"] == []  # not enabled: the answer was no
     ok("agents", "enable", "reporter", "--yes")
     assert [fired["schedule"] for fired in run_due()[1]["fired"]] == ["tick"]
     # With nothing owed the question is the short one.
     ok("agents", "disable", "reporter")
     code, _out, err = tty("agents", "enable", "reporter", answer="no\n")
-    assert "schedule" not in err and "nobody watching." in err
+    before, question = err.split("Enable agent reporter", 1)
+    assert "schedule" not in question and "nobody watching." in question
+    # Named all the same (L4 of slice 3's review): they are enabled, and
+    # none of them is due.
+    assert [line.split(" (")[0] for line in before.splitlines()] == [
+        "  schedule morning",
+        "  schedule tick",
+    ]
+    assert all("is enabled: it queues a task" in line for line in before.splitlines())
 
 
 def test_a_ctrl_c_between_the_claim_and_the_runs_own_handler_still_ends_the_run(waits, monkeypatch):

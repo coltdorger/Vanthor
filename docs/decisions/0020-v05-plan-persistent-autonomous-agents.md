@@ -735,7 +735,8 @@ One new table, `agent_schedules`, three new columns on `agent_tasks` (`dedupe_ke
 `schedule_id`, `scheduled_for`) and the two partial unique indexes. Migration 7 is merged now,
 so it is not touched: this is a new migration, and a database from slice 1 is upgraded in
 place by the first `agents` command that opens its store (the worker, a change, or one of
-slice 1's views, which have always opened it). A test builds a real version-7 database with
+slice 1's views, which have always opened it; since section 11.7 a view reads it as it is
+and only a command that writes upgrades it). A test builds a real version-7 database with
 tasks in it and upgrades it. `schedule list` and `schedule show` treat a database without the
 table as having no schedules and change nothing.
 
@@ -927,7 +928,8 @@ recognises half a secret. Making it one function means no caller can get the ord
 a test puts a secret across the cut to show it.
 
 `clean` is `security.secrets.redactor(values)`, the broker's own redaction (every form
-`secret_forms` knows: as it is, JSON-escaped once and twice, percent-encoded, `repr`). The
+`secret_forms` knows: as it is, JSON-escaped once and twice, percent-encoded, `repr`; section
+11.7, L7 has what was added and what is still not caught). The
 values are **every secret the workspace's broker could hand to any tool**
 (`EnvironmentSecretBroker.known_values()`, not only the ones a tool was handed in this run)
 **plus the harness's own credentials** (the reserved provider variables and the configured
@@ -944,6 +946,11 @@ turned the dependency rule around for one function call.
 (`agent_tasks.result`, `error_message`, slice 1) were stored as the model wrote them. They are
 now taken whole, cleaned, and then cut to their limits. This changes slice 1's behaviour:
 decision 30.
+
+**The objective itself is not cleaned where it is a task.** The log's first event holds the
+objective cleaned, and `agent_tasks.objective` holds it as a person typed it: that row is
+what the worker gives the model, and a task whose text was changed would be another task. A
+secret pasted into an objective is therefore in the database, in the task's row.
 
 **What redaction can't do.** It removes the values it knows. A secret the broker was never
 told about (pasted into an objective, read from a file by a tool) is text like any other.
@@ -967,7 +974,7 @@ long or have an effect (a model call, an authorized tool call), after each tool 
 at the end. So a worker that dies leaves the log up to the step it died in, which is the part
 anyone wants to read, without one transaction per event. The log's writes wait at most one
 second for the database (they happen on the run's own time). A write that fails is tried
-again with the next. What could not be written by the end is counted, said in the log's last
+again later, after a pause (section 11.7, L1). What could not be written by the end is counted, said in the log's last
 row, reported by the worker (exit 1), and marked in the summary (`"events_stored": false`).
 The task's own outcome is untouched.
 
@@ -1079,6 +1086,11 @@ would be wrong more often than the bound is reached. Instead a bound that is rea
 **loud**: a `trigger.skipped` record, a count on the trigger, an error line, and exit code 1
 for that start. Decision 26.
 
+**A task that never ran sets nothing off.** A task that was handed back before its first
+model call as often as it may be ends as `failed` with `handed_back_too_often`. No trigger
+fires for it, also not a `failed` or `any` one, and nothing is recorded as skipped (section
+11.7, L3).
+
 **A disabled target agent gets nothing.** The trigger is skipped and recorded
 (`target_unavailable`), said by the worker, and is *not* an error: a person's own switch is
 not news. Unlike a schedule (decision 19), nothing is owed when the agent is enabled again.
@@ -1101,8 +1113,9 @@ follow-up is queued, not run: the stop file holds it like every other task.
 Two new tables, `agent_triggers` and `agent_run_events`. Four new columns on `agent_tasks`
 (`trigger_id`, `source_task_id`, `chain_root`, `chain_depth`), the unique partial index on
 (`trigger_id`, `source_task_id`) and an index on `chain_root`. A database from slice 2 is
-upgraded in place by the first `agents` command that opens its store, and a test builds a
-real version-8 database with a task in it and upgrades it. `trigger list`, `trigger show` and
+upgraded in place by the first `agents` command that **changes** something, and a test builds
+a real version-8 database with a task in it and upgrades it. A command that only looks reads
+an older database as it is (section 11.7, M3). `trigger list`, `trigger show` and
 `trigger disable` treat a database without the table as having no triggers and change
 nothing.
 
@@ -1120,6 +1133,127 @@ processes.** The mock provider that a separate process can use only ever calls `
 so the gate test puts the workspace's secret in a knowledge document that the mock quotes.
 The path from a tool result into an event is covered below that, by the sink's tests with
 the real redactor. And nothing was tried with a real model.
+
+#### 11.7 Review fixes (slice 3)
+
+The review of PR #65 found three things a person would have met and a list of smaller ones.
+The three share a shape: **slice 3 drew a line (no secret is stored, looking changes
+nothing) and one door next to the line was left as it had been.**
+
+**M1. A background run's `--events-file` held the secrets its stored log refused.** The same
+events went to the cleaned log in the database and, raw, to a JSONL file next to it. With a
+provider key in the environment and a document that quotes it, the value was in
+`execution.completed.result` of the file.
+
+- *The events file and the console of a background run are cleaned with the stored log's
+  cleaner.* `cli/runlog.CleanedSink` wraps the `JsonlSink` and the `ConsoleSink` of
+  `run-due` and `work`. It calls `memory.runlog.cleaned_data`, which is `stored_data`'s walk
+  (every string, every key, a number made of a secret's digits, then the whole text once
+  more) **without the cut**: how long a line of a file may be is its reader's business. The
+  console is wrapped too because a background run's stderr is what cron mails.
+- *Where it lives.* `observability` may not import `security` (AGENTS.md section 5), so the
+  sinks stay as they are and the wrapper is in `cli/runlog.py`, the one module where the log
+  and the redaction already meet.
+- *`vanthor run --events-file` is cleaned the same way.* It was cheap (the broker is in
+  scope) and it only removes more than v0.4 did: v0.4 redacted tool results of secrets
+  handed out in that run, and the file now also loses a provider key quoted in an error and
+  a workspace secret in an answer. **Not changed: the console and the printed answer of
+  `vanthor run`.** A person is at that terminal, and the answer they asked for is printed as
+  the model wrote it. Cleaning the progress lines above an uncleaned answer would be a
+  promise the command does not keep.
+- **Tradeoff and limit:** a piece of streamed text (`model.delta`, only with `vanthor run
+  --stream`) is cleaned as the piece it is, so a secret split over two pieces is in the file
+  in two halves. The whole text in `execution.completed` is cleaned. Dropping the pieces
+  from the file would have changed what v0.4's file contains. A background run does not
+  stream.
+
+**M2. A test depended on the environment it ran in.** `test_what_a_background_run_must_never_store`
+removed three of the six reserved variables and compared sets, so it failed wherever
+`CLAUDE_CODE_OAUTH_TOKEN`, `OLLAMA_API_KEY` or `AZURE_OPENAI_API_KEY` was set (an agent's own
+shell). It removes all of `RESERVED_VARIABLES` now, and so do the fixtures of the other tests
+of this slice, in-process and in real processes.
+
+**M3. Commands that only look migrated an older database.** The docstring said looking must
+not migrate, and the store's constructor migrated. `agents list`, `log`, `task` and
+`schedule list` took a database from 8 to 9, and `trigger add` and `enable` did so and then
+failed.
+
+- *A store can be opened for reading only.* `SQLiteAgentStore`, `SQLiteScheduleStore`,
+  `SQLiteTriggerStore` and `SQLiteRunLog` take `read_only=True`. Such a store does not call
+  `prepare()`, opens no write transaction (a method that writes raises), and its connections
+  are told `PRAGMA query_only = ON`, so SQLite itself refuses a statement that changes
+  something. It creates no file.
+- *It reads an older database as it is.* This was the choice to make. Migrations 8 and 9
+  only **added** columns to `agent_tasks`, each with a constant default, and tables. So a
+  reader of a version 7 or 8 database selects that default where the column is not there
+  yet (`'' AS trigger_id`, `0 AS chain_depth`) and gets exactly the row the migration would
+  produce. A test compares the two. That is four more statements, constants like every
+  other, chosen by the schema version read inside the same transaction as the rows.
+- **The alternative** was to refuse: "this database is at version 8, run a command that
+  changes something". It is less code, and it is what the reader still does for a version
+  it has no statements for. I did not choose it as the general answer because it turns
+  every `agents list` after an upgrade of VANTHOR into an error whose fix is "run something
+  that writes", and the nearest such command (`run-due`) runs tasks. **The cost of what I
+  chose:** whoever writes migration 10 has to decide how a version 9 database is read, and
+  a test fails until they do. If a migration ever changes what a column means, reading as
+  it is stops being safe and that version must be refused.
+- *Commands that change something look first and write last.* `trigger add | update |
+  enable`, `schedule add | update | enable`, `agents update | enable | enqueue | cancel |
+  retry` and `run-due --agent` do their usage checks, their lookups, their preview and their
+  question with the reading store, and open the writing store (which migrates) only for the
+  write. A typo, a refusal or a "no" leaves the schema version where it was. Tests hold
+  versions 7 and 8 in place for each read command and each way a change can end early.
+
+**The smaller ones.**
+
+- **L1. A write to the log that failed is not tried again at once.** Each attempt can wait
+  a second for a locked database, and it was made at every write point: a second before
+  every model call and tool call. After a failure the sink now leaves out its write points
+  for 2, 5, 15 and then 30 seconds (longer with each failure in a row), keeps the events in
+  memory, and always tries when the run ends. **Tradeoff:** a worker that dies during a
+  pause leaves a log that ends up to 30 seconds earlier than it could have.
+- **L2. One row the database refuses costs only itself.** A row whose sequence number was
+  already in the log made the whole write fail, stayed among the waiting rows, and so failed
+  every later write: the run kept nothing after it. The insert is `INSERT OR IGNORE` now,
+  the store counts what each statement changed and raises `RowsRefused` **after** the write
+  with the numbers it left out, and the sink counts those as lost. An error raised after a
+  successful write is unusual. The other way to say "these rows are missing" was a new
+  return type for `append`, and the error keeps the rule that a storage problem is never
+  silent.
+- **L3. A task that was handed back too often sets off no trigger.** I agree with the
+  review. Such a task never ran, the usual reasons are a stop file or a budget with no room,
+  and a `failed` trigger would queue its follow-up into that same stop. It is treated like a
+  cancelled task: nothing fires and nothing is recorded as skipped. If a person retries it,
+  its triggers apply to how that run ends.
+- **L4. `agents enable` and `agents update` name what queues work for the agent by itself**
+  before the question: its enabled schedules (those that are due first) and the enabled
+  triggers whose target it is. Giving an agent other tools gives them to every follow-up.
+- **L5. A number JSON can't write is stored as its name.** `NaN` and the infinities became
+  `NaN` and `Infinity` in the stored text and in `agents log --json`, which a strict reader
+  refuses as a whole. They are the strings `"NaN"`, `"Infinity"` and `"-Infinity"` now, when
+  stored and when a row from before is read.
+- **L6. Characters that are printable and draw nothing are spaces on a terminal.** The
+  Braille blank (U+2800) and four Hangul fillers (U+3164, U+115F, U+1160, U+FFA0) pad a line
+  like spaces do, and the rule that shortens a run of spaces did not see them.
+  `terminal_safe` turns each into a space. This list is what was found, not a proof that
+  there is no sixth.
+- **L7. Two more spellings of a secret are removed**: JSON with the hex digits of a
+  `\uXXXX` escape in upper case, and JSON with `/` written `\/`. Both are what other
+  encoders write for the same string, and both cost a plain ASCII secret nothing. **Still
+  not caught**, and listed in SECURITY.md: HTML entities, another Unicode normalization form
+  (NFD for NFC), and a secret of digits that arrives as a number with a decimal point in
+  the middle.
+- **L8.** The last place of a run's log is kept for the event that ends the run, so a log
+  that was cut still says how the run ended. The log's own last row has the time it is
+  written (it had the time of the claim). A run whose claim was lost reports
+  `"events_stored": false`. Two assertions that looked for a digit in an answer compare the
+  whole answer. And this section now says that the raw objective stays in `agent_tasks`
+  (11.1).
+
+**Not changed, for the issue:** a trigger that fails in its own step comes back as a notice
+of kind `failed` and makes the start exit with 1, but leaves no audit record: its savepoint
+was undone, and the record would have been written inside it. It needs a record written
+after the step, like `trigger.skipped`.
 
 ## Alternatives considered
 
@@ -1356,7 +1490,7 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
 - Nothing has been tried with a real model, with cron or with Task Scheduler. The gate test
   starts the worker as cron would (a new process, no terminal), but no schedule was installed.
 - Slice 2: the database gains a table, three columns and two indexes (migration 8). A slice 1
-  database is upgraded in place by the first `agents` command that opens its store.
+  database is upgraded in place by the first `agents` command that writes (section 11.7).
 - Slice 2: every start of the worker now opens one more write transaction (the firing step),
   whether or not anything is scheduled. It is short, and it is one more moment at which two
   workers wait for each other.
@@ -1375,7 +1509,7 @@ Each has a recommendation. Where slice 1 needed an answer it is built the recomm
   a person's enqueue also writes). A schedule of `every 1m` is 1440 tasks and about 5800
   records a day, forever: retention (decision 11) matters sooner with schedules than without.
 - Slice 3: the database gains two tables, four columns and two indexes (migration 9). A
-  slice 2 database is upgraded in place by the first `agents` command that opens its store.
+  slice 2 database is upgraded in place by the first `agents` command that writes (section 11.7).
 - Slice 3: every background run now writes its events to the database: a handful of short
   write transactions per run, each waiting at most a second. A run that publishes more than
   2,000 events or a million characters has a log that ends early and says so.

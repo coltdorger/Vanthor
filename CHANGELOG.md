@@ -134,6 +134,29 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Fixed
 
+- **Review of v0.5 slice 3** (ADR-0020, section 11.7).
+  - **A background run's `--events-file` held the secrets its stored log refused.** The
+    events file and the console lines of `agents run-due` and `agents work` are now cleaned
+    with the same cleaner as the stored log (and not cut). The events file of `vanthor run`
+    is cleaned the same way. The console and the answer of `vanthor run` are unchanged.
+  - **Commands that only look no longer migrate an older database.** `agents list | show |
+    tasks | task | log`, `schedule list | show` and `trigger list | show` read a database of
+    schema version 7 or 8 as it is. Commands that change something check what was typed,
+    show their preview and ask their question first, and bring the database up to date only
+    with the write: a typo or a "no" leaves it as it was.
+  - A write to the stored log that failed is tried again after a pause (2 to 30 seconds)
+    and at the end of the run, not at every model call and tool call.
+  - One stored-log row the database refuses (a sequence number that is taken) is left out
+    by itself. It used to cost the run every event after it.
+  - A task that failed as `handed_back_too_often` never ran and sets off no trigger.
+  - A cut log keeps a place for the event that ends the run, its last row has the time it
+    was written, and a run whose claim was lost reports `"events_stored": false`.
+  - `agents log --json` is strict JSON: a NaN or an infinity is a string.
+  - `terminal_safe` turns five printable characters that draw nothing (U+2800, U+3164,
+    U+115F, U+1160, U+FFA0) into spaces, so a run of them is shortened like a run of spaces.
+  - Redaction also finds a secret in JSON with upper case `\uXXXX` escapes and with `/`
+    written `\/`. SECURITY.md lists the forms it does not find.
+
 - Review fixes for v0.5 slice 1, persistent agents (ADR-0020, section 9, which explains each
   tradeoff):
   - A completed run is no longer lost when the database is busy at the moment its outcome is
@@ -224,6 +247,9 @@ All notable changes to VANTHOR are documented here. The format follows
     `OLLAMA_*` variables can't be mapped to a plugin.
 
 ### Changed
+
+- `agents enable` and `agents update` list, before their question, the enabled schedules
+  of the agent and the enabled triggers that queue work for it.
 
 - **A background task's stored answer and error message are cleaned of secrets** before they
   are stored (ADR-0020, decision 30). An answer in which a model repeated a known secret now

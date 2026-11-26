@@ -85,6 +85,7 @@ from vanthor.cli import budget as budget_cli
 from vanthor.cli import knowledge as knowledge_cli
 from vanthor.cli import plugins as plugins_cli
 from vanthor.cli import policy as policy_cli
+from vanthor.cli import runlog as runlog_cli
 from vanthor.cli import secrets as secrets_cli
 from vanthor.cli import security
 from vanthor.cli import sessions as sessions_cli
@@ -370,7 +371,15 @@ def _cmd_run(
     if verbose:
         events.add(ConsoleSink(err, live_text=args.stream))
     if args.events_file:
-        events.add(JsonlSink(args.events_file))
+        # The file outlives the run, so it is cleaned as a background run's
+        # is: of every secret of the workspace and of the harness's own
+        # credentials. (The console is not: a person is watching it, and the
+        # answer they asked for is printed as the model wrote it.)
+        events.add(
+            runlog_cli.CleanedSink(
+                JsonlSink(args.events_file), secrets_cli.stored_text_secrets(settings, broker)
+            )
+        )
 
     granted = [
         name

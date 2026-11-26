@@ -43,6 +43,7 @@ from vanthor.memory.sqlite_agents import (
     _get_agent,
     _stamp,
     check_objective,
+    readable_version,
     trigger_record,
 )
 from vanthor.memory.sqlite_security import append_record
@@ -115,6 +116,9 @@ class SQLiteTriggerStore:
 
     Creating the store creates the file (and its directory) if needed and
     brings the schema up to date. It never keeps a connection open.
+
+    ``read_only=True`` is the store of a command that only looks: it creates
+    and migrates nothing, and its writing methods raise (ADR-0020, 11.7).
     """
 
     def __init__(
@@ -123,12 +127,17 @@ class SQLiteTriggerStore:
         *,
         busy_timeout_seconds: float = DEFAULT_BUSY_TIMEOUT_SECONDS,
         clock: Callable[[], datetime] = _now,
+        read_only: bool = False,
     ) -> None:
         self._database = SQLiteDatabase(
-            path, busy_timeout_seconds=busy_timeout_seconds, label="agent database"
+            path,
+            busy_timeout_seconds=busy_timeout_seconds,
+            label="agent database",
+            read_only=read_only,
         )
         self._clock = clock
-        self._database.prepare()
+        if not read_only:
+            self._database.prepare()
 
     @property
     def path(self) -> Path:
@@ -136,12 +145,14 @@ class SQLiteTriggerStore:
 
     def get_trigger(self, scope: Scope, trigger_id: str) -> TriggerRecord | None:
         with self._database.transaction(write=False) as connection:
+            readable_version(self._database, connection)
             return _get_trigger(connection, scope, trigger_id)
 
     def list_stored(
         self, scope: Scope, *, agent_id: str | None = None
     ) -> tuple[TriggerRecord | InvalidTrigger, ...]:
         with self._database.transaction(write=False) as connection:
+            readable_version(self._database, connection)
             rows = connection.execute(
                 _SQL_LIST_TRIGGERS,
                 (scope.user_id, scope.workspace_id, agent_id, agent_id, agent_id),
