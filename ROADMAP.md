@@ -224,7 +224,10 @@ with `--sha256`**, the title never being the model's, a keyed digest in the audi
 verdict holding no proposal back, **what "disagree" means (the same request text, different
 answer text)**, a conflict being a view with nothing stored, conflicting answers shown next
 to each other, a version 13 database read as it is, and **a real model before v0.6 is
-called done** (16, 26 and 42 are still open).
+called done** (16, 26 and 42 are still open). From its review (decisions 59 to 63, and 50
+and 54 amended): **a proposal holding only what a terminal draws**, the store changing no
+character of a proposed text, an answer nobody waits for not being proposed, the gutter, and
+an accepted proposal whose document was removed.
 
 **Agent:** Claude Code. The plan and slice 1 are on `feat/v06-plan` (PR #70), with the fixes
 of its review (ADR-0021, section 14: an unbounded loop of a trigger and a delegation list,
@@ -232,4 +235,5 @@ a held task holding its agent's queue, authority revoked after a delegation, an 
 delegation row, and two flaky tests). Two more decisions for the founder came out of it
 (17 and 18). Slice 2 is on `feat/v06-parallel` and merged into `milestone/v0.6` with its
 review fixes (section 16). Slice 3 is on `feat/v06-verify`, merged with its review fixes
-(section 17.11). Slice 4 is on `feat/v06-context`, not yet reviewed.
+(section 17.11). Slice 4 is on `feat/v06-context`, with the fixes of its review (section
+18.10).

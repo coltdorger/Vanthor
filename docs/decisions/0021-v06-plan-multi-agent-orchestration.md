@@ -1633,7 +1633,8 @@ Agents of one workspace have read the same project knowledge since v0.3. Until t
 only a person could write to it. Slice 4 adds the one way a model's text may get there (a
 proposal that a person decides), and a mark on answers of one task's children that do not
 agree. This section says what was built, what each choice costs, and what neither thing is.
-Fifteen new decisions for the founder are at the end of the list (44 to 58).
+Fifteen new decisions for the founder are at the end of the list (44 to 58), and the review
+of the slice added five more and amended two (18.10).
 
 **What slice 4 is, in one table:**
 
@@ -1710,14 +1711,19 @@ document.
   step of its own (the L1 lesson: a record inside a rolled-back savepoint is no record).
 
 The text is the answer in the form a document has: Unicode-normalized, with invisible
-characters removed, stripped. (Known secrets were already removed when the answer was stored
-as a task's result, as since v0.5.) Then four bounds, each a skip with a record and a reason:
+characters removed, stripped. **Secrets are removed after it is put in that form**, by the
+worker, and the store changes no character afterwards (18.10, H1: the first commit cleaned
+only before, and the form then spelled an obfuscated secret plainly). Then the bounds, each
+a skip with a record and a reason:
 
 | Bound | Reason recorded | Why |
 |---|---|---|
 | Nothing is left after cleaning | `empty` | |
 | Longer than 16,000 characters | `too_long` | A person is to read all of it. It is **not cut to fit**: a text with its end missing is a different text, and a person would accept something its author did not write |
-| A control character other than line feed, tab, form feed | `not_text` | The rule `knowledge add` has for a file: terminal escapes and binary are not text |
+| A character a terminal does not draw: a control other than line feed and tab (form feed too), an unassigned or private-use code point, an unusual space, a variation selector anywhere but one after a symbol | `not_text` | A person's reading is the only control here, so what is stored must be what is printed. Refused, not stripped (18.10, M1) |
+| A document's form would still change the text | `not_canonical` | The store never normalizes a text that was already cleaned of secrets (18.10, H1) |
+| The tree was cancelled, the task that asked is over or went on without the answer | `nobody_waits` | Nobody is going to use the answer. The rule a check has (17.3) (18.10, L2) |
+| The agent that asked is switched off | `asker_disabled` | Switching an agent off should stop what it collects (18.10, L2) |
 | The same text was proposed before in this workspace | `duplicate` | By SHA-256 of the text, whatever was decided about it. A rejected text is not offered again, and a model can't wear a person down by repeating itself |
 | 50 proposals already wait for a person | `queue_full` | A model that produces answers can't fill the database with them, and a list nobody would read protects nothing |
 
@@ -1750,9 +1756,10 @@ Choices in it:
 - **One at a time.** There is no `accept --all` and no setting that accepts by itself. "A
   person's approval per document" would mean little if one keystroke approved fifty.
 - **`--yes` needs `--sha256`.** Where there is no terminal, `--yes` alone would let a script
-  accept an id it listed and never looked at. With `--sha256` (the hash `show` printed, or
-  its first 12 characters or more) the script must at least have looked the proposal up,
-  and what is stored is the text that hash belongs to. This is the slice 3 lesson turned
+  accept an id it listed and never looked at. With `--sha256` (all 64 characters of the hash
+  `show` printed: `list` prints no hash in either form, 18.10, M2) the script must have been
+  sent the proposal's text, and what is stored is the text that hash belongs to. The hash is
+  worked out by the command from the text it prints, not copied from the row (18.10, L1). This is the slice 3 lesson turned
   around: there a model's line was bound to a token the untrusted text could not know, here
   a person's yes is bound to the hash of exactly what they were shown. It does not prove a
   person read the text. Nothing can.
@@ -1818,12 +1825,16 @@ that nobody resolved.
 **"Disagree", decided without a model.** Only children of one task are compared, only
 delegated work (never a check), only work that completed. Two children are *about the same
 thing* when their requests are the same text in canonical form: cleaned, whitespace
-collapsed, case folded (`memory/conflicts.py`, a module with no SQL). Within such a group
-of two or more:
+collapsed, case folded (`memory/conflicts.py`, a module with no SQL). **Answers are compared
+strictly**: only line endings and white space at the end of a line are passed over (18.10,
+L3). The two forms differ on purpose. Calling two requests the same only means their answers
+get compared. Calling two answers the same *hides* a mark, and the lenient form did that to
+`10⁵` and `105`, `H₂O` and `H2O`, `True` and `true`, and code that differs in indentation.
+Within such a group of two or more:
 
 | Kind | Rule |
 |---|---|
-| `answers` | The answers are not all the same text in canonical form |
+| `answers` | The answers are not all the same text (line endings and trailing white space aside) |
 | `verdicts` | The answers are the same text, and of the verdicts the harness read for them one is `accepted` and another `rejected` |
 
 **What the parent is shown.** The members of a group are moved next to each other in the
@@ -1845,7 +1856,7 @@ proposed text, so nobody accepts one of two disagreeing answers without being to
 - **Missed:** two requests that ask the same thing in different words are not seen as the
   same request, so contradicting answers to them are not marked. *No mark is not
   agreement.*
-- **Over-marked:** "4" and "The result is 4." are marked. A mark says "not the same text",
+- **Over-marked:** "4" and "The result is 4." are marked, and so are "Yes" and "yes". A mark says "not the same text",
   not "contradict each other".
 - **Not a conflict here:** one answer that its check rejected. It is shown with its verdict
   already (section 17). `unsure` beside `accepted` is not one either.
@@ -1914,11 +1925,11 @@ versions now tells whoever adds migration 15 to decide again.
 
 #### 18.9 What was tested, and what was not
 
-- `tests/unit/test_shared_context.py` (56 tests): the text rules and bounds, every skip
+- `tests/unit/test_shared_context.py` (56 tests, and 24 more for the review fixes of 18.10): the text rules and bounds, every skip
   reason with its record, the rollback case, accept and reject in one transaction and
   under a changed row, the canonical form, both kinds of conflict, nested trees, and the
   version 13 read.
-- `tests/integration/test_cli_shared_context.py` (18 tests): the commands end to end with
+- `tests/integration/test_cli_shared_context.py` (18 tests, and 8 more for 18.10): the commands end to end with
   the mock provider, including the usage errors, `--yes` without `--sha256`, a wrong hash,
   secrets in an answer, and the JSON shapes.
 - `tests/security/test_context_gate.py` (7 tests): one test runs separate processes nobody
@@ -1936,6 +1947,55 @@ Not shown, and said so:
   cover this slice too (decision 58).
 - That a person reads what they accept.
 - Retention: decided proposals are never pruned. Each is a small row without text.
+
+#### 18.10 Review fixes (slice 4)
+
+An independent review of the first commit of this slice (`f459a46`) found eight things. Each
+is fixed at its cause, with a test that fails without the fix. Five decisions for the
+founder came out of it (50 and 54 amended, 59 to 63 new).
+
+| | What was wrong | What it is now |
+|---|---|---|
+| **H1** | A proposal could spell a redacted secret plainly. The worker removed secrets from the raw answer, and the store then put the answer in a document's form (NFKC, zero-width characters and soft hyphens removed). A secret written with a zero-width space, fullwidth letters or a soft hyphen in it passed the first step and was reassembled by the second: stored, shown, and after an accept retrievable and sent to the embedder. Section 18.2 said the opposite | The worker makes the form first and cleans it again (`_with_proposable`: `clean(proposal_text(clean(raw)))`), and hands that text in on `TaskOutcome.proposable`. A secret that is not itself in that form is looked for in both spellings. The store changes no character: a text a document's form would still change is skipped as `not_canonical`, also where nobody prepared one. The keyed digest is of the same text |
+| **M1** | Characters that print as nothing or as a space were stored. Variation selectors U+FE00 to FE0F can spell arbitrary bytes no reader sees. Unassigned and private-use code points and form feed were stored and printed as a space | `shown_as_stored` (`memory/proposals.py`): a proposal holds only what a terminal draws. Such an answer is refused as `not_text`, not stripped. One presentation selector right after a symbol is allowed (an emoji). The write that accepts checks again, for rows from before the rule |
+| **M2** | `--yes --sha256` could be satisfied from `list` alone: `list` printed 12 characters of the hash, which was the minimum, and `list --json` the whole hash | `list` prints no hash, in text or JSON. `--sha256` must be all 64 characters. The hash comes only with the text (`show`) |
+| **L1** | The command printed the stored hash beside the stored text and never compared them | The command computes the hash of the text it prints. A mismatch is an error from `show` (exit 1, `text_matches_sha256: false` in JSON) and refuses `accept` before anything is printed for a decision. The computed hash is what the store is told was shown |
+| **L2** | An answer was proposed when nobody wanted it: after a person cancelled the tree, when the task that asked was over, or when the asking agent was switched off | Skipped with a record: `nobody_waits` (the condition a check has, 17.3) or `asker_disabled` |
+| **L3** | The lenient form used for requests was also used for answers and hid real differences (`10⁵` and `105`, `True` and `true`, indentation) | Requests keep the lenient form. Answers are compared after line-ending and trailing-white-space normalization only (`answer_form`) |
+| **L4** | Proposed text was printed at column 0, so a line of it could pass for a line of the harness: an end delimiter, `checked: accepted`, the question | Every line of the text is printed behind a fixed gutter, `  | ` |
+| **L5** | After `knowledge remove`, `proposals show` still said "the text is document doc_..." | `show` checks: "was stored as document ..., which has been removed since", and `document_stored` in JSON. The proposal stays `accepted` as the record of the decision, and the text is not proposed again |
+
+**Why H1 is fixed by ordering and not by a better redactor.** One could teach the redactor
+to see through zero-width characters and fullwidth letters. There is always one more
+spelling. The actual mistake was a step that *changes text after it was cleaned*. The fix
+removes that step from the store entirely and makes the worker clean the text in its final
+form, so the property is structural: what is stored is, character for character, what the
+redactor last saw. The store can't import `security` (AGENTS.md section 5), which is why the
+text travels on the outcome. The cost: an answer handed to the store without a prepared text
+is proposed only if it is already in a document's form. Only tests and future callers that
+forget to prepare one are affected, and they get a skip with a reason, not a leak.
+
+**What H1 does not cover.** The stored *result* of the task still holds the odd spelling,
+as before this slice: it is not the secret, a redactor of literal values does not see it,
+and a model that reads it could decode it. That is the limit SECURITY.md already states for
+redaction (it removes known values, it does not understand text), and it is not made worse
+by proposals any more. Spellings that no normalization folds (a Cyrillic letter that looks
+like a Latin one) are not the secret and stay.
+
+**Why M1 refuses and does not strip.** Stripping would make the stored text differ from what
+the model wrote in a way nobody decided, and a text that carries hidden bytes is not one to
+tidy up and put in front of a person as if it were ordinary. The list of what is "never
+drawn" is as good as the module's knowledge of Unicode. A test walks every code point and
+holds the rule "what may be stored is printed as stored" against `terminal_safe`.
+
+**A database from `f459a46`.** That commit was pushed and not merged or released. A
+proposal it stored that the new rules would refuse stays pending, `show` prints it (behind
+the gutter, through `terminal_safe`), and `accept` refuses it: reject it.
+
+Tested: `test_h1_*`, `test_m1_*`, `test_m2_*`, `test_l1_*` to `test_l5_*` in
+`tests/unit/test_shared_context.py` and `tests/integration/test_cli_shared_context.py`. The
+secrets test runs the three spellings through the real CLI and reads the proposal row, the
+screen, the document, the chunks and the search result.
 
 ## Alternatives considered
 
@@ -2272,9 +2332,12 @@ Decisions 44 to 58 are from slice 4 (section 18). Each is built the recommended 
     next time. To keep the text: remove `text = ''` from `_SQL_DECIDE` in
     `memory/sqlite_proposals.py`.
 50. **Accepting is one proposal per command, and `--yes` needs `--sha256`.** No bulk
-    accept, no automatic accept. **Recommendation:** keep both. It is friction on purpose,
-    in the one place where a model's text becomes standing context. To allow a bare
-    `--yes`: remove the `args.yes and not typed` check in `_accept` (`cli/proposals.py`).
+    accept, no automatic accept. *Amended by the review (18.10, M2):* the hash must be all
+    64 characters, and `list` prints none, so the hash is only handed out with the text.
+    **Recommendation:** keep all of it. It is friction on purpose, in the one place where a
+    model's text becomes standing context. To allow a bare `--yes`: remove the `args.yes
+    and not typed` check in `_accept` (`cli/proposals.py`). To show a hash in `list` again:
+    pass `with_hash=True` in `_list`.
 51. **The document's title is the harness's or the person's, never the model's**, and its
     source is `proposal:<id>`. **Recommendation:** keep it: a title is shown to later
     models as where an excerpt comes from. To change the default wording: `proposal_title`
@@ -2292,9 +2355,13 @@ Decisions 44 to 58 are from slice 4 (section 18). Each is built the recommended 
     verdict is `rejected`: one condition in `_accept`.
 54. **What "disagree" means: the same request (same text in canonical form), and answers
     that are not the same text, or the same answer accepted by one check and rejected by
-    another.** Misses paraphrased requests, over-marks reworded answers (18.5).
-    **Recommendation:** keep it, because it only points and never chooses. To stop marking:
-    return `{}` from `find_conflicts` in `memory/conflicts.py`.
+    another.** Misses paraphrased requests, over-marks reworded answers (18.5). *Amended by
+    the review (18.10, L3):* requests are compared leniently, answers strictly, so "Yes"
+    and "yes" are now marked and `10⁵` and `105` no longer pass as the same.
+    **Recommendation:** keep it, because it only points and never chooses, and a mark too
+    many costs less than a mark too few. To stop marking: return `{}` from `find_conflicts`
+    in `memory/conflicts.py`. To compare answers leniently again: use `digest` for
+    `answer_digest` there.
 55. **A conflict is a view: nothing is stored and no audit record is written.** It can't go
     stale and needs no migration; the audit log does not say a conflict was shown (a run's
     event log does). **Recommendation:** keep it. If you want it in the chain, the place is
@@ -2311,6 +2378,33 @@ Decisions 44 to 58 are from slice 4 (section 18). Each is built the recommended 
     how many real answers are worth proposing. **Recommendation:** one afternoon covers
     all four slices. Until then the release gate is shown with the mock provider only, and
     the ROADMAP says so.
+
+Decisions 59 to 63 are from the review of slice 4 (section 18.10).
+
+59. **A proposal holds only what a terminal draws, and anything else is refused, not
+    stripped** (M1). Form feed, unassigned and private-use characters, unusual spaces and
+    variation selectors (except one after a symbol) make an answer `not_text`.
+    **Recommendation:** keep it: the person's reading is the only control. The cost is that
+    an answer with, say, a rare emoji sequence or a form feed is never proposed. To strip
+    instead of refusing is a real change, not one line. To go back to control characters
+    only: return `True` from `shown_as_stored` (`memory/proposals.py`).
+60. **The store changes no character of a proposed text, and an answer that a document's
+    form would still change is skipped (`not_canonical`)** (H1). The worker prepares the
+    text and cleans it last. **Recommendation:** keep it, without exception: this is the
+    fix of the one high finding. There is no revert I would offer.
+61. **An answer nobody waits for, or whose asking agent is switched off, is not proposed**
+    (L2). **Recommendation:** keep it. One could argue a good answer is worth keeping even
+    when its tree was cancelled, and a person who cancels a tree does not expect it to go
+    on producing things to review. To propose them again: remove the `asker_disabled` and
+    `nobody_waits` branches in `propose_answer`.
+62. **Proposed text is printed behind a gutter (`  | `)** (L4), so copying it from the
+    screen copies the gutter too. **Recommendation:** keep it: `show --json` gives the text
+    exactly. To print at the margin: set `TEXT_GUTTER = ""` in `cli/proposals.py`.
+63. **A proposal whose document was removed stays `accepted`, says so, and its text is
+    still not proposed again** (L5). **Recommendation:** keep it: the row is the record of
+    a decision, and "removed" is a second decision about the same text. If you would
+    rather have such a text come back as a new proposal, that needs the removal to delete
+    or mark the proposal's row: a small follow-up.
 
 ## Consequences
 
@@ -2547,3 +2641,10 @@ From slice 4 (section 18):
   characters, between children of one task with the same request text.
 - **Someone who can edit the SQLite file** can insert a document, as before, or set a
   proposal back to pending. `audit verify` does not compare proposal rows with records.
+- **From the review of slice 4 (18.10):** secrets are removed from a proposed text *after*
+  it is put in a document's form, and the store changes no character afterwards. A proposal
+  holds only characters a terminal draws. `list` hands out no hash, and `--yes` needs all 64
+  characters. The command checks that the text it prints is the text of the hash it prints.
+  Proposed text is printed behind a gutter. None of this makes a person's reading a proof,
+  and redaction still removes known values and does not understand text: the stored result
+  of a task can hold a secret in a spelling the redactor does not know.

@@ -41,6 +41,7 @@ like every other document: as delimited, untrusted reference data.
 
 from __future__ import annotations
 
+import unicodedata
 from datetime import datetime
 from typing import Final, Literal
 
@@ -65,10 +66,24 @@ MAX_PROPOSAL_CHARS = 16_000
 MAX_PENDING_PROPOSALS = 50
 # How a document that came from a proposal names where it came from.
 PROPOSAL_SOURCE_PREFIX: Final = "proposal:"
-# Line feed, tab and form feed are ordinary in text. Any other control
-# character means the answer is not plain text (or carries terminal
-# escapes): the rule `vanthor knowledge add` has for a file.
-_ALLOWED_CONTROLS = "\n\t\f"
+# A person's reading is the only control between a proposal and project
+# knowledge, so a proposal holds only what a terminal draws. Line feed and
+# tab are the two characters that are not printable and are shown as
+# written. Everything else must be printable and must draw something:
+# these are printable and blank (the same set
+# ``observability.events.BLANK_CHARACTERS`` names: `memory` can't import
+# it, and a test holds the two equal).
+_SHOWN_CONTROLS = "\n\t"
+_BLANK = frozenset("\u2800\u3164\u115f\u1160\uffa0")
+# Printable to Python, and drawn as nothing: the combining grapheme joiner,
+# two Khmer inherent vowels, and the variation selectors (Mongolian, the
+# sixteen of the BMP and the supplement). A run of variation selectors can
+# spell arbitrary bytes that no reader sees.
+_NEVER_DRAWN = frozenset("\u034f\u17b4\u17b5")
+# The two selectors that mean something to a reader ("as text", "as
+# emoji"), and only right after a symbol.
+_PRESENTATION = frozenset("\ufe0e\ufe0f")
+_PRESENTATION_BASES = frozenset({"So", "Sm"})
 _ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$"
 
 ProposalStatus = Literal["pending", "accepted", "rejected"]
@@ -78,8 +93,22 @@ ProposalStatus = Literal["pending", "accepted", "rejected"]
 # was proposed before in this workspace. ``queue_full``: as many proposals
 # wait for a person as may. ``invalid``: a stored row could not be used.
 # ``failed``: the step could not be written.
+# ``not_canonical``: putting it in a document's form would change it after
+# its secrets were removed (section 18.10, H1). ``nobody_waits``: a person
+# cancelled the tree while the task ran, or the task that asked is over or
+# went on without this answer (the rule a check has, section 17).
+# ``asker_disabled``: the agent that asked is switched off.
 ProposalSkip = Literal[
-    "empty", "too_long", "not_text", "duplicate", "queue_full", "invalid", "failed"
+    "empty",
+    "too_long",
+    "not_text",
+    "not_canonical",
+    "duplicate",
+    "queue_full",
+    "nobody_waits",
+    "asker_disabled",
+    "invalid",
+    "failed",
 ]
 
 
@@ -134,9 +163,43 @@ def why_not_text(text: str) -> ProposalSkip | None:
         return "empty"
     if len(text) > MAX_PROPOSAL_CHARS:
         return "too_long"
-    if any(ord(ch) < 32 and ch not in _ALLOWED_CONTROLS for ch in text) or "\x7f" in text:
+    if not shown_as_stored(text):
         return "not_text"
     return None
+
+
+def _selector(ch: str) -> bool:
+    point = ord(ch)
+    return 0xFE00 <= point <= 0xFE0F or 0xE0100 <= point <= 0xE01EF or 0x180B <= point <= 0x180F
+
+
+def shown_as_stored(text: str) -> bool:
+    """Whether a terminal draws every character of ``text``: what a person
+    reads is then what would be stored. False for a control character other
+    than line feed and tab (form feed too: it prints as a space), for
+    anything Python does not call printable (unassigned and private-use
+    code points, surrogates, format characters, unusual spaces), for the
+    printable blanks, and for a variation selector anywhere but one
+    presentation selector right after a symbol.
+
+    Refused and not stripped: a text with something hidden in it is not a
+    text to tidy up and hand to a person. The list of what is never drawn
+    is as good as this module's knowledge of Unicode, and no more."""
+    previous = ""
+    for ch in text:
+        if ch in _SHOWN_CONTROLS:
+            previous = ch
+            continue
+        if not ch.isprintable() or ch in _BLANK or ch in _NEVER_DRAWN:
+            return False
+        if _selector(ch) and (
+            ch not in _PRESENTATION
+            or not previous
+            or unicodedata.category(previous) not in _PRESENTATION_BASES
+        ):
+            return False
+        previous = ch
+    return True
 
 
 def proposal_source(proposal_id: str) -> str:

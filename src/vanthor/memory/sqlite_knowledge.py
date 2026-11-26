@@ -458,7 +458,7 @@ class SQLiteKnowledgeStore:
         )
 
 
-def _find_document(connection: Connection, scope: Scope, source: str) -> DocumentRecord | None:
+def find_document(connection: Connection, scope: Scope, source: str) -> DocumentRecord | None:
     row = connection.execute(
         _SQL_FIND_DOCUMENT, (scope.user_id, scope.workspace_id, source)
     ).fetchone()
@@ -498,7 +498,7 @@ def store_document(
     document, the decision and its audit record are one write. The caller
     has validated the texts and holds the write lock.
     """
-    existing = _find_document(connection, scope, source)
+    existing = find_document(connection, scope, source)
     if existing is not None and existing.content_hash == digest:
         return AddResult(record=existing, outcome=AddOutcome.UNCHANGED)
     moment = now.isoformat()

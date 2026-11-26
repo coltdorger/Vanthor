@@ -8,6 +8,31 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Fixed
 
+- **Review fixes for v0.6 slice 4** (ADR-0021, section 18.10). None of this was released.
+  - **A proposal could spell a redacted secret plainly.** Secrets were removed from the raw
+    answer, and the proposal was then put in a document's form, which folds fullwidth
+    letters and removes zero-width characters and soft hyphens: a secret written with one
+    of those was reassembled, stored, shown, and after an accept retrievable. The worker
+    now cleans the text after it is in that form, and the store changes no character of
+    it (a text that form would still change is skipped as `not_canonical`).
+  - A proposal holds only characters a terminal draws. An answer with variation selectors
+    (which can hide bytes), unassigned or private-use characters, unusual spaces or a form
+    feed is not proposed (`not_text`), and `accept` refuses such a stored text.
+  - `knowledge proposals list` prints no hash, in text or JSON, and `accept --yes` needs all
+    64 characters of `--sha256` (was: 12 or more, which `list` printed).
+  - `show` and `accept` compute the hash of the text they print and refuse a row whose text
+    and hash do not belong together (`text_matches_sha256` in `show --json`).
+  - An answer is not proposed after its tree was cancelled, when the task that asked is over
+    or went on without it (`nobody_waits`), or when the asking agent is switched off
+    (`asker_disabled`).
+  - Conflicts: answers are compared strictly (only line endings and trailing white space are
+    passed over). `10⁵` and `105`, `True` and `true`, or code that differs in indentation
+    are now marked. Requests are still compared ignoring case and spacing.
+  - Proposed text is printed behind a gutter (`  | `), so no line of it can pass for a line
+    of the command.
+  - `show` says when the document of an accepted proposal was removed since
+    (`document_stored` in JSON).
+
 - **Review fixes for v0.6 slice 2** (ADR-0021, section 16). None of this was released.
   - **A delegated task that was running when nobody waited for it any more could be
     queued and run again, for nobody**: after its parent completed past the deadline, or
@@ -92,11 +117,13 @@ All notable changes to VANTHOR are documented here. The format follows
     run. `accept` shows the text (marked as written by a model, between delimiter lines
     with a random token), asks, and stores the document, the decision and the audit record
     in one transaction, after comparing the text's SHA-256 with what was shown. One
-    proposal per command. Without a terminal, `--yes` needs `--sha256`. The document's
+    proposal per command. Without a terminal, `--yes` needs `--sha256` (all 64 characters,
+    which only `show` prints). The document's
     source is `proposal:<id>` and its title is the harness's or `--title`. A decision
     empties the proposal's stored text.
   - **Conflicts.** Children of one task that were given the same request (the same text,
-    ignoring case and spacing) and whose answers are not the same text are shown to the task
+    ignoring case and spacing) and whose answers are not the same text (compared strictly:
+    see the review fixes above) are shown to the task
     next to each other, marked `conflict: N (answers differ)` on a delimiter line. The same
     answer accepted by one check and rejected by another is marked `verdicts differ`. The
     harness chooses nothing and stores nothing about it. `agents tree` and `agents task`

@@ -55,6 +55,7 @@ from vanthor.memory.agents import (
     DEFAULT_LEASE_SECONDS,
     DEFAULT_RETRY_DELAY_SECONDS,
     DEFAULT_TREND_PERIODS,
+    FINAL_STATUSES,
     HAND_BACK_CODES,
     HANDED_BACK_TOO_OFTEN,
     LEASE_EXPIRED,
@@ -65,6 +66,7 @@ from vanthor.memory.agents import (
     MAX_HAND_BACKS,
     MAX_LEASE_SECONDS,
     MAX_OBJECTIVE_CHARS,
+    MAX_RESULT_CHARS,
     MAX_TREND_PERIODS,
     MAX_TRIGGERS_PER_SOURCE,
     MIN_LEASE_SECONDS,
@@ -1244,7 +1246,7 @@ class SQLiteAgentStore:
                 and version >= PROPOSAL_VERSION
             ):
                 proposed = propose_answer(
-                    self._database, connection, scope, task, link, outcome, now
+                    self._database, connection, scope, task, link, outcome, now, marked=bool(mark)
                 )
             ended = _get_task(connection, scope, task_id)
             # A task that failed because it was handed back too often never
@@ -2404,6 +2406,8 @@ def propose_answer(
     link: tuple[object, ...],
     outcome: TaskOutcome,
     now: datetime,
+    *,
+    marked: bool = False,
 ) -> _Proposed:
     """Store the answer of ``child`` as a proposal for the workspace's
     project knowledge, inside the write transaction that completed it
@@ -2412,11 +2416,18 @@ def propose_answer(
 
     Nothing a model said decides any of this. Whether there is a proposal
     is the stored configuration of the agent that asked for the work, read
-    now (``propose_knowledge``). What is proposed is the answer as the
-    worker handed it in (already cleaned of secrets), whole, in the form a
-    document would have. No title, no tag and no summary comes from a
-    model. A proposal is a row no retrieval reads, and no task: nothing
-    waits for it, so a proposal nobody decides holds nothing up.
+    now (``propose_knowledge``). What is proposed is the text the worker
+    prepared (``outcome.proposable``: the answer in a document's form,
+    cleaned of secrets after it was put in that form), whole. **This
+    function changes no character of it**: a text that was cleaned and is
+    then normalized can spell a secret plainly again (section 18.10, H1).
+    A text that a document's form would still change is not proposed
+    (``not_canonical``), also where nobody prepared one and the stored
+    result is all there is. No title, no tag and no summary comes from a
+    model. An answer nobody is going to read (a cancelled tree, a task
+    that is over, an agent that is switched off) is not proposed either.
+    A proposal is a row no retrieval reads, and no task: nothing waits for
+    it, so a proposal nobody decides holds nothing up.
 
     A proposal that is due and is not stored leaves a
     ``knowledge.proposal_skipped`` record with the reason. The step is a
@@ -2430,13 +2441,37 @@ def propose_answer(
             asking = _get_agent(connection, scope, asking_id)
             if asking is None or not asking.config.propose_knowledge:
                 return _Proposed()
-            text = proposal_text(outcome.result)
+            prepared = outcome.proposable
+            text = (prepared if prepared is not None else outcome.result or "").strip()
             digest = content_hash(text)
             why: tuple[ProposalSkip, str] | None = None
             unusable = why_not_text(text)
+            parent = _get_task(connection, scope, parent_id)
             if not _usable_link(child, link):
                 why = ("invalid", f"the stored delegation of task {child.id} is not valid")
-            elif unusable == "empty":
+            elif asking.status != "enabled":
+                why = ("asker_disabled", f"agent {asking_id}, which asked for it, is switched off")
+            elif (
+                marked
+                or parent is None
+                or parent.status in FINAL_STATUSES
+                # The rule a check has (``queue_verification``): a parent
+                # that is running waits for this work only if the run that
+                # is going on is the one that asked for it.
+                or (parent.status == "running" and link[2] != parent.runs)
+            ):
+                why = (
+                    "nobody_waits",
+                    "the task that asked for it was cancelled, is over or went on without it",
+                )
+            elif len(outcome.result or "") >= MAX_RESULT_CHARS:
+                # The stored answer may have been cut to that length, and a
+                # text with its end missing is not proposed.
+                why = (
+                    "too_long",
+                    "it is as long as an answer may be stored, so its end may be missing",
+                )
+            elif unusable == "empty" or not proposal_text(text):
                 why = ("empty", "there is no text in it")
             elif unusable == "too_long":
                 why = (
@@ -2444,8 +2479,18 @@ def propose_answer(
                     "it is longer than a proposal may be, and a text is not proposed with "
                     "its end cut off",
                 )
+            elif proposal_text(text) != text:
+                why = (
+                    "not_canonical",
+                    "putting it in a document's form would change it after its secrets were "
+                    "removed, and that could spell one of them again",
+                )
             elif unusable is not None:
-                why = (unusable, "it holds control characters, so it is not plain text")
+                why = (
+                    unusable,
+                    "it holds characters a terminal does not draw (controls, unassigned or "
+                    "invisible ones), so a person could not read all of what would be stored",
+                )
             elif connection.execute(_SQL_PROPOSAL_BY_HASH, (*key, digest)).fetchone() is not None:
                 why = (
                     "duplicate",

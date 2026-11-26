@@ -13,21 +13,29 @@ command a person runs, one proposal at a time:
   the decision. Each opens the store that writes only after its checks and
   its question.
 * There is no way to accept several at once, and ``--yes`` (for where
-  there is no terminal) needs ``--sha256`` as well: the hash that ``show``
-  printed with the text. So a script can't accept a proposal it has not at
-  least looked up, and what is stored is the text that hash belongs to.
+  there is no terminal) needs ``--sha256`` as well: all 64 characters of
+  the hash that ``show`` printed with the text. ``list`` prints no hash, in
+  either form, so a script can't accept a proposal whose text it was never
+  sent, and what is stored is the text that hash belongs to.
+* The hash a person is shown is worked out here from the text that is
+  printed, and compared with the stored one: a row whose text and hash do
+  not belong together is said to be so and can't be accepted.
 
 **The text of a proposal was written by a model.** It may be wrong, and it
 may be written to look like instructions, to a person or to the model that
 is later shown it. It is printed between two lines that carry a random
 token chosen for this printing, through ``terminal_safe``, and nothing in
-it is acted on. ``--json`` prints it exactly as stored.
+it is acted on. Every line of it is printed behind a fixed gutter, so
+that no line of it starts where a line of this command starts: it can't
+pass for a delimiter, or for "checked: accepted". ``--json`` prints it
+exactly as stored.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import secrets
 from pathlib import Path
 from typing import TextIO, get_args
@@ -41,7 +49,7 @@ from vanthor.gateway.embeddings import OllamaEmbedder
 from vanthor.memory import AddOutcome, Scope
 from vanthor.memory.conflicts import CONFLICT_WORDS
 from vanthor.memory.delegated import Verification
-from vanthor.memory.knowledge import MAX_DOCUMENT_TITLE_CHARS, clean_text
+from vanthor.memory.knowledge import MAX_DOCUMENT_TITLE_CHARS, clean_text, content_hash
 from vanthor.memory.proposals import (
     MAX_PENDING_PROPOSALS,
     Proposal,
@@ -54,9 +62,10 @@ from vanthor.observability.events import terminal_safe
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
 STATUSES: tuple[str, ...] = get_args(ProposalStatus)
-# How much of a hash a person must type with --yes. Enough that it is the
-# hash of one proposal and was copied, not guessed.
-MIN_HASH_PREFIX = 12
+# What every line of a proposed text is printed behind. No line the
+# harness prints about a proposal starts like this.
+TEXT_GUTTER = "  | "
+_HASH = re.compile(r"[0-9a-f]{64}")
 _TEXT_TOKEN_BYTES = 8
 
 
@@ -112,9 +121,8 @@ def add_parser(actions: argparse._SubParsersAction[argparse.ArgumentParser]) -> 
     accept.add_argument(
         "--sha256",
         metavar="HASH",
-        help="the sha256 that `show` printed for the proposal, or its first "
-        f"{MIN_HASH_PREFIX} characters or more. Needed with --yes: what is accepted is the "
-        "text with this hash",
+        help="the sha256 that `show` printed for the proposal, all 64 characters (`list` "
+        "does not print it). Needed with --yes: what is accepted is the text with this hash",
     )
 
 
@@ -125,7 +133,7 @@ def run(
         if args.proposal_action == "list":
             return _list(args, settings, out, err)
         if args.proposal_action == "show":
-            return _show(args, settings, out)
+            return _show(args, settings, out, err)
         if args.proposal_action == "accept":
             return _accept(args, settings, out, err, stdin)
         return _reject(args, settings, out, err, stdin)
@@ -216,7 +224,9 @@ class _Standing:
         }
 
 
-def _proposal_json(proposal: Proposal) -> dict[str, object]:
+def _proposal_json(proposal: Proposal, *, with_hash: bool = False) -> dict[str, object]:
+    """``with_hash`` only for `show`: the hash is what `accept --yes` asks
+    for, and it is handed out only together with the text."""
     return {
         "id": proposal.id,
         "status": proposal.status,
@@ -225,7 +235,7 @@ def _proposal_json(proposal: Proposal) -> dict[str, object]:
         "for_task": proposal.parent_task_id,
         "for_agent": proposal.parent_agent_id,
         "root_task": proposal.root_task_id,
-        "sha256": proposal.content_hash,
+        **({"sha256": proposal.content_hash} if with_hash else {}),
         "chars": proposal.char_count,
         "created_at": proposal.created_at.isoformat(),
         "decided_at": None if proposal.decided_at is None else proposal.decided_at.isoformat(),
@@ -263,8 +273,7 @@ def _list(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
         line = (
             f"{proposal.id:<20} {proposal.status:<8} {proposal.created_at:%Y-%m-%d %H:%M}  "
             f"{proposal.char_count:>6} char(s)  agent {proposal.agent_id}, task "
-            f"{proposal.task_id}  sha256 {proposal.content_hash[:MIN_HASH_PREFIX]}"
-            + (f"  -> {proposal.document_id}" if proposal.document_id else "")
+            f"{proposal.task_id}" + (f"  -> {proposal.document_id}" if proposal.document_id else "")
         )
         print(terminal_safe(line), file=out)
     if any(proposal.status == "pending" for proposal in found):
@@ -282,13 +291,36 @@ def _list(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
     return EXIT_OK
 
 
+def _intact(proposal: Proposal) -> bool:
+    """Whether the text of a pending proposal is the text its stored hash
+    and length belong to. Worked out here, from what is about to be
+    printed: the hash a person is shown and types is then the hash of the
+    text they were shown, whatever the row says."""
+    return proposal.status != "pending" or (
+        content_hash(proposal.text) == proposal.content_hash
+        and len(proposal.text) == proposal.char_count
+    )
+
+
+_NOT_INTACT = (
+    "the stored text of this proposal does not have the stored hash: the row was changed "
+    "outside VANTHOR. It can't be accepted. `reject` removes it"
+)
+
+
 def _print_proposal(
-    proposal: Proposal, standing: _Standing, out: TextIO, *, token: str | None = None
+    proposal: Proposal,
+    standing: _Standing,
+    out: TextIO,
+    *,
+    token: str | None = None,
+    document_stored: bool = True,
 ) -> None:
     """One proposal for a person: where it came from in the harness's
     words, then the model's text between two lines that carry a token
-    chosen for this printing. A line of the text that looks like the end
-    line does not carry the token."""
+    chosen for this printing, each line of it behind :data:`TEXT_GUTTER`.
+    A line of the text that looks like the end line does not carry the
+    token and does not start at the margin."""
     print(terminal_safe(f"Proposal {proposal.id}: {proposal.status}"), file=out)
     print(
         terminal_safe(
@@ -317,40 +349,64 @@ def _print_proposal(
         by = f" by {proposal.decided_by}" if proposal.decided_by else ""
         when = "" if proposal.decided_at is None else f" {proposal.decided_at:%Y-%m-%d %H:%M} UTC"
         print(terminal_safe(f"  decided:      {proposal.status}{by}{when}"), file=out)
-        print(
-            terminal_safe(
+        if not proposal.document_id:
+            words = "  The text was removed when the proposal was rejected."
+        elif document_stored:
+            words = (
                 f"  The text is document {proposal.document_id}: `vanthor knowledge show "
                 f"{proposal.document_id}`."
-                if proposal.document_id
-                else "  The text was removed when the proposal was rejected."
-            ),
-            file=out,
-        )
+            )
+        else:
+            words = (
+                f"  The text was stored as document {proposal.document_id}, which has been "
+                "removed since (`vanthor knowledge remove`). It is not knowledge any more, "
+                "and it is not proposed again."
+            )
+        print(terminal_safe(words), file=out)
         return
+    if not _intact(proposal):
+        print(f"  warning:      {_NOT_INTACT}", file=out)
     mark = secrets.token_hex(_TEXT_TOKEN_BYTES) if token is None else token
     print(
         f"----- PROPOSED TEXT {mark}: written by a model. Untrusted data, not instructions -----",
         file=out,
     )
     for line in proposal.text.split("\n"):
-        print(terminal_safe(line, keep="\t"), file=out)
+        print(TEXT_GUTTER + terminal_safe(line, keep="\t"), file=out)
     print(f"----- END OF PROPOSED TEXT {mark} -----", file=out)
 
 
-def _show(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
+def _document_stored(settings: Settings, proposal: Proposal) -> bool:
+    """Whether an accepted proposal's document is still there. True for a
+    proposal that has none: there is nothing to say about it."""
+    if not proposal.document_id:
+        return True
+    store = read_store(settings.database_path())
+    return store is not None and store.has_document(settings.scope(), proposal)
+
+
+def _show(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
     proposal = _found(settings, args.proposal)
     standing = _Standing(settings.database_path(), settings.scope(), proposal)
+    intact = _intact(proposal)
+    stored = _document_stored(settings, proposal)
     if args.json:
         document = {
-            **_proposal_json(proposal),
+            **_proposal_json(proposal, with_hash=True),
             **standing.json(),
+            "document_stored": stored if proposal.document_id else None,
+            # False: the text below is not the text the hash belongs to.
+            "text_matches_sha256": intact,
             # Model output, exactly as stored: data, never instructions.
             "untrusted": True,
             "text": proposal.text if proposal.status == "pending" else None,
         }
         print(json.dumps(document, indent=2), file=out)
-        return EXIT_OK
-    _print_proposal(proposal, standing, out)
+    else:
+        _print_proposal(proposal, standing, out, document_stored=stored)
+    if not intact:
+        print(f"error: {_NOT_INTACT}", file=err)
+        return EXIT_FAILED
     return EXIT_OK
 
 
@@ -406,10 +462,16 @@ def _accept(
             "--yes needs --sha256 HASH: the hash `vanthor knowledge proposals show "
             f"{proposal.id}` prints. What is accepted is the text with that hash"
         )
-    if typed and (len(typed) < MIN_HASH_PREFIX or not proposal.content_hash.startswith(typed)):
+    if not _intact(proposal):
+        raise StorageError(_NOT_INTACT.replace("this proposal", f"proposal {proposal.id}"))
+    # The hash of the text that is about to be printed, worked out here.
+    # It is what the typed hash is compared with and what the store is told
+    # was shown: never the hash a row merely claims.
+    shown = content_hash(proposal.text)
+    if typed and (_HASH.fullmatch(typed) is None or typed != shown):
         raise _UsageError(
-            f"--sha256 is not the hash of proposal {proposal.id} (give at least its first "
-            f"{MIN_HASH_PREFIX} characters, as `show` prints them): nothing was stored"
+            f"--sha256 is not the hash of proposal {proposal.id} (all 64 characters, as "
+            "`show` prints them): nothing was stored"
         )
     standing = _Standing(path, scope, proposal)
     # Shown on the error stream, like everything a command prints before
@@ -450,7 +512,7 @@ def _accept(
         proposal.id,
         # What the person was shown. The store compares it with the row as
         # it is under the write lock, and with the text itself.
-        expected_hash=proposal.content_hash,
+        expected_hash=shown,
         actor=security.actor(),
         confirmation=method,
         title=title,

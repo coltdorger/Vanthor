@@ -1538,14 +1538,9 @@ def _run_claim(
             outcome = _cleaned(
                 _outcome(execution), execution, redactor(parts.stored_text_secrets())
             )
-            if outcome.result is not None and parts.audit_key:
-                # What the audit log may hold of this answer if the store
-                # proposes it as knowledge (ADR-0021, section 18): a digest
-                # under the audit key, of the text as a proposal holds it.
-                # Worked out here because the key is here, for every
-                # answer: whether one is proposed is the store's decision.
-                outcome = outcome.model_copy(
-                    update={"answer_digest": proposal_digest(parts.audit_key, outcome.result)}
+            if outcome.result is not None:
+                outcome = _with_proposable(
+                    outcome, tuple(parts.stored_text_secrets()), parts.audit_key
                 )
         except _Unrunnable as exc:
             # Nothing ran. A counted attempt: it would end the same way
@@ -1694,13 +1689,40 @@ def _report_verification(
         )
 
 
+def _with_proposable(
+    outcome: TaskOutcome, secret_values: Iterable[str], audit_key: bytes | None
+) -> TaskOutcome:
+    """``outcome`` with the text that may be proposed as knowledge
+    (ADR-0021, section 18), and with what the audit log may hold of it.
+
+    **Cleaned after it is put in a document's form, not only before.** The
+    stored answer was cleaned as the model wrote it. A document's form
+    folds fullwidth letters and removes zero-width characters and soft
+    hyphens, so a secret that was spelled with one of those passed that
+    cleaning and would be spelled plainly here. So the form is made first
+    and cleaned again, and the store changes no character afterwards
+    (section 18.10, H1). The digest is of this same text. A secret that is
+    not itself in that form is looked for in both spellings.
+
+    Prepared here because the secrets and the audit key are here, for every
+    answer: whether one is proposed is the store's decision."""
+    values = [value for value in secret_values if value]
+    clean = redactor([*values, *(proposal_text(value) for value in values)])
+    text = clean(proposal_text(outcome.result)).strip()
+    changes: dict[str, object] = {"proposable": text}
+    if audit_key:
+        changes["answer_digest"] = proposal_digest(audit_key, text)
+    return outcome.model_copy(update=changes)
+
+
 def proposal_digest(key: bytes, text: str) -> str:
     """What an audit record holds of a text that is, or may be, proposed
-    as knowledge: an HMAC under the audit key of the text in the form a
-    proposal stores (``memory.proposals.proposal_text``). The same function
-    for the record of the proposal and for the record of a person's
-    decision, so that the two can be compared while the key is the same."""
-    return arguments_digest(key, {"proposed_knowledge": proposal_text(text)})
+    as knowledge: an HMAC under the audit key of the text exactly as a
+    proposal stores it (no character is changed here: see
+    ``_with_proposable``). The same function for the record of the proposal
+    and for the record of a person's decision, so that the two can be
+    compared while the key is the same."""
+    return arguments_digest(key, {"proposed_knowledge": text})
 
 
 def _report_proposal(

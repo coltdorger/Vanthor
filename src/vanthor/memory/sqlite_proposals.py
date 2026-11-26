@@ -52,6 +52,7 @@ from vanthor.memory.proposals import (
     Proposal,
     ProposalStatus,
     proposal_source,
+    proposal_text,
     proposal_title,
     why_not_text,
 )
@@ -64,7 +65,7 @@ from vanthor.memory.sqlite_agents import (
     _stamp,
     readable_version,
 )
-from vanthor.memory.sqlite_knowledge import store_document
+from vanthor.memory.sqlite_knowledge import find_document, store_document
 from vanthor.memory.sqlite_security import append_record
 from vanthor.memory.store import Scope
 
@@ -168,6 +169,16 @@ class SQLiteProposalStore:
                 unreadable += 1
         return tuple(found), unreadable
 
+    def has_document(self, scope: Scope, proposal: Proposal) -> bool:
+        """Whether the document an accepted proposal became is still
+        stored. `vanthor knowledge remove` takes a document out and leaves
+        the proposal's row as the record of the decision."""
+        if not proposal.document_id:
+            return False
+        with self._database.transaction(write=False) as connection:
+            found = find_document(connection, scope, proposal_source(proposal.id))
+        return found is not None and found.id == proposal.document_id
+
     # ================================================================ deciding
     def accept(
         self,
@@ -202,10 +213,19 @@ class SQLiteProposalStore:
             proposal = self._pending(connection, scope, proposal_id)
             text = proposal.text
             actual = content_hash(text)
-            if actual != proposal.content_hash or why_not_text(text) is not None:
+            if actual != proposal.content_hash:
                 raise StorageError(
                     f"the stored text of proposal {proposal_id} is not the text that was "
                     "proposed (its hash does not match): nothing was stored. Reject it"
+                )
+            if why_not_text(text) is not None or proposal_text(text) != text:
+                # What `finish` refuses to propose is refused here again: a
+                # row from before that rule, or one somebody wrote by hand,
+                # may hold characters no terminal drew for the person.
+                raise StorageError(
+                    f"the stored text of proposal {proposal_id} is not one that may be "
+                    "proposed (it holds characters a terminal does not draw, or is not in a "
+                    "document's form): nothing was stored. Reject it"
                 )
             if _HASH.fullmatch(expected_hash) is None or expected_hash != actual:
                 raise StorageError(

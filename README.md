@@ -384,7 +384,7 @@ vanthor agents update lead --no-verify     # nothing is checked any more
 vanthor agents update lead --propose-knowledge
 vanthor agents enqueue lead "Ask math to calculate 17 times 25"
 vanthor agents run-due
-vanthor knowledge proposals list           # what waits for you. No run is shown any of it
+vanthor knowledge proposals list           # what waits for you (no hash). No run is shown any of it
 vanthor knowledge proposals show ID        # the text, marked as written by a model, and its sha256
 vanthor knowledge proposals accept ID      # shows it, asks, stores it as a document
 vanthor knowledge proposals reject ID      # it is not stored, and not proposed again
@@ -420,7 +420,9 @@ vanthor agents update lead --no-propose-knowledge
   agent's tasks get back as a *proposal*: the whole answer, never a part. A proposal is
   shown to no run. `knowledge proposals accept ID` shows you the text and asks, one
   proposal at a time, and without a terminal `--yes` works only together with `--sha256`
-  (the hash `show` printed). Be slow here: an accepted text is in front of every later run
+  (all 64 characters of the hash `show` printed with the text: `list` prints none). The
+  text is printed behind `  | `, so no line of it can pass for a line of VANTHOR's. An
+  answer with characters a terminal does not draw is not proposed. Be slow here: an accepted text is in front of every later run
   of every agent of the workspace until you `knowledge remove` it, and it was written by a
   model. At most 50 proposals wait, an answer over 16,000 characters is not proposed, and
   a text is proposed once, whatever you decided.
@@ -428,7 +430,8 @@ vanthor agents update lead --no-propose-knowledge
   two agents (the same request text) and the answers are not the same text, the task is
   shown both next to each other, marked `conflict`, and told that nobody chose.
   `agents tree` shows the mark too. It is a comparison of characters: "4" and "The result
-  is 4." are marked, and two differently worded requests are never compared. No mark does
+  is 4." are marked, as are "Yes" and "yes", and two differently worded requests are never
+  compared. No mark does
   not mean the answers agree.
 
 - **Nobody is asked anything in a background run.** A tool that needs approval is declined,

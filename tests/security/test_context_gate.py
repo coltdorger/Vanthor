@@ -133,7 +133,9 @@ def test_an_answer_is_knowledge_only_after_a_person_said_so_in_processes_nobody_
     assert ANSWER not in vanthor.shown("agents", "task", later)["result"]
     proposal = waiting[0]
     digest = hashlib.sha256(ANSWER.encode()).hexdigest()
-    assert proposal["sha256"] == digest
+    # `list` hands out no hash: the one `accept --yes` needs comes with the text.
+    assert "sha256" not in proposal
+    assert vanthor.shown("knowledge", "proposals", "show", proposal["id"])["sha256"] == digest
     # --- Nothing that is not a person's decision turns it into knowledge:
     # no terminal and no --yes, or --yes without the hash that was shown.
     for argv in (
@@ -238,9 +240,13 @@ def test_only_the_end_of_a_delegated_task_stores_a_proposal():
     }
     assert inserts == {"memory/sqlite_agents.py"}
     # The text of a proposal is the answer and nothing a model chose beside
-    # it: the step reads no argument but the outcome's result.
+    # it: the step reads the text the worker prepared from the answer, or
+    # the answer, and changes no character of either (section 18.10, H1:
+    # `proposal_text` is only ever compared with, never stored).
     source = inspect.getsource(sqlite_agents.propose_answer)
-    assert "proposal_text(outcome.result)" in source
+    assert "text = (prepared if prepared is not None else outcome.result or" in source
+    assert "= proposal_text(" not in source
+    assert source.count("proposal_text(text)") == 2 and "proposal_text(text) != text" in source
     assert "asking.config.propose_knowledge" in source
     # Never for a check, and never for a task nobody delegated.
     finish = inspect.getsource(sqlite_agents.SQLiteAgentStore.finish)
@@ -331,7 +337,10 @@ def test_accepting_needs_a_question_or_the_hash_and_binds_the_write_to_what_was_
     asked = source.index("_confirmed(")
     assert source.index("--yes needs --sha256") < asked < source.index("open_store(path).accept(")
     assert source.index("_print_proposal(") < asked
-    assert "expected_hash=proposal.content_hash" in source
+    # What the store is told was shown is the hash of the text this command
+    # printed, worked out by the command (section 18.10, L1).
+    assert "shown = content_hash(proposal.text)" in source and "expected_hash=shown" in source
+    assert source.index("_intact(proposal)") < source.index("_print_proposal(")
     # The command has no way to accept more than one, and no option that
     # stands for "all".
     parser = inspect.getsource(proposals_cli.add_parser)

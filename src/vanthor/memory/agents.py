@@ -430,6 +430,16 @@ class TaskOutcome(_Frozen):
     # text as a proposal would store it, worked out by the worker, which
     # has the key. "": no key, or no answer. Not stored with the task.
     answer_digest: str = Field(default="", pattern=r"^([0-9a-f]{64})?$")
+    # The answer as it may be proposed as knowledge: in a document's form
+    # (``memory.proposals.proposal_text``) and cleaned of secrets *after*
+    # that, by the worker, which has the secrets. The order matters: a
+    # secret spelled with a zero-width space or fullwidth letters passes a
+    # cleaning of the raw answer, and the document's form spells it plainly
+    # again (ADR-0021, section 18.10, H1). ``answer_digest`` is of this
+    # text. None: nobody prepared one, and the store then proposes the
+    # result only if a document's form would not change it. Not stored with
+    # the task.
+    proposable: str | None = Field(default=None, max_length=MAX_RESULT_CHARS)
 
 
 class DedupeKeyPruned(StorageError):

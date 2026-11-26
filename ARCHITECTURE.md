@@ -816,16 +816,20 @@ vanthor agents run-due                                  (cli/worker.py)
   the write that completes delegated work calls `propose_answer`: a savepoint that inserts
   one row into `knowledge_proposals` (migration 14) with a `knowledge.proposed` record, or
   leaves a `knowledge.proposal_skipped` record with a reason (`empty`, `too_long`,
-  `not_text`, `duplicate`, `queue_full`, `invalid`, `failed`). `memory/proposals.py` has the
-  rules without SQL (the text's form, the bounds, the title). The row is not a task: no
+  `not_text`, `not_canonical`, `duplicate`, `queue_full`, `nobody_waits`, `asker_disabled`,
+  `invalid`, `failed`). `memory/proposals.py` has the
+  rules without SQL (the text's form, the bounds, the title, `shown_as_stored`). The text
+  is prepared by the worker (`TaskOutcome.proposable`: a document's form first, secrets
+  removed after that, section 18.10) and the store changes no character of it. The row is not a task: no
   statement of the queue names the table and no retrieval reads it.
   `memory/sqlite_proposals.py` has the reads and the two decisions. `accept` is one
   transaction: re-read under the lock, compare hashes, `store_document` (the one function
   that writes a document's rows, shared with `knowledge add`), mark the row decided and
   empty its text, append the record. Only `cli/proposals.py` calls it.
 - **Conflicts (slice 4).** `memory/conflicts.py` is a pure function over the results a
-  parent is shown: completed work children with the same request in canonical form whose
-  answers differ (`answers`), or whose equal answers were accepted and rejected
+  parent is shown: completed work children with the same request in canonical form (lenient)
+  whose answers differ (`answers`, compared strictly: line endings and trailing white space
+  aside), or whose equal answers were accepted and rejected
   (`verdicts`). `results_for` passes its results through `marked`, which puts the members
   of a group next to each other and numbers the group, and `tree` numbers groups across
   the tree. The context builder writes the mark on the result's first delimiter line.

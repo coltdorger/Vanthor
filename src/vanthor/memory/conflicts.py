@@ -11,9 +11,13 @@ one**, does not order them by merit, and holds no answer back.
 the children of one task are compared, only delegated *work* (never a
 check), and only work that completed with an answer. Two of them are *about
 the same thing* when their requests are the same text in canonical form
-(:func:`canonical`). Within such a group:
+(:func:`canonical`: lenient, so that differently typed requests are still
+compared). Within such a group:
 
-* ``answers``: the answers are not all the same text, in canonical form;
+* ``answers``: the answers are not all the same text. Answers are compared
+  strictly (:func:`answer_form`: only line endings and white space at the
+  end of lines are ignored), because calling two answers the same hides a
+  mark;
 * ``verdicts``: the answers are the same text, and of the verdicts the
   harness read for them one is ``accepted`` and another ``rejected``.
 
@@ -24,8 +28,8 @@ characters:
   the same request, so contradicting answers to them are **not marked**.
   The absence of a mark is not agreement.
 * Two answers that say the same thing in different words ("4" and "The
-  result is 4.") **are marked**. A mark says "not the same text", not
-  "contradict each other".
+  result is 4."), or in another case or spelling ("Yes" and "yes"), **are
+  marked**. A mark says "not the same text", not "contradict each other".
 * A single answer that its check rejected is not a conflict here: it is
   shown with its verdict already (section 17).
 * Answers that agree are not confirmed by agreeing. Two agents on one model
@@ -69,16 +73,41 @@ class Compared(NamedTuple):
 
 
 def canonical(text: str) -> str:
-    """``text`` as it is compared: one canonical spelling with nothing
+    """A **request** as it is compared: one canonical spelling with nothing
     invisible (:func:`~vanthor.memory.knowledge.clean_text`), every run of
     white space one space, no blank edges, case folded. So a trailing
-    newline, a fullwidth digit or a capital letter is no disagreement."""
+    newline, a fullwidth digit or a capital letter does not make two
+    requests different ones. Lenient on purpose: treating two requests as
+    the same only means their answers are compared.
+
+    Never used for an answer: see :func:`answer_form`."""
     return " ".join(clean_text(text).split()).casefold()
 
 
+def answer_form(text: str) -> str:
+    """An **answer** as it is compared: one kind of line ending, no white
+    space at the end of a line, no blank lines at the end. Nothing else is
+    touched.
+
+    Strict on purpose, and the opposite of :func:`canonical`. Treating two
+    answers as the same *hides* a mark, and the lenient form does that to
+    answers that differ in what they say: NFKC reads ``10⁵`` as ``105`` and
+    ``H₂O`` as ``H2O``, case folding reads ``True`` as ``true``, and
+    collapsing white space reads two pieces of code that differ only in
+    indentation as one. The price is the other error: a fullwidth 4 and
+    ``4``, or ``Yes`` and ``yes``, are marked. A mark only asks for a second look."""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return "\n".join(line.rstrip() for line in lines).rstrip("\n")
+
+
 def digest(text: str) -> str:
-    """SHA-256 of the canonical form: what two texts are compared by."""
+    """SHA-256 of a request's canonical form: what requests are grouped by."""
     return hashlib.sha256(canonical(text).encode("utf-8")).hexdigest()
+
+
+def answer_digest(text: str) -> str:
+    """SHA-256 of an answer's form: what answers are compared by."""
+    return hashlib.sha256(answer_form(text).encode("utf-8")).hexdigest()
 
 
 def find_conflicts(items: Sequence[Compared]) -> dict[str, tuple[int, ConflictKind]]:
@@ -97,7 +126,7 @@ def find_conflicts(items: Sequence[Compared]) -> dict[str, tuple[int, ConflictKi
         if len(members) < 2:
             continue
         kind: ConflictKind | None = None
-        if len({digest(member.answer) for member in members}) > 1:
+        if len({answer_digest(member.answer) for member in members}) > 1:
             kind = "answers"
         elif {"accepted", "rejected"} <= {member.verdict for member in members}:
             kind = "verdicts"
