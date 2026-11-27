@@ -410,6 +410,11 @@ class TaskOutcome(_Frozen):
     # done, and the attempt is handed back instead of counted if
     # ``error_code`` is one of HAND_BACK_CODES.
     attempted: bool = True
+    # True when another attempt would end the same way whatever is tried,
+    # and the worker knows it: the task then ends as failed even if it has
+    # attempts left. For a run that was refused before it started for a
+    # reason only a person can change (ADR-0022, section 17.11).
+    final: bool = False
     result: str | None = Field(default=None, max_length=MAX_RESULT_CHARS)
     error_code: str = Field(default="", max_length=64)
     error_message: str = Field(default="", max_length=MAX_ERROR_CHARS)

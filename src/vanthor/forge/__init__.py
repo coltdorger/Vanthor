@@ -9,10 +9,11 @@ What is here:
 * :mod:`vanthor.forge.files` (slice 2): reading and writing one file of a
   checkout without following a link anywhere on the way.
 * :mod:`vanthor.forge.tools` (slice 2): the file tools of one assignment,
-  ``repo_list``, ``repo_read``, ``repo_search`` and ``repo_write``. **Built
-  and not wired**: nothing calls the function that makes them, no
-  registry holds a file tool and no agent can be given one, until the
-  founder decides that a model gets file tools at all (decision 7).
+  ``repo_list``, ``repo_read``, ``repo_search`` and ``repo_write``. **Off
+  unless switched on**: one module calls the function that makes them
+  (``cli/forge_run.py``, slice 3), for one claimed task of one assignment,
+  and only where ``VANTHOR_FORGE_RUNS`` is set. It is not set by default:
+  whether a model gets file tools at all is the founder's (decision 7).
 * :mod:`vanthor.forge.diff` and :mod:`vanthor.forge.changeset` (slice 2):
   the unified diff of an assignment's change set, built by the harness,
   for a person to read and to export as a patch file.

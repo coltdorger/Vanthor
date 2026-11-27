@@ -61,7 +61,7 @@ from pydantic import ValidationError
 
 from vanthor.agents.delegation import delegate_tool
 from vanthor.cli import budget as budget_cli
-from vanthor.cli import runlog, security
+from vanthor.cli import forge_run, runlog, security
 from vanthor.cli.approval import NON_INTERACTIVE, PREAPPROVED
 from vanthor.cli.interrupt import (
     EXIT_INTERRUPTED,
@@ -798,6 +798,10 @@ def _work(
             report.recovered.append(taken)
             _report_below(say, taken, lost.task.id, lost.abandoned, lost.left_running)
             _report_triggers(report, say, lost.fired, lost.trigger_notices)
+        # An engineering assignment (ADR-0022) whose stage's task is over,
+        # however it ended (a run this worker recorded, a lease that ran
+        # out above, a person's cancel), is moved on by its own store.
+        forge_run.settle_stages(settings, scope, say)
         # What the schedules owe becomes tasks before the queue is looked
         # at, so a firing that is due runs in the start that notices it.
         look = schedules.fire_due(scope, agent_id=args.agent)
@@ -1452,10 +1456,25 @@ def _run_claim(
             unrunnable_code = INVALID_DELEGATION
         except ValueError as exc:
             unrunnable, unrunnable_code = str(exc), INVALID_AUTHORITY
+    # An engineering assignment (ADR-0022, slice 3). A task one of its
+    # stages was queued for is run as that stage or not at all: with the
+    # file tools of that one assignment in this run's registry, and no
+    # other tool. For every other task this is None and changes nothing.
+    stage: forge_run.StageRun | None = None
+    # A stage's task that was refused is not tried again, whatever
+    # attempts it has: its assignment failed with the refusal.
+    stage_refused = False
+    if not unrunnable:
+        try:
+            stage = forge_run.prepare(settings, scope, claim, parts.registry)
+        except forge_run.NotRun as exc:
+            unrunnable, unrunnable_code = str(exc), exc.code
+            stage_refused = True
     known = set(parts.registry.names())
     # The delegate tool is built per run, and only for an agent that has
     # someone to delegate to: its absence is not a tool that went missing.
-    missing = sorted(set(config.tools) - known - {DELEGATE_TOOL})
+    # Nor is a file tool's, in a run that is no stage of an assignment.
+    missing = sorted(set(config.tools) - known - {DELEGATE_TOOL} - forge_run.TOOL_NAMES)
     if missing:
         say(
             f"Agent {claim.agent.id} names {', '.join(missing)}, which is not a tool of {scope} "
@@ -1529,7 +1548,11 @@ def _run_claim(
                 agent_id=claim.agent.id,
                 user_id=scope.user_id,
                 workspace_id=scope.workspace_id,
-                tools=frozenset(config.tools) & known,
+                tools=(
+                    frozenset(config.tools) & known
+                    if stage is None
+                    else frozenset(config.tools) & stage.tools
+                ),
                 cancel=token,
                 delegated=shown,
             )
@@ -1549,6 +1572,7 @@ def _run_claim(
                 state="failed",
                 error_code=unrunnable_code,
                 error_message=str(exc)[:MAX_ERROR_CHARS],
+                final=stage_refused,
             )
         except Exception as exc:
             # The runtime does not raise for a run that failed. Whatever this
@@ -1616,6 +1640,12 @@ def _run_claim(
         DELEGATED if finished.delegated and not finished.orphaned else finished.task.status
     )
     report.tasks.append(entry)
+    if stage is not None:
+        entry["assignment"], entry["stage"] = stage.assignment, stage.stage
+    if stage is not None or stage_refused:
+        # In the same start, so that the summary of this start is true of
+        # the assignment too. The store decides, from the stored rows.
+        forge_run.settle_stages(settings, scope, say)
     if finished.orphaned:
         # It would have gone back to the queue, and nobody waits for it.
         entry["cancelled_because"] = finished.orphaned

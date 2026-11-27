@@ -52,7 +52,7 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 | `context/` | Memory (initial) | Assembles each model request: system prompt, history, tools, and retrieved knowledge as untrusted reference data. Keeps all of it within a budget | `ContextBuilder`, `ContextBudget`, `fit_to_budget`, `render_reference` |
 | `memory/` | Memory (initial) | Durable conversations and project knowledge, isolated by user and workspace: the storage protocols, their SQLite adapters with schema migrations, deterministic chunking, and retrieval (sections 7 and 8). Also workspace policies and the audit log (section 9), and registered agents with their task queue, run history, schedules, triggers and the stored event log of their runs (section 10), and delegations between agents with proposed knowledge and conflicts (section 11) | `Proposal`, `SQLiteProposalStore`, `find_conflicts`, `Delegations`, `DelegationRecord`, `Authority`, `DelegatedResult`, `SQLiteDelegationStore`, `AgentRegistry`, `TaskQueue`, `AgentConfig`, `TaskRecord`, `Claim`, `RunRecord`, `SQLiteAgentStore`, `ScheduleStore`, `ScheduleSpec`, `ScheduleRecord`, `SQLiteScheduleStore`, `TriggerStore`, `TriggerRecord`, `SQLiteTriggerStore`, `RunLog`, `EventRow`, `StoredEvent`, `stored_data`, `SQLiteRunLog`, `AuditLog`, `AuditEntry`, `AuditRecord`, `PolicyStore`, `SQLiteSecurityStore`, `SessionStore`, `Scope`, `SessionRecord`, `StoredMessage`, `SQLiteSessionStore`, `KnowledgeStore`, `DocumentRecord`, `SQLiteKnowledgeStore`, `chunk_text`, `KnowledgeRetriever`, `RetrievedChunk`, `Embedder` |
 | `agents/` | Agents (initial) | What one agent can do with another: the `delegate` tool, built for one claimed task (section 11). Imports `memory`, `tools` and `core`, and only `cli` imports it | `delegate_tool`, `DelegateArguments`, `DelegationRefused` |
-| `forge/` | Forge (initial) | Engineering assignments (section 12, ADR-0022). `checkout.py` reads which commit a registered checkout is at, from plain files under `.git`, and never runs git. Since slice 2, and called by nothing but `cli/forge.py` and tests: `files.py` (one file of a checkout, opened without following a link), `tools.py` (the four file tools, **built for no agent**: decision 7 is open), `diff.py` (a unified diff with `difflib`), `changeset.py` (the rows beside the checkout as it is). The types, the path rules and the store are in `memory/` (`forge.py`, `sqlite_forge.py`), the commands in `cli/forge.py`. Imports `memory`, `tools` and `core`, and only `cli` imports it | `read_checked_out`, `checkout_root`, `file_tools`, `read_file`, `write_file`, `file_diff`, `patch`, `assemble` |
+| `forge/` | Forge (initial) | Engineering assignments (section 12, ADR-0022). `checkout.py` reads which commit a registered checkout is at, from plain files under `.git`, and never runs git. Since slice 2: `files.py` (one file of a checkout, opened without following a link), `tools.py` (the four file tools, built only by `cli/forge_run.py` for one claimed task of one assignment, and only where `VANTHOR_FORGE_RUNS` is set: **off by default**, decision 7 is open), `diff.py` (a unified diff with `difflib`), `changeset.py` (the rows beside the checkout as it is). The types, the path rules and the store are in `memory/` (`forge.py`, `sqlite_forge.py`), the commands in `cli/forge.py`. Imports `memory`, `tools` and `core`, and only `cli` imports it | `read_checked_out`, `checkout_root`, `file_tools`, `read_file`, `write_file`, `file_diff`, `patch`, `assemble` |
 | `runtime/` | Core | Execution lifecycle, explicit state machine, bounded loop, limits, cancellation | `AgentRuntime`, `Execution`, `ExecutionState`, `ExecutionLimits`, `CancellationToken` |
 | `observability/` | Sentinel / Command | Structured events and pluggable sinks | `Event`, `EventType`, `EventBus`, `ConsoleSink`, `JsonlSink`, `MemorySink` |
 | `config/` | — | Validated settings from `VANTHOR_*` environment variables | `Settings` |
@@ -60,7 +60,7 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 
 *(planned)* `events/` bus and
 `scheduler/` packages (v0.5: the first agent code lives in `memory/` and `cli/`, see section
-10 and ADR-0020 for why. `agents/` exists since v0.6 and holds only the delegation tool. `forge/` exists since v0.7 slice 1, with the reader of a checkout's `.git`, and since slice 2 the file tools, the diff and the change set: ADR-0022, sections 15 and 16), `api/` (v0.2). These get created when their first real
+10 and ADR-0020 for why. `agents/` exists since v0.6 and holds only the delegation tool. `forge/` exists since v0.7 slice 1, with the reader of a checkout's `.git`, and since slice 2 the file tools, the diff and the change set: ADR-0022, sections 15 to 17), `api/` (v0.2). These get created when their first real
 code lands, not before.
 
 ## 3. One execution, step by step
@@ -868,9 +868,10 @@ vanthor forge assign approve ID                                a person         
 
 - **Three packages, one caller.** The types are in `memory/forge.py`, the store in
   `memory/sqlite_forge.py` (only `memory/sqlite.py` may import `sqlite3`), the `.git`
-  reader in `forge/`. `cli/forge.py` is the only module that imports the store or the
-  `forge` package, and the worker, the runtime and every tool know nothing of either.
-- **States:** `draft → approved`, and any state `→ cancelled`. Every move is a person's
+  reader in `forge/`. `cli/forge.py` and, since slice 3, `cli/forge_run.py` (12.2) are the only modules
+  that import the store or the `forge` package, and the runtime and every tool know nothing
+  of either.
+- **States:** `draft → approved` (slice 3 adds the stages, 12.2), and any state `→ cancelled`. Every move is a person's
   command, and each statement names the state it sets and the state it leaves. The later
   slices add states (`planning`, `working`, ...), which is why the column has no `CHECK`.
 - **A requirement is written once**, held to what a terminal draws, and printed between
@@ -888,10 +889,10 @@ vanthor forge assign approve ID                                a person         
 - **No git.** Which commit is checked out is read from `HEAD`, a ref file or `packed-refs`,
   through plain directories only.
 
-### 12.1 The change set and the file tools (slice 2, built dark)
+### 12.1 The change set and the file tools (slice 2)
 
 ```text
-forge/tools.py   file_tools(changes, assignment, ...)   NOTHING in src/ calls it
+forge/tools.py   file_tools(changes, assignment, ...)   only cli/forge_run.py calls it (12.2)
     repo_list | repo_read | repo_search | repo_write
         |  memory/forge.py (pure):  why_not_path -> .git -> unreadable
         |                           -> all_protected() -> writable (default-deny)
@@ -928,6 +929,64 @@ vanthor forge changes ID | show ID | export ID --to FILE [--sha256 HASH]
 - **A diff is untrusted text**, printed as a requirement is: made safe, a gutter on every
   row, a fresh token in the delimiter lines.
 
+### 12.2 The dry run: stages, the plan gate and the worker (slice 3, off by default)
+
+Everything here does nothing unless `VANTHOR_FORGE_RUNS` is set (`Settings.forge_runs`,
+`False` by default), because whether a model gets file tools at all is the founder's
+decision 7 (ADR-0022, section 17.1). And with it set, a stage runs only with the mock
+provider or Ollama on this machine, because decision 5 (repository text sent to a model
+provider) is the founder's too (decision 64).
+
+```text
+vanthor forge assign approve ID          a person                       GATE 1
+    planner's and coder's model on this machine? no -> refused before the question
+    store.approve(start=True), one write:
+        draft -> planning + a task for the planner + forge_stages(planning)
+vanthor agents run-due                   the worker, like every task
+    forge_run.prepare(claim, registry)
+        forge_stages names this task? (a store that only reads)
+                                       no -> an ordinary task, no file tool, nothing opened
+        switch on? still in this stage? registration unchanged? model on this machine?
+        no plugin tool of that name?
+        store.check_base: the checkout's commit, read again (as below)
+        -> repo_list | repo_read | repo_search into THIS run's registry, and no other tool,
+           bound to this task and its lease token
+        any "no": forge.refused + the assignment fails + the task ends, attempts or not
+    the planner's answer is stored with its task (cleaned of secrets, as always)
+    forge_run.settle_stages -> store.settle_stage(ID): reads its own rows
+        planning -> plan_ready (the answer, unchanged, is the plan)  | failed
+vanthor forge plan show ID               the plan as data, with its sha256
+vanthor forge plan approve ID            a person                       GATE 2
+    store.approve_plan, one write: the plan's hash, the registration, the coder AS SHOWN
+                                   (its revision), the commit
+        plan_ready -> working + a task for the coder + forge_stages(working)
+vanthor agents run-due
+    forge_run.prepare: as above, and BEFORE THE RUN the checkout's commit is read again
+        store.check_base: not the approved commit -> checkout_moved, no run, and the
+                          assignment fails in that transaction
+                          else forge_stages.checked_at (once) + forge.base.checked,
+                          and checked_run = the number of this run
+        -> the four file tools; store.record_write refuses unless the task is the
+           stage's, the lease token is the queue's current one, and checked_run is
+           this run. The tools that read ask store.why_not_open before each call
+    settle_stage: working -> ready (at least one row was written) | failed
+vanthor forge show ID | export ID --to FILE --sha256 HASH      as in 12.1
+```
+
+- **A task is a stage's task because a row says so.** `forge_stages` (migration 17) holds
+  one row per stage with the ID of the task the approval queued. Nothing else is asked.
+- **The worker knows two functions.** `prepare` and `settle_stages` in `cli/forge_run.py`.
+  The queue (`memory/sqlite_agents.py`) knows nothing of Forge: an assignment is moved by
+  the forge store after the task ended, from stored rows, never by `finish` and never by a
+  value a caller passes.
+- **A tool needs a stored rule.** The four file tools are in no workspace's default
+  policy (`cli/security.load_policy`): `VANTHOR_ALLOWED_TOOLS` is needed and is not
+  enough, and a person stores each rule with `vanthor policy allow`.
+- **A stage's run has the file tools and nothing else**, and the working stage is one task
+  for the coder: no lead and no delegation yet.
+- **Final states.** `ready` and `failed` only take a cancel. A failed assignment keeps its
+  checkout until a person cancels it.
+
 ## 13. Deliberately not built yet
 
 More hosted providers (OpenAI), extended thinking, prompt caching and image input for the Anthropic
@@ -950,7 +1009,8 @@ rule that a task does not go on without a verdict, an agent's own tool for propo
 knowledge, proposing the answer of the task a person queued, retention of decided
 proposals, a comparison of answers by meaning, the harness or a model resolving a conflict,
 agent templates, agent-to-agent messages, and delegation from `vanthor run`. From the v0.7 plan
-(ADR-0022): everything that runs behind the requirement gate. A run that is given the file
-tools (they are built, and switched on for nobody), the planner, coder and reviewer runs, the plan gate, the push and the
-draft pull request, reading CI results, and `forge repo update`. Each has a home in the
+(ADR-0022): the reviewer's run, a lead that delegates coding steps, a second plan, a retry
+of a failed assignment, the assignment's cost limit being enforced, the push and the
+draft pull request, reading CI results, and `forge repo update`. (The planner's and the
+coder's runs and the plan gate are built and off by default: 12.2.) Each has a home in the
 roadmap, and none of them requires changing the loop's contract.

@@ -28,8 +28,10 @@ Examples::
     vanthor forge repo add sandbox --path ../forge-checkout --writable 'src/**'
     vanthor forge assign create sandbox --title "Add add()" --requirement-file req.md
     vanthor forge assign approve ID
+    vanthor forge plan show ID
+    vanthor forge plan approve ID
     vanthor forge show ID
-    vanthor forge export ID --to change.patch
+    vanthor forge export ID --to change.patch --sha256 HASH
 
 Progress lines go to stderr and the final answer goes to stdout, so
 ``vanthor run ... > answer.txt`` captures only the answer. The exit code is 0
@@ -72,11 +74,13 @@ approved for that agent beforehand. The workspace's policy, budget, audit
 log and stop file all apply (ADR-0020).
 
 An engineering assignment (``vanthor forge``) is a requirement for one
-registered checkout, approved by a person. In this version the approval is
-stored and nothing runs from it (ADR-0022, slice 1). ``forge show`` and
-``forge export`` print and write the diff of what was written for an
-assignment (slice 2: the file tools that would write are built, and no
-agent has them).
+registered checkout, approved by a person. By default the approval is
+stored and nothing runs from it (ADR-0022, slice 1). Where Forge's runs are
+switched on (``VANTHOR_FORGE_RUNS``, slice 3, off by default) the approval
+queues a task for the planner, ``forge plan approve`` one for the coder,
+and the worker gives those two tasks the file tools of that one checkout.
+``forge show`` and ``forge export`` print and write the diff of what was
+written for an assignment: VANTHOR never commits, pushes or applies it.
 """
 
 from __future__ import annotations

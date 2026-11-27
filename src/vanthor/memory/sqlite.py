@@ -852,6 +852,40 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 16",
         ),
     ),
+    # v0.7 slice 3 (ADR-0022, section 17): the stages of an assignment. A
+    # row per assignment and stage, inserted by the write that queues the
+    # stage's task: which task it is, for ``planning`` the plan the harness
+    # stored when that task completed, for ``working`` when the checkout
+    # was found at the approved commit. One table, no change to an existing
+    # one: a version 16 database is read as it is, and has no stage, which
+    # is true of it. A task belongs to at most one stage (the unique index):
+    # the worker asks by the task it claimed.
+    Migration(
+        version=17,
+        name="forge: the stages of an assignment",
+        statements=(
+            """
+            CREATE TABLE forge_stages (
+                user_id       TEXT NOT NULL,
+                workspace_id  TEXT NOT NULL,
+                assignment_id TEXT NOT NULL,
+                stage         TEXT NOT NULL,
+                task_id       TEXT NOT NULL,
+                plan          TEXT,
+                plan_sha256   TEXT NOT NULL DEFAULT '',
+                checked_at    TEXT,
+                checked_run   INTEGER NOT NULL DEFAULT 0,
+                created_at    TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, assignment_id, stage)
+            )
+            """,
+            """
+            CREATE UNIQUE INDEX forge_stages_by_task
+                ON forge_stages (user_id, workspace_id, task_id)
+            """,
+            "PRAGMA user_version = 17",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

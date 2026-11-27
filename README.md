@@ -66,8 +66,8 @@ demonstrated too:
 | `vanthor agents create checker --tool calculator`, `vanthor agents trigger add checked reporter completed checker "Calculate 3 plus 4"`, `vanthor agents enqueue reporter "..."`, then `vanthor agents run-due` | When the reporter's task completes, the checker's task is queued and run by the same start |
 | `vanthor agents create lead --tool delegate --tool calculator --delegate-to math`, `vanthor agents enqueue lead "Ask math to calculate 17 times 25"`, `vanthor agents run-due`, then `vanthor agents tree TASK_ID` | One agent asks another, waits in the queue, and answers with what came back. The tree shows which run asked whom (needs `delegate` in `VANTHOR_ALLOWED_TOOLS`, or a rule for it in the workspace's stored policy if it has one, see below) |
 | `vanthor agents update lead --propose-knowledge`, a delegated task, then `vanthor knowledge proposals list \| show ID \| accept ID` | A delegated answer waits as a proposal that no run is shown. It becomes project knowledge only when you accept it, one at a time |
-| `vanthor forge repo add sandbox --path ../forge-checkout --writable 'src/**'`, `vanthor forge assign create sandbox --title "..." --requirement-file req.md`, then `vanthor forge assign approve ID` | An engineering assignment is stored and approved by you, with the commit it starts from. **Nothing runs from it yet** (v0.7, slice 1: see below) |
-| `vanthor forge show ID`, then `vanthor forge export ID --to FILE --sha256 HASH` | The files written for an assignment, as a diff VANTHOR built, and that diff as a patch file for `git apply`. **Nothing writes for an assignment yet** (v0.7, slice 2: the file tools are built and switched on for nobody) |
+| `vanthor forge repo add sandbox --path ../forge-checkout --writable 'src/**'`, `vanthor forge assign create sandbox --title "..." --requirement-file req.md`, then `vanthor forge assign approve ID` | An engineering assignment is stored and approved by you, with the commit it starts from. **By default nothing runs from it** (v0.7: see below) |
+| `vanthor forge show ID`, then `vanthor forge export ID --to FILE --sha256 HASH` | The files written for an assignment, as a diff VANTHOR built, and that diff as a patch file for `git apply`. **By default nothing writes for an assignment** (v0.7: the planner and coder runs of slice 3 are off unless `VANTHOR_FORGE_RUNS` is set) |
 | `vanthor audit list` and `vanthor audit verify` | Every policy decision, approval and policy change of this workspace, in a hash-chained log |
 
 ## Quick start
@@ -486,16 +486,23 @@ tried yet with a real model or a real scheduler. The reasoning and the plan for 
 (per-agent budgets and memory, retention) are in
 [ADR-0020](docs/decisions/0020-v05-plan-persistent-autonomous-agents.md).
 
-### Engineering assignments (v0.7 "Forge", slices 1 and 2)
+### Engineering assignments (v0.7 "Forge", slices 1 to 3)
 
 The first pieces of v0.7: you register a checkout, store a requirement, and approve it,
 and you can look at what was written for an assignment and export it as a patch.
-**Nothing is written for one yet.** An approval is stored with the commit it is for, and
-nothing acts on it: no task is queued and no agent runs. The file tools an agent will
-write with are built and switched on for nobody, so `forge show` says "nothing was
-written" for every assignment today. The agents that plan and write code, the pull
-request and the tests come in later slices
+**By default nothing is written for one.** An approval is stored with the commit it is
+for, and nothing acts on it: no task is queued and no agent runs, and `forge show` says
+"nothing was written". The pull request, the review and the tests come in later slices
 ([ADR-0022](docs/decisions/0022-v07-plan-forge.md)).
+
+Slice 3 built the step behind the approval, a planner that writes a plan, a second gate
+where you approve that plan, and a coder that then writes files in the checkout. **It is
+switched off unless you set `VANTHOR_FORGE_RUNS=1`**, because whether a model gets file
+tools at all is a decision the project's founder has not made yet (ADR-0022, decision 7).
+A second one is open too (decision 5: may repository text be sent to a model provider?),
+so even switched on it runs **only with the mock provider or with Ollama on this
+machine**. It has only ever run with the scripted mock provider: it shows that the gates
+hold, not that a model can code. See "With Forge's runs switched on" below.
 
 ```bash
 # once: a checkout only VANTHOR works in. Never the directory you work in yourself
@@ -520,11 +527,59 @@ vanthor forge assign approve ID            # shows everything, asks, stores the 
 vanthor forge assign cancel ID             # any state. Final
 vanthor forge repo remove sandbox          # no draft on it can be approved
 
-# what was written for an assignment (slice 2: nothing, until a later slice runs one)
+# what was written for an assignment (nothing, unless Forge's runs are switched on: below)
 vanthor forge changes ID                   # each write: which file, when, how many bytes
 vanthor forge show ID                      # the files, the diff as data, and the patch hash
 vanthor forge export ID --to ../add.patch --sha256 HASH   # that diff, for `git apply`
 ```
+
+With Forge's runs switched on (`VANTHOR_FORGE_RUNS=1`, off by default):
+
+```bash
+export VANTHOR_FORGE_RUNS=1
+export VANTHOR_ALLOWED_TOOLS=repo_list,repo_read,repo_search,repo_write
+# naming them there allows none of them: each needs a rule you store yourself
+vanthor policy allow repo_list
+vanthor policy allow repo_read
+vanthor policy allow repo_search
+vanthor policy allow repo_write
+# instead of the plain agents above: the agents need the tools, and the coder an
+# approval for the one that writes, because the worker asks nobody
+vanthor agents create planner --tool repo_list --tool repo_read --tool repo_search --yes
+vanthor agents create coder --tool repo_list --tool repo_read --tool repo_search \
+        --tool repo_write --approve repo_write --yes
+
+vanthor forge assign approve ID            # now also queues one task for the planner
+vanthor agents run-due                     # the planner reads the checkout and answers with a plan
+vanthor forge plan show ID                 # the plan, as a model's text, and its sha256
+vanthor forge plan approve ID              # gate 2: from here files of the checkout may change
+vanthor agents run-due                     # the coder reads and writes, inside the writable patterns
+vanthor forge show ID                      # what it wrote, as a diff
+```
+
+- **The model must be on this machine**: `VANTHOR_PROVIDER=mock`, or `ollama` at a
+  loopback address. With any other provider both approvals refuse, and so does the
+  worker. Nothing switches this off: it waits for the founder's decision 5.
+- **The first `policy allow` stores this workspace's policy.** From then on only what
+  that policy names is allowed here, so check `vanthor policy show` if you use other
+  tools.
+- **Two approvals before a file changes**: the requirement, then the plan. The plan is
+  printed as untrusted text and approved with its hash, like the requirement.
+- **The checkout must still be at the approved commit** when you approve the plan and
+  each time the planner or the coder starts. If it moved, nothing runs, nothing is
+  written, and the assignment has failed (`checkout_moved`). This reads the commit only: it does not notice a file you edited
+  without committing, which is one more reason the checkout must be VANTHOR's alone.
+- **A planner's or coder's run has the file tools and no other tool**, and a task you
+  queue for those agents yourself has no file tool at all.
+- **After the plan is approved nobody is asked again.** `vanthor stop` and
+  `vanthor forge assign cancel ID` are how you stop it. A failed assignment stays failed:
+  cancel it, look at `git status` in the checkout, and create a new one. A coder that
+  wrote nothing has failed too (`no_changes`): look at `vanthor audit list` for what was
+  denied.
+- **If you switch the runs off again**, the agents keep the tools and the policy keeps
+  its rules, and neither does anything: `vanthor policy show` marks them.
+- The assignment's `--cost-limit` is stored and **not enforced yet**: the agents' and the
+  workspace's budgets apply.
 
 - **Only you approve.** No tool and no model can create, approve, cancel or change an
   assignment. Without a terminal, `approve` needs `--yes` and `--sha256` with all 64

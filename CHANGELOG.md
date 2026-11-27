@@ -111,6 +111,19 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Changed
 
+- **`forge export` needs `--sha256`** with the hash `forge show` printed (ADR-0022,
+  decision 44, now 58). It was optional while nothing could write between `show` and
+  `export`. It says "a diff against commit BASE" again, but only for an assignment whose
+  checkout was read again before its first write, and it says that an uncommitted edit
+  would not have been noticed.
+- **A file is written only for an assignment in `working`** whose checkout was found at
+  the approved commit (was: `approved`, in slice 2, where nothing could call the tool).
+- **`plugins enable` refuses a plugin that declares a tool named `repo_list`,
+  `repo_read`, `repo_search` or `repo_write`** (decision 47), and no stage of an
+  assignment runs beside a plugin's tool with one of those names.
+- `forge assign show` and `assign create --help` say that an assignment's cost limit is
+  stored and not enforced in this version.
+
 - **An agent with a budget of its own can be delegated to** (slice 1 refused it with
   `target_budget`, and held a queued task whose agent was given a budget afterwards). Its
   delegated runs are now counted against both budgets. An agent's own budget therefore
@@ -123,6 +136,50 @@ All notable changes to VANTHOR are documented here. The format follows
   turn, and quotes every delegated answer it is shown (it quoted the first).
 
 ### Added
+
+- **v0.7 slice 3: the dry run, switched off by default** (ADR-0022, section 17, with
+  fifteen more decisions, 48 to 62). A planner writes a plan, a person approves it, and a
+  coder writes files in the checkout, through the ordinary worker. **All of it does
+  nothing unless `VANTHOR_FORGE_RUNS` is set, and it is not by default**: whether a model
+  gets file tools at all is the founder's decision 7, which is still open. It has run with
+  the scripted mock provider only.
+  - `VANTHOR_FORGE_RUNS` (`Settings.forge_runs`, default off). With it off the four file
+    tools are not tools, an approval queues nothing, a plan can't be approved and the
+    worker runs no task of an assignment. With it on a write still needs the tool given
+    to the agent, a stored policy rule, `VANTHOR_ALLOWED_TOOLS` and `--approve repo_write`.
+  - **Review fixes** (ADR-0022, section 17.11, decisions 63 to 70). The four file tools
+    are in no workspace's default policy: each needs `vanthor policy allow`, and naming
+    them in `VANTHOR_ALLOWED_TOOLS` is no longer enough. A stage runs only with the mock
+    provider or Ollama at a loopback address while the founder's decision 5 is open
+    (`provider_not_local`, at both gates and in the worker). A write is bound to the
+    stage's task, its lease token and a look at the checkout made for that run (column
+    `checked_run`, in migration 17, which is unreleased). A refused run fails its
+    assignment and its task is not retried (`TaskOutcome.final`). The reading tools stop
+    at their next call after a cancel or `repo remove`. A planning run checks the commit
+    too. Gate 2 binds the coder's revision. A coder that wrote nothing fails its stage
+    (`no_changes`). The planner's answer is read as bytes. `prepare` opens nothing that
+    writes for an ordinary task. With the switch off again, stored file tools and rules
+    are tolerated and marked in `policy show`.
+  - With it on, `forge assign approve` queues one task for the planner in the write that
+    approves (`planning`). Its objective frames the requirement as data with a token
+    chosen for that task.
+  - `forge plan show` and `forge plan approve` (gate 2): the planner's stored answer,
+    printed as a model's text behind the gutter with its SHA-256, approved by a person
+    with `--yes --sha256` or on a terminal. An answer that is empty, longer than 8,000
+    characters or holds characters a terminal does not draw fails the stage: it is never
+    cut or cleaned.
+  - The worker gives a stage's task the file tools of that one assignment (three that read
+    for the planner, four for the coder) and no other tool. A task is a stage's only if
+    the approval's write queued it.
+  - **Before every run that may write, the checkout's commit is read again** (read-only,
+    no git). Another commit starts no run (`checkout_moved`), and the store refuses every
+    write until that look is recorded (`forge.base.checked`).
+  - New states `planning`, `plan_ready`, `working`, `ready`, `failed`, moved by the store
+    from its own rows after a task ended. New records `forge.plan.ready`,
+    `forge.plan.approved`, `forge.base.checked`, `forge.stage.completed`,
+    `forge.stage.failed`. Migration 17 adds one table, `forge_stages`, and changes none. A
+    version 16 database is read as it is by a command that only looks.
+  - `assign show` names each stage's task and whether the checkout was read again.
 
 - **v0.7 slice 2: the change set and the file tools, built dark** (ADR-0022, section 16,
   with twelve more decisions, 36 to 47). **No model can write a file yet**: nothing calls

@@ -174,7 +174,8 @@ def test_the_rows_of_a_change_set_are_listed_in_the_order_they_were_written(writ
     assert again["written"]
     out = ok("forge", "changes", written)
     lines = out.splitlines()
-    assert lines[0] == f"Change set of assignment {written} (approved): 3 write(s) to 2 file(s)"
+    # Slice 3: files are written in the state `working`, not `approved`.
+    assert lines[0] == f"Change set of assignment {written} (working): 3 write(s) to 2 file(s)"
     assert [line.split()[0] for line in lines[1:]] == ["#1", "#2", "#3"]
     assert [line.split()[3] for line in lines[1:]] == ["changed", "created", "changed"]
     assert [line.split()[-1] for line in lines[1:]] == ["src/calc.py", "src/new.py", "src/new.py"]
@@ -184,9 +185,9 @@ def test_the_rows_of_a_change_set_are_listed_in_the_order_they_were_written(writ
         (row["seq"], row["path"], row["created"], row["bytes"], row["task"], row["execution"])
         for row in document["changes"]
     ] == [
-        (1, "src/calc.py", False, len(ADDED), "task-1", "exec-1"),
-        (2, "src/new.py", True, len(NEW), "task-1", "exec-1"),
-        (3, "src/new.py", False, 6, "task-1", "exec-1"),
+        (1, "src/calc.py", False, len(ADDED), calls.task_id, "exec-1"),
+        (2, "src/new.py", True, len(NEW), calls.task_id, "exec-1"),
+        (3, "src/new.py", False, 6, calls.task_id, "exec-1"),
     ]
     assert document["changes"][0]["before_sha256"] == content_hash(CALC)
     assert document["changes"][1]["before_sha256"] == ABSENT
@@ -221,12 +222,14 @@ def test_what_is_shown_is_what_is_exported_byte_for_byte(written, db, checkout, 
     assert hashlib.sha256(target.read_bytes()).hexdigest() == shown_hash
     assert f"  patch hash:   {shown_hash}" in out.splitlines()
     assert "VANTHOR applied nothing and ran nothing" in out and COMMIT in out
-    # Review L3: it does not claim to be a diff against that commit. Nothing
-    # checked that the checkout was still there at the first write.
+    # Review L3, and the rule it left for slice 3: it says "a diff against
+    # that commit" only because the store's row says the checkout was read
+    # again and found there before the first write.
     flat = " ".join(out.split())
-    assert "as it was at this assignment's first write" in flat
-    assert "has not checked that the checkout was still at that commit" in flat
-    assert "diff against commit" not in flat and "applies it" not in flat
+    assert f"a diff against commit {COMMIT}" in flat
+    assert "read the checkout's commit again before the first write" in flat
+    assert "did not look for changes that were not committed" in flat
+    assert "applies it" not in flat
     # An export writes one file, and nothing of the checkout.
     assert {path: path.read_bytes() for path in checkout.rglob("*") if path.is_file()} == before
     assert sorted(path.name for path in target.parent.iterdir()) == ["change.patch"]
@@ -236,6 +239,15 @@ def test_what_is_shown_is_what_is_exported_byte_for_byte(written, db, checkout, 
     assert record["bytes"] == len(PATCH.encode()) and record["assignment"] == written
     assert str(tmp_path) not in json.dumps(record) and "change.patch" not in json.dumps(record)
     assert SQLiteSecurityStore(db).verify(FORGE_SCOPE).ok
+    # Without that mark it does not say so (a row no command can make any
+    # more: the store writes nothing before the check).
+    raw(db, "UPDATE forge_stages SET checked_at = NULL")
+    unchecked = tmp_path / "out" / "unchecked.patch"
+    out = ok("forge", "export", written, "--to", str(unchecked), "--sha256", shown_hash)
+    flat = " ".join(out.split())
+    assert "as it was at this assignment's first write" in flat
+    assert "has not checked that the checkout was still at that commit" in flat
+    assert "diff against commit" not in flat and "applies it" not in flat
 
 
 def test_an_export_refuses_a_hash_that_is_not_the_one_shown(written, db, tmp_path):
@@ -253,9 +265,12 @@ def test_an_export_refuses_a_hash_that_is_not_the_one_shown(written, db, tmp_pat
 def test_an_export_writes_only_a_new_file_outside_the_checkout_and_the_data(
     written, db, checkout, tmp_path
 ):
+    # Slice 3 (decision 44): an export needs the hash `show` printed, so
+    # every call here gives it. What is tested is where it may write.
+    shown = ("--sha256", hashlib.sha256(PATCH.encode()).hexdigest())
     existing = tmp_path / "there.patch"
     existing.write_text("mine\n", encoding="utf-8", newline="\n")
-    code, out, err = cli("forge", "export", written, "--to", str(existing))
+    code, out, err = cli("forge", "export", written, "--to", str(existing), *shown)
     assert code == EXIT_EXECUTION_FAILED and out == ""
     assert "exists already" in err and existing.read_text(encoding="utf-8") == "mine\n"
     # A link in the last place is not followed, whether or not it leads anywhere.
@@ -270,7 +285,7 @@ def test_an_export_writes_only_a_new_file_outside_the_checkout_and_the_data(
     ]
     if LINKS:
         link.symlink_to(elsewhere)
-        code, out, err = cli("forge", "export", written, "--to", str(link))
+        code, out, err = cli("forge", "export", written, "--to", str(link), *shown)
         assert code == EXIT_EXECUTION_FAILED and out == ""
         assert "symbolic link" in err
         assert not elsewhere.exists() and link.is_symlink()
@@ -279,20 +294,26 @@ def test_an_export_writes_only_a_new_file_outside_the_checkout_and_the_data(
         linked.symlink_to(checkout / "sub", target_is_directory=True)
         places.append(linked / "x.patch")
     for inside in places:
-        code, out, err = cli("forge", "export", written, "--to", str(inside))
+        code, out, err = cli("forge", "export", written, "--to", str(inside), *shown)
         assert code == EXIT_USAGE and out == "", inside
         assert "not written into the checkout" in err
         assert not inside.exists()
-    code, _out, err = cli("forge", "export", written, "--to", str(tmp_path / "none" / "x.patch"))
+    code, _out, err = cli(
+        "forge", "export", written, "--to", str(tmp_path / "none" / "x.patch"), *shown
+    )
     assert code == EXIT_USAGE and "there is no directory" in err
     for nameless in (str(tmp_path / ".."), "."):
-        code, _out, err = cli("forge", "export", written, "--to", nameless)
+        code, _out, err = cli("forge", "export", written, "--to", nameless, *shown)
         assert code == EXIT_USAGE and "--to must name a file" in err, nameless
     # A directory is not a new file.
     # A directory is not a new file. (How the refusal is worded is the
     # operating system's: "exists" on Linux, "access denied" on Windows.)
-    code, out, _err = cli("forge", "export", written, "--to", str(tmp_path) + os.sep)
+    code, out, _err = cli("forge", "export", written, "--to", str(tmp_path) + os.sep, *shown)
     assert code == EXIT_EXECUTION_FAILED and out == "" and tmp_path.is_dir()
+    # And with no hash at all nothing is exported, to a place that is fine.
+    code, out, err = cli("forge", "export", written, "--to", str(tmp_path / "fine.patch"))
+    assert code == EXIT_USAGE and out == "" and "export needs --sha256 HASH" in err
+    assert not (tmp_path / "fine.patch").exists()
     with pytest.raises(SystemExit) as stopped:
         cli("forge", "export", written)
     assert stopped.value.code == EXIT_USAGE
@@ -362,7 +383,8 @@ def test_a_diff_is_printed_as_data_behind_a_gutter_and_a_fresh_token(
     # The exported file holds the bytes themselves: a patch is not made safe,
     # it is what `git apply` will read.
     target = tmp_path / "raw.patch"
-    ok("forge", "export", assignment.id, "--to", str(target))
+    shown_hash = json.loads(ok("forge", "show", assignment.id, "--json"))["patch_sha256"]
+    ok("forge", "export", assignment.id, "--to", str(target), "--sha256", shown_hash)
     assert escape.encode() in target.read_bytes()
     assert "\x1b" not in ok("forge", "changes", assignment.id)
 
@@ -424,8 +446,8 @@ def test_looking_at_a_version_15_database_reads_it_as_it_is(db, checkout, monkey
         older.setattr("vanthor.memory.sqlite.MIGRATIONS", MIGRATIONS[:15])
         older.setattr("vanthor.memory.sqlite.LATEST_VERSION", 15)
         older.setattr("vanthor.memory.sqlite_agents.LATEST_VERSION", 15)
-        _store, assignment = approved_assignment(db, checkout)
-    assert LATEST_VERSION == 16 and raw(db, "PRAGMA user_version") == [(15,)]
+        _store, assignment = approved_assignment(db, checkout, working=False)
+    assert LATEST_VERSION == 17 and raw(db, "PRAGMA user_version") == [(15,)]
     schema = raw(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name")
     assert "(nothing was written for it)" in ok("forge", "changes", assignment.id)
     assert "(nothing was written for it)" in ok("forge", "show", assignment.id)

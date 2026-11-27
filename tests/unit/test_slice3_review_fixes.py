@@ -843,8 +843,13 @@ def test_m3_every_version_since_the_agents_tables_has_a_way_to_be_read():
     database is read as it is. Migration 16 added one table
     (``forge_changes``) and changed no column, and a look at a version 15
     database finds no change set. ``tests/unit/test_forge_changes.py`` shows
-    that."""
+    that.
+
+    Decided for migration 17 (ADR-0022, slice 3, section 17.8): a version 16
+    database is read as it is. Migration 17 added one table
+    (``forge_stages``) and changed no column, and a look at a version 16
+    database finds no stage. ``tests/unit/test_forge_run.py`` shows that."""
     assert OLDEST_READABLE_VERSION == 7
-    versions = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    versions = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
     assert list(range(OLDEST_READABLE_VERSION, LATEST_VERSION + 1)) == versions
     assert sorted(READABLE_VERSIONS) == versions

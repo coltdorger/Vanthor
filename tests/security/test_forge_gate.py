@@ -234,16 +234,41 @@ def test_only_the_forge_command_reaches_the_store_that_approves():
         for relative, text in _sources().items()
         if any(name.startswith("vanthor.memory.sqlite_forge") for name in _imports(text))
     }
-    assert importers == {"cli/forge.py"}
+    # Slice 3 added one: the module the worker calls for a task it claimed.
+    assert importers == {"cli/forge.py", "cli/forge_run.py"}
     openers = {relative for relative, text in _sources().items() if "SQLiteForgeStore(" in text}
-    assert openers == {"cli/forge.py"}
+    assert openers == {"cli/forge.py", "cli/forge_run.py"}
     # And the forge command is reached from the command line's entry only.
     users = {
         relative for relative, text in _sources().items() if "vanthor.cli.forge" in _imports(text)
     }
     assert users == {"cli/main.py"}
+    # The module of slice 3 is reached by the worker, and by the forge
+    # command for the words of the switch. It approves, cancels, creates
+    # and registers nothing: only a person's command does.
+    runners = {
+        relative
+        for relative, text in _sources().items()
+        if any(name.startswith("vanthor.cli.forge_run") for name in _imports(text))
+    }
+    assert runners == {"cli/forge.py", "cli/worker.py"}
+    run_source = _sources()["cli/forge_run.py"]
+    for call in (
+        ".approve(",
+        ".approve_plan(",
+        ".cancel(",
+        ".create_assignment(",
+        ".register_repo(",
+        ".remove_repo(",
+        ".record_export(",
+        "insert_task",
+        "enqueue",
+    ):
+        assert call not in run_source, call
     # The worker, the runtime, the tools, the delegate tool and the context
-    # builder do not know that assignments exist.
+    # builder do not know that assignments exist. (The worker calls
+    # ``cli/forge_run.py`` and names nothing else of Forge: no store, no
+    # table, no type.)
     for relative, text in _sources().items():
         package = relative.split("/")[0]
         if package in {
@@ -269,9 +294,8 @@ def test_no_tool_and_no_run_has_anything_of_forge():
     )
     options = {option for action in run._actions for option in action.option_strings}
     assert not any("forge" in option or "assign" in option for option in options)
-    # Slice 2 builds the file tools and wires them to nothing (decision 7 is
-    # the founder's). One module of forge/ imports anything of the tools,
-    # and only what a tool is made of: never the registry.
+    # Slice 2 built the file tools. One module of forge/ imports anything
+    # of the tools, and only what a tool is made of: never the registry.
     for path in (SRC / "forge").rglob("*.py"):
         text = path.read_text(encoding="utf-8")
         named = {name for name in _imports(text) if name.startswith("vanthor.tools")}
@@ -284,12 +308,34 @@ def test_no_tool_and_no_run_has_anything_of_forge():
             }
         else:
             assert named == set(), path.name
-    # No module of src/ imports the module that builds them, and nothing
-    # calls the function that does: no command, no worker, no run.
+    # Slice 3: exactly one module of src/ imports the module that builds
+    # them and calls the function that does, once, for a task the store
+    # says is a stage's, and after it asked the switch (decision 7 is the
+    # founder's: it is off unless they set it). No command and no run of
+    # `vanthor run` does.
     for relative, text in _sources().items():
-        assert not any(name.startswith("vanthor.forge.tools") for name in _imports(text)), relative
-        if relative != "forge/tools.py":
+        named = any(name.startswith("vanthor.forge.tools") for name in _imports(text))
+        assert named == (relative == "cli/forge_run.py"), relative
+        if relative not in {"forge/tools.py", "cli/forge_run.py"}:
             assert "file_tools" not in text, relative
+    builder = _sources()["cli/forge_run.py"]
+    assert builder.count("file_tools(") == 1
+    prepare = builder[builder.index("def prepare(") : builder.index("def settle_stages(")]
+    steps = [
+        prepare.index("store.stage_of_task(scope, task.id)"),
+        prepare.index("if not settings.forge_runs:"),
+        prepare.index("assignment.status != stage"),
+        prepare.index("TOOL_NAMES & set(registry.names())"),
+        prepare.index("store.check_base("),
+        prepare.index("file_tools("),
+        prepare.index("registry.register(tool)"),
+    ]
+    assert steps == sorted(steps)
+    # The switch is a setting that is off unless it is set.
+    from vanthor.config.settings import Settings
+
+    assert Settings().forge_runs is False
+    assert Settings.model_fields["forge_runs"].default is False
 
 
 def test_approving_needs_a_question_or_the_hash_and_binds_the_write_to_what_was_shown():
@@ -536,6 +582,10 @@ def test_the_checkout_reader_only_reads_and_starts_nothing():
 def test_the_forge_command_never_prints_a_hash_without_the_text():
     source = (SRC / "cli" / "forge.py").read_text(encoding="utf-8")
     assert source.count("with_hash=True") == 1
+    # Slice 3 prints a second text with a hash that approves, the plan:
+    # through the same function, so the one place below is still the only
+    # one that prints a hash, and it prints the text with it.
+    assert source.count("_print_text(") == 3  # its definition, a requirement, a plan
     show = source[source.index("def _show(") : source.index("def _list(")]
     assert "with_hash=True" in show
     # The printing that shows the hash is the one that prints the text.

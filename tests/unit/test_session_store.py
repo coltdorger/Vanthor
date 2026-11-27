@@ -455,8 +455,10 @@ def test_a_new_database_is_at_the_latest_version(store, db):
     # and the proposals of knowledge (migration 14, ADR-0021, section 18),
     # and registered repositories with their assignments (migration 15,
     # ADR-0022, slice 1), and the change set of an assignment (migration 16,
-    # ADR-0022, slice 2).
+    # ADR-0022, slice 2), and the stages of an assignment (migration 17,
+    # ADR-0022, slice 3).
     assert tables == {
+        "forge_stages",
         "forge_changes",
         "forge_repos",
         "forge_assignments",
