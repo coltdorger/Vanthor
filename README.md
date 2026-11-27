@@ -578,8 +578,22 @@ vanthor forge show ID                      # what it wrote, as a diff
   denied.
 - **If you switch the runs off again**, the agents keep the tools and the policy keeps
   its rules, and neither does anything: `vanthor policy show` marks them.
-- The assignment's `--cost-limit` is stored and **not enforced yet**: the agents' and the
-  workspace's budgets apply.
+- **The coder's work is reviewed, and the verdict decides nothing.** When the coder is
+  done, the next `vanthor agents run-due` runs the assignment's reviewer: with no tool,
+  shown the requirement and a diff VANTHOR made itself (at most 24,000 characters as it
+  is sent, each file whole or not at all, and no file in whose diff a line of one of your
+  stored secrets would still stand). `vanthor forge show ID` prints `accepted`, `rejected` or
+  `unsure`; `not fully shown` when the reviewer did not see every file of the change set
+  as it is now; or `none` and why, when there was no review. A rejected change set is as
+  ready as an accepted one: it is one model's opinion of another model's work, for you to
+  read beside the diff.
+- **`--cost-limit` is enforced**: every run of the planner, the coder and the reviewer
+  is counted against it, and an assignment whose runs have *spent* it fails
+  (`cost_limit`), in whatever stage. What a run that has not ended holds as its
+  reservation is not spent: the next run waits for it, and `forge assign show` prints
+  the two amounts apart. It needs a price in `VANTHOR_PRICE_TABLE` for every model that may
+  answer (0 is a price), and it can be passed by the cost of one model call. Without
+  `--cost-limit` only the agents' and the workspace's budgets apply.
 
 - **Only you approve.** No tool and no model can create, approve, cancel or change an
   assignment. Without a terminal, `approve` needs `--yes` and `--sha256` with all 64

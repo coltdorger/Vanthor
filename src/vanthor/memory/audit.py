@@ -166,6 +166,19 @@ FORGE_PLAN_APPROVED = "forge.plan.approved"
 FORGE_STAGE_COMPLETED = "forge.stage.completed"
 FORGE_STAGE_FAILED = "forge.stage.failed"
 FORGE_BASE_CHECKED = "forge.base.checked"
+# v0.7 slice 4: the review. The harness queues the reviewer's task in the
+# write that completes the working stage (``forge.review.queued``), or
+# says why it did not (``forge.review.skipped``, with one word). Before a
+# reviewing run the harness records what that run is shown, as counts and
+# never as text or a path (``forge.review.shown``). The verdict the harness
+# read from the reviewer's answer is ``forge.review.verdict``: the word,
+# whether it could be read, whether the whole diff was shown. Never the
+# reviewer's reason, which is a model's text. A review that ended without
+# a verdict is ``forge.review.skipped`` too, and names its task.
+FORGE_REVIEW_QUEUED = "forge.review.queued"
+FORGE_REVIEW_SKIPPED = "forge.review.skipped"
+FORGE_REVIEW_SHOWN = "forge.review.shown"
+FORGE_REVIEW_VERDICT = "forge.review.verdict"
 
 
 class _Frozen(BaseModel):

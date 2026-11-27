@@ -447,7 +447,7 @@ def test_looking_at_a_version_15_database_reads_it_as_it_is(db, checkout, monkey
         older.setattr("vanthor.memory.sqlite.LATEST_VERSION", 15)
         older.setattr("vanthor.memory.sqlite_agents.LATEST_VERSION", 15)
         _store, assignment = approved_assignment(db, checkout, working=False)
-    assert LATEST_VERSION == 17 and raw(db, "PRAGMA user_version") == [(15,)]
+    assert LATEST_VERSION == 18 and raw(db, "PRAGMA user_version") == [(15,)]
     schema = raw(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name")
     assert "(nothing was written for it)" in ok("forge", "changes", assignment.id)
     assert "(nothing was written for it)" in ok("forge", "show", assignment.id)

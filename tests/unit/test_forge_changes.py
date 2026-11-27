@@ -28,6 +28,7 @@ from tests.forge_helpers import (
     WINDOWS,
     Calls,
     approved_assignment,
+    before_review,
     lease_of,
     make_checkout,
     refused,
@@ -802,8 +803,12 @@ def test_a_look_at_a_version_15_database_finds_no_change_set_and_changes_nothing
     writing = SQLiteForgeStore(db)
     assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)]
     after = raw(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name")
+    # Migration 18 (slice 4) is the one that touches a table that was there:
+    # the ledger gets a column, and `before_review` shows it without.
     assert [
-        row for row in after if "forge_changes" not in row[1] and "forge_stages" not in row[1]
+        row
+        for row in before_review(after)
+        if "forge_changes" not in row[1] and "forge_stages" not in row[1]
     ] == schema
     assert writing.list_changes(FORGE_SCOPE, assignment.id) == ()
     # Slice 3 (decision 43): an assignment that is `approved` was never

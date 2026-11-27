@@ -23,7 +23,9 @@ import pytest
 
 from tests.forge_helpers import (
     FORGE_SCOPE,
+    Calls,
     approved_assignment,
+    complete_task,
     make_checkout,
 )
 from vanthor.cli import forge_run, worker
@@ -31,7 +33,9 @@ from vanthor.cli.policy import known_tools
 from vanthor.config.settings import Settings, env_name
 from vanthor.core.errors import StorageError
 from vanthor.memory import SQLiteSecurityStore
+from vanthor.memory.agents import HAND_BACK_CODES
 from vanthor.memory.forge import FILE_TOOLS, WRITE_TOOL
+from vanthor.memory.knowledge import content_hash
 from vanthor.memory.sqlite_agents import SQLiteAgentStore
 from vanthor.security.workspace import WorkspacePolicy
 from vanthor.tools import ToolRegistry
@@ -197,9 +201,13 @@ def test_a_stages_task_is_not_run_for_an_agent_whose_model_is_elsewhere(tmp_path
 
 # ================================================================ ordinary tasks
 def test_an_ordinary_task_is_untouched_whatever_becomes_of_forges_tables(tmp_path, monkeypatch):
-    """Review L7. For a task that is no stage's, nothing of Forge is
-    opened for writing, no key is read, and a forge store that can't be
-    read does not fail it."""
+    """Review L7 of slice 3. For a task that is no stage's, nothing of
+    Forge is opened for writing and no key is read.
+
+    Review L4 of slice 4 changed what a look that fails means: whether the
+    task is a stage's is then not known, so it is not run as an ordinary
+    task (a reviewer's would have run with its agent's own tools). It is
+    handed back to the queue, uncounted, and nothing fails."""
     db, _store, _assignment, _claim = _claimed_planner(tmp_path)
     agents = SQLiteAgentStore(db)
     coder = agents.get_agent(FORGE_SCOPE, "coder")
@@ -232,8 +240,109 @@ def test_an_ordinary_task_is_untouched_whatever_becomes_of_forges_tables(tmp_pat
     for name in ("has_forge_tables", "SQLiteForgeStore"):
         with monkeypatch.context() as patch:
             patch.setattr(forge_run, name, broken)
-            assert forge_run.prepare(settings, FORGE_SCOPE, claim, registry) is None
+            with pytest.raises(forge_run.NotRun) as unconfirmed:
+                forge_run.prepare(settings, FORGE_SCOPE, claim, registry)
+        refusal = unconfirmed.value
+        assert (refusal.code, refusal.hand_back, refusal.checking) == (
+            "forge_unconfirmed",
+            True,
+            False,
+        )
+        assert refusal.code in HAND_BACK_CODES
+    # Nothing was registered, opened for writing or recorded for it.
     assert list(registry.names()) == []
+    assert opened == [True]
+    # And a database with no forge tables at all still has only ordinary
+    # tasks: nothing to confirm, nothing handed back.
+    with monkeypatch.context() as patch:
+        patch.setattr(forge_run, "has_forge_tables", lambda _path: False)
+        assert forge_run.prepare(settings, FORGE_SCOPE, claim, registry) is None
+
+
+def _claimed_reviewer(tmp_path: Path):
+    """A reviewer's task of an assignment under review, claimed."""
+    db = tmp_path / "data" / "vanthor.db"
+    checkout = make_checkout((tmp_path / "checkout-review").resolve())
+    (checkout / "src").mkdir()
+    before = "x = 1\n"
+    (checkout / "src" / "calc.py").write_text(before, encoding="utf-8", newline="\n")
+    store, working = approved_assignment(db, checkout)
+    stage = store.get_stage(FORGE_SCOPE, working.id, "working")
+    assert stage is not None
+    wrote = Calls(store, working, task_id=stage.task_id)(
+        "repo_write", path="src/calc.py", expected_sha256=content_hash(before), content="x = 2\n"
+    )
+    assert wrote["written"]
+    complete_task(db, FORGE_SCOPE, stage.task_id, "Done.")
+    assert store.settle_stage(FORGE_SCOPE, working.id) == "reviewing"
+    review = store.get_stage(FORGE_SCOPE, working.id, "reviewing")
+    assert review is not None
+    agents = SQLiteAgentStore(db)
+    reviewer = agents.get_agent(FORGE_SCOPE, "reviewer")
+    assert reviewer is not None
+    claim = agents.claim(FORGE_SCOPE, review.task_id, worker="w", agent_revision=reviewer.revision)
+    assert claim is not None
+    return db, store, working, claim
+
+
+def test_a_stages_task_is_never_run_as_an_ordinary_task_when_its_stage_cant_be_confirmed(
+    tmp_path, monkeypatch
+):
+    """Review L4 of slice 4. A reviewer's task is a check with no tool of
+    its own. If the look that says so fails, `prepare` does not answer
+    "not a stage's task" (the worker would then run it with the agent's
+    own tools and no reservation): it refuses, with a code the queue
+    hands back."""
+    db, store, working, claim = _claimed_reviewer(tmp_path)
+    settings = settings_for(db, VANTHOR_FORGE_RUNS="1")
+    registry = ToolRegistry([])
+
+    def broken(*_args: object, **_options: object):
+        raise StorageError("the forge tables can't be read")
+
+    for name in ("has_forge_tables", "SQLiteForgeStore"):
+        with monkeypatch.context() as patch:
+            patch.setattr(forge_run, name, broken)
+            with pytest.raises(forge_run.NotRun) as unconfirmed:
+                forge_run.prepare(settings, FORGE_SCOPE, claim, registry)
+        assert unconfirmed.value.code == "forge_unconfirmed" and unconfirmed.value.hand_back
+    # Nothing failed and nothing was recorded: it is looked at again.
+    found = store.get_assignment(FORGE_SCOPE, working.id)
+    assert found is not None and found.status == "reviewing"
+    assert not [kind for kind, _ in _forge_records(db) if kind == "forge.refused"]
+    # The worker reads `hand_back` and nothing else to decide that: a
+    # refusal that is handed back is not final and not an attempt.
+    source = inspect.getsource(worker)
+    assert "stage_refused, checking = not exc.hand_back, exc.checking" in source
+    assert "attempted=not handed_back" in source
+
+
+def test_a_reviewers_task_that_is_refused_is_refused_as_a_check(tmp_path, monkeypatch):
+    """Review L4 of slice 4, the second way: a refusal before the writing
+    store is open (`invalid`) now says that the task was a review's, so
+    its end sets off no trigger of the reviewer, like every other refusal
+    of a review. A planner's refusal at the same place is no check."""
+
+    def no_key(_path: object) -> bytes:
+        raise StorageError("the audit key can't be read")
+
+    for claimed, checking in ((_claimed_reviewer, True), (_claimed_planner, False)):
+        db, _store, _assignment, claim = claimed(tmp_path / str(checking))
+        with monkeypatch.context() as patch:
+            patch.setattr(forge_run.security, "open_argument_key", no_key)
+            with pytest.raises(forge_run.NotRun) as refused:
+                forge_run.prepare(
+                    settings_for(db, VANTHOR_FORGE_RUNS="1"),
+                    FORGE_SCOPE,
+                    claim,
+                    ToolRegistry([]),
+                )
+        refusal = refused.value
+        assert (refusal.code, refusal.checking, refusal.hand_back) == (
+            "forge_invalid",
+            checking,
+            False,
+        )
 
 
 def test_a_task_that_is_no_stages_task_is_none_of_forges_business(tmp_path):
@@ -364,3 +473,59 @@ def test_the_sentence_of_agents_md_is_still_the_founders_to_change():
     agents_md = (REPO / "AGENTS.md").read_text(encoding="utf-8")
     assert "The model gets no file or knowledge tool." in agents_md
     assert "PENDING founder decision 7" in agents_md
+
+
+# ================================================================ the review (slice 4)
+def test_a_reviewing_run_is_built_with_no_tool_and_as_a_check():
+    """Section 18. The third stage's run is a check: what it is shown is
+    built by the harness, and nothing is put into its registry. Held to
+    the source, so that a later change can't hand a reviewer a file tool
+    by building the stage the way the first two are built."""
+    function = next(
+        node
+        for node in ast.walk(ast.parse(inspect.getsource(forge_run)))
+        if isinstance(node, ast.FunctionDef) and node.name == "_prepare_review"
+    )
+    # The code, without the docstring that says what it does not do.
+    review = "\n".join(ast.unparse(node) for node in function.body[1:])
+    assert "registry" not in {arg.arg for arg in function.args.args}
+    for word in ("file_tools", "registry", "register(", "check_base"):
+        assert word not in review, word
+    assert "tools=frozenset()" in review and "checking=True" in review
+    # What is shown is the requirement and the harness's diff, each
+    # cleaned before it is framed, and the token comes from the store.
+    assert "clean(assignment.requirement)" in review and "review_diff(" in review
+    assert "store.record_shown(" in review and "new_verdict_token" not in review
+    # The stage is recognised before any tool is looked at or built.
+    source = inspect.getsource(forge_run.prepare)
+    assert source.index("_prepare_review(") < source.index("file_tools(")
+    # And the worker runs it with a checking run's configuration: no tool,
+    # no approval, nobody to delegate to, whatever the agent may use.
+    run = (SRC / "cli" / "worker.py").read_text(encoding="utf-8")
+    assert "if stage is not None and stage.checking:" in run
+    assert "config, shown = for_checking(config), stage.shown" in run
+    # The file tools know of two stages, and the review is not one.
+    from vanthor.memory.forge import STAGES, TOOL_STAGES
+
+    assert set(STAGES) - set(TOOL_STAGES) == {"reviewing"}
+
+
+def test_only_the_reviewing_run_is_told_the_token_of_a_review():
+    sources = {
+        path.relative_to(SRC).as_posix(): path.read_text(encoding="utf-8")
+        for path in SRC.rglob("*.py")
+    }
+    # The column is named in the migration and in the Forge store, and
+    # nowhere else: no command, no tool and no view of a review reads it.
+    assert {name for name, text in sources.items() if "verdict_token" in text} >= {
+        "memory/sqlite.py",
+        "memory/sqlite_forge.py",
+    }
+    for name, text in sources.items():
+        if name.startswith(("cli/forge.py", "forge/", "agents/", "tools/")):
+            assert "verdict_token" not in text, name
+            assert "_SQL_REVIEW_MARK" not in text, name
+    store = sources["memory/sqlite_forge.py"]
+    # Selected in two places: for the run that holds the lease, and where
+    # the answer is read. Never returned by a method that looks.
+    assert store.count("_SQL_REVIEW_MARK,") == 2

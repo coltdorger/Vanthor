@@ -1,6 +1,6 @@
-"""The SQLite side of Forge (ADR-0022, slices 1 to 3): migrations 15, 16
-and 17 in :mod:`vanthor.memory.sqlite`, in the file the agents and the
-audit log are in.
+"""The SQLite side of Forge (ADR-0022, slices 1 to 4): migrations 15 to
+18 in :mod:`vanthor.memory.sqlite`, in the file the agents and the audit
+log are in.
 
 Everything here is reached through a person's command (``cli/forge.py``)
 or, since slice 3, through the one module the worker calls for a task it
@@ -19,6 +19,18 @@ assignment (slice 2), which this store implements.
   (:meth:`SQLiteForgeStore.settle_stage`), under the write lock: never a text a
   model wrote, and never an argument. A plan is the planner's answer as
   its task stored it, unchanged, or the stage fails.
+* **The reviewer's task is queued by the write that completes the working
+  stage** (slice 4, section 18), by the harness: for the agent the
+  assignment names as reviewer, which is never the agent that planned or
+  wrote the change, with a token chosen for that one check. Its verdict is
+  read once, from the stored answer of its task, by the parser of every
+  check (``memory.verification.parse_verdict``), and stored with the
+  assignment. A review never holds an assignment back: whatever keeps it
+  from giving a verdict ends in ``ready`` with no verdict and one word for
+  why. A verdict moves nothing but that.
+* **The cost limit is counted in the usage ledger** (section 18): a stage
+  whose assignment has reached it does not follow the one before, and the
+  assignment fails with ``cost_limit``.
 * **Nothing is written before the checkout was read again**
   (:meth:`SQLiteForgeStore.check_base`): a write is refused until the
   working stage's row says the checkout was found at the approved commit.
@@ -74,8 +86,8 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from vanthor.core.errors import StorageError
-from vanthor.memory.agents import AgentRecord
+from vanthor.core.errors import AssignmentBudgetExceeded, StorageError
+from vanthor.memory.agents import MAX_CHAIN_TASKS, AgentRecord, TaskRecord
 from vanthor.memory.audit import (
     FORGE_ASSIGNMENT_APPROVED,
     FORGE_ASSIGNMENT_CANCELLED,
@@ -88,6 +100,10 @@ from vanthor.memory.audit import (
     FORGE_REFUSED,
     FORGE_REPO_REGISTERED,
     FORGE_REPO_REMOVED,
+    FORGE_REVIEW_QUEUED,
+    FORGE_REVIEW_SHOWN,
+    FORGE_REVIEW_SKIPPED,
+    FORGE_REVIEW_VERDICT,
     FORGE_STAGE_COMPLETED,
     FORGE_STAGE_FAILED,
     NO_EXECUTION,
@@ -100,8 +116,11 @@ from vanthor.memory.forge import (
     MAX_DRAFT_ASSIGNMENTS,
     MAX_FILE_BYTES,
     MAX_WRITES,
+    REVIEW_OBJECTIVE,
+    REVIEW_SKIPS,
     STAGE_ROLE,
     TOOL_REFUSALS,
+    TOOL_STAGES,
     WRITABLE_STATES,
     WRITE_TOOL,
     Approval,
@@ -115,6 +134,8 @@ from vanthor.memory.forge import (
     PendingWrite,
     RefusalReason,
     RepoConfig,
+    Review,
+    ReviewSkip,
     Stage,
     StageFailure,
     StageName,
@@ -136,6 +157,7 @@ from vanthor.memory.sqlite import DEFAULT_BUSY_TIMEOUT_SECONDS, Connection, SQLi
 from vanthor.memory.sqlite_agents import (
     CHANGES_VERSION,
     FORGE_VERSION,
+    REVIEWS_VERSION,
     STAGES_VERSION,
     _get_agent,
     _get_task,
@@ -144,12 +166,16 @@ from vanthor.memory.sqlite_agents import (
     _now,
     _optional_moment,
     _stamp,
+    cancel_queued_task,
+    chain_count,
     check_objective,
     insert_task,
     readable_version,
 )
 from vanthor.memory.sqlite_security import append_record
+from vanthor.memory.sqlite_usage import assignment_charged, limit_reached
 from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
+from vanthor.memory.verification import new_verdict_token, parse_verdict
 
 MAX_LIST_LIMIT = 1000
 _HASH = re.compile(r"[0-9a-f]{64}")
@@ -283,13 +309,25 @@ _SQL_WORK_READY = (
 )
 _SQL_STAGE_FAILED = (
     "UPDATE forge_assignments SET status = 'failed' "
-    "WHERE user_id = ? AND workspace_id = ? AND id = ? AND status IN ('planning', 'working')"
+    "WHERE user_id = ? AND workspace_id = ? AND id = ? "
+    "AND status IN ('planning', 'working', 'reviewing')"
+)
+# Slice 4. The coder's task completed and the reviewer's is queued in the
+# same write. And the review is over, with a verdict or without one.
+_SQL_START_REVIEW = (
+    "UPDATE forge_assignments SET status = 'reviewing' "
+    "WHERE user_id = ? AND workspace_id = ? AND id = ? AND status = 'working'"
+)
+_SQL_REVIEW_READY = (
+    "UPDATE forge_assignments SET status = 'ready' "
+    "WHERE user_id = ? AND workspace_id = ? AND id = ? AND status = 'reviewing'"
 )
 # The assignments a stage's task is open for. Only the ID and the state:
 # a row that can't be read is still settled, or passed over, by itself.
 _SQL_OPEN_ASSIGNMENTS = (
     "SELECT CAST(id AS BLOB), CAST(status AS BLOB) FROM forge_assignments "
-    "WHERE user_id = ? AND workspace_id = ? AND status IN ('planning', 'working') "
+    "WHERE user_id = ? AND workspace_id = ? "
+    "AND status IN ('planning', 'working', 'reviewing') "
     "ORDER BY seq LIMIT ?"
 )
 _SQL_STAGE_COLUMNS = (
@@ -339,11 +377,63 @@ _SQL_RUN_CHECKED = (
 _SQL_TASK_ANSWER = (
     "SELECT CAST(result AS BLOB) FROM agent_tasks WHERE user_id = ? AND workspace_id = ? AND id = ?"
 )
+# ---------------------------------------------------------------- the review (slice 4)
+_SQL_REVIEW_COLUMNS = (
+    "CAST(reviewer AS BLOB), CAST(task_id AS BLOB), CAST(work_task_id AS BLOB), "
+    "CAST(outcome AS BLOB), CAST(verdict AS BLOB), CAST(parsed AS BLOB), "
+    "CAST(fully_shown AS BLOB), CAST(reason AS BLOB), CAST(why_none AS BLOB), "
+    "CAST(detail AS BLOB), CAST(shown_run AS BLOB), CAST(shown_files AS BLOB), "
+    "CAST(total_files AS BLOB), CAST(shown_chars AS BLOB), CAST(shown_sha256 AS BLOB), "
+    "CAST(created_at AS BLOB), CAST(settled_at AS BLOB)"
+)
+_SQL_GET_REVIEW = (
+    f"SELECT {_SQL_REVIEW_COLUMNS} FROM forge_reviews "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ?"
+)
+# The token a review's verdict line must carry, and the task it was chosen
+# for. Selected by nothing else: no view of a review holds it.
+_SQL_REVIEW_MARK = (
+    "SELECT CAST(verdict_token AS BLOB), CAST(task_id AS BLOB) FROM forge_reviews "
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ?"
+)
+# The one statement that makes a review: with the task queued for it and
+# its token, or with no task and the word for why (``outcome`` 'none').
+_SQL_INSERT_REVIEW = (
+    "INSERT INTO forge_reviews "
+    "(user_id, workspace_id, assignment_id, reviewer, task_id, work_task_id, verdict_token, "
+    "outcome, why_none, created_at, settled_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+# What a reviewing run is shown, written before that run: counts and a
+# hash. Only while the review is open.
+_SQL_REVIEW_SHOWN = (
+    "UPDATE forge_reviews SET shown_run = ?, shown_files = ?, total_files = ?, "
+    "shown_chars = ?, shown_sha256 = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? AND outcome = ''"
+)
+# How a review ends. Each is written once: the statement names that no
+# ending is there yet, and no statement changes one.
+_SQL_REVIEW_VERDICT = (
+    "UPDATE forge_reviews SET outcome = 'verdict', verdict = ?, parsed = ?, fully_shown = ?, "
+    "reason = ?, settled_at = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? AND outcome = ''"
+)
+_SQL_REVIEW_NONE = (
+    "UPDATE forge_reviews SET outcome = 'none', why_none = ?, detail = ?, settled_at = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? AND outcome = ''"
+)
 # How many random bytes the token of a stage's objective has: the token
 # of a delegated request and of a check (ADR-0021).
 _OBJECTIVE_TOKEN_BYTES = 8
 # The states a record of a cancellation may name as the one that was left.
-_STATES = frozenset({"draft", "approved", "planning", "plan_ready", "working", "ready", "failed"})
+_STATES = frozenset(
+    {"draft", "approved", "planning", "plan_ready", "working", "reviewing", "ready", "failed"}
+)
+# The error code of a task whose run the ledger refused for its
+# assignment's cost limit, and the prefix of every code of a stage's task
+# that was claimed and not run (``cli/forge_run.NotRun``).
+_COST_CODE = AssignmentBudgetExceeded.code
+_REFUSED_PREFIX = "forge_"
+_WORD = re.compile(r"[a-z_]{1,64}")
 
 # Any state but the last one: cancelling only takes away. By the ID alone,
 # so that a row that can't be read can still be cancelled.
@@ -1043,7 +1133,9 @@ class SQLiteForgeStore:
                 what="run",
                 task_id=task_id,
             )
-            return _fail_refused(connection, scope, assignment_id, task_id, reason, now)
+            return _fail_refused(
+                self._database, connection, scope, assignment_id, task_id, reason, now
+            )
 
     def why_not_open(
         self, scope: Scope, assignment_id: str, *, task_id: str, lease_token: str
@@ -1060,7 +1152,7 @@ class SQLiteForgeStore:
                 assignment = _get_assignment(connection, scope, assignment_id)
                 if assignment is None or assignment.approval is None:
                     return "state", f"{what} is not approved (any more): nothing of it is read"
-                if assignment.status not in STAGE_ROLE:
+                if assignment.status not in TOOL_STAGES:
                     return (
                         "state",
                         f"{what} is {assignment.status}: nothing of it is read (any more)",
@@ -1092,18 +1184,6 @@ class SQLiteForgeStore:
             if readable_version(self._database, connection) < STAGES_VERSION:
                 return None
             return _get_stage(connection, scope, assignment_id, stage)
-
-    def is_stage_task(self, scope: Scope, task_id: str) -> bool:
-        """Whether a stage's row names ``task_id``. One lookup that decodes
-        nothing: what the worker asks about every task it claims, before
-        anything else of Forge is opened for it."""
-        with self._database.transaction(write=False) as connection:
-            if readable_version(self._database, connection) < STAGES_VERSION:
-                return False
-            row = connection.execute(
-                _SQL_STAGE_OF_TASK, (scope.user_id, scope.workspace_id, task_id)
-            ).fetchone()
-        return row is not None
 
     def stage_of_task(self, scope: Scope, task_id: str) -> tuple[str, StageName] | None:
         """The assignment and the stage a task was queued for, or None for
@@ -1139,7 +1219,8 @@ class SQLiteForgeStore:
     def settle_stage(
         self, scope: Scope, assignment_id: str, *, digest_key: bytes | None = None
     ) -> AssignmentStatus | None:
-        """Move an assignment out of ``planning`` or ``working`` if its
+        """Move an assignment out of ``planning``, ``working`` or
+        ``reviewing`` if its
         stage's task is over, with the audit record, in one transaction.
         Returns the state it is in now, or None when nothing changed (the
         task is still queued or running, or the assignment is in no stage).
@@ -1151,8 +1232,14 @@ class SQLiteForgeStore:
         plan, unchanged, and the assignment is ``plan_ready``. An answer
         that can't be a plan (empty, too long, with characters a terminal
         does not draw) is not repaired: the stage fails. A completed
-        coder's task: ``ready``. A task that failed, was cancelled or is
-        gone: ``failed``. Calling it again changes nothing.
+        coder's task: the reviewer's task is queued in this same write and
+        the assignment is ``reviewing``, or, where no reviewer can be
+        queued, ``ready`` with the reason stored (slice 4). A task that
+        failed, was cancelled or is gone: ``failed``. A reviewer's task
+        that is over, however it ended: ``ready``, with the verdict the
+        harness read or with none (:meth:`_settle_review`). An assignment
+        whose runs have reached its cost limit: ``failed`` with
+        ``cost_limit``. Calling it again changes nothing.
         """
         key = (scope.user_id, scope.workspace_id, assignment_id)
         with self._database.transaction(write=True) as connection:
@@ -1168,6 +1255,8 @@ class SQLiteForgeStore:
                 "repo": repo if _NAME.fullmatch(repo) else "(not a name)",
                 "stage": status,
             }
+            if status == "reviewing":
+                return self._settle_review(connection, scope, assignment_id, named, now)
             failure: StageFailure | None = None
             stage: Stage | None = None
             plan: str | None = None
@@ -1182,7 +1271,11 @@ class SQLiteForgeStore:
                 if stage is None or task is None:
                     failure = "task_gone"
                 elif task.status == "failed":
-                    failure = "task_failed"
+                    failure = (
+                        "cost_limit"
+                        if _spent_out(connection, scope, assignment_id, task)
+                        else "task_failed"
+                    )
                 elif task.status == "cancelled":
                     failure = "task_cancelled"
                 elif task.status != "completed":
@@ -1207,6 +1300,12 @@ class SQLiteForgeStore:
                     # The coder answered and wrote nothing (every call may
                     # have been denied): not something to call ready.
                     failure = "no_changes"
+            if failure is None and _limit_reached(connection, scope, assignment_id):
+                # The stage did what it was for, and its runs took the
+                # last of what the assignment may cost (the one model call
+                # that crosses a limit is paid for when it is known). No
+                # stage follows: not the coder's, and not the reviewer's.
+                failure = "cost_limit"
             if failure is None and status == "planning" and plan is not None:
                 # Written once, as the task stored it: it was cleaned of
                 # secrets there, and no character is changed after that.
@@ -1247,14 +1346,499 @@ class SQLiteForgeStore:
                     now,
                 )
                 return "plan_ready"
-            connection.execute(_SQL_WORK_READY, key)
+            if stage is None or task is None:  # pragma: no cover - a failure above
+                return None
+            return self._complete_working(connection, scope, assignment_id, named, task, now)
+
+    # ================================================================ the review (slice 4)
+    def _complete_working(
+        self,
+        connection: Connection,
+        scope: Scope,
+        assignment_id: str,
+        named: dict[str, object],
+        work: TaskRecord,
+        now: datetime,
+    ) -> AssignmentStatus:
+        """End the working stage whose task completed with a change set,
+        and queue the reviewer's task **in this same write** (section 18):
+        there is no moment at which the work is over and its review does
+        not exist yet.
+
+        Who reviews is read here, from stored rows: the agent the
+        assignment names, and never the agent that planned or wrote the
+        change. The task is a row like every other (``insert_task``, with
+        ``task.enqueued``), in the chain of the coder's task, with the
+        harness's own objective and a token chosen now, after the change
+        was written.
+
+        **A review that can't be queued does not hold the change set
+        back** (ADR-0021, decision 36): the assignment is ``ready``, its
+        review says ``none`` with one word for why, and
+        ``forge.review.skipped`` says the same. The step that queues is a
+        savepoint: if it fails, the working stage still ends."""
+        key = (scope.user_id, scope.workspace_id, assignment_id)
+        completed = AuditEntry(type=FORGE_STAGE_COMPLETED, actor=FORGE_ACTOR, data=named)
+        about = {"assignment": assignment_id, "repo": named["repo"]}
+        stamp = _stamp(now)
+        why: ReviewSkip = "failed"
+        name = ""
+        try:
+            with self._database.step(connection):
+                why, name, reviewer = _who_reviews(connection, scope, assignment_id, work)
+                if reviewer is not None:
+                    if connection.execute(_SQL_START_REVIEW, key).rowcount != 1:  # pragma: no cover
+                        raise StorageError(f"assignment {assignment_id} is not working any more")
+                    task_id = _queue_stage(
+                        connection,
+                        scope,
+                        assignment_id,
+                        "reviewing",
+                        reviewer,
+                        REVIEW_OBJECTIVE,
+                        FORGE_ACTOR,
+                        now,
+                        # In the chain of the task it reviews, like every
+                        # task the harness queues for another (ADR-0021,
+                        # decision 18): one count, not a new one.
+                        reviews=work,
+                    )
+                    connection.execute(
+                        _SQL_INSERT_REVIEW,
+                        (
+                            *key,
+                            reviewer.id,
+                            task_id,
+                            work.id,
+                            new_verdict_token(),
+                            "",
+                            "",
+                            stamp,
+                            None,
+                        ),
+                    )
+                    append_record(connection, scope, completed, now)
+                    append_record(
+                        connection,
+                        scope,
+                        AuditEntry(
+                            type=FORGE_REVIEW_QUEUED,
+                            actor=FORGE_ACTOR,
+                            data={
+                                **about,
+                                "task": task_id,
+                                "reviewer": reviewer.id,
+                                "work_task": work.id,
+                            },
+                        ),
+                        now,
+                    )
+                    return "reviewing"
+        except StorageError:
+            why = "failed"
+        skipped = AuditEntry(
+            type=FORGE_REVIEW_SKIPPED,
+            actor=FORGE_ACTOR,
+            data={
+                **about,
+                "reason": why,
+                "work_task": work.id,
+                **({"reviewer": name} if _NAME.fullmatch(name) else {}),
+            },
+        )
+        try:
+            with self._database.step(connection):
+                connection.execute(_SQL_WORK_READY, key)
+                connection.execute(
+                    _SQL_INSERT_REVIEW,
+                    (
+                        *key,
+                        name if _NAME.fullmatch(name) else "",
+                        "",
+                        work.id,
+                        "",
+                        "none",
+                        why,
+                        stamp,
+                        stamp,
+                    ),
+                )
+                append_record(connection, scope, completed, now)
+                append_record(connection, scope, skipped, now)
+                return "ready"
+        except StorageError:
+            pass
+        # Not even the row that says "no review" could be written. The
+        # change set is ready all the same, and a change set without a
+        # review's row is shown as one with no verdict.
+        connection.execute(_SQL_WORK_READY, key)
+        append_record(connection, scope, completed, now)
+        return "ready"
+
+    def _settle_review(
+        self,
+        connection: Connection,
+        scope: Scope,
+        assignment_id: str,
+        named: dict[str, object],
+        now: datetime,
+    ) -> AssignmentStatus | None:
+        """End the review of an assignment in ``reviewing`` if its task is
+        over, inside the caller's write. None while the task is queued or
+        running for a reviewer that can run it.
+
+        **The verdict is read here, once, from the stored answer of the
+        reviewer's task**, by the parser every check is read by: the last
+        line must carry this review's token and one of three words, and
+        anything else is ``unsure``, marked as not readable, never
+        ``accepted``. It is stored with whether the run that answered was
+        shown the whole diff.
+
+        **Everything else ends in ``ready`` without a verdict** (decision
+        36: a check that could not be made holds nothing back): a task
+        that failed, was cancelled or is gone, a run that was refused, and
+        a reviewer that was switched off or removed while its task was
+        queued, whose task is cancelled here, in this write. The one
+        exception is the cost limit: an assignment that reached it has
+        failed, in whatever stage."""
+        key = (scope.user_id, scope.workspace_id, assignment_id)
+        why: ReviewSkip | None = None
+        detail = task_id = ""
+        task: TaskRecord | None = None
+        token = ""
+        review: Review | None = None
+        try:
+            stage = _get_stage(connection, scope, assignment_id, "reviewing")
+            task = None if stage is None else _get_task(connection, scope, stage.task_id)
+            task_id = "" if stage is None else stage.task_id
+            review = _get_review(connection, scope, assignment_id)
+            row = connection.execute(_SQL_REVIEW_MARK, key).fetchone()
+            if row is not None and _shown(row[1]) == task_id:
+                token = _shown(row[0])
+        except StorageError:
+            why = "invalid"
+        if why is None:
+            if task is None or review is None:
+                why = "task_gone"
+            elif task.status == "queued":
+                try:
+                    reviewer = _get_agent(connection, scope, task.agent_id)
+                except StorageError:
+                    reviewer = None
+                if reviewer is not None and reviewer.status == "enabled":
+                    return None
+                # Nobody is left to run it (ADR-0021, decision 43): a
+                # queued task of an agent that is off is never due, and
+                # the assignment would wait for it for ever.
+                cancel_queued_task(
+                    connection,
+                    scope,
+                    task.id,
+                    agent_id=task.agent_id,
+                    actor=FORGE_ACTOR,
+                    because="reviewer_withdrawn",
+                    now=now,
+                )
+                why = "reviewer_withdrawn"
+            elif task.status == "running":
+                return None
+            elif task.status == "cancelled":
+                why = "task_cancelled"
+            elif task.status == "failed":
+                code = task.error_code
+                if code.startswith(_REFUSED_PREFIX) and _WORD.fullmatch(
+                    code[len(_REFUSED_PREFIX) :]
+                ):
+                    why, detail = "run_refused", code[len(_REFUSED_PREFIX) :]
+                else:
+                    why = "task_failed"
+                if _spent_out(connection, scope, assignment_id, task):
+                    return self._review_none(
+                        connection, scope, assignment_id, named, why, "cost_limit", task_id, now,
+                        cost=True,
+                    )  # fmt: skip
+        if why is not None:
+            return self._review_none(
+                connection, scope, assignment_id, named, why, detail, task_id, now
+            )
+        if task is None or review is None:  # pragma: no cover - handled above
+            return None
+        # Completed. The answer, read as bytes and decoded strictly: bytes
+        # that are not text are no verdict.
+        answer = connection.execute(
+            _SQL_TASK_ANSWER, (scope.user_id, scope.workspace_id, task.id)
+        ).fetchone()
+        try:
+            (text,) = _cells(tuple(answer or (None,)))
+        except ValueError:
+            text = None
+        verdict, parsed, reason = parse_verdict(text, token)
+        fully = (
+            review.shown_run == task.runs
+            and 0 < review.total_files == review.shown_files
+            and bool(review.shown_sha256)
+        )
+        try:
+            with self._database.step(connection):
+                written = connection.execute(
+                    _SQL_REVIEW_VERDICT,
+                    (verdict, 1 if parsed else 0, 1 if fully else 0, reason, _stamp(now), *key),
+                ).rowcount
+                if written != 1:
+                    raise StorageError(f"the review of assignment {assignment_id} has ended")
+                connection.execute(_SQL_REVIEW_READY, key)
+                append_record(
+                    connection,
+                    scope,
+                    AuditEntry(
+                        type=FORGE_REVIEW_VERDICT,
+                        actor=FORGE_ACTOR,
+                        execution_id=task.execution_id or NO_EXECUTION,
+                        data={
+                            "assignment": assignment_id,
+                            "repo": named["repo"],
+                            "task": task.id,
+                            "reviewer": task.agent_id,
+                            "run": task.runs,
+                            "verdict": verdict,
+                            "parsed": parsed,
+                            "fully_shown": fully,
+                        },
+                    ),
+                    now,
+                )
+        except StorageError:
+            return self._review_none(
+                connection, scope, assignment_id, named, "failed", "", task_id, now
+            )
+        return "ready"
+
+    def _review_none(
+        self,
+        connection: Connection,
+        scope: Scope,
+        assignment_id: str,
+        named: dict[str, object],
+        why: ReviewSkip,
+        detail: str,
+        task_id: str,
+        now: datetime,
+        *,
+        cost: bool = False,
+    ) -> AssignmentStatus:
+        """End a review without a verdict: the review's row says ``none``
+        and why, and the assignment is ``ready``, with
+        ``forge.review.skipped``. With ``cost`` the assignment fails
+        instead, with ``cost_limit``: its limit holds in every stage.
+        If the row can't be written the move is made all the same: a
+        review never holds an assignment in ``reviewing``."""
+        key = (scope.user_id, scope.workspace_id, assignment_id)
+        detail = detail if _WORD.fullmatch(detail) else ""
+        try:
+            with self._database.step(connection):
+                connection.execute(_SQL_REVIEW_NONE, (why, detail, _stamp(now), *key))
+        except StorageError:
+            pass
+        if cost:
+            connection.execute(_SQL_STAGE_FAILED, key)
             append_record(
                 connection,
                 scope,
-                AuditEntry(type=FORGE_STAGE_COMPLETED, actor=FORGE_ACTOR, data=named),
+                AuditEntry(
+                    type=FORGE_STAGE_FAILED,
+                    actor=FORGE_ACTOR,
+                    data={
+                        **named,
+                        "reason": "cost_limit",
+                        **({"task": task_id} if _TASK_ID.fullmatch(task_id) else {}),
+                    },
+                ),
                 now,
             )
-            return "ready"
+            return "failed"
+        connection.execute(_SQL_REVIEW_READY, key)
+        append_record(
+            connection,
+            scope,
+            AuditEntry(
+                type=FORGE_REVIEW_SKIPPED,
+                actor=FORGE_ACTOR,
+                data={
+                    "assignment": assignment_id,
+                    "repo": named["repo"],
+                    "reason": why,
+                    **({"refused": detail} if detail else {}),
+                    **({"task": task_id} if _TASK_ID.fullmatch(task_id) else {}),
+                },
+            ),
+            now,
+        )
+        return "ready"
+
+    def end_unopened_review(self, scope: Scope, task_id: str) -> str | None:
+        """End the review whose queued task is ``task_id`` without a
+        verdict, because the worker could not set up a run for its agent
+        at all (18.12, M3). Returns the assignment's ID, or None when
+        ``task_id`` is not the queued task of a review that is open: then
+        nothing is changed.
+
+        Why this exists: a worker that can't build the reviewer's provider
+        (a key that is missing, a model that is not configured) claims
+        nothing, so the task stays queued, and ``settle_stage`` waits for
+        a queued task of an enabled agent. Without this the assignment
+        would stay ``reviewing`` for ever. A review that can't be made
+        holds nothing back (decision 75): the task is cancelled, the
+        review says ``none`` (``reviewer_unopened``) and the assignment is
+        ``ready``, in one write.
+
+        What the worker hands in is the ID of a task it found due and
+        could not start. Everything else is read here, under the write
+        lock, from stored rows: that the task is a ``reviewing`` stage's,
+        that its assignment is ``reviewing``, and that the task is still
+        queued. A planner's or a coder's task is left alone: their stages
+        can't be skipped, and they wait for a person to mend the agent."""
+        with self._database.transaction(write=True) as connection:
+            if readable_version(self._database, connection) < REVIEWS_VERSION:
+                return None
+            now = self._clock()
+            row = connection.execute(
+                _SQL_STAGE_OF_TASK, (scope.user_id, scope.workspace_id, task_id)
+            ).fetchone()
+            if row is None or _shown(row[1]) != "reviewing":
+                return None
+            assignment_id = _shown(row[0])
+            if _ASSIGNMENT_ID.fullmatch(assignment_id) is None:
+                return None
+            key = (scope.user_id, scope.workspace_id, assignment_id)
+            state = connection.execute(_SQL_ASSIGNMENT_STATE, key).fetchone()
+            if state is None or _shown(state[0]) != "reviewing":
+                return None
+            try:
+                task = _get_task(connection, scope, task_id)
+            except StorageError:
+                return None
+            if task is None or task.status != "queued":
+                return None
+            cancel_queued_task(
+                connection,
+                scope,
+                task.id,
+                agent_id=task.agent_id,
+                actor=FORGE_ACTOR,
+                because="reviewer_unopened",
+                now=now,
+            )
+            repo = _shown(state[1])
+            named: dict[str, object] = {"repo": repo if _NAME.fullmatch(repo) else "(not a name)"}
+            self._review_none(
+                connection, scope, assignment_id, named, "reviewer_unopened", "", task.id, now
+            )
+            return assignment_id
+
+    def get_review(self, scope: Scope, assignment_id: str) -> Review | None:
+        """The review of an assignment's change set, or None when its
+        working stage has not completed (or completed before reviews
+        existed). Raises :class:`StorageError` for a row that can't be
+        read. Never the review's token."""
+        with self._database.transaction(write=False) as connection:
+            if readable_version(self._database, connection) < REVIEWS_VERSION:
+                return None
+            return _get_review(connection, scope, assignment_id)
+
+    def record_shown(
+        self,
+        scope: Scope,
+        assignment_id: str,
+        *,
+        task_id: str,
+        lease_token: str,
+        shown_files: int,
+        total_files: int,
+        shown_chars: int,
+        sha256: str,
+    ) -> str:
+        """Record what a reviewing run is about to be shown, and hand out
+        the token its verdict line must carry. Called by the worker's
+        helper for a task it claimed, before the run.
+
+        Under the write lock, from stored rows: the assignment is in
+        ``reviewing``, ``task_id`` is the task that stage was queued with,
+        and the caller holds that task's lease (the queue's fencing token,
+        as for a write). So the token reaches only the run that is the
+        review, and what is stored as shown is what that run of the task
+        was shown: a verdict counts as about the whole diff only if the
+        run that gave it was shown the whole diff.
+
+        Raises :class:`ForgeRefused` (``stage_closed``, ``invalid``)
+        otherwise, and writes nothing."""
+        key = (scope.user_id, scope.workspace_id, assignment_id)
+        what = f"assignment {assignment_id}"
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            state = connection.execute(_SQL_ASSIGNMENT_STATE, key).fetchone()
+            try:
+                stage = (
+                    _get_stage(connection, scope, assignment_id, "reviewing")
+                    if state is not None and _shown(state[0]) == "reviewing"
+                    else None
+                )
+                task = None if stage is None else _get_task(connection, scope, task_id)
+            except StorageError as exc:
+                raise ForgeRefused("invalid", exc.message) from exc
+            if (
+                stage is None
+                or task is None
+                or stage.task_id != task_id
+                or _held(connection, scope, task_id, lease_token) is None
+            ):
+                raise ForgeRefused(
+                    "stage_closed",
+                    f"{what} is not being reviewed, or this is not the running task of its "
+                    "review: nothing of it is shown",
+                )
+            row = connection.execute(_SQL_REVIEW_MARK, key).fetchone()
+            token = "" if row is None or _shown(row[1]) != task_id else _shown(row[0])
+            shown = (task.runs, shown_files, total_files, shown_chars, sha256)
+            if (
+                re.fullmatch(r"[0-9a-f]{16}", token) is None
+                or _HASH.fullmatch(sha256) is None
+                or min(shown_files, total_files, shown_chars) < 0
+                or connection.execute(_SQL_REVIEW_SHOWN, (*shown, *key)).rowcount != 1
+            ):
+                raise ForgeRefused(
+                    "invalid", f"the stored review of {what} can't be used: nothing is shown"
+                )
+            append_record(
+                connection,
+                scope,
+                AuditEntry(
+                    type=FORGE_REVIEW_SHOWN,
+                    actor=FORGE_ACTOR,
+                    data={
+                        "assignment": assignment_id,
+                        "task": task_id,
+                        "run": task.runs,
+                        "files_shown": shown_files,
+                        "files": total_files,
+                        "chars": shown_chars,
+                        "fully_shown": 0 < total_files == shown_files,
+                    },
+                ),
+                now,
+            )
+            return token
+
+    def cost_limit_reached(self, scope: Scope, assignment_id: str) -> bool:
+        """Whether what the settled runs of an assignment were charged
+        is its cost limit or more. A reservation that was not settled
+        reaches nothing (18.12, M1). A look: what decides is the
+        reservation, under the ledger's lock (``memory/sqlite_usage.py``).
+        False for an assignment without a limit, and for a database from
+        before the ledger named assignments."""
+        with self._database.transaction(write=False) as connection:
+            if readable_version(self._database, connection) < REVIEWS_VERSION:
+                return False
+            return _limit_reached(connection, scope, assignment_id)
 
     def approve_plan(
         self,
@@ -1426,6 +2010,14 @@ class SQLiteForgeStore:
                 f"the checkout of repository {repo.name} is not at commit "
                 f"{approval.base_commit[:12]}, which {what} was approved at: {nothing}",
             )
+        if _limit_reached(connection, scope, assignment_id):
+            # No stage is queued for an assignment that has nothing left
+            # (section 9). The planner's run alone can take all of it.
+            raise ForgeRefused(
+                "cost_limit",
+                f"the cost limit of {what} is reached by what its runs have cost so far: "
+                f"{nothing}. Cancel it and create it again with a higher limit",
+            )
         key = (scope.user_id, scope.workspace_id, assignment_id)
         if connection.execute(_SQL_START_WORKING, key).rowcount != 1:  # pragma: no cover
             raise ForgeRefused("not_plan_ready", f"{what} has no plan that waits for a person")
@@ -1502,7 +2094,7 @@ class SQLiteForgeStore:
                         name = assignment.status
                         stage = (
                             _get_stage(connection, scope, assignment_id, name)  # type: ignore[arg-type]
-                            if name in STAGE_ROLE
+                            if name in TOOL_STAGES
                             else None
                         )
                         task = None if stage is None else _get_task(connection, scope, task_id)
@@ -1566,7 +2158,15 @@ class SQLiteForgeStore:
                     what="run",
                     task_id=task_id,
                 )
-                _fail_refused(connection, scope, assignment_id, task_id, refusal.reason, now)
+                _fail_refused(
+                    self._database,
+                    connection,
+                    scope,
+                    assignment_id,
+                    task_id,
+                    refusal.reason,
+                    now,
+                )
         if refusal is not None:
             raise refusal
         return first
@@ -1586,6 +2186,16 @@ class SQLiteForgeStore:
             if changed != 1:
                 return False
             before, repo = _shown(state[0]), _shown(state[1])
+            if (
+                before == "reviewing"
+                and readable_version(self._database, connection) >= REVIEWS_VERSION
+            ):
+                # The review ends with the assignment, in this write: its
+                # row says so, instead of "queued or running" for ever
+                # (18.12, L5). The reviewer's task stays the queue's, as
+                # every stage's task does after a cancel: a worker that
+                # claims it does not run it.
+                _end_review(self._database, connection, scope, assignment_id, "cancelled", "", now)
             append_record(
                 connection,
                 scope,
@@ -2049,7 +2659,33 @@ def _run_refusal(
     return None
 
 
+def _end_review(
+    database: SQLiteDatabase,
+    connection: Connection,
+    scope: Scope,
+    assignment_id: str,
+    why: ReviewSkip,
+    detail: str,
+    now: datetime,
+) -> None:
+    """Write the ending ``none`` of an assignment's review, in a step of
+    its own inside the caller's write: for an assignment that leaves
+    ``reviewing`` some other way than by its review (a cancel, the cost
+    limit). So `forge show` never says "queued or running" about a review
+    that is over (18.12, L5). A review that has an ending keeps it, and a
+    row that can't be written stops nothing."""
+    try:
+        with database.step(connection):
+            connection.execute(
+                _SQL_REVIEW_NONE,
+                (why, detail, _stamp(now), scope.user_id, scope.workspace_id, assignment_id),
+            )
+    except StorageError:
+        pass
+
+
 def _fail_refused(
+    database: SQLiteDatabase,
     connection: Connection,
     scope: Scope,
     assignment_id: str,
@@ -2073,6 +2709,12 @@ def _fail_refused(
     status, repo = _shown(state[0]), _shown(state[1])
     if status not in STAGE_ROLE:
         return False
+    if status == "reviewing" and reason != "cost_limit":
+        # A review that could not be made holds nothing back (ADR-0021,
+        # decision 36): the task ends as refused, and the store then ends
+        # the review without a verdict (``_settle_review``). Only the cost
+        # limit fails an assignment in its review too.
+        return False
     row = connection.execute(
         _SQL_STAGE_OF_TASK, (scope.user_id, scope.workspace_id, task_id)
     ).fetchone()
@@ -2080,6 +2722,9 @@ def _fail_refused(
         return False
     if connection.execute(_SQL_STAGE_FAILED, key).rowcount != 1:  # pragma: no cover
         return False
+    if status == "reviewing":
+        # Its review is over too, and says so (18.12, L5).
+        _end_review(database, connection, scope, assignment_id, "run_refused", reason, now)
     append_record(
         connection,
         scope,
@@ -2090,8 +2735,14 @@ def _fail_refused(
                 "assignment": assignment_id,
                 "repo": repo if _NAME.fullmatch(repo) else "(not a name)",
                 "stage": status,
-                "reason": "run_refused",
-                "refused": reason,
+                # The cost limit has a word of its own: it is not about
+                # this run, and the same word ends an assignment wherever
+                # the limit is found reached.
+                **(
+                    {"reason": "cost_limit"}
+                    if reason == "cost_limit"
+                    else {"reason": "run_refused", "refused": reason}
+                ),
                 **({"task": task_id} if _TASK_ID.fullmatch(task_id) else {}),
             },
         ),
@@ -2100,33 +2751,160 @@ def _fail_refused(
     return True
 
 
+def _limit_reached(connection: Connection, scope: Scope, assignment_id: str) -> bool:
+    """Whether the assignment has a cost limit and what its **settled**
+    runs were charged has reached it, from stored rows. A reservation
+    that was not settled reaches nothing, whether its run is alive or
+    dead (18.12, M1): it can keep a run waiting, and never fails an
+    assignment. A look that labels and saves a claim: a row it can't read
+    is "not reached", and the reservation, which decides, then refuses the
+    run or fails closed."""
+    try:
+        assignment = _get_assignment(connection, scope, assignment_id)
+        limit = None if assignment is None else assignment.config.cost_limit
+        if limit is None:
+            return False
+        return limit_reached(limit, assignment_charged(connection, scope, assignment_id))
+    except StorageError:
+        return False
+
+
+def _spent_out(connection: Connection, scope: Scope, assignment_id: str, task: TaskRecord) -> bool:
+    """Whether a stage's task that failed did so because the assignment
+    has nothing left: the ledger refused its run because what was spent
+    had reached the limit, or what was spent reaches it now (a run that
+    was stopped at what was left, and settled)."""
+    return task.error_code == _COST_CODE or _limit_reached(connection, scope, assignment_id)
+
+
+def _who_reviews(
+    connection: Connection, scope: Scope, assignment_id: str, work: TaskRecord
+) -> tuple[ReviewSkip, str, AgentRecord | None]:
+    """The agent that reviews the change the task ``work`` wrote, or why
+    there is none: a word, the name the assignment gives, and the agent.
+    Read from stored rows under the write lock, now, when the work is
+    over: the three rules of ADR-0021, section 17.3, for an assignment.
+
+    * Never the agent that did the work (the coder the assignment names,
+      and the agent the completed task was run by, which is read from the
+      task and not believed from the assignment).
+    * Never the agent that asked for it: here the planner, whose plan the
+      coder carried out, by name and by the agent of the planning task.
+    * Never one that is gone or switched off."""
+    try:
+        assignment = _get_assignment(connection, scope, assignment_id)
+        planning = _get_stage(connection, scope, assignment_id, "planning")
+        planner_task = None if planning is None else _get_task(connection, scope, planning.task_id)
+    except StorageError:
+        return "invalid", "", None
+    if assignment is None:
+        return "invalid", "", None
+    roles = assignment.config.roles
+    name = roles.reviewer
+    involved = {
+        roles.planner,
+        roles.coder,
+        work.agent_id,
+        "" if planner_task is None else planner_task.agent_id,
+    }
+    if not name or name in involved:
+        return "not_independent", name, None
+    try:
+        reviewer = _get_agent(connection, scope, name)
+    except StorageError:
+        return "invalid", name, None
+    if reviewer is None or reviewer.status != "enabled":
+        return "reviewer_unavailable", name, None
+    if chain_count(connection, scope, work.chain_root or work.id) >= MAX_CHAIN_TASKS:
+        return "chain_limit", name, None
+    return "failed", name, reviewer
+
+
+def _get_review(connection: Connection, scope: Scope, assignment_id: str) -> Review | None:
+    row = connection.execute(
+        _SQL_GET_REVIEW, (scope.user_id, scope.workspace_id, assignment_id)
+    ).fetchone()
+    if row is None:
+        return None
+    what = f"the stored review of assignment {assignment_id}"
+    try:
+        cells = _cells(tuple(row))
+        outcome = cells[3] or "pending"
+        why = cells[8] or ""
+        if why and why not in REVIEW_SKIPS:
+            raise ValueError(why)
+        return Review(
+            assignment_id=assignment_id,
+            reviewer=cells[0] or "",
+            task_id=cells[1] or "",
+            work_task_id=cells[2] or "",
+            outcome=outcome,  # type: ignore[arg-type]  # validated by the model
+            verdict=cells[4] or None,  # type: ignore[arg-type]
+            parsed=int(cells[5] or "0") == 1,
+            fully_shown=int(cells[6] or "0") == 1,
+            reason=cells[7] or "",
+            why_none=why,
+            detail=cells[9] or "",
+            shown_run=int(cells[10] or "0"),
+            shown_files=int(cells[11] or "0"),
+            total_files=int(cells[12] or "0"),
+            shown_chars=int(cells[13] or "0"),
+            shown_sha256=cells[14] or "",
+            created_at=_moment(cells[15], what),
+            settled_at=_optional_moment(cells[16], what),
+        )
+    except ValueError as exc:
+        raise StorageError(f"{what} is not valid and can't be used") from exc
+
+
 def _queue_stage(
     connection: Connection,
     scope: Scope,
-    assignment: Assignment,
+    assignment: Assignment | str,
     stage: StageName,
     agent: AgentRecord,
     objective: str,
     actor: str,
     now: datetime,
+    *,
+    reviews: TaskRecord | None = None,
 ) -> str:
     """Queue the one task of a stage and store the stage's row, inside the
-    caller's step: the write that approves. The task is a row like every
-    other (``insert_task``, with ``task.enqueued``), queued by the person
-    whose command this is, for the agent the assignment names for the
-    stage. Returns the task's ID."""
-    if agent.id != getattr(assignment.config.roles, STAGE_ROLE[stage]):  # pragma: no cover
-        raise ForgeRefused("invalid", f"agent {agent.id} is not the {STAGE_ROLE[stage]}")
+    caller's step. The task is a row like every other (``insert_task``,
+    with ``task.enqueued``), for the agent the assignment names for the
+    stage: queued by the person whose command approves, or (``reviews``,
+    slice 4) by the harness in the chain of the task under review. The one
+    place a stage's row is made. Returns the task's ID."""
+    if isinstance(assignment, str):
+        # The review: who reviews was read from stored rows by the caller
+        # (`_who_reviews`), which has no `Assignment` to hand over.
+        assignment_id = assignment
+    else:
+        assignment_id = assignment.id
+        if agent.id != getattr(assignment.config.roles, STAGE_ROLE[stage]):  # pragma: no cover
+            raise ForgeRefused("invalid", f"agent {agent.id} is not the {STAGE_ROLE[stage]}")
     try:
         check_objective(objective)
     except StorageError as exc:
         raise ForgeRefused(
-            "invalid", f"the task of assignment {assignment.id} could not be worded: {exc.message}"
+            "invalid", f"the task of assignment {assignment_id} could not be worded: {exc.message}"
         ) from exc
-    task_id = insert_task(connection, scope, agent, objective, now=now, actor=actor)
+    if reviews is None:
+        task_id = insert_task(connection, scope, agent, objective, now=now, actor=actor)
+    else:
+        task_id = insert_task(
+            connection,
+            scope,
+            agent,
+            objective,
+            now=now,
+            actor=actor,
+            delegated_by=reviews,
+            delegation={"reviews_assignment": assignment_id, "reviews_task": reviews.id},
+        )
     connection.execute(
         _SQL_INSERT_STAGE,
-        (scope.user_id, scope.workspace_id, assignment.id, stage, task_id, _stamp(now)),
+        (scope.user_id, scope.workspace_id, assignment_id, stage, task_id, _stamp(now)),
     )
     return task_id
 

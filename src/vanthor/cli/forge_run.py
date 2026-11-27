@@ -1,6 +1,7 @@
 """What the worker does for a task that belongs to an engineering
-assignment (ADR-0022, slice 3, section 17): the one place a run is given
-the file tools.
+assignment (ADR-0022, slices 3 and 4, sections 17 and 18): the one place a
+run is given the file tools, and the one place a reviewer's run is given
+what it is shown.
 
 **Switched off unless the founder switches it on.** Whether a model gets
 file tools at all is decision 7 of ADR-0022, and it is the founder's.
@@ -20,6 +21,23 @@ The worker calls two functions and knows nothing else of Forge:
   for the planner, and the one that writes too for the coder.
 * :func:`settle_stages`, after a task ended: the store moves an assignment whose
   stage's task is over, from the stored rows.
+
+**The review (slice 4).** A reviewer's task is queued by the store, in the
+write that completes the coder's. :func:`prepare` runs it as a check of
+ADR-0021, section 17, and loosens none of that section's rules: no tool at
+all, the verifier's objective in the harness's words, and a verdict line
+bound to a token only this run is handed. What it is shown is built here
+and by nothing else: the requirement a person approved, and the diff of
+the change set, each file's diff whole or not at all
+(:func:`vanthor.forge.changeset.review_diff`). No model chooses a
+character of it. A reviewing run that is refused fails no assignment: its
+review ends without a verdict (ADR-0021, decision 36).
+
+**The cost limit (slice 4, settles decision 61).** For an assignment with
+a limit, every stage's run is admitted by the usage ledger bound to that
+assignment (:func:`_ledger`): reserve, then settle, under the ledger's own
+lock, like every budget. A run that has no room is not started, and its
+assignment fails with ``cost_limit``.
 
 What a stage's run is held to, here and not by trust:
 
@@ -65,24 +83,40 @@ store or import the ``forge`` package, and only this one calls
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from vanthor.cli import budget as budget_cli
 from vanthor.cli import security
 from vanthor.config.settings import Settings, env_name
-from vanthor.core.errors import StorageError
+from vanthor.context.builder import change_frame_chars
+from vanthor.core.errors import AssignmentBudgetExceeded, StorageError
+from vanthor.forge.changeset import assemble, review_diff
 from vanthor.forge.checkout import CheckoutError, checkout_root, read_checked_out
 from vanthor.forge.tools import file_tools
 from vanthor.memory.agents import AgentRecord, Claim
-from vanthor.memory.forge import FILE_TOOLS, STAGE_ROLE, RefusalReason
+from vanthor.memory.delegated import DelegatedResult
+from vanthor.memory.forge import (
+    FILE_TOOLS,
+    MAX_REVIEW_DIFF_CHARS,
+    REVIEW_CONTEXT_LINES,
+    STAGE_ROLE,
+    Assignment,
+    RefusalReason,
+)
 from vanthor.memory.sqlite_forge import (
     ForgeRefused,
     SQLiteForgeStore,
     has_forge_tables,
 )
 from vanthor.memory.store import Scope
+from vanthor.memory.usage import (
+    AssignmentAllowance,
+    AssignmentSpending,
+    SpendingLedger,
+)
 from vanthor.tools.registry import ToolRegistry
 
 # The names a stage's run may be given, and that no other run has.
@@ -105,14 +139,32 @@ PROVIDER_UNDECIDED = (
 )
 
 
+# The error code of a stage's run that the ledger refused for its
+# assignment's cost limit. A task that ends with it is not tried again:
+# no day ends for an assignment's limit.
+COST_LIMIT_CODE = AssignmentBudgetExceeded.code
+
+
 class NotRun(Exception):
     """A claimed task of an assignment that must not be run. ``code`` is
     the task's error code: ``forge_`` and the reason the audit record
-    holds."""
+    holds. ``checking``: the task was a review's (it sets off no trigger,
+    like every check)."""
 
-    def __init__(self, reason: RefusalReason, message: str) -> None:
+    def __init__(
+        self,
+        reason: RefusalReason,
+        message: str,
+        *,
+        checking: bool = False,
+        hand_back: bool = False,
+    ) -> None:
         super().__init__(message)
         self.code = f"forge_{reason}"
+        self.checking = checking
+        # True when the cause passes by itself: the task is handed back to
+        # the queue and tried again later, and nothing fails.
+        self.hand_back = hand_back
 
 
 @dataclass(frozen=True)
@@ -123,6 +175,19 @@ class StageRun:
     stage: str
     # The tools it registered: all this run may be shown.
     tools: frozenset[str]
+    # True for a reviewer's run: it is a check (ADR-0021, section 17), so
+    # the worker runs it with no tool, no approval and nobody to delegate
+    # to, whatever its agent has, and shows it ``shown`` and nothing else.
+    checking: bool = False
+    # What a reviewing run is shown: the requirement and the diff, as one
+    # piece of work to check. Built here, cleaned of secrets, never cut.
+    shown: tuple[DelegatedResult, ...] = ()
+    # The ledger this run reserves and settles with, where the assignment
+    # has a cost limit: the worker's own, bound to the assignment too.
+    # None: the run uses the ledger it would have used anyway.
+    spending: SpendingLedger | None = None
+    # The error codes after which this task is not tried again.
+    final_codes: frozenset[str] = frozenset({COST_LIMIT_CODE})
 
 
 def provider_refusal(settings: Settings, agent: AgentRecord) -> str:
@@ -157,45 +222,103 @@ def provider_refusal(settings: Settings, agent: AgentRecord) -> str:
     return f"agent {agent.id} would use the provider {provider}: {PROVIDER_UNDECIDED}"
 
 
+def _ledger(
+    settings: Settings,
+    claim: Claim,
+    assignment: Assignment,
+    spending: SpendingLedger | None,
+) -> SpendingLedger | None:
+    """The ledger a stage's run of ``assignment`` reserves with, or None
+    when the assignment has no cost limit (the run then uses what it would
+    have used anyway).
+
+    The worker's own ledger, bound to the assignment as well: whatever it
+    already checks (the workspace's budgets, the agent's) it goes on
+    checking, and the assignment's limit is one more check under the same
+    lock. Where the worker has no ledger (no budget anywhere, and usage is
+    not recorded), one is opened for this run: a limit a person stored is
+    enforced whether or not anything else is. Raises :class:`StorageError`
+    when no ledger can be had: the run is then not started."""
+    limit = assignment.config.cost_limit
+    if limit is None:
+        return None
+    allowance = AssignmentAllowance(assignment_id=assignment.id, limit=limit)
+    if isinstance(spending, AssignmentSpending):
+        return spending.for_assignment(allowance)
+    if spending is not None:
+        raise StorageError(
+            "the usage ledger of this run can't hold a run to an assignment's cost limit"
+        )
+    # Bound to the assignment only. Binding a ledger to an agent is the
+    # worker's (tests/security/test_operate_gate.py), and a worker that has
+    # no ledger has no agent's budget to hold this run to.
+    return budget_cli.open_store(settings.database_path()).for_assignment(allowance)
+
+
 def prepare(
-    settings: Settings, scope: Scope, claim: Claim, registry: ToolRegistry
+    settings: Settings,
+    scope: Scope,
+    claim: Claim,
+    registry: ToolRegistry,
+    *,
+    spending: SpendingLedger | None = None,
+    unpriced: Callable[[], Sequence[str]] = lambda: (),
+    clean: Callable[[str], str] = lambda text: text,
 ) -> StageRun | None:
     """Set up the run of ``claim`` if its task is a stage's task: check
-    everything above and put the assignment's file tools into ``registry``.
-    None for every other task, and nothing was touched. Raises
-    :class:`NotRun`."""
+    everything above and put the assignment's file tools into ``registry``
+    (a planner's or a coder's run), or build what a reviewer's run is
+    shown. None for every other task, and nothing was touched. Raises
+    :class:`NotRun`.
+
+    ``spending`` is the ledger the worker would hand the run, ``unpriced``
+    answers which models that may answer the run have no price, and
+    ``clean`` is the workspace's redaction: what a reviewer is shown is
+    cleaned with it before it is measured."""
     path, task = settings.database_path(), claim.task
     # First only a look, with a store that can't write and no key: most
-    # tasks are no stage's, and nothing of Forge may get in their way
-    # (review L7). A database this look can't read makes the task an
-    # ordinary one: it is then run without any file tool, which is what an
-    # ordinary task has.
+    # tasks are no stage's, and nothing of Forge is opened for writing for
+    # them (review L7 of slice 3).
+    #
+    # **A look that fails does not make the task an ordinary one** (review
+    # L4 of slice 4). Slice 3 ran such a task as ordinary, which for a
+    # reviewer meant: with its agent's own tools, as no check, and with no
+    # reservation against its assignment. Whether a task is a stage's is
+    # not known then, so it is not run: it is handed back to the queue and
+    # looked at again later. That costs an ordinary task a wait while the
+    # database it was just claimed from can't be read, and fails nothing.
     try:
         if not has_forge_tables(path):
             return None
-        known = SQLiteForgeStore(path, read_only=True).is_stage_task(scope, task.id)
-    except StorageError:
-        return None
-    if not known:
+        store = SQLiteForgeStore(path, read_only=True)
+        found = store.stage_of_task(scope, task.id)
+    except StorageError as exc:
+        raise NotRun(
+            "unconfirmed",
+            f"whether task {task.id} is a stage of an engineering assignment could not be "
+            f"read ({exc.message}): it was not run, and is looked at again later",
+            hand_back=True,
+        ) from exc
+    if found is None:
         return None
     # From here on the task is a stage's task, and is run as one or not at
     # all.
+    assignment_id, stage = found
+    reviewing = stage == "reviewing"
     try:
         store = SQLiteForgeStore(path, digest_key=security.open_argument_key(path))
-        found = store.stage_of_task(scope, task.id)
     except StorageError as exc:
-        raise NotRun("invalid", exc.message) from exc
-    if found is None:  # pragma: no cover - a stage's row is never deleted
-        return None
-    assignment_id, stage = found
+        raise NotRun("invalid", exc.message, checking=reviewing) from exc
 
     def refused(reason: RefusalReason, message: str) -> NotRun:
         # Recorded, and the assignment fails with it, in one write: a
         # stage whose task was refused would be refused again. The refusal
-        # reaches the task whatever becomes of that write.
+        # reaches the task whatever becomes of that write. (A refused
+        # review fails no assignment: the store ends it without a verdict.
+        # Only the cost limit fails one in its review too.)
         with contextlib.suppress(StorageError):
             store.refuse_run(scope, assignment_id, reason, task_id=task.id)
-        return NotRun(reason, message)
+        return NotRun(reason, message, checking=reviewing)
 
     what = f"assignment {assignment_id}"
     if not settings.forge_runs:
@@ -233,6 +356,37 @@ def prepare(
         # Decision 5. A planner's run reads the repository too: what it
         # reads goes where its model is.
         raise refused("provider_not_local", f"{elsewhere}: the {stage} task of {what} was not run")
+    # The cost limit (section 18). First a look, which costs nothing: an
+    # assignment that has nothing left starts no run. Then the ledger that
+    # decides, under its own lock, when the run reserves.
+    ledger: SpendingLedger | None = None
+    if assignment.config.cost_limit is not None:
+        try:
+            spent = store.cost_limit_reached(scope, assignment_id)
+            ledger = _ledger(settings, claim, assignment, spending)
+        except StorageError as exc:
+            raise refused(
+                "failed",
+                f"{what} has a cost limit, and the usage ledger that would enforce it is "
+                f"not available ({exc.message}): its {stage} task was not run",
+            ) from exc
+        if spent:
+            raise refused(
+                "cost_limit",
+                f"the cost limit of {assignment.config.cost_limit} of {what} is reached by "
+                f"what its runs have cost: its {stage} task was not run, and the assignment "
+                "has failed",
+            )
+        missing = sorted(unpriced())
+        if missing:
+            raise refused(
+                "no_price",
+                f"{what} has a cost limit, and there is no price for {', '.join(missing)} in "
+                "VANTHOR_PRICE_TABLE: a run whose cost can't be computed is not started. Add "
+                "a price (0 for a model that costs nothing)",
+            )
+    if reviewing:
+        return _prepare_review(store, scope, claim, assignment, ledger, clean, refused)
     taken = sorted(TOOL_NAMES & set(registry.names()))
     if taken:
         # Decision 47. Beside a plugin's tool of that name a model could
@@ -275,23 +429,168 @@ def prepare(
     for tool in tools:
         registry.register(tool)
     return StageRun(
-        assignment=assignment_id, stage=stage, tools=frozenset(tool.name for tool in tools)
+        assignment=assignment_id,
+        stage=stage,
+        tools=frozenset(tool.name for tool in tools),
+        spending=ledger,
     )
 
 
-def settle_stages(settings: Settings, scope: Scope, say: Callable[[str], None]) -> None:
-    """Let the store move every assignment whose stage's task is over.
-    Each by itself: one that can't be settled is said and passed over."""
-    path = settings.database_path()
-    if not has_forge_tables(path):
-        return
+def _prepare_review(
+    store: SQLiteForgeStore,
+    scope: Scope,
+    claim: Claim,
+    assignment: Assignment,
+    ledger: SpendingLedger | None,
+    clean: Callable[[str], str],
+    refused: Callable[[RefusalReason, str], NotRun],
+) -> StageRun:
+    """Build what the reviewer's run of ``assignment`` is shown, record
+    it, and say that this run is a check. No tool is built and nothing is
+    put into a registry: a reviewer reads what the harness shows it and
+    nothing else.
+
+    Shown, each as untrusted data between delimiter lines that carry a
+    token of the request, every line behind a gutter
+    (``context.builder``): the requirement, whole, and the diff of the
+    change set as it is on disk now, made by the harness from the text
+    each file had before the assignment and the text it has now, if that
+    is still what the coder's last write left. A file's diff is in it
+    whole or not at all, up to ``MAX_REVIEW_DIFF_CHARS``. How many files
+    are in it is recorded before the run, and a verdict is stored as
+    "about the whole diff" only if all were.
+
+    The checkout's commit is not read again here: a reviewer reads no file
+    of the checkout, and every file the diff is made from is compared with
+    the hash its last write recorded."""
+    what = f"assignment {assignment.id}"
+    approval = assignment.approval
+    if approval is None:  # pragma: no cover - a stage's assignment is approved
+        raise refused("invalid", f"{what} was never approved")
     try:
+        review = store.get_review(scope, assignment.id)
+        view = assemble(store.list_changes(scope, assignment.id), approval)
+    except StorageError as exc:
+        raise refused("invalid", exc.message) from exc
+    if review is None or review.outcome != "pending" or review.task_id != claim.task.id:
+        raise refused("stage_closed", f"the review of {what} is over, or this is not its task")
+    diff = review_diff(
+        view,
+        clean=clean,
+        limit=MAX_REVIEW_DIFF_CHARS,
+        context=REVIEW_CONTEXT_LINES,
+        # The bound is on the text as it is sent, behind its gutter.
+        measure=change_frame_chars,
+    )
+    if not diff.text:
+        raise refused(
+            "nothing_shown",
+            f"nothing of the change set of {what} can be shown to its reviewer: no file's "
+            f"diff fits {MAX_REVIEW_DIFF_CHARS} characters as it is sent, no file is as the "
+            "change set left it, or a secret could not be taken out of a diff. It has no verdict",
+        )
+    try:
+        token = store.record_shown(
+            scope,
+            assignment.id,
+            task_id=claim.task.id,
+            lease_token=claim.lease_token,
+            shown_files=diff.shown,
+            total_files=diff.total,
+            shown_chars=len(diff.text),
+            sha256=diff.sha256,
+        )
+    except ForgeRefused as exc:
+        raise refused(exc.reason, exc.message) from exc
+    except StorageError as exc:
+        raise refused("failed", exc.message) from exc
+    work = DelegatedResult(
+        task_id=review.work_task_id or "unknown",
+        agent_id=assignment.config.roles.coder or "unknown",
+        parent_run=1,
+        status="completed",
+        # A person's text, possibly pasted from anywhere: data, like the diff.
+        objective=clean(assignment.requirement),
+        result=diff.text,
+        to_check=True,
+        verdict_token=token,
+        kind="change",
+        parts_shown=diff.shown,
+        parts_total=diff.total,
+    )
+    return StageRun(
+        assignment=assignment.id,
+        stage="reviewing",
+        tools=frozenset(),
+        checking=True,
+        shown=(work,),
+        spending=ledger,
+    )
+
+
+def _verdict_word(store: SQLiteForgeStore, scope: Scope, assignment_id: str) -> str:
+    """The stored verdict as a person is shown it, for the worker's line:
+    one of the three words, ``none`` or ``not fully shown``. Compared with
+    the change set as it is on disk at this moment, like `forge show`
+    (18.12, M2): the bare word is said only of the patch the reviewer's
+    run was shown."""
+    try:
+        review = store.get_review(scope, assignment_id)
+    except StorageError:
+        return "none (the stored review can't be read)"
+    if review is None:
+        return "none"
+    if review.outcome == "none" and review.why_none:
+        return f"none ({review.detail or review.why_none})"
+    try:
+        assignment = store.get_assignment(scope, assignment_id)
+        approval = None if assignment is None else assignment.approval
+        now = (
+            None
+            if approval is None
+            else assemble(store.list_changes(scope, assignment_id), approval).sha256
+        )
+    except (StorageError, OSError):
+        now = None
+    return review.word_for(now)
+
+
+def settle_stages(
+    settings: Settings,
+    scope: Scope,
+    say: Callable[[str], None],
+    *,
+    unopened: frozenset[str] = frozenset(),
+) -> None:
+    """Let the store move every assignment whose stage's task is over.
+    Each by itself: one that can't be settled is said and passed over.
+
+    ``unopened`` are tasks the worker found due in this start and could
+    set up no run for (18.12, M3). A review whose task is one of them is
+    ended without a verdict by the store, which reads everything else
+    itself. Any other task among them is none of Forge's business."""
+    path = settings.database_path()
+    try:
+        if not has_forge_tables(path):
+            return
         store = SQLiteForgeStore(path)
         waiting = store.open_stages(scope)
         key = security.open_argument_key(path) if waiting else None
     except StorageError as exc:
         say(f"The assignments of {scope} could not be looked at: {exc.message}")
         return
+    for task_id in sorted(unopened):
+        try:
+            ended = store.end_unopened_review(scope, task_id)
+        except StorageError as exc:
+            say(f"Task {task_id} could not be looked at as a review's: {exc.message}")
+            continue
+        if ended is not None:
+            say(
+                f"Assignment {ended} is ready, verdict: none (no run could be set up for its "
+                f"reviewer, so its task {task_id} was cancelled). `vanthor forge show {ended}` "
+                "prints what was written"
+            )
     for assignment_id in waiting:
         try:
             now = store.settle_stage(scope, assignment_id, digest_key=key)
@@ -303,10 +602,16 @@ def settle_stages(settings: Settings, scope: Scope, say: Callable[[str], None]) 
                 f"Assignment {assignment_id} has a plan, and waits for a person: "
                 f"`vanthor forge plan show {assignment_id}`"
             )
-        elif now == "ready":
+        elif now == "reviewing":
             say(
-                f"Assignment {assignment_id} is ready: `vanthor forge show {assignment_id}` "
-                "prints what was written for it"
+                f"Assignment {assignment_id} has a change set, and a task for its reviewer "
+                "is queued: the verdict is stored with the assignment when that task is over"
+            )
+        elif now == "ready":
+            word = _verdict_word(store, scope, assignment_id)
+            say(
+                f"Assignment {assignment_id} is ready, verdict: {word}. "
+                f"`vanthor forge show {assignment_id}` prints it and what was written"
             )
         elif now == "failed":
             say(

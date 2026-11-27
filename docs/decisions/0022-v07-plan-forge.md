@@ -8,7 +8,10 @@
   the checkout before a write, run through the worker with the mock provider only.
   **Everything slice 3 added is switched off by default** (`VANTHOR_FORGE_RUNS`, 17.1),
   because decision 7 is still open: with the switch off, nothing runs from an approval, as
-  in slices 1 and 2. Slice 4 can be built without a founder decision. **Decision 1 is
+  in slices 1 and 2. **Slice 4 is built** (section 18, on `feat/v07-review`): the
+  reviewer as a verifier with no tool, the verdict stored with the assignment and printed
+  by `forge show`, and the assignment's cost limit enforced. It is behind the same switch,
+  the same policy rule and the same local-provider rule as slice 3. **Decision 1 is
   decided** (founder, 2026-11-26: tests run on GitHub CI only). Slices 5 to 7 are still
   **blocked** on decisions 2 to 6, marked "FOUNDER DECISION REQUIRED BEFORE BUILDING".
   Nothing else under "Decisions for the founder" is decided. Slice 1 added
@@ -16,7 +19,9 @@
   and settled 23, 32, 34, 43, 44, 45 and 47 as each recommended (48 and 61 are marked for
   the founder). The review of slice 3 added 63 to 70 (17.11; 64 is marked for the
   founder): among them, **decision 5 is open as well, so a stage runs only with the mock
-  provider or with Ollama on this machine.**
+  provider or with Ollama on this machine.** Slice 4 added 71 to 84 and **settled 61**
+  (the cost limit is enforced: decision 77, marked for the founder to confirm). The
+  review of slice 4 added 85 to 93 (18.12; 85 is marked for the founder).
 - **Deciders:** claude (the plan), founder (everything under "Decisions for the founder")
 
 ## Context
@@ -194,7 +199,8 @@ any state ──cancel──► cancelled          a run that failed ──► f
   model text can name a state.
   (As built, section 17.5 and decision 49: by the forge store after the task ended, from
   the stored rows, not inside `finish`. And `failed` is final but for a cancel: decision
-  53.)
+  53. And since slice 4, section 18.2: `working → reviewing → ready`, with the
+  reviewer's task queued by the write that ends the work.)
 - **`done` is not a state VANTHOR sets.** `forge sync` reports whether the pull request
   was merged or closed, as something it read. VANTHOR is not the judge of its own work.
 - One assignment at a time per checkout, enforced by the store. Two coders in one
@@ -1467,8 +1473,10 @@ run is built:
    not its agent, not an argument. A person can queue a task for the coder with the very
    words of an assignment's objective, and it is an ordinary task with no file tool
    (tested). **For any other task this is all that happens**: no writing store is opened,
-   no migration runs and the audit key is not read, and if Forge's tables can't be read
-   at all the task is an ordinary one (17.11, L7).
+   no migration runs and the audit key is not read. If Forge's tables can't be read at
+   all, slice 3 took the task for an ordinary one (17.11, L7); since the review of slice
+   4 it is not run and is handed back, because nobody then knows whether it is a stage's
+   (18.12, L4).
 2. **The switch** (17.1).
 3. **Is the assignment still in that stage**, approved, with the agent that holds the task
    being the one the assignment names for the stage? Otherwise `stage_closed`. This is
@@ -1709,7 +1717,8 @@ once, beyond what the write lock and the statements' `WHERE` give. Windows by me
 it; the fixtures are written with `newline="\n"`, and nothing new depends on a
 descriptor-only behaviour). And **the assignment's cost limit is still not enforced**
 (decision 61): section 9 planned that a stage is not queued when the assignment's spending
-has reached it. `assign show` now says "stored, not enforced". The agents' own budgets,
+has reached it. `assign show` now says "stored, not enforced". (Enforced since slice 4:
+section 18.6.) The agents' own budgets,
 the workspace's budget and the stop file apply to a stage's run as to every run.
 
 #### 17.11 Review fixes (slice 3)
@@ -1772,13 +1781,567 @@ Also corrected: ROADMAP.md still listed decision 1 as blocking.
   nothing and read nothing of the checkout, and its answer is settled like any stage's
   when the tables can be read again (a planner's answer made without reading would become
   the plan a person is shown, and has to judge). The other choice, failing every task of
-  every agent while one table is broken, is the bug that was reported.
+  every agent while one table is broken, is the bug that was reported. **Changed by the
+  review of slice 4 (18.12, L4, decision 89):** such a task is now handed back and not
+  run, because a reviewer's ordinary run would have its agent's own tools.
 
 **Tests that had to be rewritten for these fixes** (none skipped, none weakened; each is
 named in the commit message): the helpers in `tests/forge_helpers.py` now claim the
 coder's task, because a write needs its lease; tests that wrote as `"task-1"` now write as
 the stage's task; the test of the tool's message for an unknown tool expects the new
 message; and the flow's expected audit trail has `forge.base.checked` before the plan.
+
+### 18. Slice 4 as built: review as verification, and the cost limit
+
+Built on `feat/v07-review`. When the coder's stage ends with a change set, the harness
+queues a task for the assignment's reviewer, shows that run the requirement and a diff it
+made itself, and stores the verdict with the assignment. `forge show` and `forge assign
+show` print it. The slice also enforces the assignment's cost limit, which settles
+decision 61. **Everything in this section is behind the same switch as slice 3**
+(`VANTHOR_FORGE_RUNS`, off by default), with the same policy rule (decision 63) and the
+same local-provider rule (decision 64). Decisions 7 and 5 are still the founder's.
+
+It has been run with scripted providers only. A scripted reviewer that reads a token and
+answers "accepted" proves that the rows, the frame and the parser connect. It says nothing
+about whether a model can judge a diff (section 13).
+
+#### 18.1 What a verdict is, and is not
+
+A verdict is one model's opinion of another model's work. It is one of three words
+(`accepted`, `rejected`, `unsure`), stored and shown. **It decides nothing**: a rejected
+change set is as `ready` as an accepted one, can be exported the same way, and nothing is
+retried, cancelled or queued because of it. That is ADR-0021's rule (section 17.9), kept
+on purpose. A reviewer that could block or re-run work would be an agent with authority
+over another agent, and what it reads is text that agent wrote. The person at gate 3
+(slice 5) reads the verdict beside the diff and decides.
+
+#### 18.2 The states
+
+```text
+... working ──the coder's task completed, a change set exists──► reviewing ──► ready
+        │                                                             │
+        └── no review could be queued (18.5) ──────────────────────────┘  (same end)
+reviewing ──the cost limit is reached (18.6)──► failed
+reviewing ──cancel──► cancelled
+```
+
+One new state, `reviewing`: the change set is closed to writes and the reviewer's task is
+queued or running. `ready` now means "there is a change set, and its review is over":
+either with a verdict, or with the word `none` and a reason.
+
+*Why a state of its own, and not `ready` with a review pending.* `ready` is what slice 5's
+`forge push` will ask for. If an assignment were `ready` while its review was still
+running, a person could push before the verdict existed, and every later reader of
+`ready` would have to ask a second question. With `reviewing`, the state alone answers
+it. The cost: one more value in every list of states, and an assignment that waits for a
+worker pass before it is `ready` even when nobody can review it (it does not wait in that
+case: 18.5 moves it straight to `ready`).
+
+In `reviewing` nothing can be written (`WRITABLE_STATES` is still `{"working"}`), and
+`forge changes`, `forge show` and `forge export` work as in `ready`: the change set is
+complete, and a person who does not want to wait for an opinion does not have to.
+
+#### 18.3 Queueing the reviewer: in the write that ends the work
+
+`settle_stage` (17.5) already ends the working stage when the coder's task has completed
+and at least one file was written. In that same transaction it now reads who reviews,
+queues the task, and writes the review's row:
+
+| Written in one step | What |
+|---|---|
+| `forge_assignments.status` | `working → reviewing`, by a statement that names the state it leaves |
+| `agent_tasks` | One task for the reviewer, by the queue's own `insert_task`, with `task.enqueued` |
+| `forge_stages` | The row `reviewing` with that task's ID: the only thing that makes a task a stage's task (17.4) |
+| `forge_reviews` | One row per assignment: the reviewer, the task, the coder's task, and a fresh verdict token |
+| Audit | `forge.stage.completed`, then `forge.review.queued` |
+
+There is no moment at which the work is over and its review does not exist, and no
+process that has to remember to queue it.
+
+**Who reviews is read at that moment, from stored rows, and not believed** (ADR-0021,
+17.3, for an assignment):
+
+- never the agent that did the work: not the coder the assignment names, and not the
+  agent the completed task was actually run by (read from the task's row);
+- never the agent that asked for it: here the planner, by name and by the agent of the
+  planning task;
+- never an agent that is gone or switched off.
+
+`Roles.problem` already refuses an assignment whose three roles are not three agents, at
+gate 1. The check here does not rely on that: the test edits the stored row to name the
+coder as reviewer, and the store queues nothing.
+
+**The reviewer's task is a third stage, not a row of `agent_delegations`.** ADR-0021's
+check is tied to a delegation: its row says which delegated task it verifies, and `finish`
+reads the verdict when that check's task ends. The coder's task was not delegated by
+anybody, so there is no such row to hang a check on, and inventing one would give the
+delegation tree a parent that never ran. So the review reuses the *parts* of v0.6 that
+carry the rules (the token, the parser, the run without tools, the frame) and stores its
+result in Forge's own table. What it does share with a delegated check: the task is in
+the **chain of the coder's task** (`insert_task(delegated_by=...)`), so it counts against
+`MAX_CHAIN_TASKS` like every task the harness queues for another, and a chain that is
+already full gets no review (`chain_limit`, 18.5).
+
+*The tradeoff.* Two places now read a verdict (`finish` for a delegated check,
+`_settle_review` for an assignment), through one parser. I prefer that to one place that
+knows two kinds of rows. The security test names both and fails on a third.
+
+The task's objective is a constant of the harness (`REVIEW_OBJECTIVE`). Nothing of the
+requirement or the diff is stored with the task: both are built for the run (18.4), so
+`agents task` shows no repository text, and a reviewer's task that waits a day reviews
+the files as they are when it runs.
+
+#### 18.4 What the reviewer is shown, and "not fully shown"
+
+The reviewer has **no tool**: the worker runs it with `for_checking`, the configuration of
+every v0.6 check (no tool, no approval, nobody to delegate to), whatever the agent's own
+configuration says. `forge_run.prepare` recognises the stage before it builds or looks
+at any tool, and `_prepare_review` builds nothing. A reviewer that was given all four
+file tools between the queueing and the run still gets none (tested).
+
+What it reads is built by the harness, and by nothing else:
+
+1. **The requirement**, whole, as the person approved it. It is at most 8,000 characters
+   (section 3), so it always fits.
+2. **A diff of the change set as it is on disk now**: for each file, the text it had
+   before the assignment's first write (kept in `forge_changes`) against the text it has
+   now, with 10 lines of context around a change (`forge show` and `export` use 3, which
+   is what `git apply` wants; a reviewer needs to see where it is). A file is in it only
+   if it still has the hash its last write recorded.
+
+Neither comes from a model. The coder's final answer ("I added add() and a test") is not
+shown, and neither is the plan: a reviewer that reads the coder's own account of its work
+reviews the account.
+
+**Both are shown as untrusted data.** They go into the same frame as v0.6's "work to
+check" (`context.builder.render_delegated`), with a header for this case. Each text is
+between delimiter lines of its own that carry the request's random token; every line of
+it stands behind a gutter (`| `) the harness adds, so no line of a requirement or a diff
+starts where a line of the harness does; a run of angle brackets is spaced out so no
+delimiter can be written; and the word "verdict" is broken wherever a text contains it,
+so that nothing shown can be repeated as a verdict line. The verdict token is stated in
+the header, above both texts.
+
+**The bound, and what "not fully shown" means.** The diff is limited to
+`MAX_REVIEW_DIFF_CHARS = 24,000` characters (about 6,000 tokens), a constant.
+
+- **A file's diff is shown whole or not at all.** Files are taken in the order of their
+  paths. One that would take the text past the bound is left out, and the smaller ones
+  after it are still tried.
+- **Nothing is ever cut.** Each file's diff is cleaned of secrets first and measured
+  after, and a cleaned text is not changed again (the lesson of slice 2: cutting a
+  cleaned text can leave half a secret, or half a replacement). And half a file's diff
+  is not something a verdict can be about.
+- The header says, in the harness's words, how many of the changed files the diff shows,
+  and tells the reviewer to say so in its reason.
+
+Before the run, the store records what that run is shown (`record_shown`: how many
+files of how many, how many characters, and the hash of the change set's patch), and
+hands out the token. A verdict is stored as **fully shown** only if the run that answered
+is the run that record is for, and that run was shown every file of the change set.
+
+`not fully shown` is what a person is shown **instead of the bare word** when a verdict
+exists and is not a verdict about the whole change set in front of them:
+
+| Case | Stored | Shown |
+|---|---|---|
+| Every file was shown, the answer ended in a proper verdict line | the word, `fully_shown` | `accepted`, `rejected` or `unsure` |
+| At least one file did not fit, could not be read as written, or was a row that can't be read | the word the reviewer gave, not `fully_shown` | `not fully shown (the reviewer said \`accepted\`, and was shown 1 of 2 changed file(s))` |
+| The patch on disk now has another hash than the one the reviewer's run was shown | unchanged | `not fully shown (... about another change set than the one on disk now)` |
+| Nothing could be shown at all (no file fits, or none is as it was written) | no verdict: `none`, reason `run_refused: nothing_shown`. **No model is called** | `none` |
+
+The reviewer's word is kept in the row and in the JSON (`verdict`), beside what a person
+is shown (`shown_as`). What must not happen is that a person reads `accepted` as covering
+code no reviewer saw, so the text output never prints the bare word in those cases.
+
+*The tradeoff of "whole or not at all".* A change set of one 30,000-character file gets no
+review at all, where a cut diff would get a partial one. I chose this because a partial
+verdict on a cut file is the easiest thing to misread, and because the honest answer to
+"the change is too big to review in one request" is that it was not reviewed. Reviewing
+in several requests is possible later and is not built (limits, 18.11).
+
+#### 18.5 The verdict, and failing open
+
+The verdict is read once, in `settle_stage`, from the reviewer's stored answer, by
+`memory.verification.parse_verdict`, unchanged from v0.6:
+
+- the answer's last line that is not empty must be exactly `VERDICT <token>:
+  accepted|rejected|unsure`, with **this review's token**;
+- no line before it may contain the word "verdict" or the token;
+- anything else is `unsure`, marked as "the harness could not read it", and its reason
+  is not kept.
+
+The token is 16 hex characters, chosen by the store **after the last file was written**,
+kept in one column that no view of a review selects, and handed only to the run that
+holds the lease of the reviewer's task (the queue's fencing token, as for a write). It
+is in no audit record, no task and no output. So a line `VERDICT ...: accepted` inside
+the diff or the requirement can't carry it: the test puts forged verdict lines,
+forged delimiters and a forged "Your verdict token is ..." into both texts, with a
+reviewer that repeats the last such line it sees, and the stored verdict is `unsure`,
+not readable.
+
+The answer is read as bytes and decoded strictly (`CAST(result AS BLOB)`): bytes that are
+not text are no verdict.
+
+**Fail open (ADR-0021, decision 36).** A check that could not be made holds nothing back.
+Every way a review can end without a verdict leaves the assignment `ready`, with the
+review's row saying `none` and one word for why, and a `forge.review.skipped` record:
+
+| Why (`why_none`) | When |
+|---|---|
+| `not_independent` | The agent named as reviewer planned or wrote the change |
+| `reviewer_unavailable` | The reviewer was gone or switched off when the work ended |
+| `chain_limit` | The coder's task had already led to as many tasks as one task may |
+| `reviewer_withdrawn` | The reviewer was switched off or removed while its task was queued (below) |
+| `run_refused` | The worker claimed the task and did not run it: `nothing_shown`, `runs_off`, `provider_not_local`, `stage_closed`, ... (the word is stored too) |
+| `task_failed`, `task_cancelled`, `task_gone` | The task ended some other way |
+| `invalid`, `failed` | A stored row could not be read, or the review could not be recorded |
+
+A missing or garbled verdict line is not in this table: that is a verdict, `unsure`,
+marked as not readable.
+
+*Why fail open here too.* The alternative is that a review which can't be made fails the
+assignment. Then a switched-off reviewer, a broken row or a too-large diff would throw
+away a change set that was written correctly under two human approvals, and the cheapest
+way to "fix" it would be to stop naming a reviewer. Failing open keeps the work and says
+plainly that nobody reviewed it. What makes that safe is that the verdict decides nothing
+anyway (18.1): `none` and `rejected` both leave the decision with the person, and `none`
+is printed where `accepted` would be.
+
+**A refused reviewing run does not fail the assignment**, which amends decision 66 for
+this stage. In the first two stages a refusal fails the assignment because the stage
+can't be done. A review that can't be done is "no verdict". So with the switch turned
+off, or a reviewer whose provider is not local (decision 64: the reviewer is shown
+repository text), the review ends as `none` and the locally written change set stays
+`ready`. The one exception is the cost limit (18.6).
+
+**A reviewer that changes while its task waits** (ADR-0021, decision 43):
+
+- *Switched off or removed.* Its queued task would never be due, and the assignment would
+  wait for ever. The next worker pass (`settle_stage`) cancels the task in the same write
+  that ends the review as `none` (`reviewer_withdrawn`), with `task.cancelled`. Switching
+  it on again later reviews nothing: a review ends once. A task that is already *running*
+  is let finish and its answer is read.
+- *Updated.* The run uses the agent as it then is (its model, its limits), as decision 56
+  says for the coder, and never any tool.
+
+This happens at the next worker pass, not at the moment of `agents disable`: decision 49
+(an assignment is moved after its task ended, by the store, from stored rows) holds here
+too. Until then `assign show` says `reviewing`.
+
+**One bad row stops nothing.** Each assignment is settled by itself. A review whose row
+can't be read ends as `none` (`invalid`), and the next assignment's verdict is read as
+usual (tested with two assignments in one pass).
+
+#### 18.6 The cost limit, enforced (settles decision 61)
+
+`forge assign create --cost-limit N` has stored a limit since slice 1, and nothing
+enforced it. Now every run of a stage (planner, coder, reviewer) is held to it, with the
+reserve-then-settle ledger of v0.4 and v0.5 and no new mechanism.
+
+**How.** The usage ledger's rows get one column, `assignment_id` (migration 18). The
+worker's ledger is bound to the assignment for a stage's run (`for_assignment`, like
+`for_agent` in v0.5). When the run reserves, under the ledger's write lock and after the
+workspace's and the agents' own checks:
+
+- what the settled runs of this assignment were **charged** is one sum, and what runs
+  that have not ended hold as a **reservation** is another. They are never printed or
+  stored as one number (18.12, M1);
+- with the charged sum at the limit, the run is refused with `forge_cost_limit` and no
+  model is called: that is final;
+- with the limit not reached and the rest held by a run that is taken to be alive, the
+  run is refused with `forge_cost_held`: the task is handed back and tried again later;
+- otherwise the run is admitted with at most what is neither spent nor held, as its own
+  `max_cost`.
+
+Because it is the same lock and the same row as every other budget, two workers can't
+both take the last of a limit. **A run that dies holds its reservation only until that
+reservation expires** (the run's time limit plus 60 seconds): after that it counts for
+nothing against the assignment. This is *not* as everywhere else, and an earlier version
+of this section said it was: for the workspace's and an agent's budget an abandoned
+reservation counts until a person releases it (`vanthor budget release`). The reason for
+the difference and its cost are in 18.12 (decision 85). The assignment's limit can only
+lower what the other
+budgets admitted. A run whose cost is unknown is charged what it reserved (the cautious
+direction, as for every budget).
+
+**What happens when it is reached: the assignment fails, with `cost_limit`**, in whatever
+stage, with `forge.stage.failed`. In these places, all from stored rows:
+
+| Where | What |
+|---|---|
+| `forge_run.prepare`, before a run | A look that costs nothing: with the limit reached, the task is claimed and not run (`forge_cost_limit`), and the assignment fails in that transaction |
+| The reservation | Decides, under the lock. With the limit spent, a refusal ends the task with `forge_cost_limit`, final (no retry: it would be refused again). With the rest only held by a run that has not ended, the refusal is `forge_cost_held` and the task is handed back (18.12, M1) |
+| `settle_stage`, a stage's task failed | If its code is `forge_cost_limit`, or the limit is reached now (a run that was stopped at what was left), the reason recorded is `cost_limit` and not `task_failed` |
+| `settle_stage`, a stage's task completed at the limit | A planner or coder whose run spent the last of the limit: the assignment fails now, instead of showing a person a plan nobody can carry out |
+| `forge plan approve` | Refused with `cost_limit` when the limit is already reached: a person is not asked to approve work that can't start |
+
+`assign show` prints the limit with what its runs have taken ("145 USD spent or reserved
+by its runs", and "REACHED" when it is), and the JSON has `cost_counted`.
+
+**Three things the founder should know, because each is a choice:**
+
+1. **The limit also fails an assignment in `reviewing`.** That is the one exception to
+   "a review holds nothing back" (18.5). I chose it because decision 61 and the task say
+   "when it is reached the assignment fails", and because a limit that sometimes means
+   "failed" and sometimes "ready without a verdict" is harder to reason about than one
+   rule. The cost: a change set that was written within the limit is marked `failed`
+   because its *review* did not fit. It is not lost: `forge show` and `forge export` work
+   for a failed assignment, and the review says `none` with `cost_limit` as the reason. The alternative is
+   one line in `_settle_review` (decision 77).
+2. **The limit can be passed by one model call.** Cost is known after a call, not
+   before. A run is stopped at the first call that takes it past what it was admitted
+   with, as `max_cost` has always worked. So an assignment with a limit of 135 whose
+   reviewer's one answer costs 15 when 5 was left ends at 145, failed. The bound on the
+   overshoot is one call, per run.
+3. **A cost limit needs a price for every model that may answer** (`no_price`). A run
+   whose cost can't be computed can't be held to a limit of money, so it is not started,
+   and the assignment fails saying which model has no price. With the mock provider that
+   means two lines in `VANTHOR_PRICE_TABLE` (a price of 0 is a price). A limit of exactly
+   0 admits only runs whose every model is priced at 0. An assignment **without**
+   `--cost-limit` is unchanged: the agents' and the workspace's budgets apply as before.
+
+Amounts in two currencies are never added: if runs of one assignment were counted in two,
+nothing more of it is admitted.
+
+#### 18.7 What a person sees
+
+`forge show` and `forge assign show` (text and `--json`), and the worker's own line when
+an assignment becomes ready:
+
+```text
+  verdict:      accepted
+  reviewer:     agent reviewer, task tsk_..., shown 2 of 2 changed file(s)
+  note:         a verdict is one model's opinion of another model's work, not proof, and it decides nothing
+----- REVIEWER'S REASON 5f0c...: a model's text, data -----
+    The diff adds add() and a test.
+----- END OF REVIEWER'S REASON 5f0c... -----
+```
+
+or `none yet (...)` while the task waits, `none (<why>)`, `not fully shown (...)`, or
+`unsure (the reviewer's answer did not end in a verdict line the harness could read:
+recorded as unsure, never as accepted)`. The reviewer's reason is a model's text: it is
+printed only for a verdict the harness could read, behind the gutter and between two
+lines with a token of that printing, like a plan. In JSON, `review.shown_as` is the word
+a person is shown, `review.verdict` the word the reviewer gave, and `untrusted` is true.
+
+`forge show` compares the stored review with the change set **as it is on disk at that
+moment** (the patch's hash against the hash the reviewer's run was shown). A file edited
+after the review turns `accepted` into `not fully shown`, without any write.
+
+#### 18.8 Audit
+
+| Record | When | Holds |
+|---|---|---|
+| `forge.review.queued` | With `forge.stage.completed`, in the write that queues | assignment, repo, the reviewer, its task, the coder's task |
+| `forge.review.shown` | Before a reviewing run | the task, the run, files shown of how many, characters, whether that is all |
+| `forge.review.verdict` | The verdict was read | the task, the run, the word, whether it could be read, whether fully shown |
+| `forge.review.skipped` | A review ended as `none` | the one-word reason, and the refusal's word if there was one |
+| `forge.stage.failed` with `reason: cost_limit` | 18.6 | the stage and the task |
+| `forge.refused` with `what: run` | A claimed task was not run | the reason (`nothing_shown`, `cost_limit`, `no_price`, ...) |
+
+Each is written in the transaction of the change it describes, and a refusal after its
+rollback, as before. No record holds the token, the requirement, a path, a line of the
+diff or the reviewer's reason.
+
+#### 18.9 Migration 18
+
+One table, `forge_reviews` (one row per assignment), one column
+(`usage_runs.assignment_id`, `NOT NULL DEFAULT ''`) and one partial index on it.
+
+It is a new migration and not an edit of 17, because 17 is merged. It is the first Forge
+migration that alters a table that was already there. The column has a default, so every
+row written before says "no assignment" and counts against none, and a ledger bound to no
+assignment writes `''` as before.
+
+**A version 17 database is read as it is** by a store that only looks
+(`READABLE_VERSIONS`): it finds no review, and has counted nothing for any assignment,
+which is true of it, since no limit was enforced then. The first command that writes
+brings it up to date. A stage that was open at version 17 is settled as usual afterwards.
+
+A review's row is inserted once and never deleted. Its ending (`verdict` or `none`) is
+written by a statement that names "no ending yet", so it is written once, and what a run
+was shown can be written only while the review is open.
+
+#### 18.10 Tests
+
+- `tests/unit/test_forge_review.py` (58 tests): the store alone. The states; migration
+  18; the queueing in one write and what its records hold; the token in one column and
+  nowhere else, and handed only to the run with the lease; who may review (rows edited to
+  name the coder or the planner); the parser's table (13 answers, including two verdict
+  lines, a wrong token and an answer that is not text); a verdict of a part, and of a run
+  nothing was recorded for; every way to fail open; one unreadable review beside a good
+  one; a review that sets off no trigger; whole-or-nothing and clean-then-measure for the
+  diff; the frame with forged lines in either text; the ledger bound to an assignment
+  (reserve, settle, refuse, two currencies, a limit of 0, beside an agent's budget); the
+  cost limit in each kind of ending; a version 17 database.
+- `tests/integration/test_cli_forge_review.py` (29 tests): through the CLI and the worker
+  in one process. The whole way to a printed verdict, with a reviewer that has to read
+  its token out of what it is shown; a rejection that causes nothing; a forged verdict in
+  the requirement and in the diff, with a reviewer that repeats it; missing and garbled
+  verdict lines; the coder named as its own reviewer; a diff that is shown in part, and
+  one that can't be shown at all; a reviewer switched off before and during, updated, and
+  one that asks for a tool; one unreadable row beside a good one; a cancel and the switch
+  during `reviewing`; **`provider_not_local` through `agents run-due`** for a planner and
+  for a reviewer (an item of issue #86); the cost limit reached in the planning, the
+  working and the reviewing stage; a limit that is not reached; a limit without a price;
+  a limit beside a workspace's budget; and a ledger that can't enforce a limit, which
+  starts no run.
+- `tests/security/test_forge_run_gate.py` and `test_verification_gate.py`: that the
+  reviewing run is built with no tool and as a check, that only that run is told the
+  token, and that exactly two stores read a verdict, each in one function.
+
+No test was skipped or weakened. Those whose expectations changed are named in the commit
+message with the reason. In short: the version pins (17 is now 18); three "nothing
+existing changed" tests, which now compare the ledger's table without its one new column
+(`tests/forge_helpers.before_review`); slice 3's tests of the states, the statements and
+the flow, which now expect `reviewing` and the review's records; and two security tests
+that name who reads a verdict and who binds a ledger.
+
+Not tested, and stated: a real model. Windows by me (CI runs it; fixtures are written
+with `newline="\n"`). Two workers settling one review at once, beyond what the write lock
+and the statements' `WHERE` give.
+
+#### 18.11 Limits
+
+- **A review is one request.** A change set whose diff is over 24,000 characters as it
+  is sent (behind the gutter, 18.12, L2) is reviewed in part or not at all. Reviewing
+  file by file, in several runs, is not built.
+- **A review that can't be started is lost, not retried** (18.12, M3): `none`, with
+  `reviewer_unopened`, and no command reviews again.
+- **A dead run's spending is not counted against the assignment after its reservation
+  expires** (decision 85), and a task that waits for a held limit fails after 8
+  hand-backs.
+- **A secret of several lines hides the whole file from the reviewer** (18.12, L1), and
+  so does a secret one of whose lines is an ordinary line of that file's diff.
+- **The reviewer sees a diff, not the repository.** With 10 lines of context it can't see
+  a caller in another file. Giving it the read tools would make it a run that reads
+  untrusted files with tools, which ADR-0021 decided against for every check.
+- **The checkout's commit is not read again before a reviewing run** (decision 81). The
+  run reads no file of the checkout through a tool, and each file the diff is made from
+  must have the hash its last write recorded. A commit made in the checkout after the
+  coder finished is therefore not noticed by the review (it is by `forge show`, if it
+  changed a file of the change set).
+- **A verdict is not re-made.** If a file changes after the review, the verdict is shown
+  as `not fully shown` and there is no command to review again. Nor is there one to
+  review an assignment that ended as `none`.
+- **The reviewer's task can set off a trigger in one case.** Its normal ending sets off
+  none (`TaskOutcome.checking`, decision 83). But if the worker that held it dies and the
+  lease expires with no attempt left, `recover_expired` ends it as failed and does fire a
+  `failed` trigger of the reviewer agent, because the queue does not know the task is a
+  stage's. The follow-up is an ordinary task of an ordinary agent, inside the chain's
+  bound. Closing it needs the queue to learn about stages, or a mark on the task's row.
+- **The limit can be passed by one model call per run** (18.6), and it counts what the
+  price table says, not what a provider bills.
+- **Decision 49 still holds**: `assign show` can say `working` or `reviewing` after the
+  task ended, until the next worker pass.
+- Still open from issue #86 and unchanged here: "local" is judged by host name; the
+  commit check can't see the working tree; no retry of a failed assignment and no second
+  plan; nothing has met a real model.
+
+#### 18.12 Review fixes (slice 4)
+
+An independent review of slice 4 (commit `2634960`) found no High issue, three Medium
+and five Low. All are fixed in the commit after it. The reviewer's reproductions were run
+before and after, and each fix has tests of its own. As in 17.11 I write down what was
+wrong in plain words. Two of them were wrong *sentences* of mine (M1's "until it
+expires", L3's "lines end at `\n` only" presented as enough).
+
+| | What was wrong | What is built now | Decision |
+|---|---|---|---|
+| **M1** | The assignment's sum added what runs had **reserved** to what they were **charged**. A run that reserved everything that was left and never settled (its worker was killed) took the whole limit: the next run was refused with the *final* code, and the assignment failed with `cost_limit` although nothing was spent. 18.6 said the reservation holds "until it expires"; nothing read the expiry | Two sums, never added into one (`AssignmentUsage`): **charged** by settled runs, and **held** by a run that is taken to be alive. Only *charged* can reach a limit or fail an assignment. A run that finds the rest *held* is refused with `forge_cost_held`, which the queue hands back: it waits. A reservation past its expiry is in neither sum | 85, 86 |
+| **M2** | `forge assign show` (text and `--json`) and the worker's line "is ready, verdict: accepted" printed the stored word without looking at the files. After an edit, `forge show` said `not fully shown` and the other two still said `accepted` | One function decides the word everywhere: `Review.word_for(patch_hash)`. It gives the bare word only for the patch the reviewer's run was shown. `assign show` and the worker assemble the change set as it is on disk and pass its hash; a hash that can't be worked out is never "the same" | 87 |
+| **M3** | A reviewer whose run can't be set up (no API key, a provider that can't be built) is never claimed, so its task stays queued. `settle_stage` waits for a queued task of an enabled agent, so the assignment stayed `reviewing` for ever | The worker hands `settle_stages` the due tasks it could open no run for. `end_unopened_review` cancels such a task **if** it is the queued task of an open review, and ends the review as `none` (`reviewer_unopened`): the assignment is `ready` | 88 |
+| **L1** | What a reviewer is shown was `clean(file_diff(...))`. A diff puts `+`, `-` or a space in front of every line, so a secret of several lines (a PEM key) is no longer one run of characters, and cleaning found nothing | Each file's whole before and after text is cleaned too, **only to compare**: a line cleaning took out of the whole text must not be a line of the diff. If one is, the file is not shown and counts as such. Cleaned text is never diffed and never shown | 91 |
+| **L2** | The bound of 24,000 characters was measured on the diff, and the frame then added a gutter to every line and spaced out angle brackets: a diff of short lines was sent at up to about twice the bound | The bound is measured on the text **as it is sent** (`change_frame_chars`, handed to `review_diff` as `measure`). 24,000 is now the most a provider is sent of a diff | 92 |
+| **L3** | The gutter was put after `\n` only. A lone `\r` (or a form feed, or U+2028) starts a line for a model and for most terminals, so text after one stood at the left edge, as if the frame had written it | `_behind_gutter` puts the gutter after every break `str.splitlines` knows, and keeps the break as the character it is | 93 |
+| **L4** | Two more ways a reviewer's task could run as an ordinary task or set off a trigger. (a) If the read-only look in `prepare` failed, the task was "ordinary" (17.11, L7a): a reviewer's then ran with its agent's own tools, as no check, with no reservation against the assignment. (b) `NotRun("invalid")`, raised when the writing store can't be opened, did not carry `checking`, so that ending could fire a trigger of the reviewer | (a) A look that fails raises `NotRun("unconfirmed", hand_back=True)`: the task is handed back (`forge_unconfirmed`) and looked at again. (b) The stage is read by the read-only look, so every refusal after it knows whether the task is a review's | 89 |
+| **L5** | An assignment that left `reviewing` by a cancel, or by the cost limit, kept a review row with no ending: `forge show` said "none yet (queued or running)" about a review that was over | `_end_review` writes the ending in the same transaction: `none` with `cancelled`, or `run_refused` and the refusal's word. A review that already has an ending keeps it | 90 |
+
+Things worth saying beyond the table:
+
+- *M1: held is not spent, and I had the words wrong.* A reservation is a promise not to
+  spend more than an amount. Counting it as spent is right while the run is alive (it
+  stops two runs from both taking the last of a limit) and wrong the moment the question
+  is "has this assignment used its money up?". So the two questions now read two
+  different sums. "May another run start?" reads both, and answers "wait" when the rest
+  is only held. "Is the assignment over?" reads the charged sum alone. `assign show`
+  prints both, in words that can't be read as one number, and `--json` has `cost_held`
+  beside `cost_counted`.
+- *M1 has a cost, and it is why decision 85 is marked for the founder.* 18.6 said a dead
+  run's reservation holds "until it expires, as everywhere else". That was wrong twice:
+  nothing read the expiry, and it is **not** how the other budgets work. For the
+  workspace's and an agent's budget an abandoned reservation goes on counting until a
+  person releases it (`vanthor budget release`), which is the cautious direction: the
+  dead run may have made paid calls nobody recorded. For the assignment's limit it now
+  stops counting when it expires (the run's time limit plus 60 seconds). I chose that
+  because one stage has one task and one lease at a time, so a dead reservation would
+  otherwise stop the assignment until a person noticed, and because the other budgets
+  still count it. What it gives up: what a killed run really spent is unknown and is
+  then counted as 0 against the assignment, so the limit can be passed by that much.
+- *M1: waiting is bounded.* A handed-back task waits longer each time and is failed as
+  `handed_back_too_often` after 8 hand-backs (the queue's rule since v0.5). For a
+  planner or coder that fails the assignment (`task_failed`); for a reviewer it ends the
+  review as `none` and the change set is `ready`.
+- *M2: `assign show` now reads files.* Until now it read the database only. To say
+  whether a verdict is about the change set on disk it has to hash the files of the
+  change set, as `forge show` does. If the checkout is gone or a file can't be read, the
+  word is `not fully shown` and the line says the comparison could not be made. The
+  stored word is still in `--json` as `verdict`, named as what the reviewer said.
+- *M3: I chose "report and end" over "wait a while".* A time limit would need a second
+  clock rule and would still leave the assignment `reviewing` until it ran out. The
+  worker already knows, at that moment, that it could build no run for the task. It
+  reports only the ID. Everything else (that the task is a review's, queued, and its
+  assignment `reviewing`) the store reads under its write lock, so the worker can end no
+  review by naming some other task. **It ends reviews only.** A planner's or coder's
+  task that can't be opened still waits for a person to mend the agent: those stages
+  can't be skipped. A task that waits for its agent's budget is not reported and still
+  waits, for the same reason a held cost limit waits: it passes by itself.
+- *M3 has a cost.* A reviewer whose key is missing for one worker pass loses the review:
+  the change set is `ready` with `none`, and there is no command to review again
+  (18.11). That is decision 75's rule (a review that can't be made holds nothing back),
+  applied to one more cause.
+- *L1: why not diff the cleaned text?* It would be the simple fix, and it breaks a rule
+  this project learned earlier: text is never transformed after it was cleaned, and here
+  the *lines* of a diff of cleaned text would no longer be the lines of the file (a
+  five-line key becomes one marker line, and every line number after it moves). A
+  reviewer would judge a file that does not exist. So the cleaned whole text is used as
+  a detector and thrown away. The rule errs towards hiding: if a line of the secret is
+  also an ordinary line somewhere in that file's diff, the file is not shown. A secret
+  on one line is cleaned out of the diff as before, and the file is shown.
+- *L2: measure what is sent, or document the real ceiling?* I measured. The bound exists
+  to limit what one request sends and costs, so the honest number is the one a provider
+  receives. The other choice would have left "24,000" in every document meaning "up to
+  about 48,000". The cost: a diff fits a little less often (two characters per line for
+  the gutter). The constant is unchanged. `forge_reviews.shown_chars` still holds the
+  length of the diff itself.
+- *L4a changes a sentence of 17.11.* L7a of slice 3 said: if Forge's tables can't be
+  read, a task is an ordinary one. That was written for planners and coders, whose
+  ordinary run has no file tool. A reviewer's ordinary run has whatever tools its agent
+  was given. Now nobody's task runs while its stage can't be confirmed. The cost comes
+  back in a milder form than the bug L7a fixed: while the forge tables can't be read,
+  *every* claimed task of the workspace is handed back instead of run, and one that is
+  handed back 8 times fails. Before L7a such a task failed at once. A database with no
+  forge tables at all is not affected: there is nothing to confirm.
+
+**Tests that had to be rewritten for these fixes** (none skipped, none weakened; each is
+named in the commit message):
+
+- `test_forge_review.py::test_a_run_of_an_assignment_reserves_what_is_left_of_its_limit`:
+  a second run while the first is open is now told to wait (`AssignmentBudgetHeld`); the
+  final refusal is asserted where the limit is spent.
+- `test_forge_review.py::test_only_the_runs_of_the_assignment_count_against_its_limit`
+  and `::test_a_look_at_a_version_17_database_finds_no_review_and_changes_nothing`: the
+  reading function is `read_assignment_usage`, and a reservation is in `held`.
+- `test_cli_forge_review.py::test_an_assignment_within_its_cost_limit_runs_to_its_verdict`:
+  the line says "spent by its runs", no longer "spent or reserved".
+- `test_forge_run_gate.py::test_an_ordinary_task_is_untouched_whatever_becomes_of_forges_tables`:
+  a look that fails now hands the task back instead of answering "ordinary" (L4a).
+- `test_agent_store.py::test_the_hand_back_codes_are_the_runtimes_own`: two more codes.
+
+Not tested, and stated: Windows by me (CI runs it); a real model; two workers reporting
+the same unopened task at once, beyond what the write lock and the statements' `WHERE`
+give.
 
 ## Alternatives considered
 
@@ -2177,7 +2740,9 @@ onward", which matches no number in this ADR: I continued the list and say so.)
     the check in `cli/plugins.py`; the one in `forge_run.prepare` should stay.
 60. **A version 16 database is read as it is** (17.8, the decision 45 handed on).
     **Recommendation:** keep it. **Revert:** remove 16 from `READABLE_VERSIONS`.
-61. **FOUNDER: the assignment's cost limit is stored and still not enforced.** Section 9
+61. **Settled by slice 4 (section 18.6, decision 77): the limit is enforced.** As
+    written for slice 3: *FOUNDER: the assignment's cost limit is stored and still not
+    enforced.* Section 9
     planned it. With the mock provider nothing costs anything, so the dry run does not
     need it, and enforcing it means summing the usage ledger per assignment under the
     queue's lock. `assign show` and `--help` now say "not enforced". **Recommendation:**
@@ -2229,6 +2794,132 @@ Numbered on from 62, as the review asked (17.11 has what was wrong in each case)
     marked, not removed** (17.11, L6). **Recommendation:** keep it. **Revert:** not
     applicable: the stricter alternative is to refuse every command that meets such a
     row, which was the bug.
+
+### Added by slice 4: built the recommended way, easy to change
+
+Numbered on from 70 (section 18 has the reasons). 77 is marked for the founder: it is the
+answer to decision 61, and it contains choices only the founder should confirm.
+
+71. **A state `reviewing` between `working` and `ready`**, and `ready` means "the change
+    set is there and its review is over, with a verdict or with `none`" (18.2).
+    **Recommendation:** keep it: slice 5's push can then ask one question. **Revert:**
+    `_SQL_START_REVIEW` in `memory/sqlite_forge.py`, and the state in `memory/forge.py`.
+72. **The review is a third stage with a table of its own (`forge_reviews`), not a row of
+    `agent_delegations`.** It reuses v0.6's token, parser, tool-less run and frame, and
+    its task joins the chain of the coder's task. Two functions now read a verdict
+    (`finish` and `_settle_review`), through one parser (18.3). **Recommendation:** keep
+    it. The alternative, a delegation row with no delegating run, bends ADR-0021's tree.
+    **Revert:** not small: the review would have to be rebuilt on `agent_delegations`.
+73. **Who reviews is read when the work ends, from stored rows:** never the coder or the
+    planner (by the assignment's names and by the agents their tasks ran as), never an
+    agent that is off or gone (18.3). **Recommendation:** keep it. **Revert:**
+    `_who_reviews`.
+74. **The reviewer is shown the approved requirement, whole, and the harness's own diff
+    with 10 lines of context, up to 24,000 characters. A file's diff is in it whole or
+    not at all, and nothing is cut.** A verdict that is not about every file of the
+    change set on disk is shown as `not fully shown`, never as the bare word (18.4).
+    **Recommendation:** keep it, and look at the number in slice 7 with a real model's
+    context window. **Revert:** `MAX_REVIEW_DIFF_CHARS` and `REVIEW_CONTEXT_LINES` in
+    `memory/forge.py` are constants: a change to one is an ADR, like the other bounds.
+75. **A review fails open** (ADR-0021, decision 36, for an assignment): every way it can
+    end without a verdict leaves the assignment `ready` with `none` and a one-word reason
+    (18.5). A missing or garbled verdict line is `unsure`, never `accepted`.
+    **Recommendation:** keep it. Failing closed would discard change sets for reasons
+    that have nothing to do with the change. **Revert:** `_review_none`.
+76. **A refused reviewing run does not fail the assignment** (amends decision 66 for this
+    one stage): with the switch off or a reviewer whose provider is not local, the review
+    is `none` and the change set stays `ready`. **Recommendation:** keep it. **Revert:**
+    the test for `reviewing` in `_fail_refused`.
+77. **FOUNDER: the assignment's cost limit is enforced, which settles decision 61**
+    (18.6). Every stage's run reserves against it in the usage ledger, and **an
+    assignment that reaches it fails with `cost_limit`, in every stage, the review
+    included.** Three choices are inside this, each explained in 18.6: (a) the limit
+    fails an assignment in `reviewing` too, the one exception to decision 75; (b) it can
+    be passed by one model call per run, because cost is known after a call; (c) a limit
+    needs a price for every model that may answer, and a run without one is not started
+    (`no_price`). **Recommendation:** confirm all three. If you would rather keep a
+    change set whose review did not fit, say so and (a) becomes "`ready`, verdict
+    `none`". **Revert (a):** the `cost=True` branch in `_settle_review`. **Revert (c):**
+    the `no_price` check in `forge_run.prepare`, which would let an unpriced run be
+    charged its whole reservation instead.
+78. **A stage that completes exactly at the limit fails** instead of handing a person a
+    plan that can't be carried out, and `plan approve` is refused once the limit is
+    reached. A *review* that completes at the limit keeps its verdict: it was paid for
+    and nothing runs after it. **Recommendation:** keep it. **Revert:** the check after
+    a completed task in `settle_stage`.
+79. **Migration 18 adds a table and one column to `usage_runs`, and a version 17 database
+    is read as it is** (18.9). **Recommendation:** keep it. **Revert:** remove 17 from
+    `READABLE_VERSIONS`.
+80. **`forge_run` binds the worker's ledger to the assignment** (`for_assignment`), and
+    opens one itself, bound to the assignment only, when the worker has none. Binding a
+    ledger to an *agent* stays the worker's alone. **Recommendation:** keep it: a limit a
+    person stored is enforced whether or not any other budget exists. **Revert:**
+    `_ledger` in `cli/forge_run.py`.
+81. **The checkout's commit is not read again before a reviewing run.** The run reads no
+    file through a tool, and every file of the diff must have the hash its last write
+    recorded. `forge show` compares the patch on disk with the one the reviewer was shown
+    (18.7, 18.11). **Recommendation:** keep it for v0.7. **Revert:** call `check_base`
+    for the third stage in `prepare`; it needs `checked_run` semantics for a stage that
+    writes nothing.
+82. **A reviewer that is switched off while its task waits is handled at the next worker
+    pass**, which cancels the task and ends the review as `none`; one that was updated
+    runs as it then is, always without tools (18.5). **Recommendation:** keep it: it is
+    decision 49's rule (the store moves an assignment, from stored rows), and the other
+    choice is that `agents disable` learns about Forge. **Revert:** the `queued` branch
+    of `_settle_review`.
+83. **`TaskOutcome.checking`: the worker says that a run was a check, and such a task
+    sets off no trigger.** Like `final` (decision 66) it is a field any caller of
+    `finish` could set, and like `final` it can only take something away. One gap is
+    stated in 18.11 (a lease that expires). **Recommendation:** keep it. **Revert:** the
+    field, and the one test in `finish`.
+84. **Two items of issue #86 are closed here:** the cost limit (decision 61), and the
+    end-to-end test of `provider_not_local` through `agents run-due`. The others are
+    unchanged and stay in the issue. **Revert:** not applicable.
+85. **FOUNDER: what a run holds is not what was spent, and a dead run's reservation
+    stops counting against an assignment when it expires** (18.12, M1). Only settled
+    charges can reach the limit or fail an assignment. A reservation of a run that is
+    taken to be alive makes the next run wait. One past its expiry counts for nothing
+    here, which differs from the workspace's and an agent's budget, where it counts
+    until a person releases it. The cost: what a killed run really spent is unknown and
+    is counted as 0 against the assignment. **Recommendation:** keep it. The other
+    budgets still count the dead run, and the other choice stops an assignment until a
+    person runs `vanthor budget release`. **Revert:** drop the `expires_at > now` test
+    in `assignment_usage` (then a dead reservation makes every later run wait until it
+    is released, and the task fails after 8 hand-backs).
+86. **Two more codes are handed back by the queue: `forge_cost_held` and
+    `forge_unconfirmed`.** Both pass by themselves and neither uses up an attempt. Both
+    are bounded by the queue's own rule (8 hand-backs, then `handed_back_too_often`).
+    **Recommendation:** keep it. **Revert:** remove them from `HAND_BACK_CODES`; the
+    task then fails at its first refusal.
+87. **Every place that shows a verdict compares it with the change set on disk**
+    (`Review.word_for`), so `forge assign show` now reads the files of the change set.
+    **Recommendation:** keep it: two commands that disagree about a verdict is worse
+    than one command that reads more. **Revert:** not recommended; the smaller change
+    would be to print "as stored" beside the word.
+88. **The worker reports a due task it could open no run for, and the store ends a
+    review whose task that is** (`reviewer_unopened`), at once and without a waiting
+    time. Only reviews: a planner's or coder's task still waits, and so does a task
+    that waits for a budget. **Recommendation:** keep it. **Revert:** the `unopened`
+    argument of `settle_stages`; such an assignment then stays `reviewing` until a
+    person cancels it.
+89. **A task whose stage can't be confirmed is not run** (amends 17.11, L7a). It is
+    handed back, never run as an ordinary task. **Recommendation:** keep it: a reviewer
+    that runs with its agent's own tools on a diff it was never shown is the worse
+    failure. **Revert:** return None from the failed look in `prepare`.
+90. **A review that ends without its task ending says why**: `cancelled`, or
+    `run_refused` with the refusal's word. Written in the transaction that moves the
+    assignment. **Recommendation:** keep it. **Revert:** `_end_review`.
+91. **A file whose cleaned diff still has a line of a secret in it is not shown to the
+    reviewer** (18.12, L1), judged by cleaning the whole text only to compare. Cleaned
+    text is never diffed. It errs towards hiding a file. **Recommendation:** keep it.
+    **Revert:** `_secret_survives`.
+92. **The 24,000-character bound is on the diff as it is sent**, behind its gutter
+    (18.12, L2). **Recommendation:** keep it. **Revert:** drop `measure=` in
+    `_prepare_review`; the bound is then on the diff before the frame, and what is sent
+    can be about twice that.
+93. **Every line break `str.splitlines` knows gets a gutter in a change to review**, and
+    the break is kept as it is (18.12, L3). **Recommendation:** keep it. **Revert:**
+    `_LINE_BREAK` in `context/builder.py`.
 
 ## Consequences
 

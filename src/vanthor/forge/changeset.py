@@ -19,17 +19,21 @@ disk what the rows say, and if so, what is the diff?**
 
 Files are read through :mod:`vanthor.forge.files`: no link is followed
 here either. Nothing is written.
+
+Slice 4 (section 18) adds the change set **as a reviewer is shown it**
+(:func:`review_diff`): the same files, each file's diff whole or not at
+all, up to a bound, and a count of what is left out.
 """
 
 from __future__ import annotations
 
 import hashlib
 import itertools
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from vanthor.forge.diff import patch
+from vanthor.forge.diff import file_diff, patch
 from vanthor.forge.files import read_file
 from vanthor.memory.forge import (
     ABSENT,
@@ -68,6 +72,10 @@ class ChangeSet:
     # The patch of every file without a problem, and its SHA-256.
     patch: str
     sha256: str
+    # The same files as two texts each: the path, what the file held
+    # before the assignment (None: it was not there) and what it holds
+    # now. What a diff with another amount of context is made from.
+    texts: tuple[tuple[str, str | None, str], ...] = ()
 
     @property
     def problems(self) -> tuple[str, ...]:
@@ -119,6 +127,114 @@ def assemble(rows: Sequence[Change | InvalidRow], approval: Approval) -> ChangeS
         total_bytes=sum(file.size for file in files),
         patch=text,
         sha256=patch_hash(text),
+        texts=tuple(parts),
+    )
+
+
+@dataclass(frozen=True)
+class ReviewDiff:
+    """A change set as a reviewer's run is shown it."""
+
+    # The diffs of the files that are shown, each whole, in the order of
+    # their paths. Cleaned of secrets, and not changed after that.
+    text: str
+    # How many files of the change set are shown whole, and how many it
+    # names. A file that is, after all its writes, what it was before
+    # counts as shown: there is nothing of it to show.
+    shown: int
+    total: int
+    # The SHA-256 of the change set's patch as `forge show` prints it now:
+    # which change set this was a view of.
+    sha256: str
+
+    @property
+    def fully(self) -> bool:
+        """Whether a verdict about ``text`` is a verdict about the whole
+        change set."""
+        return 0 < self.total == self.shown
+
+
+def _secret_survives(clean: Callable[[str], str], texts: Sequence[str | None], piece: str) -> bool:
+    """Whether a line that cleaning took out of a file's whole text is
+    still a line of that file's cleaned diff ``piece``.
+
+    A diff puts a character in front of every line, so a secret that runs
+    over several lines (a PEM key) is no longer one run of characters in
+    it, and cleaning the diff finds nothing. The whole text still has the
+    secret in one piece. So each whole text is cleaned too, **only to
+    compare**: a line the whole text has and its cleaned form has not is a
+    line with (part of) a secret in it, and it must not be a line of the
+    diff. The cleaned whole text is never diffed and never shown: the
+    lines of a diff of cleaned text would no longer be the lines of the
+    file.
+
+    It errs towards "survives": a line of a secret that is also an
+    ordinary line somewhere in the diff counts. Lines are split at ``\n``
+    only, as the diff splits them."""
+    tainted: set[str] = set()
+    for text in texts:
+        if text is None:
+            continue
+        cleaned = clean(text)
+        if cleaned != text:
+            tainted |= set(text.split("\n")) - set(cleaned.split("\n"))
+    if not tainted:
+        return False
+    return any(line[1:] in tainted for line in piece.split("\n") if line[:1] in {" ", "+", "-"})
+
+
+def review_diff(
+    view: ChangeSet,
+    *,
+    clean: Callable[[str], str],
+    limit: int,
+    context: int,
+    measure: Callable[[str], int] = len,
+) -> ReviewDiff:
+    """What of ``view`` a reviewer is shown: each file's diff, with
+    ``context`` unchanged lines around a change, cleaned with ``clean``
+    (the workspace's redaction, handed in) and then measured.
+
+    **A file's diff is shown whole or not at all.** The diffs are taken in
+    the order of their paths, and one that would take the text past
+    ``limit`` characters is left out and counted as not shown, and the
+    smaller ones after it are still tried. Nothing is cut: a text that was
+    cleaned of secrets is not changed afterwards, and half a file's diff
+    is not something a verdict can be about.
+
+    ``measure`` says how many characters a text takes **as it is sent**
+    (the frame a reviewer's run reads it in adds a gutter to every line
+    and spaces out angle brackets), and ``limit`` bounds that: the number
+    is then the number of characters a provider is sent, whatever the
+    diff is made of (18.12, L2). It must never say fewer than ``len``.
+
+    Not shown, and counted in ``total``: a file with a problem (it is not
+    as the change set left it, can't be read, is not a path the assignment
+    may write), a file whose diff does not fit, a file whose cleaned diff
+    still has a line of a secret in it (:func:`_secret_survives`), and
+    every row that can't be read (each counts as a file nobody was
+    shown)."""
+    by_path = {path: (before, after) for path, before, after in view.texts}
+    pieces: list[str] = []
+    shown = 0
+    for file in view.files:
+        if file.problem or file.path not in by_path:
+            continue
+        before, after = by_path[file.path]
+        piece = clean(file_diff(file.path, before, after, context=context))
+        if _secret_survives(clean, (before, after), piece):
+            continue
+        # The pieces are measured together: the frame is put around the
+        # whole text, and a sum of parts would be one gutter off.
+        if len(piece) > limit or measure("".join([*pieces, piece])) > limit:
+            continue
+        pieces.append(piece)
+        shown += 1
+    return ReviewDiff(
+        text="".join(pieces),
+        shown=shown,
+        total=len(view.files) + view.invalid_rows,
+        sha256=view.sha256,
     )
 
 

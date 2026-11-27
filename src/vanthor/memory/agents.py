@@ -128,8 +128,22 @@ CANCELLED_CODE = "cancelled"
 # Slice 4: the agent's own budget did not admit the run. It passes by itself
 # like the workspace's does (the day ends), and it holds only this agent.
 AGENT_BUDGET_CODE = "agent_budget"
+# Two more causes that pass by themselves, of a task that is a stage of an
+# engineering assignment (ADR-0022, section 18.12). The rest of the cost
+# limit is held by the reservation of a run that has not ended: it settles
+# or expires. And whether the task is a stage's task could not be read just
+# now: it is looked at again, and not run as an ordinary task meanwhile.
+ASSIGNMENT_HELD_CODE = "forge_cost_held"
+STAGE_UNCONFIRMED_CODE = "forge_unconfirmed"
 HAND_BACK_CODES: frozenset[str] = frozenset(
-    {BUDGET_CODE, AGENT_BUDGET_CODE, STOPPED_CODE, CANCELLED_CODE}
+    {
+        BUDGET_CODE,
+        AGENT_BUDGET_CODE,
+        STOPPED_CODE,
+        CANCELLED_CODE,
+        ASSIGNMENT_HELD_CODE,
+        STAGE_UNCONFIRMED_CODE,
+    }
 )
 # How often one task may be handed back before it is failed instead. Every
 # hand-back is a claim: two audit records and a run row. Without a bound, a
@@ -415,6 +429,13 @@ class TaskOutcome(_Frozen):
     # attempts left. For a run that was refused before it started for a
     # reason only a person can change (ADR-0022, section 17.11).
     final: bool = False
+    # True when the run was a check the harness asked for and that is not
+    # a row of ``agent_delegations`` (the review of an assignment's change
+    # set, ADR-0022, section 18). Such a task sets off no trigger of its
+    # agent, however it ends, like every check (ADR-0021, section 17.9: a
+    # verdict causes nothing). It can only take away: a worker that sets
+    # it wrongly loses a follow-up, and never gains one. Not stored.
+    checking: bool = False
     result: str | None = Field(default=None, max_length=MAX_RESULT_CHARS)
     error_code: str = Field(default="", max_length=64)
     error_message: str = Field(default="", max_length=MAX_ERROR_CHARS)

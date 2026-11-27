@@ -249,7 +249,13 @@ OLDEST_READABLE_VERSION = 7
 # Migration 17 added one table, ``forge_stages``, and changed no column. A
 # look at a version 16 database finds no stage, which is true of it: no
 # approval could queue a task before the table existed.
-READABLE_VERSIONS: frozenset[int] = frozenset({7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17})
+# Version 17 is read as it is too (ADR-0022, slice 4, section 18.9).
+# Migration 18 added one table, ``forge_reviews``, and one column of the
+# usage ledger with a default that means "as before" (``assignment_id``:
+# '' for a run that is no stage of an assignment). A look at a version 17
+# database finds no review and no spending of an assignment, which is true
+# of it: nothing queued a reviewer and no limit was enforced before.
+READABLE_VERSIONS: frozenset[int] = frozenset({7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18})
 # The schema version from which a task can have been delegated.
 DELEGATION_VERSION = 11
 # The schema version from which a delegation can carry a deadline for
@@ -268,6 +274,9 @@ CHANGES_VERSION = 16
 # The schema version from which an assignment can have stages: a planner's
 # task, a plan, a coder's task.
 STAGES_VERSION = 17
+# The schema version from which an assignment's change set can be
+# reviewed, and its cost limit is counted in the usage ledger.
+REVIEWS_VERSION = 18
 _TASK_COLUMNS_BEFORE_8 = (
     "id, agent_id, objective, status, attempts, max_attempts, runs, available_at, created_at, "
     "updated_at, started_at, finished_at, lease_owner, lease_expires_at, execution_id, result, "
@@ -1283,10 +1292,13 @@ class SQLiteAgentStore:
             # can't exist without the ending it follows, or the other way.
             # A check sets off no trigger either, however it ends: it is the
             # harness's bookkeeping about another task's answer, not work
-            # its agent was given, and a verdict must cause nothing.
+            # its agent was given, and a verdict must cause nothing. The
+            # same for a run the worker reports as a check of another kind
+            # (``TaskOutcome.checking``: the review of an assignment's
+            # change set, ADR-0022, section 18).
             fired, notices = (
                 ((), ())
-                if never_ran or is_check
+                if never_ran or is_check or outcome.checking
                 else fire_triggers(self._database, connection, scope, ended, now)
             )
             return Finished(
@@ -1979,6 +1991,47 @@ def insert_task(
         data |= delegation
     append_record(connection, scope, AuditEntry(type=TASK_ENQUEUED, actor=actor, data=data), now)
     return task_id
+
+
+def chain_count(connection: Connection, scope: Scope, root: str) -> int:
+    """How many tasks the chain that began with task ``root`` holds beside
+    it, inside the caller's transaction. What every way of queueing a task
+    for another compares with ``MAX_CHAIN_TASKS``."""
+    row = connection.execute(_SQL_COUNT_CHAIN, (scope.user_id, scope.workspace_id, root)).fetchone()
+    return int(row[0])
+
+
+def cancel_queued_task(
+    connection: Connection,
+    scope: Scope,
+    task_id: str,
+    *,
+    agent_id: str,
+    actor: str,
+    because: str,
+    now: datetime,
+) -> bool:
+    """Cancel a task that is still queued, with its ``task.cancelled``
+    record, inside the caller's write transaction. False, and nothing
+    written, for a task in any other state. For a check the harness queued
+    and that has nobody left to run it: ``because`` is one fixed word."""
+    moment = _stamp(now)
+    done = connection.execute(
+        _SQL_CANCEL_TASK, (moment, moment, scope.user_id, scope.workspace_id, task_id)
+    ).rowcount
+    if done != 1:
+        return False
+    append_record(
+        connection,
+        scope,
+        AuditEntry(
+            type=TASK_CANCELLED,
+            actor=actor,
+            data={"task": task_id, "agent": agent_id, "because": because},
+        ),
+        now,
+    )
+    return True
 
 
 # ---------------------------------------------------------------- verification

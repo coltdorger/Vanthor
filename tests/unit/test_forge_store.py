@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from tests.forge_helpers import COMMIT, OTHER_COMMIT
+from tests.forge_helpers import COMMIT, OTHER_COMMIT, before_review
 from vanthor.core.errors import StorageError
 from vanthor.memory import Scope, SQLiteSecurityStore
 from vanthor.memory.agents import AgentConfig
@@ -859,7 +859,7 @@ def test_a_store_that_only_looks_writes_nothing_and_creates_nothing(store, db, t
 def test_a_look_at_a_version_14_database_finds_no_forge_and_changes_nothing(db, monkeypatch, clock):
     """The decision migration 15 owed (ADR-0022, section 15.6): a version
     14 database is read as it is."""
-    assert LATEST_VERSION == 17 and FORGE_VERSION == 15
+    assert LATEST_VERSION == 18 and FORGE_VERSION == 15
     assert {14, 15} <= READABLE_VERSIONS
     with monkeypatch.context() as patch:
         patch.setattr("vanthor.memory.sqlite.MIGRATIONS", MIGRATIONS[:14])
@@ -882,7 +882,9 @@ def test_a_look_at_a_version_14_database_finds_no_forge_and_changes_nothing(db, 
     assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)]
     assert has_forge_tables(db) is True
     after = raw(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name")
-    assert [row for row in after if "forge" not in row[1]] == schema
+    # Migration 18 (slice 4) is the one that touches a table that was there:
+    # the ledger gets a column, and `before_review` shows it without.
+    assert [row for row in before_review(after) if "forge" not in row[1]] == schema
     assert register(writing).status == "registered"
 
 

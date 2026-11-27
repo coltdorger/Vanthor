@@ -456,8 +456,10 @@ def test_a_new_database_is_at_the_latest_version(store, db):
     # and registered repositories with their assignments (migration 15,
     # ADR-0022, slice 1), and the change set of an assignment (migration 16,
     # ADR-0022, slice 2), and the stages of an assignment (migration 17,
-    # ADR-0022, slice 3).
+    # ADR-0022, slice 3), and the review of an assignment (migration 18,
+    # ADR-0022, slice 4).
     assert tables == {
+        "forge_reviews",
         "forge_stages",
         "forge_changes",
         "forge_repos",

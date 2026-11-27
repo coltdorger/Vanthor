@@ -28,6 +28,7 @@ from tests.forge_helpers import (
     PLAN,
     Calls,
     approved_assignment,
+    before_review,
     claim_task,
     complete_task,
     forget_claim,
@@ -46,6 +47,7 @@ from vanthor.memory.forge import (
     MAX_PLAN_CHARS,
     STAGE_ROLE,
     STAGES,
+    TOOL_STAGES,
     TRANSITIONS,
     may_move,
     plan_hash,
@@ -143,8 +145,14 @@ def approve_plan(store: SQLiteForgeStore, assignment_id: str, **changes: object)
 
 # ================================================================ the states
 def test_the_states_of_slice_3_and_the_moves_between_them():
-    assert STAGES == ("planning", "working")
-    assert STAGE_ROLE == {"planning": "planner", "working": "coder"}
+    # Slice 4 added the third stage and its state (`reviewing`): the two of
+    # slice 3 are the first two, unchanged, and the only ones with tools.
+    assert STAGES[:2] == ("planning", "working") and STAGES[2:] == ("reviewing",)
+    assert {stage: STAGE_ROLE[stage] for stage in STAGES[:2]} == {
+        "planning": "planner",
+        "working": "coder",
+    }
+    assert frozenset({"planning", "working"}) == TOOL_STAGES
     # A plan is written by the planner and carried out by the coder, and a
     # person stands between the two.
     assert may_move("approved", "planning") is False  # one write approves and starts
@@ -161,7 +169,8 @@ def test_the_states_of_slice_3_and_the_moves_between_them():
 
 
 def test_migration_17_adds_one_table_and_changes_none():
-    assert LATEST_VERSION == 17 and STAGES_VERSION == 17 and 17 in READABLE_VERSIONS
+    assert LATEST_VERSION >= 17 and STAGES_VERSION == 17 and 17 in READABLE_VERSIONS
+    assert MIGRATIONS[16].version == 17
     statements = [" ".join(s.split()) for s in MIGRATIONS[16].statements]
     assert statements[-1] == "PRAGMA user_version = 17"
     assert sum(s.startswith("CREATE TABLE forge_stages") for s in statements) == 1
@@ -775,9 +784,11 @@ def test_a_completed_coders_task_makes_the_assignment_ready_and_closes_the_chang
     assert calls("repo_write", path="src/calc.py", expected_sha256=held, content=ADDED)["written"]
     assert store.settle_stage(FORGE_SCOPE, working.id) is None
     complete_task(db, FORGE_SCOPE, stage.task_id, "Done.")
-    assert store.settle_stage(FORGE_SCOPE, working.id) == "ready"
-    kind, data = records(db)[-1]
-    assert kind == "forge.stage.completed"
+    # Slice 4: the same write queues the reviewer, and the assignment is
+    # `reviewing` until that task is over (tests/unit/test_forge_review.py).
+    assert store.settle_stage(FORGE_SCOPE, working.id) == "reviewing"
+    (kind, data), (after, _queued) = records(db)[-2:]
+    assert kind == "forge.stage.completed" and after == "forge.review.queued"
     assert data == {
         "assignment": working.id,
         "repo": "sandbox",
@@ -786,6 +797,14 @@ def test_a_completed_coders_task_makes_the_assignment_ready_and_closes_the_chang
     }
     # The coder's answer is not stored with the assignment: only the task has it.
     assert raw(db, "SELECT plan FROM forge_stages WHERE stage = 'working'") == [(None,)]
+    # Under review the change set is closed to writes, like ready.
+    result = calls("repo_write", path="src/new.py", expected_sha256=ABSENT, content="x = 1\n")
+    assert "is reviewing: nothing is written for it" in refused(result)
+    assert store.settle_stage(FORGE_SCOPE, working.id) is None
+    review = store.get_stage(FORGE_SCOPE, working.id, "reviewing")
+    assert review is not None
+    complete_task(db, FORGE_SCOPE, review.task_id, "No verdict line.")
+    assert store.settle_stage(FORGE_SCOPE, working.id) == "ready"
     # Ready is closed to writes (decision 43) and still readable.
     result = calls("repo_write", path="src/new.py", expected_sha256=ABSENT, content="x = 1\n")
     assert "is ready: nothing is written for it" in refused(result)
@@ -841,7 +860,9 @@ def test_a_look_at_a_version_16_database_finds_no_stage_and_changes_nothing(
     SQLiteForgeStore(db)
     assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)]
     after = raw(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name")
-    assert [row for row in after if "forge_stages" not in row[1]] == schema
+    # Migration 18 (slice 4) is the one that touches a table that was there:
+    # the ledger gets a column, and `before_review` shows it without.
+    assert [row for row in before_review(after) if "forge_stages" not in row[1]] == schema
 
 
 # ================================================================ what the source is held to
@@ -857,6 +878,9 @@ def test_every_statement_that_moves_an_assignment_names_the_state_it_leaves():
         "_SQL_PLAN_READY": ("'plan_ready'", "status = 'planning'"),
         "_SQL_START_WORKING": ("'working'", "status = 'plan_ready'"),
         "_SQL_WORK_READY": ("'ready'", "status = 'working'"),
+        # Slice 4: into the review and out of it.
+        "_SQL_START_REVIEW": ("'reviewing'", "status = 'working'"),
+        "_SQL_REVIEW_READY": ("'ready'", "status = 'reviewing'"),
     }
     for name, (to, from_) in moves.items():
         statement = _sql(name)
@@ -864,7 +888,9 @@ def test_every_statement_that_moves_an_assignment_names_the_state_it_leaves():
         assert statement.split(" SET status = ")[1].startswith(to), name
         assert statement.endswith(from_), name
     failed = _sql("_SQL_STAGE_FAILED")
-    assert "status = 'failed'" in failed and "status IN ('planning', 'working')" in failed
+    assert "status = 'failed'" in failed
+    # Only a stage can fail: slice 3's two and slice 4's review.
+    assert failed.endswith("status IN ('planning', 'working', 'reviewing')")
     # A plan and the mark of the look are each written once.
     assert _sql("_SQL_STORE_PLAN").endswith("plan IS NULL")
     assert _sql("_SQL_BASE_CHECKED").endswith("checked_at IS NULL")

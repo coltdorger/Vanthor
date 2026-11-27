@@ -635,12 +635,26 @@ def test_the_hand_back_codes_are_the_runtimes_own():
     # other).
     assert AgentBudgetExceeded.code == AGENT_BUDGET_CODE
     assert issubclass(AgentBudgetExceeded, BudgetExceeded)
+    # ADR-0022, section 18.12, added two for a task that is a stage of an
+    # engineering assignment: the rest of its cost limit is held by a run
+    # that has not ended (M1), and whether the task is a stage's could not
+    # be read (L4). Both pass by themselves, and neither is the runtime's:
+    # the ledger raises the first and the worker's stage look the second.
+    from vanthor.cli.forge_run import NotRun
+    from vanthor.core.errors import AssignmentBudgetExceeded, AssignmentBudgetHeld
+
+    assert issubclass(AssignmentBudgetHeld, BudgetExceeded)
+    assert NotRun("unconfirmed", "", hand_back=True).code == "forge_unconfirmed"
     assert {
         BudgetExceeded.code,
         AgentBudgetExceeded.code,
         runtime.STOPPED,
         "cancelled",
+        AssignmentBudgetHeld.code,
+        "forge_unconfirmed",
     } == HAND_BACK_CODES
+    # The limit itself, reached by what was spent, is never handed back.
+    assert AssignmentBudgetExceeded.code not in HAND_BACK_CODES
 
 
 def test_a_task_is_handed_back_a_bounded_number_of_times_and_waits_longer_each_time(
@@ -1014,6 +1028,8 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
         "forge_changes",
         # And migration 17 (ADR-0022, slice 3): the stages of an assignment.
         "forge_stages",
+        # And migration 18 (ADR-0022, slice 4): the review of an assignment.
+        "forge_reviews",
     ):
         connection.execute(f"DROP TABLE {table}")
     # And migration 10's column on the ledger, so that this is a version 6
@@ -1023,6 +1039,9 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
     # And migration 12's (ADR-0021, section 15): the second agent of a row.
     connection.execute("DROP INDEX usage_runs_by_also_agent")
     connection.execute("ALTER TABLE usage_runs DROP COLUMN also_agent_id")
+    # And migration 18's (ADR-0022, slice 4): the assignment of a row.
+    connection.execute("DROP INDEX usage_runs_by_assignment")
+    connection.execute("ALTER TABLE usage_runs DROP COLUMN assignment_id")
     connection.execute("PRAGMA user_version = 6")
     connection.commit()
     connection.close()

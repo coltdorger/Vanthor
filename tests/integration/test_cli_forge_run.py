@@ -20,6 +20,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
@@ -177,11 +178,38 @@ CODER_SCRIPT = (
 )
 
 
+class Reviewing(ScriptedMockProvider):
+    """A reviewer as a model that does what it is asked: it reads the
+    verdict token the frame states and ends its answer with ``answer``,
+    in which ``{token}`` stands for that token. (Slice 4: the token is
+    chosen by the store, so no script can hold it beforehand.)"""
+
+    def __init__(
+        self, answer: str = "The diff adds add() and a test.\nVERDICT {token}: accepted"
+    ) -> None:
+        super().__init__([final("unused")])
+        self.answer = answer
+
+    def _next_step(self, request):
+        self.requests.append(request)
+        shown = "\n".join(message.text or "" for message in request.messages)
+        stated = re.search(r"Your verdict token is ([0-9a-f]{16})\.", shown)
+        return final(self.answer.replace("{token}", stated.group(1) if stated else "none"))
+
+    def frame(self) -> str:
+        """The message that shows the change, as the reviewer got it."""
+        (request,) = self.requests
+        return next(m.text for m in request.messages if m.text and "CHANGE TO REVIEW" in m.text)
+
+
 class Models:
     """A scripted model per agent, in place of the provider a run would be
-    given. ``asked`` holds every request each one got."""
+    given. ``asked`` holds every request each one got. A script is a tuple
+    of steps, or a provider (a :class:`Reviewing`), which is then used as
+    it is. An agent without a script is a reviewer that accepts: since
+    slice 4 a completed change set is reviewed in the same pass."""
 
-    def __init__(self, monkeypatch, **scripts: tuple) -> None:
+    def __init__(self, monkeypatch, **scripts: object) -> None:
         self.scripts = dict(scripts)
         self.providers: dict[str, ScriptedMockProvider] = {}
         self.extra_tools: tuple[Tool, ...] = ()
@@ -191,7 +219,15 @@ class Models:
             ready = bound(parts, scope, agent, also=also)
             for tool in self.extra_tools:
                 ready.registry.register(tool)
-            provider = ScriptedMockProvider(list(self.scripts[agent.id]))
+            script = self.scripts.get(agent.id) if agent.id == "reviewer" else None
+            script = self.scripts[agent.id] if script is None and agent.id != "reviewer" else script
+            if script is None:
+                script = self.scripts.setdefault("reviewer", Reviewing())
+            provider = (
+                script
+                if isinstance(script, ScriptedMockProvider)
+                else ScriptedMockProvider(list(script))
+            )
             self.providers[agent.id] = provider
             return replace(ready, provider=provider)
 
@@ -339,12 +375,23 @@ def test_a_requirement_becomes_a_plan_a_person_approves_and_then_a_change_set(
     # The coder runs, with all four tools, and writes two files.
     code, summary, err = run_due()
     assert code == EXIT_OK, err
-    (entry,) = summary["tasks"]
+    # Slice 4: the write that completes the coder's stage queues the
+    # reviewer's task, and the same pass runs it. The reviewer has no tool.
+    entry, review = summary["tasks"]
     assert (entry["agent"], entry["status"], entry["stage"]) == ("coder", "completed", "working")
+    assert (review["agent"], review["status"], review["stage"]) == (
+        "reviewer",
+        "completed",
+        "reviewing",
+    )
     assert sorted(tool.name for tool in models.asked("coder")[0].tools) == sorted(FILE_TOOLS)
+    assert [list(request.tools) for request in models.asked("reviewer")] == [[]]
     _read, first, second = models.results("coder")
     assert first["written"] and second["written"], (first, second)
     assert status(assignment) == "ready"
+    # The verdict is stored with the assignment and printed where a person
+    # decides (tests/integration/test_cli_forge_review.py has the rest).
+    assert "  verdict:      accepted" in ok("forge", "show", assignment).splitlines()
     assert files(checkout) == before | {
         "src/calc.py": ADDED.encode(),
         "tests/test_calc.py": TEST.encode(),
@@ -383,14 +430,20 @@ def test_a_requirement_becomes_a_plan_a_person_approves_and_then_a_change_set(
         "forge.file.written",
         "forge.file.written",
         "forge.stage.completed",
+        # Slice 4: the review, queued in the write that completed the work.
+        "forge.review.queued",
+        "forge.review.shown",
+        "forge.review.verdict",
         "forge.patch.exported",
     ]
     log = json.dumps(audit())
     for secret in ("ZQXrequirement", "KVWplan", "calc.py", str(checkout), plan_digest, digest):
         assert secret not in log, secret
-    # Each task was queued by the person whose command approved.
+    # Each task was queued by the person whose command approved, and the
+    # reviewer's (slice 4) by the harness, which no person's command names.
     enqueued = [r for r in audit() if r["type"] == "task.enqueued"]
-    assert [r["actor"].split(":")[0] for r in enqueued] == ["os", "os"]
+    assert [r["actor"].split(":")[0] for r in enqueued[:2]] == ["os", "os"]
+    assert [r["actor"] for r in enqueued[2:]] == ["forge"]
     # The write was allowed by the policy and approved beforehand, like any tool's.
     approvals = [r for r in audit() if r["data"].get("tool") == "repo_write"]
     assert approvals and all(r["actor"] != "os" for r in approvals)

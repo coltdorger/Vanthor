@@ -20,6 +20,7 @@ import json
 import os
 import tempfile
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 from vanthor.forge.tools import file_tools
@@ -145,6 +146,7 @@ def approved_assignment(
     name: str = "sandbox",
     working: bool = True,
     start: bool = False,
+    cost_limit: Decimal | None = None,
 ) -> tuple[SQLiteForgeStore, Assignment]:
     """A store, and one assignment a person approved on ``checkout``. With
     ``working`` (the default) its plan is approved too and its checkout was
@@ -176,7 +178,7 @@ def approved_assignment(
         repo=name,
         title="Add add()",
         requirement="Add a function that adds two numbers.",
-        config=AssignmentConfig(),
+        config=AssignmentConfig(cost_limit=cost_limit),
         actor=FORGE_ACTOR,
     )
     revisions = {}
@@ -346,3 +348,16 @@ def refused(result: dict) -> str:
     """The message of a refusal, or ``""`` for a result that is none."""
     error = result.get("error")
     return "" if error is None else str(error["message"])
+
+
+def before_review(schema):
+    """The rows of ``sqlite_master`` as they were before migration 18
+    (ADR-0022, slice 4): without the table of reviews, without the ledger's
+    index by assignment, and with the ledger's table as it was before its one
+    new column. A test that says "nothing existing changed" compares this."""
+    column = " assignment_id TEXT NOT NULL DEFAULT '',"
+    return [
+        (kind, name, sql.replace(column, "") if name == "usage_runs" and sql else sql)
+        for kind, name, sql in schema
+        if "forge_reviews" not in name and name != "usage_runs_by_assignment"
+    ]
