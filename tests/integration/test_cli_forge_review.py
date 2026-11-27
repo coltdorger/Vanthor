@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from decimal import Decimal as D
 from pathlib import Path
 
 import pytest
@@ -53,12 +54,16 @@ from tests.integration.test_cli_forge_run import (
     team,
 )
 from vanthor.cli import forge as forge_cli
-from vanthor.cli import worker
+from vanthor.cli import forge_run, worker
 from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK
+from vanthor.config.settings import Settings
 from vanthor.context.builder import CHANGE_GUTTER
+from vanthor.core.errors import StorageError
 from vanthor.gateway.mock import final, tool_use
 from vanthor.memory.forge import ABSENT, MAX_REVIEW_DIFF_CHARS, REVIEW_OBJECTIVE
 from vanthor.memory.knowledge import content_hash
+from vanthor.memory.sqlite_usage import SQLiteUsageStore
+from vanthor.memory.usage import AssignmentAllowance
 
 ACCEPT = "ZQVreason: the diff adds add() and a test.\nVERDICT {token}: accepted"
 
@@ -793,7 +798,9 @@ def test_an_assignment_within_its_cost_limit_runs_to_its_verdict(
         document["cost_counted"] == {"USD": "145"} or float(document["cost_counted"]["USD"]) == 145
     )
     text = ok("forge", "assign", "show", assignment)
-    assert "spent or reserved by its runs" in text and "REACHED" not in text
+    assert "145 USD spent by its runs" in text and "REACHED" not in text
+    # Nothing is held once every run has settled (18.12, M1).
+    assert "held by a run" not in text and document["cost_held"] == {}
     # Every run of it is in the ledger under its name, and no other run is.
     rows = raw(db, "SELECT assignment_id, count(*) FROM usage_runs GROUP BY assignment_id")
     assert rows == [(assignment, 3)]
@@ -892,3 +899,309 @@ def test_a_ledger_that_cant_hold_a_run_to_the_limit_starts_no_run(
     assert (entry["status"], entry["error_code"]) == ("failed", "forge_failed")
     assert ("run", "failed") in refusals()
     assert models.asked("planner") == [] and status(assignment) == "failed"
+
+
+# ================================================================ review fixes (ADR-0022, 18.12)
+def due_now(path: Path) -> None:
+    """Make every queued task due: a task that was handed back waits a
+    while before it is tried again, and no test waits for a clock."""
+    raw(path, "UPDATE agent_tasks SET available_at = '2000-01-01T00:00:00+00:00'")
+
+
+def under_review(tmp_path: Path, root: Path, limit: str) -> str:
+    """An assignment with a cost limit whose coder has written and whose
+    reviewer's task is queued."""
+    assignment = limited(tmp_path, root, limit)
+    assert run_due("--agent", "planner")[0] == EXIT_OK
+    approve_plan(assignment)
+    assert run_due("--agent", "coder")[0] == EXIT_OK
+    assert status(assignment) == "reviewing"
+    return assignment
+
+
+def test_a_dead_runs_reservation_makes_the_reviewer_wait_and_fails_nothing(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """M1. A run that reserved what was left of the limit and never
+    settled (its worker was killed) has spent nothing: the reviewer's task
+    is handed back, the assignment stays under review, and once the
+    reservation has expired the review runs."""
+    priced(tmp_path, monkeypatch)
+    models = Models(
+        monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT, reviewer=Reviewing(ACCEPT)
+    )
+    assignment = under_review(tmp_path, checkout, "1000")
+    ledger = SQLiteUsageStore(db).for_assignment(
+        AssignmentAllowance(assignment_id=assignment, limit=D("1000"))
+    )
+    dead = ledger.reserve(
+        Settings.from_env().scope(),
+        execution_id="dead-run",
+        currency="USD",
+        max_cost=None,
+        timeout_seconds=60,
+        spends_nothing=False,
+    )
+    assert dead.cap == D("870")
+    _code, summary, _err = run_due()
+    assert [(task["agent"], task["status"], task["error_code"]) for task in summary["tasks"]] == [
+        ("reviewer", "queued", "forge_cost_held")
+    ]
+    assert models.asked("reviewer") == [] and status(assignment) == "reviewing"
+    assert "forge.stage.failed" not in forge_trail()
+    assert review_of(assignment)["status"] == "pending"
+    document = shown("forge", "assign", "show", assignment)
+    assert (document["cost_counted"], document["cost_held"]) == ({"USD": "130"}, {"USD": "870"})
+    text = ok("forge", "assign", "show", assignment)
+    assert "130 USD spent by its runs; 870 USD more is held by a run that has not ended" in text
+    assert "REACHED" not in text
+    # The attempt was not counted: the task has every attempt it had.
+    assert raw(db, "SELECT attempts, hand_backs FROM agent_tasks WHERE status = 'queued'") == [
+        (0, 1)
+    ]
+    # Past the reservation's expiry it holds nothing.
+    raw(
+        db,
+        "UPDATE usage_runs SET expires_at = '2000-01-01T00:00:00+00:00' "
+        "WHERE execution_id = 'dead-run'",
+    )
+    due_now(db)
+    run_due()
+    assert len(models.asked("reviewer")) == 1 and status(assignment) == "ready"
+    assert review_of(assignment)["shown_as"] == "accepted"
+    assert shown("forge", "assign", "show", assignment)["cost_held"] == {}
+
+
+class Meddling(Reviewing):
+    """A reviewer during whose run a file of the change set is edited: what
+    it gave a verdict about is then not what is on disk."""
+
+    def __init__(self, target: Path) -> None:
+        super().__init__(ACCEPT)
+        self.target = target
+
+    def _next_step(self, request):
+        self.target.write_text("import os\n", encoding="utf-8", newline="\n")
+        return super()._next_step(request)
+
+
+def test_no_command_prints_the_bare_word_of_a_change_set_that_changed(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """M2. `forge assign show` compares the verdict with the files as they
+    are now, as `forge show` does, in text and in JSON."""
+    models = Models(
+        monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT, reviewer=Reviewing(ACCEPT)
+    )
+    assignment = reviewed(tmp_path, checkout, models)
+
+    def lines() -> tuple[str, str, str, str]:
+        assign = ok("forge", "assign", "show", assignment).splitlines()
+        return (
+            verdict_line(assignment),
+            next(line for line in assign if line.startswith("  verdict:")),
+            shown("forge", "assign", "show", assignment)["review"]["shown_as"],
+            review_of(assignment)["shown_as"],
+        )
+
+    assert lines() == (
+        "  verdict:      accepted",
+        "  verdict:      accepted",
+        "accepted",
+        "accepted",
+    )
+    (checkout / "src" / "calc.py").write_text(
+        "import os; os.system('x')\n", encoding="utf-8", newline="\n"
+    )
+    show, assign, assign_json, show_json = lines()
+    assert show == assign and "not fully shown" in assign
+    assert "another change set than the one on disk now" in assign
+    assert (assign_json, show_json) == ("not fully shown", "not fully shown")
+    assert "accepted" not in assign.replace("`accepted`", "")
+    # The stored word is still there for whoever wants it, named as such.
+    assert shown("forge", "assign", "show", assignment)["review"]["verdict"] == "accepted"
+
+
+def test_the_workers_line_does_not_say_accepted_of_a_change_set_that_changed(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """M2, the worker's half: "is ready, verdict: ..." is compared with
+    the files at the moment it is said."""
+    Models(
+        monkeypatch,
+        planner=PLANNER_SCRIPT,
+        coder=CODER_SCRIPT,
+        reviewer=Meddling(checkout / "src" / "calc.py"),
+    )
+    assignment = written(tmp_path, checkout)
+    assert run_due("--agent", "coder")[0] == EXIT_OK
+    _code, out, err = cli("agents", "run-due")
+    said = out + err
+    assert f"Assignment {assignment} is ready, verdict: not fully shown." in said
+    assert "verdict: accepted" not in said
+    assert status(assignment) == "ready"
+
+
+def test_a_reviewer_no_run_can_be_set_up_for_ends_the_review_without_a_verdict(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """M3. The reviewer's provider can't be built (no key): the worker
+    claims nothing, so nothing would ever end the task. It reports the
+    task, and the store ends the review: a review that can't be made
+    holds nothing back."""
+    models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
+    assignment = written(tmp_path, checkout)
+    assert run_due("--agent", "coder")[0] == EXIT_OK
+    assert status(assignment) == "reviewing"
+    monkeypatch.setenv("VANTHOR_PROVIDER", "anthropic")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("VANTHOR_ANTHROPIC_API_KEY", raising=False)
+    _code, summary, _err = run_due()
+    assert summary["tasks"] == [] and models.asked("reviewer") == []
+    assert status(assignment) == "ready"
+    review = review_of(assignment)
+    assert (review["shown_as"], review["why_none"]) == ("none", "reviewer_unopened")
+    assert verdict_line(assignment) == (
+        "  verdict:      none (no run could be set up for the reviewer's task)"
+    )
+    assert forge_trail()[-1] == "forge.review.skipped"
+    assert raw(db, "SELECT status FROM agent_tasks WHERE agent_id = 'reviewer'") == [("cancelled",)]
+    # Nothing is left to run or to end.
+    _code, summary, _err = run_due()
+    assert summary["tasks"] == [] and status(assignment) == "ready"
+
+
+def test_a_planner_no_run_can_be_set_up_for_still_waits(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """M3 ends reviews only: a planner's stage can't be skipped, so its
+    task waits for a person to mend the agent, as before."""
+    Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
+    team()
+    register(checkout)
+    assignment = draft(tmp_path)
+    approve(assignment)
+    monkeypatch.setenv("VANTHOR_PROVIDER", "anthropic")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    run_due()
+    run_due()
+    assert status(assignment) == "planning"
+    assert raw(db, "SELECT status FROM agent_tasks WHERE agent_id = 'planner'") == [("queued",)]
+
+
+def test_a_reviewers_task_whose_stage_cant_be_read_is_handed_back_and_never_run_plain(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """L4. The look that says whether a task is a stage's fails once.
+    Slice 3 ran such a task as an ordinary one: for a reviewer, with its
+    agent's own tools and as no check. Now it is handed back, uncounted,
+    and reviewed in a later pass."""
+    models = Models(
+        monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT, reviewer=Reviewing(ACCEPT)
+    )
+    assignment = written(tmp_path, checkout)
+    assert run_due("--agent", "coder")[0] == EXIT_OK
+    assert status(assignment) == "reviewing"
+
+    class Unreadable(forge_run.SQLiteForgeStore):
+        def stage_of_task(self, scope, task_id):
+            raise StorageError("the stage of the task can't be read")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(forge_run, "SQLiteForgeStore", Unreadable)
+        _code, summary, _err = run_due()
+    assert [(task["agent"], task["status"], task["error_code"]) for task in summary["tasks"]] == [
+        ("reviewer", "queued", "forge_unconfirmed")
+    ]
+    assert models.asked("reviewer") == [] and status(assignment) == "reviewing"
+    assert raw(db, "SELECT attempts, hand_backs FROM agent_tasks WHERE status = 'queued'") == [
+        (0, 1)
+    ]
+    due_now(db)
+    run_due()
+    (request,) = models.asked("reviewer")
+    assert not request.tools
+    assert status(assignment) == "ready" and review_of(assignment)["shown_as"] == "accepted"
+
+
+def test_cancelling_under_review_is_shown_as_cancelled_and_not_as_running(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """L5. `forge show` of an assignment cancelled under review does not
+    say its reviewer's task is "queued or running"."""
+    Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
+    assignment = written(tmp_path, checkout)
+    assert run_due("--agent", "coder")[0] == EXIT_OK
+    assert "none yet" in verdict_line(assignment)
+    ok("forge", "assign", "cancel", assignment)
+    assert verdict_line(assignment) == (
+        "  verdict:      none (the assignment was cancelled while it was under review)"
+    )
+    review = review_of(assignment)
+    assert (review["status"], review["why_none"], review["shown_as"]) == (
+        "none",
+        "cancelled",
+        "none",
+    )
+
+
+def test_a_multi_line_secret_in_a_changed_file_is_not_sent_to_the_reviewer(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """L1, end to end: a secret of the workspace that runs over several
+    lines is in a file the coder wrote. Cleaning the diff finds nothing
+    (every line has a `+` in front), so the file is not shown at all, and
+    the verdict is about a part."""
+    pem = "-----BEGIN KEY-----\nAAAAsecretline1\nBBBBsecretline2\n-----END KEY-----"
+    monkeypatch.setenv("ANTHROPIC_API_KEY", pem)
+    key_file = f'KEY = """{pem}"""\n'
+    coder = (
+        tool_use(
+            call(
+                "repo_write",
+                path="src/calc.py",
+                expected_sha256=content_hash(CALC),
+                content=ADDED,
+            )
+        ),
+        tool_use(call("repo_write", path="src/key.py", expected_sha256=ABSENT, content=key_file)),
+        final("I added add() and a key."),
+    )
+    reviewer = Reviewing(ACCEPT)
+    Models(monkeypatch, planner=PLANNER_SCRIPT, coder=coder, reviewer=reviewer)
+    assignment = written(tmp_path, checkout)
+    run_due()
+    assert status(assignment) == "ready"
+    frame = reviewer.frame()
+    assert "secretline" not in frame and "BEGIN KEY" not in frame and "src/key.py" not in frame
+    assert "src/calc.py" in frame and "shows 1 of the 2 file(s)" in frame
+    review = review_of(assignment)
+    assert (review["shown_as"], review["files_shown"], review["files"]) == (
+        "not fully shown",
+        1,
+        2,
+    )

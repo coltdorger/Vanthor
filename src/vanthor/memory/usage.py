@@ -120,11 +120,40 @@ class AssignmentAllowance(_Frozen):
 
     ``limit`` is in the currency of the run's price table, like an agent's
     budget. It has no period: it counts every run that ever carried the
-    assignment's ID, reserved or settled, whatever day it started.
+    assignment's ID and was settled, whatever day it started, and the
+    reservation of a run that is still taken to be alive.
     """
 
     assignment_id: str = Field(pattern=r"^fa_[0-9a-f]{12}$")
     limit: Amount
+
+
+class AssignmentUsage(_Frozen):
+    """What the runs of one assignment take out of its cost limit, per
+    currency, in two sums that mean different things (ADR-0022, 18.12, M1).
+
+    ``charged`` is what settled runs were charged: money that is spent (or,
+    where a cost is unknown, an estimate in the cautious direction). Only
+    this can *reach* a limit, and only this fails an assignment.
+
+    ``held`` is what runs that have not settled reserved, while their
+    reservation has not expired: an upper bound of a run that is taken to
+    be alive. It keeps another run from starting, and fails nothing. A
+    reservation past its expiry is in neither sum: a stage has one task
+    and one lease at a time, so the run it belonged to is over, and what
+    it spent is not known (``vanthor budget release`` and the workspace's
+    and the agents' budgets still count it, in the cautious direction).
+    """
+
+    charged: dict[str, Decimal] = Field(default_factory=dict)
+    held: dict[str, Decimal] = Field(default_factory=dict)
+
+    def taken(self) -> dict[str, Decimal]:
+        """Both sums together: what a new run can't have."""
+        both = dict(self.charged)
+        for currency, amount in self.held.items():
+            both[currency] = both.get(currency, Decimal(0)) + amount
+        return both
 
 
 def day_key(moment: datetime) -> str:

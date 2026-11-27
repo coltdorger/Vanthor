@@ -152,6 +152,9 @@ _CHECK_WORDS = re.compile(r"(work)\s+(to)\s+(check)", re.IGNORECASE)
 # text of this frame. Looked for after the text is in its canonical
 # spelling, so a fullwidth letter or a zero-width character hides nothing.
 _VERDICT_WORD = re.compile(r"(verd)(ict)", re.IGNORECASE)
+# Every break `str.splitlines` ends a line at. A model, or a terminal, may
+# read any of them as the start of a new line, so each gets a gutter.
+_LINE_BREAK = re.compile("\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
 _MAX_ATTRIBUTION_CHARS = 120
 
 
@@ -223,10 +226,20 @@ def _behind_gutter(text: str) -> str:
     (it is not put into a canonical spelling: a reviewer should see the
     letters a file holds), with a run of angle brackets spaced out and the
     word a verdict line starts with hyphenated, every line behind the
-    gutter. Lines end at ``\n`` only. None of this is what stops a forged
-    delimiter or verdict: the tokens are."""
+    gutter. A line ends wherever ``str.splitlines`` would end one (a lone
+    carriage return, a form feed, a Unicode line separator), and the break
+    itself is kept as the character it is: a text with a lone ``\r`` in
+    it can't start a line of its own at the left edge (18.12, L3). None of
+    this is what stops a forged delimiter or verdict: the tokens are."""
     text = _VERDICT_WORD.sub(r"\1-\2", _ANGLES.sub(lambda run: " ".join(run.group()), text))
-    return "\n".join(f"{CHANGE_GUTTER}{line}" for line in text.split("\n"))
+    return CHANGE_GUTTER + _LINE_BREAK.sub(lambda end: end.group() + CHANGE_GUTTER, text)
+
+
+def change_frame_chars(text: str) -> int:
+    """How many characters ``text`` takes behind the gutter of a change to
+    review: what a reviewer's run is sent of it, which is what a bound on
+    that text has to measure (18.12, L2). Never fewer than ``len(text)``."""
+    return len(_behind_gutter(text))
 
 
 def _one_line(text: str) -> str:

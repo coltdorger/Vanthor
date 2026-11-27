@@ -20,7 +20,8 @@
   the founder). The review of slice 3 added 63 to 70 (17.11; 64 is marked for the
   founder): among them, **decision 5 is open as well, so a stage runs only with the mock
   provider or with Ollama on this machine.** Slice 4 added 71 to 84 and **settled 61**
-  (the cost limit is enforced: decision 77, marked for the founder to confirm).
+  (the cost limit is enforced: decision 77, marked for the founder to confirm). The
+  review of slice 4 added 85 to 93 (18.12; 85 is marked for the founder).
 - **Deciders:** claude (the plan), founder (everything under "Decisions for the founder")
 
 ## Context
@@ -1472,8 +1473,10 @@ run is built:
    not its agent, not an argument. A person can queue a task for the coder with the very
    words of an assignment's objective, and it is an ordinary task with no file tool
    (tested). **For any other task this is all that happens**: no writing store is opened,
-   no migration runs and the audit key is not read, and if Forge's tables can't be read
-   at all the task is an ordinary one (17.11, L7).
+   no migration runs and the audit key is not read. If Forge's tables can't be read at
+   all, slice 3 took the task for an ordinary one (17.11, L7); since the review of slice
+   4 it is not run and is handed back, because nobody then knows whether it is a stage's
+   (18.12, L4).
 2. **The switch** (17.1).
 3. **Is the assignment still in that stage**, approved, with the agent that holds the task
    being the one the assignment names for the stage? Otherwise `stage_closed`. This is
@@ -1778,7 +1781,9 @@ Also corrected: ROADMAP.md still listed decision 1 as blocking.
   nothing and read nothing of the checkout, and its answer is settled like any stage's
   when the tables can be read again (a planner's answer made without reading would become
   the plan a person is shown, and has to judge). The other choice, failing every task of
-  every agent while one table is broken, is the bug that was reported.
+  every agent while one table is broken, is the bug that was reported. **Changed by the
+  review of slice 4 (18.12, L4, decision 89):** such a task is now handed back and not
+  run, because a reviewer's ordinary run would have its agent's own tools.
 
 **Tests that had to be rewritten for these fixes** (none skipped, none weakened; each is
 named in the commit message): the helpers in `tests/forge_helpers.py` now claim the
@@ -2039,14 +2044,24 @@ worker's ledger is bound to the assignment for a stage's run (`for_assignment`, 
 `for_agent` in v0.5). When the run reserves, under the ledger's write lock and after the
 workspace's and the agents' own checks:
 
-- what every run of this assignment has **reserved** (runs not settled yet) or was
-  **charged** (settled runs) is summed;
-- the run is admitted with at most what is left, as its own `max_cost`; with nothing
-  left it is refused with `forge_cost_limit` and no model is called.
+- what the settled runs of this assignment were **charged** is one sum, and what runs
+  that have not ended hold as a **reservation** is another. They are never printed or
+  stored as one number (18.12, M1);
+- with the charged sum at the limit, the run is refused with `forge_cost_limit` and no
+  model is called: that is final;
+- with the limit not reached and the rest held by a run that is taken to be alive, the
+  run is refused with `forge_cost_held`: the task is handed back and tried again later;
+- otherwise the run is admitted with at most what is neither spent nor held, as its own
+  `max_cost`.
 
 Because it is the same lock and the same row as every other budget, two workers can't
-both take the last of a limit, and a run that dies holds its reservation until it
-expires, as everywhere else. The assignment's limit can only lower what the other
+both take the last of a limit. **A run that dies holds its reservation only until that
+reservation expires** (the run's time limit plus 60 seconds): after that it counts for
+nothing against the assignment. This is *not* as everywhere else, and an earlier version
+of this section said it was: for the workspace's and an agent's budget an abandoned
+reservation counts until a person releases it (`vanthor budget release`). The reason for
+the difference and its cost are in 18.12 (decision 85). The assignment's limit can only
+lower what the other
 budgets admitted. A run whose cost is unknown is charged what it reserved (the cautious
 direction, as for every budget).
 
@@ -2056,7 +2071,7 @@ stage, with `forge.stage.failed`. In these places, all from stored rows:
 | Where | What |
 |---|---|
 | `forge_run.prepare`, before a run | A look that costs nothing: with the limit reached, the task is claimed and not run (`forge_cost_limit`), and the assignment fails in that transaction |
-| The reservation | Decides, under the lock. A refusal ends the task with `forge_cost_limit`, final (no retry: it would be refused again) |
+| The reservation | Decides, under the lock. With the limit spent, a refusal ends the task with `forge_cost_limit`, final (no retry: it would be refused again). With the rest only held by a run that has not ended, the refusal is `forge_cost_held` and the task is handed back (18.12, M1) |
 | `settle_stage`, a stage's task failed | If its code is `forge_cost_limit`, or the limit is reached now (a run that was stopped at what was left), the reason recorded is `cost_limit` and not `task_failed` |
 | `settle_stage`, a stage's task completed at the limit | A planner or coder whose run spent the last of the limit: the assignment fails now, instead of showing a person a plan nobody can carry out |
 | `forge plan approve` | Refused with `cost_limit` when the limit is already reached: a person is not asked to approve work that can't start |
@@ -2189,8 +2204,16 @@ and the statements' `WHERE` give.
 
 #### 18.11 Limits
 
-- **A review is one request.** A change set over 24,000 characters of diff is reviewed in
-  part or not at all. Reviewing file by file, in several runs, is not built.
+- **A review is one request.** A change set whose diff is over 24,000 characters as it
+  is sent (behind the gutter, 18.12, L2) is reviewed in part or not at all. Reviewing
+  file by file, in several runs, is not built.
+- **A review that can't be started is lost, not retried** (18.12, M3): `none`, with
+  `reviewer_unopened`, and no command reviews again.
+- **A dead run's spending is not counted against the assignment after its reservation
+  expires** (decision 85), and a task that waits for a held limit fails after 8
+  hand-backs.
+- **A secret of several lines hides the whole file from the reviewer** (18.12, L1), and
+  so does a secret one of whose lines is an ordinary line of that file's diff.
 - **The reviewer sees a diff, not the repository.** With 10 lines of context it can't see
   a caller in another file. Giving it the read tools would make it a run that reads
   untrusted files with tools, which ADR-0021 decided against for every check.
@@ -2215,6 +2238,110 @@ and the statements' `WHERE` give.
 - Still open from issue #86 and unchanged here: "local" is judged by host name; the
   commit check can't see the working tree; no retry of a failed assignment and no second
   plan; nothing has met a real model.
+
+#### 18.12 Review fixes (slice 4)
+
+An independent review of slice 4 (commit `2634960`) found no High issue, three Medium
+and five Low. All are fixed in the commit after it. The reviewer's reproductions were run
+before and after, and each fix has tests of its own. As in 17.11 I write down what was
+wrong in plain words. Two of them were wrong *sentences* of mine (M1's "until it
+expires", L3's "lines end at `\n` only" presented as enough).
+
+| | What was wrong | What is built now | Decision |
+|---|---|---|---|
+| **M1** | The assignment's sum added what runs had **reserved** to what they were **charged**. A run that reserved everything that was left and never settled (its worker was killed) took the whole limit: the next run was refused with the *final* code, and the assignment failed with `cost_limit` although nothing was spent. 18.6 said the reservation holds "until it expires"; nothing read the expiry | Two sums, never added into one (`AssignmentUsage`): **charged** by settled runs, and **held** by a run that is taken to be alive. Only *charged* can reach a limit or fail an assignment. A run that finds the rest *held* is refused with `forge_cost_held`, which the queue hands back: it waits. A reservation past its expiry is in neither sum | 85, 86 |
+| **M2** | `forge assign show` (text and `--json`) and the worker's line "is ready, verdict: accepted" printed the stored word without looking at the files. After an edit, `forge show` said `not fully shown` and the other two still said `accepted` | One function decides the word everywhere: `Review.word_for(patch_hash)`. It gives the bare word only for the patch the reviewer's run was shown. `assign show` and the worker assemble the change set as it is on disk and pass its hash; a hash that can't be worked out is never "the same" | 87 |
+| **M3** | A reviewer whose run can't be set up (no API key, a provider that can't be built) is never claimed, so its task stays queued. `settle_stage` waits for a queued task of an enabled agent, so the assignment stayed `reviewing` for ever | The worker hands `settle_stages` the due tasks it could open no run for. `end_unopened_review` cancels such a task **if** it is the queued task of an open review, and ends the review as `none` (`reviewer_unopened`): the assignment is `ready` | 88 |
+| **L1** | What a reviewer is shown was `clean(file_diff(...))`. A diff puts `+`, `-` or a space in front of every line, so a secret of several lines (a PEM key) is no longer one run of characters, and cleaning found nothing | Each file's whole before and after text is cleaned too, **only to compare**: a line cleaning took out of the whole text must not be a line of the diff. If one is, the file is not shown and counts as such. Cleaned text is never diffed and never shown | 91 |
+| **L2** | The bound of 24,000 characters was measured on the diff, and the frame then added a gutter to every line and spaced out angle brackets: a diff of short lines was sent at up to about twice the bound | The bound is measured on the text **as it is sent** (`change_frame_chars`, handed to `review_diff` as `measure`). 24,000 is now the most a provider is sent of a diff | 92 |
+| **L3** | The gutter was put after `\n` only. A lone `\r` (or a form feed, or U+2028) starts a line for a model and for most terminals, so text after one stood at the left edge, as if the frame had written it | `_behind_gutter` puts the gutter after every break `str.splitlines` knows, and keeps the break as the character it is | 93 |
+| **L4** | Two more ways a reviewer's task could run as an ordinary task or set off a trigger. (a) If the read-only look in `prepare` failed, the task was "ordinary" (17.11, L7a): a reviewer's then ran with its agent's own tools, as no check, with no reservation against the assignment. (b) `NotRun("invalid")`, raised when the writing store can't be opened, did not carry `checking`, so that ending could fire a trigger of the reviewer | (a) A look that fails raises `NotRun("unconfirmed", hand_back=True)`: the task is handed back (`forge_unconfirmed`) and looked at again. (b) The stage is read by the read-only look, so every refusal after it knows whether the task is a review's | 89 |
+| **L5** | An assignment that left `reviewing` by a cancel, or by the cost limit, kept a review row with no ending: `forge show` said "none yet (queued or running)" about a review that was over | `_end_review` writes the ending in the same transaction: `none` with `cancelled`, or `run_refused` and the refusal's word. A review that already has an ending keeps it | 90 |
+
+Things worth saying beyond the table:
+
+- *M1: held is not spent, and I had the words wrong.* A reservation is a promise not to
+  spend more than an amount. Counting it as spent is right while the run is alive (it
+  stops two runs from both taking the last of a limit) and wrong the moment the question
+  is "has this assignment used its money up?". So the two questions now read two
+  different sums. "May another run start?" reads both, and answers "wait" when the rest
+  is only held. "Is the assignment over?" reads the charged sum alone. `assign show`
+  prints both, in words that can't be read as one number, and `--json` has `cost_held`
+  beside `cost_counted`.
+- *M1 has a cost, and it is why decision 85 is marked for the founder.* 18.6 said a dead
+  run's reservation holds "until it expires, as everywhere else". That was wrong twice:
+  nothing read the expiry, and it is **not** how the other budgets work. For the
+  workspace's and an agent's budget an abandoned reservation goes on counting until a
+  person releases it (`vanthor budget release`), which is the cautious direction: the
+  dead run may have made paid calls nobody recorded. For the assignment's limit it now
+  stops counting when it expires (the run's time limit plus 60 seconds). I chose that
+  because one stage has one task and one lease at a time, so a dead reservation would
+  otherwise stop the assignment until a person noticed, and because the other budgets
+  still count it. What it gives up: what a killed run really spent is unknown and is
+  then counted as 0 against the assignment, so the limit can be passed by that much.
+- *M1: waiting is bounded.* A handed-back task waits longer each time and is failed as
+  `handed_back_too_often` after 8 hand-backs (the queue's rule since v0.5). For a
+  planner or coder that fails the assignment (`task_failed`); for a reviewer it ends the
+  review as `none` and the change set is `ready`.
+- *M2: `assign show` now reads files.* Until now it read the database only. To say
+  whether a verdict is about the change set on disk it has to hash the files of the
+  change set, as `forge show` does. If the checkout is gone or a file can't be read, the
+  word is `not fully shown` and the line says the comparison could not be made. The
+  stored word is still in `--json` as `verdict`, named as what the reviewer said.
+- *M3: I chose "report and end" over "wait a while".* A time limit would need a second
+  clock rule and would still leave the assignment `reviewing` until it ran out. The
+  worker already knows, at that moment, that it could build no run for the task. It
+  reports only the ID. Everything else (that the task is a review's, queued, and its
+  assignment `reviewing`) the store reads under its write lock, so the worker can end no
+  review by naming some other task. **It ends reviews only.** A planner's or coder's
+  task that can't be opened still waits for a person to mend the agent: those stages
+  can't be skipped. A task that waits for its agent's budget is not reported and still
+  waits, for the same reason a held cost limit waits: it passes by itself.
+- *M3 has a cost.* A reviewer whose key is missing for one worker pass loses the review:
+  the change set is `ready` with `none`, and there is no command to review again
+  (18.11). That is decision 75's rule (a review that can't be made holds nothing back),
+  applied to one more cause.
+- *L1: why not diff the cleaned text?* It would be the simple fix, and it breaks a rule
+  this project learned earlier: text is never transformed after it was cleaned, and here
+  the *lines* of a diff of cleaned text would no longer be the lines of the file (a
+  five-line key becomes one marker line, and every line number after it moves). A
+  reviewer would judge a file that does not exist. So the cleaned whole text is used as
+  a detector and thrown away. The rule errs towards hiding: if a line of the secret is
+  also an ordinary line somewhere in that file's diff, the file is not shown. A secret
+  on one line is cleaned out of the diff as before, and the file is shown.
+- *L2: measure what is sent, or document the real ceiling?* I measured. The bound exists
+  to limit what one request sends and costs, so the honest number is the one a provider
+  receives. The other choice would have left "24,000" in every document meaning "up to
+  about 48,000". The cost: a diff fits a little less often (two characters per line for
+  the gutter). The constant is unchanged. `forge_reviews.shown_chars` still holds the
+  length of the diff itself.
+- *L4a changes a sentence of 17.11.* L7a of slice 3 said: if Forge's tables can't be
+  read, a task is an ordinary one. That was written for planners and coders, whose
+  ordinary run has no file tool. A reviewer's ordinary run has whatever tools its agent
+  was given. Now nobody's task runs while its stage can't be confirmed. The cost comes
+  back in a milder form than the bug L7a fixed: while the forge tables can't be read,
+  *every* claimed task of the workspace is handed back instead of run, and one that is
+  handed back 8 times fails. Before L7a such a task failed at once. A database with no
+  forge tables at all is not affected: there is nothing to confirm.
+
+**Tests that had to be rewritten for these fixes** (none skipped, none weakened; each is
+named in the commit message):
+
+- `test_forge_review.py::test_a_run_of_an_assignment_reserves_what_is_left_of_its_limit`:
+  a second run while the first is open is now told to wait (`AssignmentBudgetHeld`); the
+  final refusal is asserted where the limit is spent.
+- `test_forge_review.py::test_only_the_runs_of_the_assignment_count_against_its_limit`
+  and `::test_a_look_at_a_version_17_database_finds_no_review_and_changes_nothing`: the
+  reading function is `read_assignment_usage`, and a reservation is in `held`.
+- `test_cli_forge_review.py::test_an_assignment_within_its_cost_limit_runs_to_its_verdict`:
+  the line says "spent by its runs", no longer "spent or reserved".
+- `test_forge_run_gate.py::test_an_ordinary_task_is_untouched_whatever_becomes_of_forges_tables`:
+  a look that fails now hands the task back instead of answering "ordinary" (L4a).
+- `test_agent_store.py::test_the_hand_back_codes_are_the_runtimes_own`: two more codes.
+
+Not tested, and stated: Windows by me (CI runs it); a real model; two workers reporting
+the same unopened task at once, beyond what the write lock and the statements' `WHERE`
+give.
 
 ## Alternatives considered
 
@@ -2748,6 +2875,51 @@ answer to decision 61, and it contains choices only the founder should confirm.
 84. **Two items of issue #86 are closed here:** the cost limit (decision 61), and the
     end-to-end test of `provider_not_local` through `agents run-due`. The others are
     unchanged and stay in the issue. **Revert:** not applicable.
+85. **FOUNDER: what a run holds is not what was spent, and a dead run's reservation
+    stops counting against an assignment when it expires** (18.12, M1). Only settled
+    charges can reach the limit or fail an assignment. A reservation of a run that is
+    taken to be alive makes the next run wait. One past its expiry counts for nothing
+    here, which differs from the workspace's and an agent's budget, where it counts
+    until a person releases it. The cost: what a killed run really spent is unknown and
+    is counted as 0 against the assignment. **Recommendation:** keep it. The other
+    budgets still count the dead run, and the other choice stops an assignment until a
+    person runs `vanthor budget release`. **Revert:** drop the `expires_at > now` test
+    in `assignment_usage` (then a dead reservation makes every later run wait until it
+    is released, and the task fails after 8 hand-backs).
+86. **Two more codes are handed back by the queue: `forge_cost_held` and
+    `forge_unconfirmed`.** Both pass by themselves and neither uses up an attempt. Both
+    are bounded by the queue's own rule (8 hand-backs, then `handed_back_too_often`).
+    **Recommendation:** keep it. **Revert:** remove them from `HAND_BACK_CODES`; the
+    task then fails at its first refusal.
+87. **Every place that shows a verdict compares it with the change set on disk**
+    (`Review.word_for`), so `forge assign show` now reads the files of the change set.
+    **Recommendation:** keep it: two commands that disagree about a verdict is worse
+    than one command that reads more. **Revert:** not recommended; the smaller change
+    would be to print "as stored" beside the word.
+88. **The worker reports a due task it could open no run for, and the store ends a
+    review whose task that is** (`reviewer_unopened`), at once and without a waiting
+    time. Only reviews: a planner's or coder's task still waits, and so does a task
+    that waits for a budget. **Recommendation:** keep it. **Revert:** the `unopened`
+    argument of `settle_stages`; such an assignment then stays `reviewing` until a
+    person cancels it.
+89. **A task whose stage can't be confirmed is not run** (amends 17.11, L7a). It is
+    handed back, never run as an ordinary task. **Recommendation:** keep it: a reviewer
+    that runs with its agent's own tools on a diff it was never shown is the worse
+    failure. **Revert:** return None from the failed look in `prepare`.
+90. **A review that ends without its task ending says why**: `cancelled`, or
+    `run_refused` with the refusal's word. Written in the transaction that moves the
+    assignment. **Recommendation:** keep it. **Revert:** `_end_review`.
+91. **A file whose cleaned diff still has a line of a secret in it is not shown to the
+    reviewer** (18.12, L1), judged by cleaning the whole text only to compare. Cleaned
+    text is never diffed. It errs towards hiding a file. **Recommendation:** keep it.
+    **Revert:** `_secret_survives`.
+92. **The 24,000-character bound is on the diff as it is sent**, behind its gutter
+    (18.12, L2). **Recommendation:** keep it. **Revert:** drop `measure=` in
+    `_prepare_review`; the bound is then on the diff before the frame, and what is sent
+    can be about twice that.
+93. **Every line break `str.splitlines` knows gets a gutter in a change to review**, and
+    the break is kept as it is (18.12, L3). **Recommendation:** keep it. **Revert:**
+    `_LINE_BREAK` in `context/builder.py`.
 
 ## Consequences
 

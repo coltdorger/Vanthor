@@ -48,6 +48,7 @@ from pydantic import ValidationError
 from vanthor.core.errors import (
     AgentBudgetExceeded,
     AssignmentBudgetExceeded,
+    AssignmentBudgetHeld,
     BudgetExceeded,
     StorageError,
 )
@@ -67,6 +68,7 @@ from vanthor.memory.usage import (
     RESERVATION_GRACE_SECONDS,
     AgentAllowance,
     AssignmentAllowance,
+    AssignmentUsage,
     Budget,
     BudgetPeriod,
     BudgetStatus,
@@ -360,6 +362,7 @@ class SQLiteUsageStore:
                     currency,
                     max_cost if cap is None else cap,
                     spends_nothing,
+                    now,
                 )
             expires = now + timedelta(seconds=timeout_seconds + RESERVATION_GRACE_SECONDS)
             connection.execute(
@@ -812,14 +815,15 @@ def _admit_agent(
     return admitted
 
 
-def assignment_counted(
-    connection: Connection, scope: Scope, assignment_id: str
-) -> dict[str, Decimal]:
-    """What the runs of one assignment take out of its cost limit right
-    now, per currency: what was reserved by runs that have not settled,
-    and what settled runs were charged (an estimate in the cautious
-    direction where a cost is unknown, as for every budget). Amounts in
-    two currencies are never added, so there is one sum per currency.
+def assignment_usage(
+    connection: Connection, scope: Scope, assignment_id: str, now: datetime
+) -> AssignmentUsage:
+    """What the runs of one assignment take out of its cost limit at
+    ``now``: what settled runs were charged, and what runs that are taken
+    to be alive hold as a reservation (:class:`AssignmentUsage`). A
+    reservation past its expiry is counted in neither: it does not hold an
+    assignment's limit for ever (ADR-0022, 18.12, M1). Amounts in two
+    currencies are never added, so there is one sum per currency.
 
     For a caller that holds a connection to a database that has the column
     (every store that writes). Raises :class:`StorageError` for a row that
@@ -827,37 +831,60 @@ def assignment_counted(
     rows = connection.execute(
         _SQL_ASSIGNMENT_RUNS, (scope.user_id, scope.workspace_id, assignment_id)
     ).fetchall()
-    sums: dict[str, Decimal] = {}
+    charged: dict[str, Decimal] = {}
+    held: dict[str, Decimal] = {}
     for run, _day in _runs(rows):
-        counted = run.counted()
-        if counted:
-            sums[run.currency] = sums.get(run.currency, _ZERO) + counted
-    return sums
+        if run.status == "open":
+            if run.reserved and run.expires_at > now:
+                held[run.currency] = held.get(run.currency, _ZERO) + run.reserved
+        elif run.charged:
+            charged[run.currency] = charged.get(run.currency, _ZERO) + run.charged
+    return AssignmentUsage(charged=charged, held=held)
 
 
-def limit_reached(limit: Decimal, counted: dict[str, Decimal]) -> bool:
-    """Whether an assignment whose runs count ``counted`` has nothing left
-    of ``limit``: the same line the reservation draws. A limit of exactly
-    0 is never "reached" by this look: it admits a run that can spend
-    nothing, and the reservation refuses every other."""
-    return limit > 0 and any(amount >= limit for amount in counted.values())
+def assignment_charged(
+    connection: Connection, scope: Scope, assignment_id: str
+) -> dict[str, Decimal]:
+    """What the settled runs of one assignment were charged, per currency:
+    the sum that can reach its limit. No clock is asked: time changes
+    nothing of it."""
+    rows = connection.execute(
+        _SQL_ASSIGNMENT_RUNS, (scope.user_id, scope.workspace_id, assignment_id)
+    ).fetchall()
+    charged: dict[str, Decimal] = {}
+    for run, _day in _runs(rows):
+        if run.status != "open" and run.charged:
+            charged[run.currency] = charged.get(run.currency, _ZERO) + run.charged
+    return charged
 
 
-def read_assignment_counted(path: Path, scope: Scope, assignment_id: str) -> dict[str, Decimal]:
-    """:func:`assignment_counted` for a command that only looks: it
-    creates no file and runs no migration. A database from before a ledger
-    row named an assignment has counted nothing for any, which is true of
-    it: no limit was enforced then."""
+def limit_reached(limit: Decimal, charged: dict[str, Decimal]) -> bool:
+    """Whether an assignment whose settled runs were charged ``charged``
+    has nothing left of ``limit``: the line at which the reservation
+    refuses for good. Only settled charges are handed in: a reservation
+    reaches nothing. A limit of exactly 0 is never "reached" by this look:
+    it admits a run that can spend nothing, and the reservation refuses
+    every other."""
+    return limit > 0 and any(amount >= limit for amount in charged.values())
+
+
+def read_assignment_usage(
+    path: Path, scope: Scope, assignment_id: str, now: datetime
+) -> AssignmentUsage:
+    """:func:`assignment_usage` for a command that only looks: it creates
+    no file and runs no migration. A database from before a ledger row
+    named an assignment has counted nothing for any, which is true of it:
+    no limit was enforced then."""
     if not path.is_file():
-        return {}
+        return AssignmentUsage()
     database = SQLiteDatabase(path, label="usage database", read_only=True)
     with database.transaction(write=False) as connection:
         if (
             schema_version(connection) < _ASSIGNMENT_COLUMN_VERSION
             or connection.execute(_SQL_TABLE_EXISTS, ("usage_runs",)).fetchone() is None
         ):
-            return {}
-        return assignment_counted(connection, scope, assignment_id)
+            return AssignmentUsage()
+        return assignment_usage(connection, scope, assignment_id, now)
 
 
 def _admit_assignment(
@@ -867,31 +894,46 @@ def _admit_assignment(
     currency: str,
     cap: Decimal | None,
     spends_nothing: bool,
+    now: datetime,
 ) -> Decimal:
-    """The most a run that is a stage of this assignment may spend, or
-    :class:`AssignmentBudgetExceeded`. ``cap`` is what the run's own limit,
-    the workspace's budgets and the agents' budgets left it (None: none of
-    them says anything).
+    """The most a run that is a stage of this assignment may spend, or a
+    refusal. ``cap`` is what the run's own limit, the workspace's budgets
+    and the agents' budgets left it (None: none of them says anything).
 
-    The rules of :func:`_admit_agent`, for the same reasons, over the runs
-    that carry the assignment's ID, with no period. Called with the write
-    lock held, so two runs of one assignment can't both take the last of
-    it."""
+    Two refusals, which mean different things:
+
+    * :class:`AssignmentBudgetExceeded`: what settled runs were charged is
+      the limit or more. That does not pass: the assignment fails.
+    * :class:`AssignmentBudgetHeld`: the limit is not reached, and a run
+      that is taken to be alive holds what is left. That passes (it
+      settles, or its reservation expires), so the task waits.
+
+    The rules of :func:`_admit_agent` otherwise, over the runs that carry
+    the assignment's ID, with no period. Called with the write lock held,
+    so two runs of one assignment can't both take the last of it."""
     what = f"the cost limit of {allowance.limit} {currency} of assignment {allowance.assignment_id}"
-    counted = assignment_counted(connection, scope, allowance.assignment_id)
-    others = sorted(name for name in counted if name != currency)
+    usage = assignment_usage(connection, scope, allowance.assignment_id, now)
+    others = sorted(name for name in usage.taken() if name != currency)
     if others:
         raise AssignmentBudgetExceeded(
             f"{what} is counted in {currency}, and runs of the assignment were counted in "
             f"{', '.join(others)}: amounts in two currencies can't be added, so nothing more "
             "of it is admitted"
         )
-    taken = counted.get(currency, _ZERO)
-    available = allowance.limit - taken
-    if available < 0 or (available == 0 and allowance.limit > 0):
+    charged = usage.charged.get(currency, _ZERO)
+    held = usage.held.get(currency, _ZERO)
+    left = allowance.limit - charged
+    if left < 0 or (left == 0 and allowance.limit > 0):
         raise AssignmentBudgetExceeded(
-            f"{what} is reached: {_text(taken)} {currency} is spent or reserved by its runs. "
-            "Nothing more of it runs"
+            f"{what} is reached: {_text(charged)} {currency} is spent by its runs. Nothing "
+            "more of it runs"
+        )
+    available = left - held
+    if held > 0 and available <= 0:
+        raise AssignmentBudgetHeld(
+            f"{what} is not reached ({_text(charged)} {currency} is spent), and a run of the "
+            f"assignment that has not ended holds the rest as its reservation ({_text(held)} "
+            f"{currency}): this run waits until that one is settled or its reservation expires"
         )
     admitted = available if cap is None else min(cap, available)
     if admitted == 0 and spends_nothing is not True:

@@ -122,7 +122,10 @@ message. Don't open a public issue. Include reproduction steps and the affected 
   is a text they read, not a proof the coder follows it: nothing compares the change set
   with the plan. **The assignment's cost limit is enforced since slice 4** (ADR-0022,
   section 18.6): each stage's run reserves against it in the usage ledger, and it can
-  be passed by the cost of one model call, since a cost is known after a call. **The
+  be passed by the cost of one model call, since a cost is known after a call, and by
+  what a run spent whose worker died before it settled (its reservation stops counting
+  against the assignment when it expires; the workspace's and the agent's budgets go on
+  counting it until `vanthor budget release`, section 18.12). **The
   reviewer's verdict is an opinion and decides nothing** (section 18): a reviewer has no
   tool and reads a requirement and a diff the harness made, both framed as untrusted
   data, and its verdict line must carry a token chosen after the work was written, so a

@@ -762,6 +762,12 @@ def _work(
     # Agents found without room in their budget for work delegated on their
     # behalf, so that the next task they pay for is not claimed to find out.
     no_room: dict[str, str] = {}
+    # Tasks that were due and for whose agent no run could be set up at all
+    # (not a budget, not a switch: its provider can't be built). Told to
+    # Forge's settling, which ends a *review* that would otherwise wait for
+    # such a task for ever (ADR-0022, section 18.12, M3). Nothing else is
+    # done with them here: they stay queued.
+    unopened: set[str] = set()
     # A claim that is lost to another worker is not a task run, so the loop
     # is bounded on its own, not only by the tasks it runs.
     lost_claims, most_lost_claims = 0, args.max_tasks * 3 + 10
@@ -801,7 +807,7 @@ def _work(
         # An engineering assignment (ADR-0022) whose stage's task is over,
         # however it ended (a run this worker recorded, a lease that ran
         # out above, a person's cancel), is moved on by its own store.
-        forge_run.settle_stages(settings, scope, say)
+        forge_run.settle_stages(settings, scope, say, unopened=frozenset(unopened))
         # What the schedules owe becomes tasks before the queue is looked
         # at, so a firing that is due runs in the start that notices it.
         look = schedules.fire_due(scope, agent_id=args.agent)
@@ -944,6 +950,7 @@ def _work(
                     # with exit 1: work that was due did not start.
                     _passed_over(report, agent.id, str(exc))
                 else:
+                    unopened.add(due.id)
                     report.problems.append(
                         f"task {due.id} of agent {agent.id} was not started and is still "
                         f"queued, and so are the agent's other tasks: {exc}"
@@ -1477,6 +1484,9 @@ def _run_claim(
     # A stage's task that was refused is not tried again, whatever
     # attempts it has: its assignment failed with the refusal.
     stage_refused = False
+    # And one that was not run for a cause that passes by itself goes back
+    # to the queue, uncounted (ADR-0022, section 18.12).
+    handed_back = False
     # A run that is a check of another kind than a delegated answer's (the
     # review of an assignment's change set): it sets off no trigger of its
     # agent, also when it was refused before it started.
@@ -1494,7 +1504,8 @@ def _run_claim(
             )
         except forge_run.NotRun as exc:
             unrunnable, unrunnable_code = str(exc), exc.code
-            stage_refused, checking = True, exc.checking
+            stage_refused, checking = not exc.hand_back, exc.checking
+            handed_back = exc.hand_back
     if stage is not None and stage.checking:
         # A check (ADR-0021, section 17, and ADR-0022, section 18): no
         # tool, no approval and nobody to delegate to, whatever the agent
@@ -1609,6 +1620,9 @@ def _run_claim(
                 error_code=unrunnable_code,
                 error_message=str(exc)[:MAX_ERROR_CHARS],
                 final=stage_refused,
+                # Nothing ran. Whether that hands the task back is the
+                # queue's decision, by the code (HAND_BACK_CODES).
+                attempted=not handed_back,
             )
         except Exception as exc:
             # The runtime does not raise for a run that failed. Whatever this

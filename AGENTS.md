@@ -394,14 +394,37 @@ verdict is read once, by `parse_verdict`, from the task's answer as bytes. **A v
 decides nothing and a review fails open**: every ending without a verdict is `ready`
 with `none` and a word for why, and no code may read a verdict to choose what happens to
 an assignment. Never print a verdict as the bare word unless it was fully shown and is
-about the patch on disk (`Review.shown_word`, `_shown_word` in `cli/forge.py`). The one
-ending that fails an assignment in `reviewing` is the cost limit. **The cost limit**
-(decision 77) is enforced by the usage ledger's reservation and nowhere else decides:
-`cost_limit_reached` and `prepare`'s look only save a claim. A run of an assignment with
-a limit is never started without a ledger or without a price for every model that may
-answer. A review's row is inserted once, never deleted, and its ending is written by a
-statement that names "no ending yet". The worker sets `TaskOutcome.checking` for a
-reviewing run and for nothing else.
+about the patch on disk: **every place that shows a verdict asks
+`Review.word_for(patch_hash)`** with the hash of the change set as it is on disk now
+(`forge show`, `forge assign show`, the worker's line), and a hash that could not be
+worked out is never "the same". The one ending that fails an assignment in `reviewing`
+is the cost limit. **The cost limit** (decision 77) is enforced by the usage ledger's
+reservation and nowhere else decides: `cost_limit_reached` and `prepare`'s look only
+save a claim. A run of an assignment with a limit is never started without a ledger or
+without a price for every model that may answer. A review's row is inserted once, never
+deleted, and its ending is written by a statement that names "no ending yet". The worker
+sets `TaskOutcome.checking` for a reviewing run and for nothing else.
+
+Review fixes of slice 4 (ADR-0022, section 18.12), which are rules now. **What a run
+holds is not what was spent**: `AssignmentUsage` keeps `charged` (settled runs) and
+`held` (a reservation of a run taken to be alive) apart. Only `charged` may reach a
+limit or fail an assignment (`_limit_reached`, `limit_reached`); never add the two to
+decide that. A run that finds the rest held is refused with `forge_cost_held`, which
+the queue hands back, and a reservation past its expiry counts for nothing against an
+assignment (decision 85; the workspace's and an agent's budget still count it until
+`vanthor budget release`). **A stage's task never runs as an ordinary task**: if
+`prepare`'s read-only look fails, it raises `NotRun("unconfirmed", hand_back=True)`
+and the task is handed back; never turn that into "not a stage's task", and give every
+`NotRun` raised after the look `checking` for a review. **A review that can't be
+started ends**: the worker hands `settle_stages` the due tasks it could open no run for
+(`unopened`), and only `end_unopened_review` decides, from stored rows, whether one is
+the queued task of an open review. It ends reviews only, never a planner's or coder's
+stage. An assignment that leaves `reviewing` any other way writes the review's ending
+in the same transaction (`_end_review`). **What a reviewer is shown**: a file whose
+cleaned diff still has a line that cleaning took out of its whole text is not shown
+(`_secret_survives`), and cleaned text is never diffed; `MAX_REVIEW_DIFF_CHARS` bounds
+the diff as it is sent (`change_frame_chars`); the gutter follows every line break
+`str.splitlines` knows.
 
 Don't create empty packages for future subsystems (scheduler, …). Create them when
 the first real code for them lands.

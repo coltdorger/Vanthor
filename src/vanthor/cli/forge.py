@@ -77,6 +77,7 @@ import re
 import secrets
 import unicodedata
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TextIO, get_args
@@ -132,8 +133,9 @@ from vanthor.memory.forge import (
 )
 from vanthor.memory.sqlite_agents import has_agent_tables
 from vanthor.memory.sqlite_forge import SQLiteForgeStore, has_forge_tables
-from vanthor.memory.sqlite_usage import limit_reached, read_assignment_counted
+from vanthor.memory.sqlite_usage import limit_reached, read_assignment_usage
 from vanthor.memory.store import IDENTIFIER_PATTERN
+from vanthor.memory.usage import AssignmentUsage
 from vanthor.observability.events import terminal_safe
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
@@ -893,22 +895,39 @@ def _rows(line: str) -> Iterator[str]:
     yield row
 
 
+def _usage(settings: Settings, assignment: Assignment) -> AssignmentUsage:
+    """What the runs of an assignment take out of its cost limit now: a
+    look at the usage ledger that changes nothing."""
+    return read_assignment_usage(
+        settings.database_path(), settings.scope(), assignment.id, datetime.now(UTC)
+    )
+
+
 def _counted(settings: Settings, assignment: Assignment) -> str:
     """What the runs of an assignment with a cost limit have taken out of
-    it, in words, for the line that names the limit. A look at the usage
-    ledger that changes nothing."""
+    it, in words, for the line that names the limit. Two sums that are
+    never printed as one: what was spent (which alone can reach the
+    limit), and what a run that has not ended holds as its reservation."""
     limit = assignment.config.cost_limit
     if limit is None:
         return ""
     try:
-        counted = read_assignment_counted(settings.database_path(), settings.scope(), assignment.id)
+        usage = _usage(settings, assignment)
     except StorageError:
         return "what its runs have cost can't be read"
-    if not counted:
-        return "nothing spent or reserved yet"
-    amounts = ", ".join(f"{amount} {currency}" for currency, amount in sorted(counted.items()))
-    reached = ": REACHED, nothing more of it runs" if limit_reached(limit, counted) else ""
-    return f"{amounts} spent or reserved by its runs{reached}"
+
+    def amounts(sums: dict[str, Decimal]) -> str:
+        return ", ".join(f"{amount} {currency}" for currency, amount in sorted(sums.items()))
+
+    spent = f"{amounts(usage.charged)} spent by its runs" if usage.charged else "nothing spent yet"
+    held = (
+        f"; {amounts(usage.held)} more is held by a run that has not ended (a reservation, "
+        "not spent)"
+        if usage.held
+        else ""
+    )
+    reached = ": REACHED, nothing more of it runs" if limit_reached(limit, usage.charged) else ""
+    return f"{spent}{reached}{held}"
 
 
 def _print_assignment(
@@ -1019,8 +1038,15 @@ def _show(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
             "requirement": assignment.requirement,
             # The stored verdict of the change set's review, as the harness
             # read it. Null: no review exists (yet).
-            "review": _review_json(_review(settings, assignment.id)),
+            # `shown_as` is compared with the change set as it is on disk
+            # at this moment, like `forge show` (18.12, M2).
+            "review": _review_json(
+                _review(settings, assignment.id), _patch_now(settings, assignment)
+            ),
+            # Spent (settled runs), and held by a run that has not ended.
+            # Only the first can reach the limit.
             "cost_counted": _counted_json(settings, assignment),
+            "cost_held": _counted_json(settings, assignment, held=True),
         }
         print(json.dumps(document, indent=2), file=out)
     else:
@@ -1070,8 +1096,10 @@ def _stage_lines(settings: Settings, assignment: Assignment) -> tuple[str, ...]:
         lines.append(f"  working:      task {working.task_id}, {checked}")
     review = _review(settings, assignment.id)
     if review is not None:
-        # As stored. `forge show` also compares it with the files now.
-        lines += _review_lines(review)
+        # Compared with the files as they are now, like `forge show`: a
+        # verdict is never printed as the bare word of a change set the
+        # reviewer's run was not shown (18.12, M2).
+        lines += _review_lines(review, _patch_now(settings, assignment))
     return tuple(lines)
 
 
@@ -1086,6 +1114,8 @@ _WHY_NONE = {
     "task_cancelled": "the reviewer's task was cancelled",
     "task_gone": "the reviewer's task is gone",
     "run_refused": "the reviewer's task was not run",
+    "reviewer_unopened": "no run could be set up for the reviewer's task",
+    "cancelled": "the assignment was cancelled while it was under review",
     "invalid": "a stored row could not be used",
     "failed": "the review could not be recorded",
 }
@@ -1111,24 +1141,33 @@ def _review(settings: Settings, assignment_id: str) -> Review | _Unreadable | No
         return _Unreadable()
 
 
-def _shown_word(review: Review, patch_hash: str | None = None) -> str:
+def _patch_now(settings: Settings, assignment: Assignment) -> str | None:
+    """The hash of an assignment's change set as it is on disk at this
+    moment, or None where it can't be worked out (never approved, a row or
+    a file that can't be read). Only looks. None never equals a stored
+    hash, so a verdict that can't be compared is not printed as the bare
+    word (18.12, M2)."""
+    if assignment.approval is None:
+        return None
+    try:
+        store = read_store(settings.database_path())
+        rows = () if store is None else store.list_changes(settings.scope(), assignment.id)
+        return assemble(rows, assignment.approval).sha256 or None
+    except (StorageError, OSError):
+        return None
+
+
+def _shown_word(review: Review, patch_hash: str | None) -> str:
     """The verdict as a person is shown it at the moment of a decision:
     one of the three words, ``none``, or ``not fully shown``.
-    ``patch_hash`` is the hash of the change set as it is on disk now,
-    where the caller read it: a verdict about another change set than
-    this one is not a verdict about this one, and is not printed as the
-    bare word either."""
-    word = review.shown_word
-    if (
-        word not in {NO_VERDICT, NOT_FULLY_SHOWN}
-        and patch_hash is not None
-        and patch_hash != review.shown_sha256
-    ):
-        return NOT_FULLY_SHOWN
-    return word
+    ``patch_hash`` is the hash of the change set as it is on disk now: a
+    verdict about another change set than this one is not a verdict about
+    this one, and is not printed as the bare word. Every caller passes
+    it; None (it could not be worked out) is never the bare word."""
+    return review.word_for(patch_hash)
 
 
-def _review_lines(review: Review | _Unreadable | None, patch_hash: str | None = None) -> list[str]:
+def _review_lines(review: Review | _Unreadable | None, patch_hash: str | None) -> list[str]:
     """What `forge show` and `assign show` print of a review: the
     harness's words and the stored word, never the reviewer's text."""
     if review is None:
@@ -1146,7 +1185,12 @@ def _review_lines(review: Review | _Unreadable | None, patch_hash: str | None = 
         return [f"  verdict:      {NO_VERDICT} ({why}{refused})", f"  reviewer:     {who}"]
     word = _shown_word(review, patch_hash)
     seen = f"{review.shown_files} of {review.total_files} changed file(s)"
-    if word == NOT_FULLY_SHOWN and review.fully_shown:
+    if word == NOT_FULLY_SHOWN and review.fully_shown and patch_hash is None:
+        first = (
+            f"  verdict:      {NOT_FULLY_SHOWN} (the reviewer said `{review.verdict}`, and the "
+            "change set on disk could not be read to compare it with what the reviewer saw)"
+        )
+    elif word == NOT_FULLY_SHOWN and review.fully_shown:
         first = (
             f"  verdict:      {NOT_FULLY_SHOWN} (the reviewer said `{review.verdict}` about "
             "another change set than the one on disk now: files changed since the review)"
@@ -1167,7 +1211,7 @@ def _review_lines(review: Review | _Unreadable | None, patch_hash: str | None = 
 
 
 def _review_json(
-    review: Review | _Unreadable | None, patch_hash: str | None = None
+    review: Review | _Unreadable | None, patch_hash: str | None
 ) -> dict[str, object] | None:
     if review is None:
         return None
@@ -1201,16 +1245,20 @@ def _review_json(
     }
 
 
-def _counted_json(settings: Settings, assignment: Assignment) -> dict[str, str] | None:
-    """What the assignment's runs have reserved or were charged, per
-    currency, or None for an assignment without a cost limit."""
+def _counted_json(
+    settings: Settings, assignment: Assignment, *, held: bool = False
+) -> dict[str, str] | None:
+    """What the assignment's settled runs were charged, per currency (or,
+    with ``held``, what runs that have not ended hold as reservations), or
+    None for an assignment without a cost limit."""
     if assignment.config.cost_limit is None:
         return None
     try:
-        counted = read_assignment_counted(settings.database_path(), settings.scope(), assignment.id)
+        usage = _usage(settings, assignment)
     except StorageError:
         return None
-    return {currency: str(amount) for currency, amount in sorted(counted.items())}
+    sums = usage.held if held else usage.charged
+    return {currency: str(amount) for currency, amount in sorted(sums.items())}
 
 
 def _print_reason(review: Review | _Unreadable | None, out: TextIO) -> None:

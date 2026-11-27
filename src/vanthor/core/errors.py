@@ -151,6 +151,21 @@ class AssignmentBudgetExceeded(BudgetExceeded):
     code = "forge_cost_limit"
 
 
+class AssignmentBudgetHeld(BudgetExceeded):
+    """A run was not admitted because another run of the same engineering
+    assignment holds what is left of its cost limit as a reservation that
+    has not been settled and has not expired (ADR-0022, section 18.12, M1).
+
+    Nothing was spent beyond the limit, and nobody knows yet whether
+    anything will be: the reservation is an upper bound of a run that is
+    still taken to be alive. So this refusal passes by itself (the run
+    settles, or its reservation expires), and the task is handed back to
+    wait. It never fails an assignment.
+    """
+
+    code = "forge_cost_held"
+
+
 class SecretUnavailable(VanthorError):
     """A secret a tool asked for is not available to it (ADR-0018, slice 2).
 

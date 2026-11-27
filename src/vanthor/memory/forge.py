@@ -284,9 +284,13 @@ RefusalReason = Literal[
     "provider_not_local",
     # Forge's runs are switched off where the worker runs (decision 7).
     "runs_off",
-    # Slice 4. What the assignment's runs have reserved or were charged
-    # has reached the cost limit a person stored with it.
+    # Slice 4. What the assignment's settled runs were charged has reached
+    # the cost limit a person stored with it.
     "cost_limit",
+    # Whether the claimed task is a stage's task could not be read. It is
+    # not run as an ordinary task, with its agent's own tools: it is handed
+    # back to be looked at again (18.12, L4). Fails nothing.
+    "unconfirmed",
     # The assignment has a cost limit, and a model that may answer the run
     # has no price: a run whose cost can't be computed is not started.
     "no_price",
@@ -900,11 +904,18 @@ ReviewSkip = Literal[
     "invalid",
     # The step could not be written.
     "failed",
+    # A person cancelled the assignment while it was under review.
+    "cancelled",
+    # The worker could not set up a run for the reviewer at all (its
+    # provider can't be built, a key is missing): nothing was claimed, and
+    # the task would have waited for ever (18.12, M3).
+    "reviewer_unopened",
 ]
 REVIEW_SKIPS: Final[frozenset[str]] = frozenset(
     {
         *("reviewer_unavailable", "not_independent", "chain_limit", "reviewer_withdrawn"),
         *("task_failed", "task_cancelled", "task_gone", "run_refused", "invalid", "failed"),
+        *("cancelled", "reviewer_unopened"),
     }
 )
 # What the push gate will print above the diff (section 10, gate 3): one of
@@ -985,6 +996,18 @@ class Review(_Frozen):
         if self.outcome != "verdict" or self.verdict is None:
             return NO_VERDICT
         return self.verdict if self.fully_shown else NOT_FULLY_SHOWN
+
+    def word_for(self, patch_sha256: str | None) -> str:
+        """:attr:`shown_word`, for the change set whose patch has the hash
+        ``patch_sha256`` now. **Every place that shows a verdict to a
+        person asks this** (18.12, M2): a verdict about another patch than
+        the one on disk is not a verdict about this one, so the bare word
+        is given only when the hashes are the same. None (the change set
+        could not be read just now) is never "the same"."""
+        word = self.shown_word
+        if word in {NO_VERDICT, NOT_FULLY_SHOWN}:
+            return word
+        return word if patch_sha256 and patch_sha256 == self.shown_sha256 else NOT_FULLY_SHOWN
 
 
 _NOT_INSTRUCTIONS = (

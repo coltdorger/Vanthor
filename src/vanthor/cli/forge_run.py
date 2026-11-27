@@ -91,6 +91,7 @@ from urllib.parse import urlsplit
 from vanthor.cli import budget as budget_cli
 from vanthor.cli import security
 from vanthor.config.settings import Settings, env_name
+from vanthor.context.builder import change_frame_chars
 from vanthor.core.errors import AssignmentBudgetExceeded, StorageError
 from vanthor.forge.changeset import assemble, review_diff
 from vanthor.forge.checkout import CheckoutError, checkout_root, read_checked_out
@@ -150,10 +151,20 @@ class NotRun(Exception):
     holds. ``checking``: the task was a review's (it sets off no trigger,
     like every check)."""
 
-    def __init__(self, reason: RefusalReason, message: str, *, checking: bool = False) -> None:
+    def __init__(
+        self,
+        reason: RefusalReason,
+        message: str,
+        *,
+        checking: bool = False,
+        hand_back: bool = False,
+    ) -> None:
         super().__init__(message)
         self.code = f"forge_{reason}"
         self.checking = checking
+        # True when the cause passes by itself: the task is handed back to
+        # the queue and tried again later, and nothing fails.
+        self.hand_back = hand_back
 
 
 @dataclass(frozen=True)
@@ -266,30 +277,38 @@ def prepare(
     cleaned with it before it is measured."""
     path, task = settings.database_path(), claim.task
     # First only a look, with a store that can't write and no key: most
-    # tasks are no stage's, and nothing of Forge may get in their way
-    # (review L7). A database this look can't read makes the task an
-    # ordinary one: it is then run without any file tool, which is what an
-    # ordinary task has.
+    # tasks are no stage's, and nothing of Forge is opened for writing for
+    # them (review L7 of slice 3).
+    #
+    # **A look that fails does not make the task an ordinary one** (review
+    # L4 of slice 4). Slice 3 ran such a task as ordinary, which for a
+    # reviewer meant: with its agent's own tools, as no check, and with no
+    # reservation against its assignment. Whether a task is a stage's is
+    # not known then, so it is not run: it is handed back to the queue and
+    # looked at again later. That costs an ordinary task a wait while the
+    # database it was just claimed from can't be read, and fails nothing.
     try:
         if not has_forge_tables(path):
             return None
-        known = SQLiteForgeStore(path, read_only=True).is_stage_task(scope, task.id)
-    except StorageError:
-        return None
-    if not known:
+        store = SQLiteForgeStore(path, read_only=True)
+        found = store.stage_of_task(scope, task.id)
+    except StorageError as exc:
+        raise NotRun(
+            "unconfirmed",
+            f"whether task {task.id} is a stage of an engineering assignment could not be "
+            f"read ({exc.message}): it was not run, and is looked at again later",
+            hand_back=True,
+        ) from exc
+    if found is None:
         return None
     # From here on the task is a stage's task, and is run as one or not at
     # all.
+    assignment_id, stage = found
+    reviewing = stage == "reviewing"
     try:
         store = SQLiteForgeStore(path, digest_key=security.open_argument_key(path))
-        found = store.stage_of_task(scope, task.id)
     except StorageError as exc:
-        raise NotRun("invalid", exc.message) from exc
-    if found is None:  # pragma: no cover - a stage's row is never deleted
-        return None
-    assignment_id, stage = found
-
-    reviewing = stage == "reviewing"
+        raise NotRun("invalid", exc.message, checking=reviewing) from exc
 
     def refused(reason: RefusalReason, message: str) -> NotRun:
         # Recorded, and the assignment fails with it, in one write: a
@@ -455,13 +474,20 @@ def _prepare_review(
         raise refused("invalid", exc.message) from exc
     if review is None or review.outcome != "pending" or review.task_id != claim.task.id:
         raise refused("stage_closed", f"the review of {what} is over, or this is not its task")
-    diff = review_diff(view, clean=clean, limit=MAX_REVIEW_DIFF_CHARS, context=REVIEW_CONTEXT_LINES)
+    diff = review_diff(
+        view,
+        clean=clean,
+        limit=MAX_REVIEW_DIFF_CHARS,
+        context=REVIEW_CONTEXT_LINES,
+        # The bound is on the text as it is sent, behind its gutter.
+        measure=change_frame_chars,
+    )
     if not diff.text:
         raise refused(
             "nothing_shown",
             f"nothing of the change set of {what} can be shown to its reviewer: no file's "
-            f"diff fits {MAX_REVIEW_DIFF_CHARS} characters, or no file is as the change set "
-            "left it. It has no verdict",
+            f"diff fits {MAX_REVIEW_DIFF_CHARS} characters as it is sent, no file is as the "
+            "change set left it, or a secret could not be taken out of a diff. It has no verdict",
         )
     try:
         token = store.record_shown(
@@ -504,7 +530,10 @@ def _prepare_review(
 
 def _verdict_word(store: SQLiteForgeStore, scope: Scope, assignment_id: str) -> str:
     """The stored verdict as a person is shown it, for the worker's line:
-    one of the three words, ``none`` or ``not fully shown``."""
+    one of the three words, ``none`` or ``not fully shown``. Compared with
+    the change set as it is on disk at this moment, like `forge show`
+    (18.12, M2): the bare word is said only of the patch the reviewer's
+    run was shown."""
     try:
         review = store.get_review(scope, assignment_id)
     except StorageError:
@@ -513,22 +542,55 @@ def _verdict_word(store: SQLiteForgeStore, scope: Scope, assignment_id: str) -> 
         return "none"
     if review.outcome == "none" and review.why_none:
         return f"none ({review.detail or review.why_none})"
-    return review.shown_word
-
-
-def settle_stages(settings: Settings, scope: Scope, say: Callable[[str], None]) -> None:
-    """Let the store move every assignment whose stage's task is over.
-    Each by itself: one that can't be settled is said and passed over."""
-    path = settings.database_path()
-    if not has_forge_tables(path):
-        return
     try:
+        assignment = store.get_assignment(scope, assignment_id)
+        approval = None if assignment is None else assignment.approval
+        now = (
+            None
+            if approval is None
+            else assemble(store.list_changes(scope, assignment_id), approval).sha256
+        )
+    except (StorageError, OSError):
+        now = None
+    return review.word_for(now)
+
+
+def settle_stages(
+    settings: Settings,
+    scope: Scope,
+    say: Callable[[str], None],
+    *,
+    unopened: frozenset[str] = frozenset(),
+) -> None:
+    """Let the store move every assignment whose stage's task is over.
+    Each by itself: one that can't be settled is said and passed over.
+
+    ``unopened`` are tasks the worker found due in this start and could
+    set up no run for (18.12, M3). A review whose task is one of them is
+    ended without a verdict by the store, which reads everything else
+    itself. Any other task among them is none of Forge's business."""
+    path = settings.database_path()
+    try:
+        if not has_forge_tables(path):
+            return
         store = SQLiteForgeStore(path)
         waiting = store.open_stages(scope)
         key = security.open_argument_key(path) if waiting else None
     except StorageError as exc:
         say(f"The assignments of {scope} could not be looked at: {exc.message}")
         return
+    for task_id in sorted(unopened):
+        try:
+            ended = store.end_unopened_review(scope, task_id)
+        except StorageError as exc:
+            say(f"Task {task_id} could not be looked at as a review's: {exc.message}")
+            continue
+        if ended is not None:
+            say(
+                f"Assignment {ended} is ready, verdict: none (no run could be set up for its "
+                f"reviewer, so its task {task_id} was cancelled). `vanthor forge show {ended}` "
+                "prints what was written"
+            )
     for assignment_id in waiting:
         try:
             now = store.settle_stage(scope, assignment_id, digest_key=key)

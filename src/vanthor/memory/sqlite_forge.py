@@ -173,7 +173,7 @@ from vanthor.memory.sqlite_agents import (
     readable_version,
 )
 from vanthor.memory.sqlite_security import append_record
-from vanthor.memory.sqlite_usage import assignment_counted, limit_reached
+from vanthor.memory.sqlite_usage import assignment_charged, limit_reached
 from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
 from vanthor.memory.verification import new_verdict_token, parse_verdict
 
@@ -1133,7 +1133,9 @@ class SQLiteForgeStore:
                 what="run",
                 task_id=task_id,
             )
-            return _fail_refused(connection, scope, assignment_id, task_id, reason, now)
+            return _fail_refused(
+                self._database, connection, scope, assignment_id, task_id, reason, now
+            )
 
     def why_not_open(
         self, scope: Scope, assignment_id: str, *, task_id: str, lease_token: str
@@ -1182,18 +1184,6 @@ class SQLiteForgeStore:
             if readable_version(self._database, connection) < STAGES_VERSION:
                 return None
             return _get_stage(connection, scope, assignment_id, stage)
-
-    def is_stage_task(self, scope: Scope, task_id: str) -> bool:
-        """Whether a stage's row names ``task_id``. One lookup that decodes
-        nothing: what the worker asks about every task it claims, before
-        anything else of Forge is opened for it."""
-        with self._database.transaction(write=False) as connection:
-            if readable_version(self._database, connection) < STAGES_VERSION:
-                return False
-            row = connection.execute(
-                _SQL_STAGE_OF_TASK, (scope.user_id, scope.workspace_id, task_id)
-            ).fetchone()
-        return row is not None
 
     def stage_of_task(self, scope: Scope, task_id: str) -> tuple[str, StageName] | None:
         """The assignment and the stage a task was queued for, or None for
@@ -1685,6 +1675,66 @@ class SQLiteForgeStore:
         )
         return "ready"
 
+    def end_unopened_review(self, scope: Scope, task_id: str) -> str | None:
+        """End the review whose queued task is ``task_id`` without a
+        verdict, because the worker could not set up a run for its agent
+        at all (18.12, M3). Returns the assignment's ID, or None when
+        ``task_id`` is not the queued task of a review that is open: then
+        nothing is changed.
+
+        Why this exists: a worker that can't build the reviewer's provider
+        (a key that is missing, a model that is not configured) claims
+        nothing, so the task stays queued, and ``settle_stage`` waits for
+        a queued task of an enabled agent. Without this the assignment
+        would stay ``reviewing`` for ever. A review that can't be made
+        holds nothing back (decision 75): the task is cancelled, the
+        review says ``none`` (``reviewer_unopened``) and the assignment is
+        ``ready``, in one write.
+
+        What the worker hands in is the ID of a task it found due and
+        could not start. Everything else is read here, under the write
+        lock, from stored rows: that the task is a ``reviewing`` stage's,
+        that its assignment is ``reviewing``, and that the task is still
+        queued. A planner's or a coder's task is left alone: their stages
+        can't be skipped, and they wait for a person to mend the agent."""
+        with self._database.transaction(write=True) as connection:
+            if readable_version(self._database, connection) < REVIEWS_VERSION:
+                return None
+            now = self._clock()
+            row = connection.execute(
+                _SQL_STAGE_OF_TASK, (scope.user_id, scope.workspace_id, task_id)
+            ).fetchone()
+            if row is None or _shown(row[1]) != "reviewing":
+                return None
+            assignment_id = _shown(row[0])
+            if _ASSIGNMENT_ID.fullmatch(assignment_id) is None:
+                return None
+            key = (scope.user_id, scope.workspace_id, assignment_id)
+            state = connection.execute(_SQL_ASSIGNMENT_STATE, key).fetchone()
+            if state is None or _shown(state[0]) != "reviewing":
+                return None
+            try:
+                task = _get_task(connection, scope, task_id)
+            except StorageError:
+                return None
+            if task is None or task.status != "queued":
+                return None
+            cancel_queued_task(
+                connection,
+                scope,
+                task.id,
+                agent_id=task.agent_id,
+                actor=FORGE_ACTOR,
+                because="reviewer_unopened",
+                now=now,
+            )
+            repo = _shown(state[1])
+            named: dict[str, object] = {"repo": repo if _NAME.fullmatch(repo) else "(not a name)"}
+            self._review_none(
+                connection, scope, assignment_id, named, "reviewer_unopened", "", task.id, now
+            )
+            return assignment_id
+
     def get_review(self, scope: Scope, assignment_id: str) -> Review | None:
         """The review of an assignment's change set, or None when its
         working stage has not completed (or completed before reviews
@@ -1779,8 +1829,9 @@ class SQLiteForgeStore:
             return token
 
     def cost_limit_reached(self, scope: Scope, assignment_id: str) -> bool:
-        """Whether what the runs of an assignment have reserved or were
-        charged is its cost limit or more. A look: what decides is the
+        """Whether what the settled runs of an assignment were charged
+        is its cost limit or more. A reservation that was not settled
+        reaches nothing (18.12, M1). A look: what decides is the
         reservation, under the ledger's lock (``memory/sqlite_usage.py``).
         False for an assignment without a limit, and for a database from
         before the ledger named assignments."""
@@ -2107,7 +2158,15 @@ class SQLiteForgeStore:
                     what="run",
                     task_id=task_id,
                 )
-                _fail_refused(connection, scope, assignment_id, task_id, refusal.reason, now)
+                _fail_refused(
+                    self._database,
+                    connection,
+                    scope,
+                    assignment_id,
+                    task_id,
+                    refusal.reason,
+                    now,
+                )
         if refusal is not None:
             raise refusal
         return first
@@ -2127,6 +2186,16 @@ class SQLiteForgeStore:
             if changed != 1:
                 return False
             before, repo = _shown(state[0]), _shown(state[1])
+            if (
+                before == "reviewing"
+                and readable_version(self._database, connection) >= REVIEWS_VERSION
+            ):
+                # The review ends with the assignment, in this write: its
+                # row says so, instead of "queued or running" for ever
+                # (18.12, L5). The reviewer's task stays the queue's, as
+                # every stage's task does after a cancel: a worker that
+                # claims it does not run it.
+                _end_review(self._database, connection, scope, assignment_id, "cancelled", "", now)
             append_record(
                 connection,
                 scope,
@@ -2590,7 +2659,33 @@ def _run_refusal(
     return None
 
 
+def _end_review(
+    database: SQLiteDatabase,
+    connection: Connection,
+    scope: Scope,
+    assignment_id: str,
+    why: ReviewSkip,
+    detail: str,
+    now: datetime,
+) -> None:
+    """Write the ending ``none`` of an assignment's review, in a step of
+    its own inside the caller's write: for an assignment that leaves
+    ``reviewing`` some other way than by its review (a cancel, the cost
+    limit). So `forge show` never says "queued or running" about a review
+    that is over (18.12, L5). A review that has an ending keeps it, and a
+    row that can't be written stops nothing."""
+    try:
+        with database.step(connection):
+            connection.execute(
+                _SQL_REVIEW_NONE,
+                (why, detail, _stamp(now), scope.user_id, scope.workspace_id, assignment_id),
+            )
+    except StorageError:
+        pass
+
+
 def _fail_refused(
+    database: SQLiteDatabase,
     connection: Connection,
     scope: Scope,
     assignment_id: str,
@@ -2627,6 +2722,9 @@ def _fail_refused(
         return False
     if connection.execute(_SQL_STAGE_FAILED, key).rowcount != 1:  # pragma: no cover
         return False
+    if status == "reviewing":
+        # Its review is over too, and says so (18.12, L5).
+        _end_review(database, connection, scope, assignment_id, "run_refused", reason, now)
     append_record(
         connection,
         scope,
@@ -2654,24 +2752,28 @@ def _fail_refused(
 
 
 def _limit_reached(connection: Connection, scope: Scope, assignment_id: str) -> bool:
-    """Whether the assignment has a cost limit and its runs have reached
-    it, from stored rows. A look that labels and saves a claim: a row it
-    can't read is "not reached", and the reservation, which decides, then
-    refuses the run or fails closed."""
+    """Whether the assignment has a cost limit and what its **settled**
+    runs were charged has reached it, from stored rows. A reservation
+    that was not settled reaches nothing, whether its run is alive or
+    dead (18.12, M1): it can keep a run waiting, and never fails an
+    assignment. A look that labels and saves a claim: a row it can't read
+    is "not reached", and the reservation, which decides, then refuses the
+    run or fails closed."""
     try:
         assignment = _get_assignment(connection, scope, assignment_id)
         limit = None if assignment is None else assignment.config.cost_limit
         if limit is None:
             return False
-        return limit_reached(limit, assignment_counted(connection, scope, assignment_id))
+        return limit_reached(limit, assignment_charged(connection, scope, assignment_id))
     except StorageError:
         return False
 
 
 def _spent_out(connection: Connection, scope: Scope, assignment_id: str, task: TaskRecord) -> bool:
     """Whether a stage's task that failed did so because the assignment
-    has nothing left: the ledger refused its run for the limit, or the
-    limit is reached now (a run that was stopped at what was left)."""
+    has nothing left: the ledger refused its run because what was spent
+    had reached the limit, or what was spent reaches it now (a run that
+    was stopped at what was left, and settled)."""
     return task.error_code == _COST_CODE or _limit_reached(connection, scope, assignment_id)
 
 

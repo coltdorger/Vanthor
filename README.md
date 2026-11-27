@@ -580,15 +580,18 @@ vanthor forge show ID                      # what it wrote, as a diff
   its rules, and neither does anything: `vanthor policy show` marks them.
 - **The coder's work is reviewed, and the verdict decides nothing.** When the coder is
   done, the next `vanthor agents run-due` runs the assignment's reviewer: with no tool,
-  shown the requirement and a diff VANTHOR made itself (at most 24,000 characters, each
-  file whole or not at all). `vanthor forge show ID` prints `accepted`, `rejected` or
+  shown the requirement and a diff VANTHOR made itself (at most 24,000 characters as it
+  is sent, each file whole or not at all, and no file in whose diff a line of one of your
+  stored secrets would still stand). `vanthor forge show ID` prints `accepted`, `rejected` or
   `unsure`; `not fully shown` when the reviewer did not see every file of the change set
   as it is now; or `none` and why, when there was no review. A rejected change set is as
   ready as an accepted one: it is one model's opinion of another model's work, for you to
   read beside the diff.
 - **`--cost-limit` is enforced**: every run of the planner, the coder and the reviewer
-  is counted against it, and an assignment that reaches it fails (`cost_limit`), in
-  whatever stage. It needs a price in `VANTHOR_PRICE_TABLE` for every model that may
+  is counted against it, and an assignment whose runs have *spent* it fails
+  (`cost_limit`), in whatever stage. What a run that has not ended holds as its
+  reservation is not spent: the next run waits for it, and `forge assign show` prints
+  the two amounts apart. It needs a price in `VANTHOR_PRICE_TABLE` for every model that may
   answer (0 is a price), and it can be passed by the cost of one model call. Without
   `--cost-limit` only the agents' and the workspace's budgets apply.
 

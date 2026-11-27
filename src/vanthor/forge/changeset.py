@@ -154,8 +154,42 @@ class ReviewDiff:
         return 0 < self.total == self.shown
 
 
+def _secret_survives(clean: Callable[[str], str], texts: Sequence[str | None], piece: str) -> bool:
+    """Whether a line that cleaning took out of a file's whole text is
+    still a line of that file's cleaned diff ``piece``.
+
+    A diff puts a character in front of every line, so a secret that runs
+    over several lines (a PEM key) is no longer one run of characters in
+    it, and cleaning the diff finds nothing. The whole text still has the
+    secret in one piece. So each whole text is cleaned too, **only to
+    compare**: a line the whole text has and its cleaned form has not is a
+    line with (part of) a secret in it, and it must not be a line of the
+    diff. The cleaned whole text is never diffed and never shown: the
+    lines of a diff of cleaned text would no longer be the lines of the
+    file.
+
+    It errs towards "survives": a line of a secret that is also an
+    ordinary line somewhere in the diff counts. Lines are split at ``\n``
+    only, as the diff splits them."""
+    tainted: set[str] = set()
+    for text in texts:
+        if text is None:
+            continue
+        cleaned = clean(text)
+        if cleaned != text:
+            tainted |= set(text.split("\n")) - set(cleaned.split("\n"))
+    if not tainted:
+        return False
+    return any(line[1:] in tainted for line in piece.split("\n") if line[:1] in {" ", "+", "-"})
+
+
 def review_diff(
-    view: ChangeSet, *, clean: Callable[[str], str], limit: int, context: int
+    view: ChangeSet,
+    *,
+    clean: Callable[[str], str],
+    limit: int,
+    context: int,
+    measure: Callable[[str], int] = len,
 ) -> ReviewDiff:
     """What of ``view`` a reviewer is shown: each file's diff, with
     ``context`` unchanged lines around a change, cleaned with ``clean``
@@ -168,22 +202,34 @@ def review_diff(
     cleaned of secrets is not changed afterwards, and half a file's diff
     is not something a verdict can be about.
 
+    ``measure`` says how many characters a text takes **as it is sent**
+    (the frame a reviewer's run reads it in adds a gutter to every line
+    and spaces out angle brackets), and ``limit`` bounds that: the number
+    is then the number of characters a provider is sent, whatever the
+    diff is made of (18.12, L2). It must never say fewer than ``len``.
+
     Not shown, and counted in ``total``: a file with a problem (it is not
     as the change set left it, can't be read, is not a path the assignment
-    may write), a file whose diff does not fit, and every row that can't
-    be read (each counts as a file nobody was shown)."""
+    may write), a file whose diff does not fit, a file whose cleaned diff
+    still has a line of a secret in it (:func:`_secret_survives`), and
+    every row that can't be read (each counts as a file nobody was
+    shown)."""
     by_path = {path: (before, after) for path, before, after in view.texts}
     pieces: list[str] = []
-    used = shown = 0
+    shown = 0
     for file in view.files:
         if file.problem or file.path not in by_path:
             continue
         before, after = by_path[file.path]
         piece = clean(file_diff(file.path, before, after, context=context))
-        if used + len(piece) > limit:
+        if _secret_survives(clean, (before, after), piece):
+            continue
+        # The pieces are measured together: the frame is put around the
+        # whole text, and a sum of parts would be one gutter off.
+        if len(piece) > limit or measure("".join([*pieces, piece])) > limit:
             continue
         pieces.append(piece)
-        used, shown = used + len(piece), shown + 1
+        shown += 1
     return ReviewDiff(
         text="".join(pieces),
         shown=shown,

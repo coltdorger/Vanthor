@@ -8,6 +8,33 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Fixed
 
+- **Review fixes for v0.7 slice 4** (ADR-0022, section 18.12, with nine more decisions,
+  85 to 93; 85 is marked for the founder). None of this was released, and all of it is
+  behind `VANTHOR_FORGE_RUNS`, which is off by default.
+  - **An assignment no longer fails with `cost_limit` because of a reservation.** What
+    settled runs were charged and what a run that has not ended holds are two sums. Only
+    the first can reach the limit. A run that finds the rest held waits
+    (`forge_cost_held`, handed back by the queue), and a dead run's reservation stops
+    counting against the assignment when it expires. `forge assign show` prints both
+    amounts (`cost_held` beside `cost_counted` in `--json`).
+  - **`forge assign show` and the worker's "is ready, verdict: ..." line compare the
+    verdict with the files as they are now**, as `forge show` does: after an edit all
+    three say `not fully shown`.
+  - **A reviewer no run can be set up for** (a missing key, a provider that can't be
+    built) no longer leaves the assignment `reviewing` for ever: the review ends as
+    `none` (`reviewer_unopened`) and the change set is `ready`.
+  - **A secret of several lines is not sent to the reviewer.** A file in whose diff a
+    line of a secret would still stand is not shown at all, and the verdict is then
+    `not fully shown`.
+  - The 24,000-character bound is measured on the diff as it is sent, behind its gutter.
+  - A lone carriage return (and every other line break) in what a reviewer is shown gets
+    a gutter of its own.
+  - A task whose stage can't be confirmed (the forge tables can't be read) is handed
+    back and looked at again, never run as an ordinary task with its agent's own tools.
+    A refusal of a reviewer's task before its store is open sets off no trigger.
+  - Cancelling an assignment under review, and failing one there for the cost limit,
+    write the review's ending: `forge show` no longer says "queued or running".
+
 - **Review fixes for v0.7 slice 2** (ADR-0022, section 16.11). None of this was released,
   and no run could reach any of it: the file tools are switched on for nobody.
   - **A file below a directory whose name is on the unreadable list could be read by its
