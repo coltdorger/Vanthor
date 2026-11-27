@@ -253,7 +253,7 @@ never merge: VANTHOR has no code that can.
 | 1. Assignments and the requirement gate | Registered repositories, assignments, their states, `vanthor forge repo` and `forge assign`, audit records. Migration 15. The commit a checkout is at is read from `.git` without git | ✅ built on `feat/v07-assign` (ADR-0022, section 15). Not merged, not reviewed |
 | 2. The change set and the file tools | Path confinement, three read tools and one write tool limited to an approved checkout and to paths a person listed, a change set with hashes (migration 16), a diff built by the harness, `forge changes`, `forge show`, `forge export` | ✅ built on `feat/v07-changeset` (ADR-0022, section 16), **dark**: nothing calls the tools and no agent can be given one. Not merged, not reviewed. **Waiting on decision 7** (a model gets file tools at all), which rewrites one sentence of AGENTS.md §5 |
 | 3. The dry run | Planner, coder and the plan gate through the worker, with the mock provider, on a fixture repository | ✅ built on `feat/v07-dryrun` (ADR-0022, section 17), **switched off by default** (`VANTHOR_FORGE_RUNS`): founder decision 7 is open, and decision 48 asks whether the switch itself may exist before it. Decision 5 is open too, so a stage runs only with the mock provider or a local Ollama model (decision 64). Migration 17. Reviewed, findings fixed (17.11). Not merged |
-| 4. Review as verification | The reviewer is a v0.6 verifier that is shown the diff, built by the harness | ⬜ can be built now |
+| 4. Review as verification | The reviewer is a v0.6 verifier that is shown the requirement and the diff, built by the harness. The verdict is stored with the assignment and printed by `forge show`. The assignment's cost limit is enforced in every stage | ✅ built on `feat/v07-review` (ADR-0022, section 18), **behind the same switch** (`VANTHOR_FORGE_RUNS`, off by default), the same policy rule and the same local-provider rule as slice 3. Migration 18. Not merged, not reviewed |
 | 5. Branch and draft pull request | A commit on `vanthor/<assignment>` and a draft pull request through GitHub's API, with a pinned list of calls and no merge | ⛔ blocked: decisions 2, 3 and 4 |
 | 6. Tested: CI results and fix rounds | Reads the checks of the pushed commit, at most 3 fix rounds | ⛔ blocked: slice 5 (decision 1 is decided: tests run on GitHub CI only) |
 | 7. The real-model trial | The open v0.6 questions and one real assignment | ⛔ blocked: decisions 5 and 6 |
@@ -280,6 +280,18 @@ registration yet, two tables in migration 15, how a requirement's text is normal
 what is refused, a repository is removed and registered again instead of updated, three
 different agents, one assignment per checkout across workspaces, no `CHECK` on a status,
 and `--yes --sha256` binding the text and not the commit.
+
+Slice 4 added decisions 71 to 84 and **settled 61**: the assignment's cost limit is
+enforced, and an assignment that reaches it fails in whatever stage. One is marked for
+the founder to confirm, **77**, with three choices inside it: the limit also fails an
+assignment whose *review* did not fit (the one exception to "a review holds nothing
+back"), it can be passed by one model call, and it needs a price for every model. The
+others: the state `reviewing`, the review as a third stage with its own table instead of
+a delegation row, who may review, what the reviewer is shown and the bound of 24,000
+characters with "a file whole or not at all", failing open, a refused review not failing
+the assignment, migration 18 and a version 17 database read as it is, no second look at
+the commit before a review, a reviewer switched off while its task waits, and a check
+that sets off no trigger.
 
 Slice 3 added decisions 48 to 62 and settled 23, 32, 34, 43, 44, 45 and 47 the way each
 recommended. Two are marked for the founder: **48, the switch `VANTHOR_FORGE_RUNS`** (a

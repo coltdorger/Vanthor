@@ -138,7 +138,8 @@ The one named addition: `forge/checkout.py` reads the few files under a register
 checkout's `.git` that say which commit it is at, and only `cli/forge.py` and
 `cli/forge_run.py` call it.
 `forge/changeset.py` reads the files a change set names, for `forge show` and `forge export`,
-and only `cli/forge.py` calls it.
+and only `cli/forge.py` calls it, and `cli/forge_run.py` for the diff a reviewer is shown
+(ADR-0022, section 18.4).
 
 > **PENDING founder decision 7 (ADR-0022). Not in force.** "The model gets no file or
 > knowledge tool" above is still the rule, and it is true wherever `VANTHOR_FORGE_RUNS` is
@@ -207,7 +208,9 @@ that would otherwise be queued again for nobody. What is below a task that faile
 delegated run is counted against the agent that pays and the agent that runs it, and a
 second agent can only narrow what a run may spend. A database at schema version 13 is read
 as it is by a store that only looks (`READABLE_VERSIONS`), and so is one at version 14
-(migration 15 was decided in ADR-0022, section 15.6).
+(migration 15 was decided in ADR-0022, section 15.6). Only `cli/forge_run.py` binds a
+ledger to an assignment (`for_assignment`, ADR-0022, section 18.6), and it never binds one
+to an agent: that stays the worker's.
 
 Verification (ADR-0021, section 17): only `cli/agents.py` names an agent's verifier
 (`--verify-with`), and only `finish` in `memory/sqlite_agents.py` queues a check
@@ -222,7 +225,9 @@ exact line, and anything else is `unsure`, never `accepted`: do not loosen
 `parse_verdict` without an ADR. A verdict causes nothing: `agent_verdicts` has one insert
 and no update, nothing that decides (which task is due, a claim, a cancel, a trigger)
 reads it, and a checking task fires no trigger
-(`tests/security/test_verification_gate.py`).
+(`tests/security/test_verification_gate.py`). One more reader of a verdict since ADR-0022
+slice 4: `_settle_review` in `memory/sqlite_forge.py`, for the review of an assignment's
+change set, through the same `parse_verdict` and under the same rules. A third is an ADR.
 
 Shared context (ADR-0021, section 18): a model's text reaches project knowledge only as a
 proposal that a person accepts. Only `finish` in `memory/sqlite_agents.py` stores a proposal
@@ -367,6 +372,36 @@ nothing fails its stage (`no_changes`). Gate 2 binds the coder's revision as gat
 all three (`agents_changed`). A stage row is inserted once and never deleted: its plan and
 its `checked_at` are each written by a statement that only fills an empty column, and
 `checked_run` by one that only raises it.
+
+Forge, slice 4 (ADR-0022, section 18): the review of a change set, **behind the same
+switch, policy rule and local-provider rule as slice 3**. The reviewer's task is queued
+only by `settle_stage`, in the write that ends the working stage, with the queue's own
+`insert_task` and in the chain of the coder's task: the one harness-queued kind of task
+Forge adds, and never queued from a command, a tool or `finish`. Who reviews is read
+there from stored rows (`_who_reviews`): never the planner or the coder, by name or by
+the agent their tasks ran as, and never an agent that is off. **A reviewing run has no
+tool**: `prepare` returns for it before any tool is looked at, `_prepare_review` builds
+none, and the worker runs it with `for_checking`. Never give it a registry, a file tool
+or `check_base`. What it is shown is built by the harness only: the requirement and
+`review_diff` of the change set, each cleaned of secrets and **then measured, never
+cut**, a file's diff whole or not at all up to `MAX_REVIEW_DIFF_CHARS` (a constant: a
+change is an ADR), in `render_delegated`'s frame for a change (a gutter on every line,
+the verdict token in the header). Never show a reviewer the coder's answer or the plan.
+The token is in one column (`forge_reviews.verdict_token`), selected only by
+`_SQL_REVIEW_MARK`, and leaves the store only through `record_shown`, to the run that
+holds the task's lease: never put it in a `Review`, a record, a task or an output. A
+verdict is read once, by `parse_verdict`, from the task's answer as bytes. **A verdict
+decides nothing and a review fails open**: every ending without a verdict is `ready`
+with `none` and a word for why, and no code may read a verdict to choose what happens to
+an assignment. Never print a verdict as the bare word unless it was fully shown and is
+about the patch on disk (`Review.shown_word`, `_shown_word` in `cli/forge.py`). The one
+ending that fails an assignment in `reviewing` is the cost limit. **The cost limit**
+(decision 77) is enforced by the usage ledger's reservation and nowhere else decides:
+`cost_limit_reached` and `prepare`'s look only save a claim. A run of an assignment with
+a limit is never started without a ledger or without a price for every model that may
+answer. A review's row is inserted once, never deleted, and its ending is written by a
+statement that names "no ending yet". The worker sets `TaskOutcome.checking` for a
+reviewing run and for nothing else.
 
 Don't create empty packages for future subsystems (scheduler, …). Create them when
 the first real code for them lands.

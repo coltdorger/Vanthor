@@ -137,6 +137,40 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Added
 
+- **v0.7 slice 4: review as verification, and the cost limit** (ADR-0022, section 18,
+  with fourteen more decisions, 71 to 84; settles decision 61). **Behind the same switch
+  as slice 3** (`VANTHOR_FORGE_RUNS`, off by default), with the same policy rule and the
+  same local-provider rule. It has run with scripted providers only.
+  - When the coder's stage ends with a change set, the same write queues a task for the
+    assignment's reviewer, and the assignment is `reviewing` (a new state) until that
+    task is over. Never the agent that planned or wrote the change, and never one that
+    is off.
+  - The reviewer's run has **no tool**. It is shown the approved requirement and a diff
+    the harness makes from the change set (10 lines of context, at most 24,000
+    characters, each file whole or not at all), both framed as untrusted data behind a
+    gutter. Its verdict line must carry a token chosen after the work was written.
+  - The verdict (`accepted`, `rejected`, `unsure`) is stored with the assignment and
+    printed by `forge show` and `forge assign show` (`review` in `--json`). **It decides
+    nothing**: a rejected change set is as ready as an accepted one. A verdict that is
+    not about every file of the change set as it is on disk is printed as `not fully
+    shown`. A missing or garbled verdict line is `unsure`, never `accepted`.
+  - **A review that can't be made holds nothing back**: the assignment is `ready` with
+    the verdict `none` and a reason (the reviewer was off, the diff could not be shown,
+    its task failed or was not run).
+  - **`forge assign create --cost-limit` is enforced.** Every stage's run reserves
+    against it in the usage ledger (`usage_runs.assignment_id`), under the same lock as
+    every other budget. An assignment that reaches it fails with `cost_limit`, in
+    whatever stage, and `plan approve` is refused once it is reached. It needs a price
+    for every model that may answer (`no_price`), and can be passed by one model call.
+    `assign show` prints what the runs have taken (`cost_counted` in `--json`).
+  - Migration 18: the table `forge_reviews` and the column `usage_runs.assignment_id`. A
+    version 17 database is read as it is by a command that only looks.
+  - Audit: `forge.review.queued`, `forge.review.shown`, `forge.review.verdict`,
+    `forge.review.skipped`. None holds the token, a path, a line of the diff or the
+    reviewer's reason.
+  - Tests: `provider_not_local` is now tested end to end through `agents run-due`
+    (issue #86).
+
 - **v0.7 slice 3: the dry run, switched off by default** (ADR-0022, section 17, with
   fifteen more decisions, 48 to 62). A planner writes a plan, a person approves it, and a
   coder writes files in the checkout, through the ordinary worker. **All of it does

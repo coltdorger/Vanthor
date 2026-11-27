@@ -1367,6 +1367,19 @@ def _for_agent(
     return replace(parts, spending=ledger.for_agent(allowance, also=second))
 
 
+def _unpriced(parts: RunParts) -> tuple[str, ...]:
+    """Which models that may answer this run have no price: a run that is
+    held to a limit of money and can't say what it cost is not started."""
+    try:
+        return tuple(
+            f"{provider}/{model}"
+            for provider, model in candidate_models(parts.provider, parts.model)
+            if parts.prices.price_for(provider, model) is None
+        )
+    except Exception:
+        return ("(the models of this run can't be listed)",)
+
+
 def _spends_nothing(parts: RunParts) -> bool:
     """Whether every model that may answer this run is priced at 0: the
     question the runtime asks before it reserves, asked the same way. A
@@ -1464,12 +1477,30 @@ def _run_claim(
     # A stage's task that was refused is not tried again, whatever
     # attempts it has: its assignment failed with the refusal.
     stage_refused = False
+    # A run that is a check of another kind than a delegated answer's (the
+    # review of an assignment's change set): it sets off no trigger of its
+    # agent, also when it was refused before it started.
+    checking = False
     if not unrunnable:
         try:
-            stage = forge_run.prepare(settings, scope, claim, parts.registry)
+            stage = forge_run.prepare(
+                settings,
+                scope,
+                claim,
+                parts.registry,
+                spending=parts.spending,
+                unpriced=lambda: _unpriced(parts),
+                clean=redactor(parts.stored_text_secrets()),
+            )
         except forge_run.NotRun as exc:
             unrunnable, unrunnable_code = str(exc), exc.code
-            stage_refused = True
+            stage_refused, checking = True, exc.checking
+    if stage is not None and stage.checking:
+        # A check (ADR-0021, section 17, and ADR-0022, section 18): no
+        # tool, no approval and nobody to delegate to, whatever the agent
+        # has, and shown the work it is to check and nothing else.
+        checking = True
+        config, shown = for_checking(config), stage.shown
     known = set(parts.registry.names())
     # The delegate tool is built per run, and only for an agent that has
     # someone to delegate to: its absence is not a tool that went missing.
@@ -1539,7 +1570,12 @@ def _run_claim(
                     system_prompt=system_prompt(config), budget=settings.context_budget()
                 ),
                 knowledge=parts.knowledge,
-                spending=parts.spending,
+                # A stage's run of an assignment with a cost limit of its
+                # own reserves with the same ledger, bound to that limit
+                # too: it can only narrow.
+                spending=(
+                    parts.spending if stage is None or stage.spending is None else stage.spending
+                ),
                 stop_check=stop_reason,
                 secrets=parts.broker,
             )
@@ -1582,6 +1618,16 @@ def _run_claim(
                 state="failed",
                 error_code="worker_error",
                 error_message=f"the worker failed while running the task ({type(exc).__name__})",
+            )
+        if checking or (stage is not None and outcome.error_code in stage.final_codes):
+            # A check fires no trigger. And a stage's run that ended for a
+            # reason no later attempt changes is not tried again.
+            outcome = outcome.model_copy(
+                update={
+                    "checking": checking,
+                    "final": outcome.final
+                    or (stage is not None and outcome.error_code in stage.final_codes),
+                }
             )
         # While the claim is still this worker's: the log's writes name it.
         if stored is not None:

@@ -415,6 +415,13 @@ class TaskOutcome(_Frozen):
     # attempts left. For a run that was refused before it started for a
     # reason only a person can change (ADR-0022, section 17.11).
     final: bool = False
+    # True when the run was a check the harness asked for and that is not
+    # a row of ``agent_delegations`` (the review of an assignment's change
+    # set, ADR-0022, section 18). Such a task sets off no trigger of its
+    # agent, however it ends, like every check (ADR-0021, section 17.9: a
+    # verdict causes nothing). It can only take away: a worker that sets
+    # it wrongly loses a follow-up, and never gains one. Not stored.
+    checking: bool = False
     result: str | None = Field(default=None, max_length=MAX_RESULT_CHARS)
     error_code: str = Field(default="", max_length=64)
     error_message: str = Field(default="", max_length=MAX_ERROR_CHARS)

@@ -886,6 +886,61 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 17",
         ),
     ),
+    # v0.7 slice 4 (ADR-0022, section 18): the review of an assignment's
+    # change set, and the assignment's cost limit.
+    #
+    # * ``forge_reviews``: one row per assignment, inserted by the write
+    #   that completes the working stage. It holds who reviews, the task
+    #   that was queued for it (``''``: none was), the token its verdict
+    #   line must carry, what the reviewer was shown (counts and the
+    #   patch's hash, written before each run), and how it ended, written
+    #   once: a verdict, or none with one word for why.
+    # * ``usage_runs.assignment_id``: the assignment a ledger row's run was
+    #   a stage of, ``''`` for every other run and for every row written
+    #   before. The limit is compared with the rows that carry the ID.
+    #
+    # Nothing existing changes its meaning: a version 17 database is read
+    # as it is, has no review and no run of an assignment in its ledger,
+    # which is true of it (no cost limit was enforced before).
+    Migration(
+        version=18,
+        name="forge: the review of a change set, and the assignment's cost limit",
+        statements=(
+            """
+            CREATE TABLE forge_reviews (
+                user_id       TEXT NOT NULL,
+                workspace_id  TEXT NOT NULL,
+                assignment_id TEXT NOT NULL,
+                reviewer      TEXT NOT NULL DEFAULT '',
+                task_id       TEXT NOT NULL DEFAULT '',
+                work_task_id  TEXT NOT NULL DEFAULT '',
+                verdict_token TEXT NOT NULL DEFAULT '',
+                shown_run     INTEGER NOT NULL DEFAULT 0,
+                shown_files   INTEGER NOT NULL DEFAULT 0,
+                total_files   INTEGER NOT NULL DEFAULT 0,
+                shown_chars   INTEGER NOT NULL DEFAULT 0,
+                shown_sha256  TEXT NOT NULL DEFAULT '',
+                outcome       TEXT NOT NULL DEFAULT '',
+                verdict       TEXT NOT NULL DEFAULT '',
+                parsed        INTEGER NOT NULL DEFAULT 0,
+                fully_shown   INTEGER NOT NULL DEFAULT 0,
+                reason        TEXT NOT NULL DEFAULT '',
+                why_none      TEXT NOT NULL DEFAULT '',
+                detail        TEXT NOT NULL DEFAULT '',
+                created_at    TEXT NOT NULL,
+                settled_at    TEXT,
+                PRIMARY KEY (user_id, workspace_id, assignment_id)
+            )
+            """,
+            "ALTER TABLE usage_runs ADD COLUMN assignment_id TEXT NOT NULL DEFAULT ''",
+            """
+            CREATE INDEX usage_runs_by_assignment
+                ON usage_runs (user_id, workspace_id, assignment_id)
+                WHERE assignment_id != ''
+            """,
+            "PRAGMA user_version = 18",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

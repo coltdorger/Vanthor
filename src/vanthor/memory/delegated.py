@@ -98,6 +98,20 @@ class DelegatedResult(BaseModel):
     # ``answers``: the answers differ. ``verdicts``: the answers are the
     # same text, and one was accepted by its check and another rejected.
     conflict_kind: Literal["", "answers", "verdicts"] = ""
+    # For work to check only. ``change``: the work is a change to files,
+    # and what is to be judged is not the worker's own answer but two texts
+    # the harness put together: ``objective`` is the requirement a person
+    # approved, and ``result`` a diff the harness made of the files that
+    # were written. Both are shown whole, as they were handed in: whoever
+    # builds such a result has cleaned them of secrets and held them to a
+    # bound, and nothing here cuts them (a cut diff is not the diff).
+    kind: Literal["answer", "change"] = "answer"
+    # For a change only: how many of the changed files the diff shows, and
+    # how many there are. The harness's own numbers, stated in the frame
+    # outside every delimiter. Fewer shown than there are: the verifier is
+    # told that it judges a part.
+    parts_shown: int = Field(default=0, ge=0)
+    parts_total: int = Field(default=0, ge=0)
 
 
 def _cut(text: str, limit: int) -> str:

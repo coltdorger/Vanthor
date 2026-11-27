@@ -114,6 +114,19 @@ class AgentAllowance(_Frozen):
         return {"day": self.day, "month": self.month}.get(period)
 
 
+class AssignmentAllowance(_Frozen):
+    """Which engineering assignment a run is a stage of, and what all runs
+    of that assignment may cost together (ADR-0022, section 18).
+
+    ``limit`` is in the currency of the run's price table, like an agent's
+    budget. It has no period: it counts every run that ever carried the
+    assignment's ID, reserved or settled, whatever day it started.
+    """
+
+    assignment_id: str = Field(pattern=r"^fa_[0-9a-f]{12}$")
+    limit: Amount
+
+
 def day_key(moment: datetime) -> str:
     """The UTC day ``moment`` falls in, as ``YYYY-MM-DD``."""
     return moment.astimezone(UTC).strftime("%Y-%m-%d")
@@ -328,6 +341,23 @@ class AgentSpending(Protocol):
         """The agent's budgets and what its runs have taken out of them so
         far today and this month (UTC). Changes nothing. A look: what
         decides is the reservation."""
+        ...
+
+
+@runtime_checkable
+class AssignmentSpending(Protocol):
+    """What the worker's helper for an assignment's stage needs from a
+    ledger (ADR-0022, section 18). It changes no budget and no limit: the
+    limit is part of the assignment, written by a person's command."""
+
+    def for_assignment(self, allowance: AssignmentAllowance) -> SpendingLedger:
+        """This ledger, as it is (the agents it is bound to stay bound),
+        for the runs of one assignment: every run it admits carries the
+        assignment's ID and is admitted only if the assignment's limit has
+        room too, in the same transaction as every other check. A refusal
+        for that limit is an
+        :class:`~vanthor.core.errors.AssignmentBudgetExceeded`. It can only
+        narrow what a run may spend."""
         ...
 
 

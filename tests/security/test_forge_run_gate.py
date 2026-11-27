@@ -364,3 +364,59 @@ def test_the_sentence_of_agents_md_is_still_the_founders_to_change():
     agents_md = (REPO / "AGENTS.md").read_text(encoding="utf-8")
     assert "The model gets no file or knowledge tool." in agents_md
     assert "PENDING founder decision 7" in agents_md
+
+
+# ================================================================ the review (slice 4)
+def test_a_reviewing_run_is_built_with_no_tool_and_as_a_check():
+    """Section 18. The third stage's run is a check: what it is shown is
+    built by the harness, and nothing is put into its registry. Held to
+    the source, so that a later change can't hand a reviewer a file tool
+    by building the stage the way the first two are built."""
+    function = next(
+        node
+        for node in ast.walk(ast.parse(inspect.getsource(forge_run)))
+        if isinstance(node, ast.FunctionDef) and node.name == "_prepare_review"
+    )
+    # The code, without the docstring that says what it does not do.
+    review = "\n".join(ast.unparse(node) for node in function.body[1:])
+    assert "registry" not in {arg.arg for arg in function.args.args}
+    for word in ("file_tools", "registry", "register(", "check_base"):
+        assert word not in review, word
+    assert "tools=frozenset()" in review and "checking=True" in review
+    # What is shown is the requirement and the harness's diff, each
+    # cleaned before it is framed, and the token comes from the store.
+    assert "clean(assignment.requirement)" in review and "review_diff(" in review
+    assert "store.record_shown(" in review and "new_verdict_token" not in review
+    # The stage is recognised before any tool is looked at or built.
+    source = inspect.getsource(forge_run.prepare)
+    assert source.index("_prepare_review(") < source.index("file_tools(")
+    # And the worker runs it with a checking run's configuration: no tool,
+    # no approval, nobody to delegate to, whatever the agent may use.
+    run = (SRC / "cli" / "worker.py").read_text(encoding="utf-8")
+    assert "if stage is not None and stage.checking:" in run
+    assert "config, shown = for_checking(config), stage.shown" in run
+    # The file tools know of two stages, and the review is not one.
+    from vanthor.memory.forge import STAGES, TOOL_STAGES
+
+    assert set(STAGES) - set(TOOL_STAGES) == {"reviewing"}
+
+
+def test_only_the_reviewing_run_is_told_the_token_of_a_review():
+    sources = {
+        path.relative_to(SRC).as_posix(): path.read_text(encoding="utf-8")
+        for path in SRC.rglob("*.py")
+    }
+    # The column is named in the migration and in the Forge store, and
+    # nowhere else: no command, no tool and no view of a review reads it.
+    assert {name for name, text in sources.items() if "verdict_token" in text} >= {
+        "memory/sqlite.py",
+        "memory/sqlite_forge.py",
+    }
+    for name, text in sources.items():
+        if name.startswith(("cli/forge.py", "forge/", "agents/", "tools/")):
+            assert "verdict_token" not in text, name
+            assert "_SQL_REVIEW_MARK" not in text, name
+    store = sources["memory/sqlite_forge.py"]
+    # Selected in two places: for the run that holds the lease, and where
+    # the answer is read. Never returned by a method that looks.
+    assert store.count("_SQL_REVIEW_MARK,") == 2

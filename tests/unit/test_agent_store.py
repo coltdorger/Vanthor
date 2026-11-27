@@ -1014,6 +1014,8 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
         "forge_changes",
         # And migration 17 (ADR-0022, slice 3): the stages of an assignment.
         "forge_stages",
+        # And migration 18 (ADR-0022, slice 4): the review of an assignment.
+        "forge_reviews",
     ):
         connection.execute(f"DROP TABLE {table}")
     # And migration 10's column on the ledger, so that this is a version 6
@@ -1023,6 +1025,9 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
     # And migration 12's (ADR-0021, section 15): the second agent of a row.
     connection.execute("DROP INDEX usage_runs_by_also_agent")
     connection.execute("ALTER TABLE usage_runs DROP COLUMN also_agent_id")
+    # And migration 18's (ADR-0022, slice 4): the assignment of a row.
+    connection.execute("DROP INDEX usage_runs_by_assignment")
+    connection.execute("ALTER TABLE usage_runs DROP COLUMN assignment_id")
     connection.execute("PRAGMA user_version = 6")
     connection.commit()
     connection.close()

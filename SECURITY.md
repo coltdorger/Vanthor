@@ -120,8 +120,18 @@ message. Don't open a public issue. Include reproduction steps and the affected 
   instruction hidden in a file can do (paths under the writable patterns of one checkout,
   within the bounds), it does not stop it from being followed. A plan a person approves
   is a text they read, not a proof the coder follows it: nothing compares the change set
-  with the plan. **The assignment's cost limit is stored and not enforced** (decision
-  61): the agents' and the workspace's budgets are what limit a run. An assignment is
+  with the plan. **The assignment's cost limit is enforced since slice 4** (ADR-0022,
+  section 18.6): each stage's run reserves against it in the usage ledger, and it can
+  be passed by the cost of one model call, since a cost is known after a call. **The
+  reviewer's verdict is an opinion and decides nothing** (section 18): a reviewer has no
+  tool and reads a requirement and a diff the harness made, both framed as untrusted
+  data, and its verdict line must carry a token chosen after the work was written, so a
+  line inside the diff can't state a verdict. That does not stop a reviewer from being
+  talked into `accepted` by what it reads: it stops the *work* from writing the verdict.
+  A diff over 24,000 characters is reviewed in part or not at all, and is then shown as
+  `not fully shown` or `none`, never as `accepted`. A review that can't be made holds
+  nothing back (the change set is `ready` with no verdict), so "ready" never means
+  "reviewed": read the verdict line. An assignment is
   moved out of a stage by the next worker pass, so `assign show` can say `planning` for a
   task that is already over. A cancelled assignment's task stays in the queue until a
   worker claims it and refuses it. A plugin enabled before this version with a tool of a
