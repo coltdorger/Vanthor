@@ -1149,7 +1149,7 @@ class SQLiteAgentStore:
                     f"(the last time: {outcome.error_code}) and is not tried again by itself"
                 )
                 error_code = HANDED_BACK_TOO_OFTEN
-            elif attempts < task.max_attempts:
+            elif attempts < task.max_attempts and not outcome.final:
                 status = "queued"
                 # Backoff. Twice as long after every hand-back: whatever kept
                 # the run from starting is given more time each time. And

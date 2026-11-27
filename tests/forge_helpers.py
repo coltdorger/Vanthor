@@ -24,7 +24,7 @@ from pathlib import Path
 
 from vanthor.forge.tools import file_tools
 from vanthor.memory import Scope
-from vanthor.memory.agents import AgentConfig, TaskOutcome
+from vanthor.memory.agents import AgentConfig, Claim, TaskOutcome
 from vanthor.memory.forge import (
     Assignment,
     AssignmentConfig,
@@ -204,9 +204,18 @@ def approved_assignment(
 PLAN = "1. Add add() to src/calc.py.\n2. Test it."
 
 
-def complete_task(db: Path, scope: Scope, task_id: str, result: str | None = PLAN) -> None:
-    """Claim a queued task and end it as completed with ``result``, as the
-    worker does after a run. No model and no run: the queue's own writes."""
+# The claims the helpers hold, by task: a file tool works only for the run
+# that holds the lease of its stage's task (ADR-0022, section 17.11, L1), so
+# a test that calls a tool needs the claim a worker would have.
+_CLAIMS: dict[tuple[str, str], Claim] = {}
+
+
+def claim_task(db: Path, scope: Scope, task_id: str) -> Claim:
+    """Claim a queued task as a worker does, and keep the claim. The same
+    claim is handed back for a task these helpers already hold."""
+    key = (str(db), task_id)
+    if key in _CLAIMS:
+        return _CLAIMS[key]
     agents = SQLiteAgentStore(db, clock=lambda: FORGE_START + timedelta(days=1))
     task = agents.get_task(scope, task_id)
     assert task is not None
@@ -214,6 +223,27 @@ def complete_task(db: Path, scope: Scope, task_id: str, result: str | None = PLA
     assert agent is not None
     held = agents.claim(scope, task_id, worker="w", agent_revision=agent.revision)
     assert held is not None
+    _CLAIMS[key] = held
+    return held
+
+
+def forget_claim(db: Path, task_id: str) -> None:
+    """Drop a claim these helpers hold: its run is over."""
+    _CLAIMS.pop((str(db), task_id), None)
+
+
+def lease_of(db: Path, task_id: str) -> str:
+    """The lease token of a claim these helpers hold, or ``""``."""
+    held = _CLAIMS.get((str(db), task_id))
+    return "" if held is None else held.lease_token
+
+
+def complete_task(db: Path, scope: Scope, task_id: str, result: str | None = PLAN) -> None:
+    """Claim a queued task and end it as completed with ``result``, as the
+    worker does after a run. No model and no run: the queue's own writes."""
+    agents = SQLiteAgentStore(db, clock=lambda: FORGE_START + timedelta(days=1))
+    held = claim_task(db, scope, task_id)
+    _CLAIMS.pop((str(db), task_id), None)
     done = agents.finish(
         scope, task_id, held.lease_token, TaskOutcome(state="completed", result=result)
     )
@@ -230,16 +260,22 @@ def to_working(
     assert planning is not None
     complete_task(db, scope, planning.task_id)
     assert store.settle_stage(scope, assignment.id) == "plan_ready"
+    coder = SQLiteAgentStore(db).get_agent(scope, assignment.config.roles.coder)
+    assert coder is not None
     store.approve_plan(
         scope,
         assignment.id,
         expected_hash=plan_hash(PLAN),
+        expected_coder_revision=coder.revision,
         base_commit=commit,
         actor=FORGE_ACTOR,
         confirmation="interactive",
     )
     queued = store.get_stage(scope, assignment.id, "working")
     assert queued is not None
+    # The coder's task is claimed, as the worker would have it when it
+    # builds the tools: the claim is kept for `Calls`.
+    claim_task(db, scope, queued.task_id)
     assert store.check_base(scope, assignment.id, task_id=queued.task_id, commit=commit)
     found = store.get_assignment(scope, assignment.id)
     assert found is not None and found.status == "working"
@@ -257,15 +293,32 @@ class Calls:
         assignment: Assignment,
         *,
         write: bool = True,
-        task_id: str = "task-1",
+        task_id: str | None = None,
+        lease_token: str | None = None,
         scope: Scope | None = None,
     ) -> None:
+        # By default the run a worker would have: the task of the stage
+        # the assignment is in, under the claim the helpers hold for it.
+        get_stage = getattr(store, "get_stage", None)
+        stage = (
+            get_stage(assignment.scope, assignment.id, assignment.status)
+            if get_stage is not None and assignment.status in ("planning", "working")
+            else None
+        )
+        if task_id is None:
+            task_id = "task-1" if stage is None else stage.task_id
+        if lease_token is None:
+            held = _CLAIMS.get((str(store.path), task_id))
+            lease_token = "" if held is None else held.lease_token
+        # The task the tools were built for: what a row and a record name.
+        self.task_id = task_id
         self.registry = ToolRegistry(
             file_tools(
                 store,
                 assignment,
                 data_directory=store.path.parent,
                 task_id=task_id,
+                lease_token=lease_token,
                 write=write,
             )
         )

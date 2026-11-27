@@ -317,22 +317,43 @@ fresh token).
 
 Forge, slice 3 (ADR-0022, section 17): **everything it added is off unless
 `VANTHOR_FORGE_RUNS` is set, and the default is off** (decision 7 is the founder's). The
-setting is read in four places and nowhere else (`known_tools`, `assign approve`,
-`plan approve`, `forge_run.prepare`): never read it somewhere new, and never let
-`prepare` build, register or mark anything before it asked
+setting is read in four places and nowhere else (`switched_off_tools` in `cli/policy.py`,
+`assign approve`, `plan approve`, `forge_run.prepare`): never read it somewhere new, and
+never let `prepare` build, register or mark anything for a stage before it asked
 (`tests/security/test_forge_run_gate.py`). The switch is not a permission: a tool still
-needs the agent's stored tools, a policy rule, `VANTHOR_ALLOWED_TOOLS` and, for
-`repo_write`, an approval stored with the agent. A task is a stage's task only because
+needs the agent's stored tools, **a stored policy rule**, `VANTHOR_ALLOWED_TOOLS` and, for
+`repo_write`, an approval stored with the agent. **Never put a file tool into a
+workspace's default policy** (`cli/security.load_policy` leaves the four out, decision
+63): the allowlist is an environment variable like the switch, and a rule for a file tool
+must be one a person stored with `policy allow`. **Decision 5 is the founder's too**
+(repository text sent to a model provider): until it is recorded, a stage runs only with
+the mock provider or Ollama at a loopback address (`forge_run.provider_refusal`, asked at
+both gates and in `prepare`; decision 64). Never add a setting that widens it, and change
+that function only in a commit that names the founder's answer. `prepare` must leave an
+ordinary task alone: it first asks a read-only store whether the task is a stage's, inside
+its `try`, and opens nothing that writes for any other task. With the switch off, what was
+stored while it was on (an agent's file tools, a policy rule) is tolerated and marked, not
+refused and not deleted (decision 70). A task is a stage's task only because
 `forge_stages` names its ID: never decide it from an objective, an agent or an argument.
 A stage's task is queued only by the write that approves (`approve(start=True)`,
 `approve_plan`), with the queue's own `insert_task`: this is the one place outside
 `cli/agents.py` that queues a task for a person, and it adds no harness-queued kind of
 task. A stage's run is shown the file tools and no other tool (not `delegate`, not a
 plugin's), and no stage runs beside a plugin's tool with one of the four names
-(`tool_name_taken`; `plugins enable` refuses such a manifest). **Before each run of the
-working stage the checkout's commit is read again**, read-only, and `check_base` marks it
-once: `record_write` refuses every write until the mark is there, `WRITABLE_STATES` is
-`{"working"}`, and `export` says "a diff against commit BASE" only with the mark. An
+(`tool_name_taken`; `plugins enable` refuses such a manifest). **Before each run of
+either stage the checkout's commit is read again**, read-only, and `check_base` marks the
+stage's row: `checked_at` once, and `checked_run` with the number of the run it checked.
+**A write belongs to one run** (decision 65): `file_tools` is handed the claimed task's
+ID and its lease token, and `record_write` refuses unless the task is the stage's, the
+token is the queue's current one for it, and `checked_run` is the task's current run.
+Never store or print the lease token (`PendingWrite.lease_token` is excluded from every
+dump), and never let a model's argument name a task. The three tools that read ask
+`Changes.why_not_open` before each call, so a cancel or a `repo remove` stops a running
+stage at its next call. `WRITABLE_STATES` is `{"working"}`, and `export` says "a diff
+against commit BASE" only with the mark. **A refused stage's run is final** (decision 66):
+`refuse_run` (or `check_base`, in its own transaction) fails the assignment, and the
+worker ends the task with `TaskOutcome.final`, whatever attempts it has. Set `final` for
+nothing else. An
 assignment moves inside a stage only in `SQLiteForgeStore.settle_stage`, which is handed
 an ID and reads the state, the task and its answer from stored rows under the write lock:
 never pass it a status or a result, and never move an assignment from the queue's
@@ -341,8 +362,11 @@ never pass it a status or a result, and never move an assignment from the queue'
 was cleaned of secrets before it was stored). It is printed like a requirement
 (`_print_text`), and approved only with the whole `--sha256` that `plan show` prints.
 `failed` and `ready` are final but for a cancel, and an `approved` assignment is never
-started later. A stage row is inserted once and never deleted, and its plan and its mark
-are each written by a statement that only fills an empty column.
+started later. `ready` needs at least one row in the change set: a coder that wrote
+nothing fails its stage (`no_changes`). Gate 2 binds the coder's revision as gate 1 binds
+all three (`agents_changed`). A stage row is inserted once and never deleted: its plan and
+its `checked_at` are each written by a statement that only fills an empty column, and
+`checked_run` by one that only raises it.
 
 Don't create empty packages for future subsystems (scheduler, …). Create them when
 the first real code for them lands.

@@ -107,14 +107,19 @@ def files(root: Path) -> dict[str, bytes]:
     }
 
 
-def team() -> None:
+def team(*, rules: bool = True, approve: bool = True, coder_tools=FILE_TOOLS) -> None:
     """The three agents of an assignment. The planner is given the tools
     that read, the coder all four with the write approved beforehand, and
-    the reviewer none."""
+    the reviewer none. And, with ``rules``, a stored rule of the
+    workspace's policy for each of the four tools: naming them in
+    VANTHOR_ALLOWED_TOOLS allows none of them (ADR-0022, section 17.11)."""
+    if rules:
+        for tool in FILE_TOOLS:
+            ok("policy", "allow", tool, "--yes")
     ok("agents", "create", "planner", "--yes", *(x for t in READS for x in ("--tool", t)))
     ok(
-        "agents", "create", "coder", "--yes", "--approve", "repo_write",
-        *(x for t in FILE_TOOLS for x in ("--tool", t)),
+        "agents", "create", "coder", "--yes", *(("--approve", "repo_write") if approve else ()),
+        *(x for t in coder_tools for x in ("--tool", t)),
     )  # fmt: skip
     ok("agents", "create", "reviewer", "--yes")
 
@@ -370,6 +375,8 @@ def test_a_requirement_becomes_a_plan_a_person_approves_and_then_a_change_set(
         "forge.repo.registered",
         "forge.assignment.created",
         "forge.assignment.approved",
+        # The checkout is read again before the planner's run too (L4).
+        "forge.base.checked",
         "forge.plan.ready",
         "forge.plan.approved",
         "forge.base.checked",
@@ -472,9 +479,11 @@ def test_a_checkout_that_moved_starts_no_run_and_writes_nothing(
     assert models.asked("coder") == []
     assert files(checkout) == before
     assert refusals() == [("run", "checkout_moved")]
-    assert "forge.base.checked" not in forge_trail() and "forge.file.written" not in forge_trail()
+    # (The one look that is recorded is the planner's run's.)
+    assert forge_trail().count("forge.base.checked") == 1
+    assert "forge.file.written" not in forge_trail()
     assert status(assignment) == "failed"
-    assert forge_trail()[-1] == "forge.stage.failed"
+    assert forge_trail()[-2:] == ["forge.refused", "forge.stage.failed"]
     # Back at the commit, a person's retry of the task changes nothing: the
     # assignment is over, and its task is not run as a stage any more.
     set_head(checkout / ".git", commit=COMMIT)
@@ -484,6 +493,255 @@ def test_a_checkout_that_moved_starts_no_run_and_writes_nothing(
     code, summary, _err = run_due()
     assert summary["tasks"][0]["error_code"] == "forge_stage_closed"
     assert models.asked("coder") == [] and files(checkout) == before
+
+
+def test_a_refused_stage_is_over_whatever_attempts_its_task_has(
+    db, checkout, tmp_path, monkeypatch
+):
+    """Review L2. With attempts left, a refused task went back to the
+    queue and the assignment stayed `working`: back at the commit, the
+    next start would have run the coder after a refused look."""
+    models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
+    team()
+    ok("agents", "update", "coder", "--yes", "--max-attempts", "3")
+    register(checkout)
+    assignment = draft(tmp_path)
+    approve(assignment)
+    run_due()
+    approve_plan(assignment)
+    set_head(checkout / ".git", commit=OTHER_COMMIT)
+    code, summary, _err = run_due()
+    (entry,) = summary["tasks"]
+    assert code == EXIT_EXECUTION_FAILED
+    # Failed, not queued again, on its first of three attempts.
+    assert (entry["error_code"], entry["status"]) == ("forge_checkout_moved", "failed")
+    assert status(assignment) == "failed"
+    set_head(checkout / ".git", commit=COMMIT)
+    before = files(checkout)
+    code, summary, _err = run_due()
+    assert summary["tasks"] == [] and models.asked("coder") == []
+    assert files(checkout) == before and status(assignment) == "failed"
+
+
+def test_a_planner_does_not_read_a_checkout_that_moved(db, checkout, tmp_path, monkeypatch):
+    """Review L4. Between gate 1 and the planner's run somebody commits:
+    the plan would be about a commit nobody approved."""
+    models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
+    team()
+    register(checkout)
+    assignment = draft(tmp_path)
+    approve(assignment)
+    set_head(checkout / ".git", commit=OTHER_COMMIT)
+    code, summary, _err = run_due()
+    (entry,) = summary["tasks"]
+    assert code == EXIT_EXECUTION_FAILED
+    assert (entry["error_code"], entry["status"]) == ("forge_checkout_moved", "failed")
+    assert models.asked("planner") == [] and status(assignment) == "failed"
+    assert refusals() == [("run", "checkout_moved")]
+    assert "forge.base.checked" not in forge_trail()
+    code, _out, err = cli("forge", "plan", "show", assignment)
+    assert code == EXIT_EXECUTION_FAILED and "failed before a plan was stored" in err
+
+
+# ================================================================ the switch is not a permission
+def _through(tmp_path: Path, checkout: Path, models: Models) -> tuple[str, dict[str, bytes]]:
+    """Both gates and both runs, with whatever was set up. The assignment,
+    and the checkout's files before the coder ran."""
+    register(checkout)
+    assignment = draft(tmp_path)
+    approve(assignment)
+    run_due()
+    if status(assignment) != "plan_ready":
+        return assignment, files(checkout)
+    approve_plan(assignment)
+    before = files(checkout)
+    run_due()
+    return assignment, before
+
+
+def _codes(models: Models, agent: str) -> list[str]:
+    return [result.get("error", {}).get("code", "ok") for result in models.results(agent)]
+
+
+def _denials() -> list[tuple[str, str]]:
+    return [
+        (record["type"], record["data"].get("tool", ""))
+        for record in audit()
+        if record["type"] in ("policy.denied", "approval.declined")
+    ]
+
+
+def test_naming_the_tools_in_the_allowlist_allows_none_of_them(db, checkout, tmp_path, monkeypatch):
+    """Review M1, the reviewer's probe. A workspace that never stored a
+    policy gets its default from VANTHOR_ALLOWED_TOOLS. The four file
+    tools are left out of that default: two environment variables, an
+    agent with the tools and a pre-approval are not enough for a write."""
+    models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
+    team(rules=False)
+    document = shown("policy", "show")
+    assert document["source"] == "default" and set(FILE_TOOLS) <= set(document["builtin_allowlist"])
+    assert document["policy"]["tools"] == {"calculator": "allow"}
+    assignment, before = _through(tmp_path, checkout, models)
+    assert files(checkout) == before
+    assert set(_codes(models, "planner")) == {"permission_denied"}
+    assert set(_codes(models, "coder")) == {"permission_denied"}
+    assert ("policy.denied", "repo_write") in _denials()
+    assert "forge.file.written" not in forge_trail()
+    # And an assignment for which nothing was written is not `ready` (L7).
+    assert status(assignment) == "failed"
+    failed = [record for record in audit() if record["type"] == "forge.stage.failed"]
+    assert [record["data"]["reason"] for record in failed] == ["no_changes"]
+
+
+def test_a_stored_policy_without_the_rule_denies_the_write(db, checkout, tmp_path, monkeypatch):
+    """Review M1. The first change of a policy stores a document that
+    starts from the default, which holds none of the four: a rule for
+    another tool does not bring them in, and neither do rules for the
+    three that read."""
+    models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
+    ok("policy", "deny", "calculator")
+    for tool in READS:
+        ok("policy", "allow", tool, "--yes")
+    document = shown("policy", "show")
+    assert document["source"] == "stored"
+    assert document["policy"]["tools"] == dict.fromkeys(sorted(READS), "allow")
+    team(rules=False)
+    assignment, before = _through(tmp_path, checkout, models)
+    assert files(checkout) == before
+    assert set(_codes(models, "planner")) == {"ok"}
+    assert _codes(models, "coder") == ["ok", "permission_denied", "permission_denied"]
+    assert _denials() == [("policy.denied", "repo_write")] * 2
+    assert "forge.file.written" not in forge_trail() and status(assignment) == "failed"
+
+
+def test_a_rule_without_the_allowlist_denies_the_write(db, checkout, tmp_path, monkeypatch):
+    """The other way round: the rules are stored, and the operator's
+    allowlist names no file tool."""
+    models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
+    team()
+    monkeypatch.setenv("VANTHOR_ALLOWED_TOOLS", "calculator")
+    assignment, before = _through(tmp_path, checkout, models)
+    assert files(checkout) == before
+    assert set(_codes(models, "planner")) == {"permission_denied"}
+    assert set(_codes(models, "coder")) == {"permission_denied"}
+    assert "forge.file.written" not in forge_trail() and status(assignment) == "failed"
+    assert "denied anyway: not in VANTHOR_ALLOWED_TOOLS" in ok("policy", "show")
+
+
+def test_a_coder_that_was_not_given_the_tool_can_not_write(db, checkout, tmp_path, monkeypatch):
+    models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
+    team(approve=False, coder_tools=READS)
+    assignment, before = _through(tmp_path, checkout, models)
+    assert files(checkout) == before
+    # The tool is not among those the model is shown, and a call of it
+    # all the same is not one of this run's tools.
+    assert sorted(tool.name for tool in models.asked("coder")[0].tools) == sorted(READS)
+    codes = _codes(models, "coder")
+    assert codes[0] == "ok" and "ok" not in codes[1:]
+    assert "forge.file.written" not in forge_trail() and status(assignment) == "failed"
+
+
+def test_a_coder_without_the_stored_approval_can_not_write(db, checkout, tmp_path, monkeypatch):
+    """The worker asks nobody: without `--approve repo_write` stored with
+    the agent beforehand, every call of the tool is declined."""
+    models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
+    team(approve=False)
+    assignment, before = _through(tmp_path, checkout, models)
+    assert files(checkout) == before
+    assert _codes(models, "coder") == ["ok", "approval_declined", "approval_declined"]
+    assert _denials() == [("approval.declined", "repo_write")] * 2
+    assert "forge.file.written" not in forge_trail() and status(assignment) == "failed"
+
+
+# ================================================================ decision 5
+def test_no_gate_is_passed_for_an_agent_whose_model_is_not_on_this_machine(
+    db, checkout, tmp_path, monkeypatch
+):
+    """Review M2. Gate 1 would start a planner that reads the checkout and
+    sends what it reads to its provider. Refused before the question, at
+    both gates."""
+    models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
+    team()
+    register(checkout)
+    assignment = draft(tmp_path)
+    digest = shown("forge", "assign", "show", assignment)["sha256"]
+    ok("agents", "update", "planner", "--yes", "--provider", "anthropic")
+    code, out, err = cli("forge", "assign", "approve", assignment, "--yes", "--sha256", digest)
+    assert code == EXIT_EXECUTION_FAILED and out == ""
+    assert "agent planner would use the provider anthropic" in err and "decision 5" in err
+    assert status(assignment) == "draft" and shown("agents", "tasks")["tasks"] == []
+    ok("agents", "update", "planner", "--yes", "--provider", "mock")
+    approve(assignment)
+    # Gate 2, for the coder. (The worker's own refusal, for an agent changed
+    # after a gate, is tested in tests/security/test_forge_run_gate.py: with a
+    # real provider name the worker stops earlier here, for want of a model.)
+    run_due()
+    assert status(assignment) == "plan_ready" and len(models.asked("planner")) > 0
+    second = assignment
+    ok("agents", "update", "coder", "--yes", "--provider", "anthropic")
+    digest = shown("forge", "plan", "show", second)["sha256"]
+    code, out, err = cli("forge", "plan", "approve", second, "--yes", "--sha256", digest)
+    assert code == EXIT_EXECUTION_FAILED and out == ""
+    assert "agent coder would use the provider anthropic" in err and "decision 5" in err
+    assert status(second) == "plan_ready"
+
+
+# ================================================================ gate 2 binds the coder
+def test_a_plan_is_not_approved_for_a_coder_changed_after_it_was_shown(
+    db, checkout, tmp_path, monkeypatch
+):
+    """Review L5. The coder is given another limit between the question
+    and the answer of gate 2: the yes was for the coder as printed."""
+    models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
+    assignment = planned(tmp_path, checkout, models)
+    digest = shown("forge", "plan", "show", assignment)["sha256"]
+    real = forge_cli.open_store
+
+    def changed_meanwhile(path):
+        ok("agents", "update", "coder", "--yes", "--max-tool-calls", "99")
+        return real(path)
+
+    monkeypatch.setattr(forge_cli, "open_store", changed_meanwhile)
+    code, out, err = cli("forge", "plan", "approve", assignment, "--yes", "--sha256", digest)
+    assert code == EXIT_EXECUTION_FAILED and out == ""
+    assert "was changed since it was shown" in err
+    assert status(assignment) == "plan_ready" and refusals() == [("plan", "agents_changed")]
+    monkeypatch.setattr(forge_cli, "open_store", real)
+    approve_plan(assignment)
+    assert status(assignment) == "working"
+
+
+# ================================================================ the switch, off again
+def test_with_the_switch_off_again_what_was_stored_is_tolerated_and_said(
+    db, checkout, tmp_path, monkeypatch
+):
+    """Review L6. Rules and agents made while the switch was on are still
+    stored when it is off. They do nothing, the commands say so, and an
+    agent that holds a file tool can still be changed otherwise."""
+    models = Models(monkeypatch, planner=(final("hi"),), coder=(final("hi"),))
+    team()
+    monkeypatch.delenv("VANTHOR_FORGE_RUNS")
+    text = ok("policy", "show")
+    for tool in FILE_TOOLS:
+        (line,) = [row for row in text.splitlines() if row.split()[:1] == [tool]]
+        assert "no effect here: VANTHOR_FORGE_RUNS is not set" in line
+    assert shown("policy", "show")["policy"]["tools"]["repo_write"] == "allow"
+    # Another setting of the agent can be changed: its file tools stay.
+    ok("agents", "update", "coder", "--yes", "--max-attempts", "2")
+    coder = shown("agents", "show", "coder")
+    assert set(FILE_TOOLS) <= set(json.dumps(coder).replace('"', " ").split())
+    # Giving one is still refused, to a new agent and to an old one.
+    code, _out, err = cli("agents", "update", "planner", "--yes", "--tool", "repo_write")
+    assert code == EXIT_USAGE and "is a file tool of an engineering assignment" in err
+    # A rule can be taken away with the switch off, and not given.
+    ok("policy", "deny", "repo_write")
+    code, _out, err = cli("policy", "allow", "repo_write", "--yes")
+    assert code == EXIT_EXECUTION_FAILED and "VANTHOR_FORGE_RUNS" in err
+    # And an ordinary task of that agent runs, with no file tool.
+    ok("agents", "enqueue", "coder", "say hi")
+    code, summary, _err = run_due()
+    assert code == EXIT_OK and summary["tasks"][0]["status"] == "completed"
+    assert [tool.name for tool in models.asked("coder")[0].tools] == []
 
 
 # ================================================================ the gate
@@ -497,9 +755,11 @@ def test_with_the_gate_off_nothing_is_started_and_no_tool_can_be_named(
     # No agent can be given a file tool, and no rule can name one.
     for tool in FILE_TOOLS:
         code, _out, err = cli("agents", "create", "x", "--tool", tool, "--yes")
-        assert code == EXIT_USAGE and "is not a tool" in err, tool
+        assert code == EXIT_USAGE and "is a file tool of an engineering assignment" in err, tool
+        assert "VANTHOR_FORGE_RUNS" in err and "nothing was changed" in err
         code, _out, err = cli("policy", "allow", tool, "--yes")
-        assert code == EXIT_EXECUTION_FAILED and "no tool named" in err, tool
+        assert code == EXIT_EXECUTION_FAILED, tool
+        assert "is a file tool of an engineering assignment" in err and "VANTHOR_FORGE_RUNS" in err
     for agent in ("planner", "coder", "reviewer"):
         ok("agents", "create", agent, "--yes")
     register(checkout)

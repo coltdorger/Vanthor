@@ -85,7 +85,7 @@ from pydantic import ValidationError
 
 from vanthor.cli import security
 from vanthor.cli.approval import confirm
-from vanthor.cli.forge_run import RUNS_OFF, SWITCH
+from vanthor.cli.forge_run import RUNS_OFF, SWITCH, provider_refusal
 from vanthor.cli.worker import read_store as read_agents
 from vanthor.config.settings import Settings
 from vanthor.core.errors import StorageError
@@ -1158,6 +1158,14 @@ def _approve(
     # before the question: a yes is to what the sheet says.
     start = settings.forge_runs
     planner = assignment.config.roles.planner
+    if start:
+        # Decision 5 is open too: what the planner reads goes to its model
+        # provider. Said here, before the question, and not only by the
+        # worker afterwards, which would fail the assignment for it.
+        for role, agent in agents:
+            elsewhere = provider_refusal(settings, agent) if role != "reviewer" else ""
+            if elsewhere:
+                raise StorageError(f"{elsewhere}. Nothing was approved")
     starting = (
         f"Approving queues one task for the planner (agent {planner}): it may read the "
         "checkout, except what is unreadable, and what it reads is sent to its model "
@@ -1400,6 +1408,9 @@ def _plan_approve(
             + ("does not exist" if coder is None else "is disabled")
             + ": nothing was approved"
         )
+    elsewhere = provider_refusal(settings, coder)
+    if elsewhere:
+        raise StorageError(f"{elsewhere}. Nothing was approved")
     root = Path(approval.checkout)
     moved = (
         f"the checkout of repository {assignment.repo} is not at commit "
@@ -1456,6 +1467,8 @@ def _plan_approve(
         # What the person was shown. The store compares it with the stored
         # plan under the write lock.
         expected_hash=shown,
+        # The coder as its tools were printed above (review L5).
+        expected_coder_revision=coder.revision,
         base_commit=again,
         actor=actor,
         confirmation=method,

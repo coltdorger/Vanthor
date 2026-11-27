@@ -531,6 +531,25 @@ def test_a_task_with_attempts_left_goes_back_to_the_queue_and_waits(store, clock
         store.finish(SCOPE, "x", "y", failed(), retry_delay_seconds=-1)
 
 
+@pytest.mark.parametrize("attempted", [True, False])
+def test_an_outcome_that_is_final_ends_a_task_that_has_attempts_left(store, attempted):
+    """ADR-0022, decision 66. A run refused for a reason another attempt
+    can't change (a checkout that moved, a switch that is off) is not
+    queued again, however many attempts its task was given."""
+    register(store)
+    store.enqueue(SCOPE, "reporter", "one", actor=ACTOR, max_attempts=3)
+    claim = claim_next(store)
+    outcome = failed(error_code="forge_checkout_moved", final=True, attempted=attempted)
+    task = store.finish(
+        SCOPE, claim.task.id, claim.lease_token, outcome, retry_delay_seconds=300
+    ).task
+    assert task is not None and task.status == "failed" and task.finished_at is not None
+    assert task.error_code == "forge_checkout_moved"
+    assert store.next_due(SCOPE) is None
+    # Not final is the default, and what every other caller gets.
+    assert TaskOutcome(state="failed").final is False
+
+
 def test_a_run_that_never_called_a_model_is_handed_back_and_not_counted(store, clock):
     register(store)
     store.enqueue(SCOPE, "reporter", "one", actor=ACTOR)

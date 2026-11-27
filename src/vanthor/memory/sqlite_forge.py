@@ -139,6 +139,7 @@ from vanthor.memory.sqlite_agents import (
     STAGES_VERSION,
     _get_agent,
     _get_task,
+    _held,
     _moment,
     _now,
     _optional_moment,
@@ -293,7 +294,8 @@ _SQL_OPEN_ASSIGNMENTS = (
 )
 _SQL_STAGE_COLUMNS = (
     "CAST(stage AS BLOB), CAST(task_id AS BLOB), CAST(plan AS BLOB), "
-    "CAST(plan_sha256 AS BLOB), CAST(checked_at AS BLOB), CAST(created_at AS BLOB)"
+    "CAST(plan_sha256 AS BLOB), CAST(checked_at AS BLOB), CAST(created_at AS BLOB), "
+    "CAST(checked_run AS BLOB)"
 )
 _SQL_GET_STAGE = (
     f"SELECT {_SQL_STAGE_COLUMNS} FROM forge_stages "  # noqa: S608 - constants only
@@ -318,11 +320,24 @@ _SQL_STORE_PLAN = (
     "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? AND stage = 'planning' "
     "AND plan IS NULL"
 )
-# That the checkout was found at the approved commit: written once too.
+# That the checkout was found at the approved commit: when, written once.
 _SQL_BASE_CHECKED = (
     "UPDATE forge_stages SET checked_at = ? "
-    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? AND stage = 'working' "
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? AND stage = ? "
     "AND checked_at IS NULL"
+)
+# And for which run of the stage's task (review L1): a number that only
+# grows. A tool reads and writes for the run it names and for no other.
+_SQL_RUN_CHECKED = (
+    "UPDATE forge_stages SET checked_run = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? AND stage = ? "
+    "AND checked_run < ?"
+)
+# The planner's answer, read as bytes like every text a model could have
+# written (review L7): one that is not UTF-8 fails its stage, and nothing
+# decodes it leniently on the way to becoming a plan.
+_SQL_TASK_ANSWER = (
+    "SELECT CAST(result AS BLOB) FROM agent_tasks WHERE user_id = ? AND workspace_id = ? AND id = ?"
 )
 # How many random bytes the token of a stage's objective has: the token
 # of a delegated request and of a check (ADR-0021).
@@ -1004,6 +1019,70 @@ class SQLiteForgeStore:
                 task_id=task_id,
             )
 
+    def refuse_run(
+        self, scope: Scope, assignment_id: str, reason: RefusalReason, *, task_id: str
+    ) -> bool:
+        """Record that a claimed task of a stage was not run, and **fail
+        the assignment in the same transaction** if it is still in the
+        stage that task was queued for (review L1 and L2): a stage whose
+        task was refused would be refused again, so it does not wait for
+        the task's attempts to run out. True when the assignment failed
+        here. Changes nothing else."""
+        if _ASSIGNMENT_ID.fullmatch(assignment_id) is None:
+            return False
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            _record_refusal(
+                self._database,
+                connection,
+                scope,
+                assignment_id,
+                reason,
+                FORGE_ACTOR,
+                now,
+                what="run",
+                task_id=task_id,
+            )
+            return _fail_refused(connection, scope, assignment_id, task_id, reason, now)
+
+    def why_not_open(
+        self, scope: Scope, assignment_id: str, *, task_id: str, lease_token: str
+    ) -> tuple[ToolRefusal, str] | None:
+        """Why a tool of the run that holds ``lease_token`` may not read
+        now, or None (:class:`~vanthor.memory.forge.Changes`, review L3).
+        From the stored rows, in one read: nothing a tool was built with
+        is believed."""
+        what = f"assignment {assignment_id}"
+        with self._database.transaction(write=False) as connection:
+            if readable_version(self._database, connection) < STAGES_VERSION:
+                return "state", f"{what} has no stage: nothing of it is read"
+            try:
+                assignment = _get_assignment(connection, scope, assignment_id)
+                if assignment is None or assignment.approval is None:
+                    return "state", f"{what} is not approved (any more): nothing of it is read"
+                if assignment.status not in STAGE_ROLE:
+                    return (
+                        "state",
+                        f"{what} is {assignment.status}: nothing of it is read (any more)",
+                    )
+                repo = _get_repo(connection, scope, assignment.repo)
+                if repo is None or repo.status != "registered":
+                    return (
+                        "state",
+                        f"repository {assignment.repo} is not registered (any more): nothing "
+                        "of it is read",
+                    )
+                return _run_refusal(
+                    connection,
+                    scope,
+                    assignment_id,
+                    assignment.status,  # type: ignore[arg-type]  # a stage's name, checked above
+                    task_id,
+                    lease_token,
+                )
+            except StorageError:
+                return "invalid", f"the stored {what} can't be read"
+
     # ================================================================ stages (slice 3)
     def get_stage(self, scope: Scope, assignment_id: str, stage: StageName) -> Stage | None:
         """One stage of an assignment, or None when no task was queued for
@@ -1013,6 +1092,18 @@ class SQLiteForgeStore:
             if readable_version(self._database, connection) < STAGES_VERSION:
                 return None
             return _get_stage(connection, scope, assignment_id, stage)
+
+    def is_stage_task(self, scope: Scope, task_id: str) -> bool:
+        """Whether a stage's row names ``task_id``. One lookup that decodes
+        nothing: what the worker asks about every task it claims, before
+        anything else of Forge is opened for it."""
+        with self._database.transaction(write=False) as connection:
+            if readable_version(self._database, connection) < STAGES_VERSION:
+                return False
+            row = connection.execute(
+                _SQL_STAGE_OF_TASK, (scope.user_id, scope.workspace_id, task_id)
+            ).fetchone()
+        return row is not None
 
     def stage_of_task(self, scope: Scope, task_id: str) -> tuple[str, StageName] | None:
         """The assignment and the stage a task was queued for, or None for
@@ -1099,8 +1190,23 @@ class SQLiteForgeStore:
                     # or running. The stage is still open.
                     return None
                 elif status == "planning":
-                    plan = task.result
-                    failure = why_not_plan(plan)
+                    # The answer, read as bytes and decoded strictly.
+                    answer = connection.execute(
+                        _SQL_TASK_ANSWER, (scope.user_id, scope.workspace_id, stage.task_id)
+                    ).fetchone()
+                    try:
+                        (plan,) = _cells(tuple(answer or (None,)))
+                    except ValueError:
+                        plan, failure = None, "plan_not_shown"
+                    if failure is None:
+                        failure = why_not_plan(plan)
+                elif (
+                    readable_version(self._database, connection) >= CHANGES_VERSION
+                    and connection.execute(_SQL_CHANGE_SIZES, key).fetchone() is None
+                ):
+                    # The coder answered and wrote nothing (every call may
+                    # have been denied): not something to call ready.
+                    failure = "no_changes"
             if failure is None and status == "planning" and plan is not None:
                 # Written once, as the task stored it: it was cleaned of
                 # secrets there, and no character is changed after that.
@@ -1156,6 +1262,7 @@ class SQLiteForgeStore:
         assignment_id: str,
         *,
         expected_hash: str,
+        expected_coder_revision: str,
         base_commit: str,
         actor: str,
         confirmation: str,
@@ -1165,13 +1272,15 @@ class SQLiteForgeStore:
         (gate 2, ADR-0022 decision 9), and queue the coder's task.
 
         ``expected_hash`` is the SHA-256 the person was shown with the
-        plan, and ``base_commit`` what the command line read from the
-        checkout after the answer. Under the write lock: the assignment
+        plan, ``expected_coder_revision`` the revision of the coder whose
+        tools were printed beside it (review L5: as gate 1 binds every
+        agent it showed), and ``base_commit`` what the command line read
+        from the checkout after the answer. Under the write lock: the assignment
         must be ``plan_ready``, the stored plan must have its stored hash
         and the hash that was shown and still be a text that may be shown,
         the registration must be the one the requirement was approved
-        with, the coder must exist and be enabled, and the checkout must
-        be at the approved commit. Then the coder's task, the working
+        with, the coder must exist, be enabled and be as it was shown, and
+        the checkout must be at the approved commit. Then the coder's task, the working
         stage, the state ``working`` and the audit record are one step.
 
         Raises :class:`ForgeRefused` when a check fails: the step is
@@ -1194,6 +1303,7 @@ class SQLiteForgeStore:
                         scope,
                         assignment_id,
                         expected_hash=expected_hash,
+                        expected_coder_revision=expected_coder_revision,
                         base_commit=base_commit,
                         actor=actor,
                         confirmation=confirmation,
@@ -1226,6 +1336,7 @@ class SQLiteForgeStore:
         assignment_id: str,
         *,
         expected_hash: str,
+        expected_coder_revision: str,
         base_commit: str,
         actor: str,
         confirmation: str,
@@ -1301,6 +1412,14 @@ class SQLiteForgeStore:
                 + ("does not exist" if coder is None else "is disabled")
                 + f": {nothing}",
             )
+        if coder.revision != expected_coder_revision:
+            # Changed since its tools and limits were printed beside the
+            # plan: the yes was for the agent as it was shown.
+            raise ForgeRefused(
+                "agents_changed",
+                f"agent {coder_name} (the coder of {what}) was changed since it was shown: "
+                f"{nothing}. Look at the plan again",
+            )
         if base_commit != approval.base_commit:
             raise ForgeRefused(
                 "checkout_moved",
@@ -1346,20 +1465,26 @@ class SQLiteForgeStore:
 
     def check_base(self, scope: Scope, assignment_id: str, *, task_id: str, commit: str) -> bool:
         """Record that the checkout was read again and is at the approved
-        commit, before a run of the working stage starts (ADR-0022, section
-        16.11, "a rule slice 3 must build"). ``commit`` is what the caller
-        just read from the checkout's ``.git``, and ``task_id`` the task it
-        holds.
+        commit, before a run of a stage starts (ADR-0022, section 16.11,
+        "a rule slice 3 must build", and since the review of slice 3 for
+        the planning stage too). ``commit`` is what the caller just read
+        from the checkout's ``.git``, and ``task_id`` the task it holds.
 
-        Under the write lock: the assignment must be ``working``, the task
-        must be the one its working stage was queued with, and ``commit``
-        must be the approval's base commit. True when this call wrote the
-        mark (with ``forge.base.checked``), False when it was there. Until
-        it is there :meth:`record_write` writes nothing for the assignment.
+        Under the write lock: the assignment must be in a stage, the task
+        must be the one that stage was queued with and must be running,
+        and ``commit`` must be the approval's base commit. Then the
+        stage's row names **this run of the task** (the queue's own count
+        of its runs) as the one the checkout was read for: until it does,
+        :meth:`record_write` writes nothing and :meth:`why_not_open` opens
+        nothing for that run. True when this was the stage's first look
+        (with ``forge.base.checked``), False for a later run's.
 
         Raises :class:`ForgeRefused` otherwise, with ``checkout_moved`` for
         another commit, and leaves a ``forge.refused`` record that names
-        the task. Raises :class:`StorageError` for no such assignment.
+        the task. **A refused look fails the assignment in the same
+        transaction**: what a run of it already wrote stays as it is, and
+        no run of it writes again. Raises :class:`StorageError` for no such
+        assignment.
         """
         refusal: ForgeRefused | None = None
         first = False
@@ -1374,29 +1499,40 @@ class SQLiteForgeStore:
                 with self._database.step(connection):
                     try:
                         assignment = _existing(connection, scope, assignment_id)
-                        stage = _get_stage(connection, scope, assignment_id, "working")
+                        name = assignment.status
+                        stage = (
+                            _get_stage(connection, scope, assignment_id, name)  # type: ignore[arg-type]
+                            if name in STAGE_ROLE
+                            else None
+                        )
+                        task = None if stage is None else _get_task(connection, scope, task_id)
                     except StorageError as exc:
                         raise ForgeRefused("invalid", exc.message) from exc
                     approval = assignment.approval
                     if (
-                        assignment.status not in WRITABLE_STATES
-                        or approval is None
+                        approval is None
                         or stage is None
                         or stage.task_id != task_id
+                        or task is None
+                        or task.status != "running"
                     ):
                         raise ForgeRefused(
                             "stage_closed",
-                            f"{what} is {assignment.status}, or this is not the task of its "
-                            "working stage: nothing is written for it",
+                            f"{what} is {assignment.status}, or this is not the running task "
+                            "of its stage: nothing of it is read or written",
                         )
                     if commit != approval.base_commit:
                         raise ForgeRefused(
                             "checkout_moved",
                             f"the checkout of {what} is not at commit "
                             f"{approval.base_commit[:12]}, which it was approved at: nothing "
-                            "is written for it",
+                            "of it is read or written, and the assignment has failed",
                         )
-                    first = connection.execute(_SQL_BASE_CHECKED, (_stamp(now), *key)).rowcount == 1
+                    marked = (*key, stage.stage)
+                    first = (
+                        connection.execute(_SQL_BASE_CHECKED, (_stamp(now), *marked)).rowcount == 1
+                    )
+                    connection.execute(_SQL_RUN_CHECKED, (task.runs, *marked, task.runs))
                     if first:
                         append_record(
                             connection,
@@ -1407,6 +1543,7 @@ class SQLiteForgeStore:
                                 data={
                                     "assignment": assignment_id,
                                     "repo": assignment.repo,
+                                    "stage": stage.stage,
                                     "base_commit": approval.base_commit,
                                     **({"task": task_id} if _TASK_ID.fullmatch(task_id) else {}),
                                 },
@@ -1429,6 +1566,7 @@ class SQLiteForgeStore:
                     what="run",
                     task_id=task_id,
                 )
+                _fail_refused(connection, scope, assignment_id, task_id, refusal.reason, now)
         if refusal is not None:
             raise refusal
         return first
@@ -1580,6 +1718,18 @@ class SQLiteForgeStore:
                 f"the checkout of {what} was not read again and found at the approved commit: "
                 "nothing is written for it before that",
             )
+        # And only for the run that look was for (review L1): the stage's
+        # own task, still held under the lease the queue gave this run. A
+        # tool built for another task, or kept by a run that is over,
+        # writes nothing.
+        try:
+            stale = _run_refusal(
+                connection, scope, assignment_id, "working", write.task_id, write.lease_token
+            )
+        except StorageError as exc:
+            raise FileRefused("invalid", f"the stored task of {what} can't be read") from exc
+        if stale is not None:
+            raise FileRefused(*stale)
         # Asked again here, from the stored approval and today's built-in
         # lists: whatever the tool checked, no row names a path that is
         # not writable.
@@ -1865,6 +2015,91 @@ def _record_refusal(
         pass
 
 
+def _run_refusal(
+    connection: Connection,
+    scope: Scope,
+    assignment_id: str,
+    stage_name: StageName,
+    task_id: str,
+    lease_token: str,
+) -> tuple[ToolRefusal, str] | None:
+    """Why the run that holds ``lease_token`` for ``task_id`` is not the
+    run the stage's tools work for, or None. Three things, all from stored
+    rows: the task is the one the stage was queued with, it is still
+    running under that lease (the queue's fencing token, as ``delegate``
+    is bound), and the checkout was read again for exactly this run of
+    it. Raises :class:`StorageError` for a row that can't be read."""
+    what = f"assignment {assignment_id}"
+    stage = _get_stage(connection, scope, assignment_id, stage_name)
+    if stage is None or not task_id or stage.task_id != task_id:
+        return "state", f"this is not the task of the {stage_name} stage of {what}"
+    if _held(connection, scope, task_id, lease_token) is None:
+        return (
+            "state",
+            f"the run that held the {stage_name} task of {what} is over, or its claim was "
+            "lost: nothing more is read or written by it",
+        )
+    task = _get_task(connection, scope, task_id)
+    if task is None or stage.checked_at is None or stage.checked_run != task.runs:
+        return (
+            "state",
+            f"the checkout of {what} was not read again and found at the approved commit "
+            "for this run",
+        )
+    return None
+
+
+def _fail_refused(
+    connection: Connection,
+    scope: Scope,
+    assignment_id: str,
+    task_id: str,
+    reason: str,
+    now: datetime,
+) -> bool:
+    """Move an assignment to ``failed`` because the task of the stage it
+    is in was claimed and not run, with ``forge.stage.failed``. Only if
+    ``task_id`` is that stage's task: a refusal about any other task
+    changes no assignment, and neither does ``stage_closed``. Inside the
+    caller's transaction."""
+    if reason == "stage_closed":
+        # "This is not the run of that stage": about the task, and no
+        # reason to end an assignment that may be running as it should.
+        return False
+    key = (scope.user_id, scope.workspace_id, assignment_id)
+    state = connection.execute(_SQL_ASSIGNMENT_STATE, key).fetchone()
+    if state is None:
+        return False
+    status, repo = _shown(state[0]), _shown(state[1])
+    if status not in STAGE_ROLE:
+        return False
+    row = connection.execute(
+        _SQL_STAGE_OF_TASK, (scope.user_id, scope.workspace_id, task_id)
+    ).fetchone()
+    if row is None or (_shown(row[0]), _shown(row[1])) != (assignment_id, status):
+        return False
+    if connection.execute(_SQL_STAGE_FAILED, key).rowcount != 1:  # pragma: no cover
+        return False
+    append_record(
+        connection,
+        scope,
+        AuditEntry(
+            type=FORGE_STAGE_FAILED,
+            actor=FORGE_ACTOR,
+            data={
+                "assignment": assignment_id,
+                "repo": repo if _NAME.fullmatch(repo) else "(not a name)",
+                "stage": status,
+                "reason": "run_refused",
+                "refused": reason,
+                **({"task": task_id} if _TASK_ID.fullmatch(task_id) else {}),
+            },
+        ),
+        now,
+    )
+    return True
+
+
 def _queue_stage(
     connection: Connection,
     scope: Scope,
@@ -1915,6 +2150,7 @@ def _get_stage(
             plan_sha256=cells[3] or "",
             checked_at=_optional_moment(cells[4], what),
             created_at=_moment(cells[5], what),
+            checked_run=int(cells[6] or "0"),
         )
     except ValueError as exc:
         raise StorageError(f"{what} is not valid and can't be used") from exc

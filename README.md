@@ -499,8 +499,10 @@ Slice 3 built the step behind the approval, a planner that writes a plan, a seco
 where you approve that plan, and a coder that then writes files in the checkout. **It is
 switched off unless you set `VANTHOR_FORGE_RUNS=1`**, because whether a model gets file
 tools at all is a decision the project's founder has not made yet (ADR-0022, decision 7).
-It has only ever run with the scripted mock provider: it shows that the gates hold, not
-that a model can code. See "With Forge's runs switched on" below.
+A second one is open too (decision 5: may repository text be sent to a model provider?),
+so even switched on it runs **only with the mock provider or with Ollama on this
+machine**. It has only ever run with the scripted mock provider: it shows that the gates
+hold, not that a model can code. See "With Forge's runs switched on" below.
 
 ```bash
 # once: a checkout only VANTHOR works in. Never the directory you work in yourself
@@ -536,6 +538,11 @@ With Forge's runs switched on (`VANTHOR_FORGE_RUNS=1`, off by default):
 ```bash
 export VANTHOR_FORGE_RUNS=1
 export VANTHOR_ALLOWED_TOOLS=repo_list,repo_read,repo_search,repo_write
+# naming them there allows none of them: each needs a rule you store yourself
+vanthor policy allow repo_list
+vanthor policy allow repo_read
+vanthor policy allow repo_search
+vanthor policy allow repo_write
 # instead of the plain agents above: the agents need the tools, and the coder an
 # approval for the one that writes, because the worker asks nobody
 vanthor agents create planner --tool repo_list --tool repo_read --tool repo_search --yes
@@ -550,17 +557,27 @@ vanthor agents run-due                     # the coder reads and writes, inside 
 vanthor forge show ID                      # what it wrote, as a diff
 ```
 
+- **The model must be on this machine**: `VANTHOR_PROVIDER=mock`, or `ollama` at a
+  loopback address. With any other provider both approvals refuse, and so does the
+  worker. Nothing switches this off: it waits for the founder's decision 5.
+- **The first `policy allow` stores this workspace's policy.** From then on only what
+  that policy names is allowed here, so check `vanthor policy show` if you use other
+  tools.
 - **Two approvals before a file changes**: the requirement, then the plan. The plan is
   printed as untrusted text and approved with its hash, like the requirement.
 - **The checkout must still be at the approved commit** when you approve the plan and
-  each time the coder starts. If it moved, nothing runs and nothing is written
-  (`checkout_moved`). This reads the commit only: it does not notice a file you edited
+  each time the planner or the coder starts. If it moved, nothing runs, nothing is
+  written, and the assignment has failed (`checkout_moved`). This reads the commit only: it does not notice a file you edited
   without committing, which is one more reason the checkout must be VANTHOR's alone.
 - **A planner's or coder's run has the file tools and no other tool**, and a task you
   queue for those agents yourself has no file tool at all.
 - **After the plan is approved nobody is asked again.** `vanthor stop` and
   `vanthor forge assign cancel ID` are how you stop it. A failed assignment stays failed:
-  cancel it, look at `git status` in the checkout, and create a new one.
+  cancel it, look at `git status` in the checkout, and create a new one. A coder that
+  wrote nothing has failed too (`no_changes`): look at `vanthor audit list` for what was
+  denied.
+- **If you switch the runs off again**, the agents keep the tools and the policy keeps
+  its rules, and neither does anything: `vanthor policy show` marks them.
 - The assignment's `--cost-limit` is stored and **not enforced yet**: the agents' and the
   workspace's budgets apply.
 

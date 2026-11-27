@@ -33,6 +33,7 @@ from tests.forge_helpers import (
     LINKS,
     Calls,
     approved_assignment,
+    lease_of,
     make_checkout,
     refused,
 )
@@ -453,6 +454,9 @@ def test_todays_built_in_list_protects_an_assignment_approved_with_a_shorter_one
             before_sha256=ABSENT,
             after_sha256=content_hash("x"),
             after_bytes=1,
+            # As the run that holds the stage's task (slice 3's review, L1).
+            task_id=calls.task_id,
+            lease_token=lease_of(db, calls.task_id),
         ),
         apply=lambda: applied.append("written"),
     )
@@ -1294,7 +1298,9 @@ def test_the_file_tools_are_in_no_registry_and_nobody_can_be_given_one(
         code, out, err = cli(
             "agents", "create", f"with-{tool.replace('_', '-')}", "--tool", tool, "--yes"
         )
-        assert code != 0 and "is not a tool" in err, (tool, err)
+        # Slice 3's review (L6): the refusal now says why, and names the switch.
+        assert code != 0 and "is a file tool of an engineering assignment" in err, (tool, err)
+        assert "VANTHOR_FORGE_RUNS" in err and "nothing was changed" in err
         for verb in ("allow", "require-approval"):
             code, out, err = cli("policy", verb, tool, "--yes")
             assert code != 0, (verb, tool, out, err)

@@ -28,6 +28,7 @@ from tests.forge_helpers import (
     WINDOWS,
     Calls,
     approved_assignment,
+    lease_of,
     make_checkout,
     refused,
 )
@@ -232,7 +233,7 @@ def test_a_write_is_a_row_with_both_hashes_and_its_audit_record(calls, approved,
         # The text before is kept once, with the path's first row.
         (3, "src/calc.py", content_hash(ADDED), content_hash(CALC + "# done\n"), 39, None),
     ]
-    assert {(row.task_id, row.execution_id) for row in rows} == {("task-1", "exec-1")}
+    assert {(row.task_id, row.execution_id) for row in rows} == {(calls.task_id, "exec-1")}
     assert [row.created for row in rows] == [False, True, False]
     assert rows[0].created_at < rows[1].created_at < rows[2].created_at
     assert rows[0].created_at.tzinfo is not None and rows[0].created_at.year == 2026
@@ -248,7 +249,7 @@ def test_a_write_is_a_row_with_both_hashes_and_its_audit_record(calls, approved,
             "total_bytes": len(ADDED),
             "before_sha256": content_hash(CALC),
             "after_sha256": content_hash(ADDED),
-            "task": "task-1",
+            "task": calls.task_id,
             "path_hmac_sha256": path_hmac(FORGE_KEY, "src/calc.py"),
         },
         {
@@ -261,7 +262,7 @@ def test_a_write_is_a_row_with_both_hashes_and_its_audit_record(calls, approved,
             "total_bytes": len(ADDED) + 6,
             "before_sha256": ABSENT,
             "after_sha256": content_hash("X = 1\n"),
-            "task": "task-1",
+            "task": calls.task_id,
             "path_hmac_sha256": path_hmac(FORGE_KEY, "src/pkg/deep/new.py"),
         },
         {
@@ -274,7 +275,7 @@ def test_a_write_is_a_row_with_both_hashes_and_its_audit_record(calls, approved,
             "total_bytes": 45,
             "before_sha256": content_hash(ADDED),
             "after_sha256": content_hash(CALC + "# done\n"),
-            "task": "task-1",
+            "task": calls.task_id,
             "path_hmac_sha256": path_hmac(FORGE_KEY, "src/calc.py"),
         },
     ]
@@ -374,7 +375,7 @@ def test_a_file_changed_outside_the_change_set_is_not_written_again(calls, appro
         "assignment": assignment.id,
         "what": "repo_write",
         "reason": "hash_mismatch",
-        "task": "task-1",
+        "task": calls.task_id,
     }
     # Another file is written as before.
     assert write(calls, "src/other.py", "x = 1\n")["written"]
@@ -394,6 +395,14 @@ class Meddling:
 
     def record_tool_refusal(self, *args, **kwargs):
         return self._store.record_tool_refusal(*args, **kwargs)
+
+    # What the tools ask before a call, and what the helper asks to find
+    # the run they are for: passed on unchanged.
+    def why_not_open(self, *args, **kwargs):
+        return self._store.why_not_open(*args, **kwargs)
+
+    def get_stage(self, *args, **kwargs):
+        return self._store.get_stage(*args, **kwargs)
 
 
 def test_a_file_that_changes_between_the_look_and_the_write_is_not_written(approved, checkout, db):
@@ -477,7 +486,12 @@ def test_a_row_is_never_written_without_its_audit_record(
     assert (checkout / "src" / "calc.py").read_text(encoding="utf-8") == CALC
     assert records(db)[-1] == (
         FORGE_REFUSED,
-        {"assignment": assignment.id, "what": "repo_write", "reason": "failed", "task": "task-1"},
+        {
+            "assignment": assignment.id,
+            "what": "repo_write",
+            "reason": "failed",
+            "task": calls.task_id,
+        },
     )
     # A store that fails as a whole is said as that, and not as a write.
     monkeypatch.setattr(
@@ -576,10 +590,22 @@ def test_the_store_checks_a_write_itself_whatever_the_tool_checked(approved, che
     def apply() -> None:
         applied.append("written")
 
+    # Slice 3's review (L1): a write is the stage's own task's, under the
+    # lease of the run that holds it. The store is asked as that run.
+    stage = store.get_stage(FORGE_SCOPE, assignment.id, "working")
+    assert stage is not None
+    mine = {"task_id": stage.task_id, "lease_token": lease_of(db, stage.task_id)}
+
     def answer(**changes: object):
         return store.record_write(
-            FORGE_SCOPE, assignment.id, _pending(checkout, **changes), apply=apply
+            FORGE_SCOPE, assignment.id, _pending(checkout, **{**mine, **changes}), apply=apply
         )
+
+    # Not the stage's task, or not under its lease: nothing is written.
+    assert answer(task_id="task-of-nobody").reason == "state"
+    assert answer(lease_token="x" * 32).reason == "state"
+    assert answer(lease_token="").reason == "state"
+    assert applied == []
 
     assert answer(path="docs/x.md").reason == "not_writable"
     assert answer(path="tests/security/x.py").reason == "protected"
@@ -616,14 +642,14 @@ def test_the_store_checks_a_write_itself_whatever_the_tool_checked(approved, che
     result = store.record_write(
         FORGE_SCOPE,
         assignment.id,
-        _pending(checkout, path="src/y.py"),
+        _pending(checkout, path="src/y.py", **mine),
         apply=lambda: (_ for _ in ()).throw(PermissionError(13, "denied")),
     )
     assert (result.accepted, result.reason) == (False, "write_failed")
     result = store.record_write(
         FORGE_SCOPE,
         assignment.id,
-        _pending(checkout, path="src/y.py"),
+        _pending(checkout, path="src/y.py", **mine),
         apply=lambda: (_ for _ in ()).throw(FileRefused("link", "a link")),
     )
     assert (result.accepted, result.reason, result.message) == (False, "link", "a link")

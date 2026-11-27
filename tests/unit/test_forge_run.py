@@ -28,7 +28,10 @@ from tests.forge_helpers import (
     PLAN,
     Calls,
     approved_assignment,
+    claim_task,
     complete_task,
+    forget_claim,
+    lease_of,
     make_checkout,
     refused,
     to_working,
@@ -124,8 +127,12 @@ def plan_ready(db: Path, store: SQLiteForgeStore, assignment_id: str, plan: str 
 
 
 def approve_plan(store: SQLiteForgeStore, assignment_id: str, **changes: object):
+    coder = SQLiteAgentStore(store.path).get_agent(FORGE_SCOPE, "coder")
+    assert coder is not None
     values: dict[str, object] = {
         "expected_hash": plan_hash(PLAN),
+        # The coder as it is now: what a person would just have been shown.
+        "expected_coder_revision": coder.revision,
         "base_commit": COMMIT,
         "actor": FORGE_ACTOR,
         "confirmation": "interactive",
@@ -343,10 +350,13 @@ def test_one_stage_row_that_cant_be_read_fails_its_assignment_and_no_other(db, c
 def test_approving_the_plan_queues_the_coders_task_in_the_same_write(planning, db):
     store, assignment = planning
     plan_ready(db, store, assignment.id)
+    coder = SQLiteAgentStore(db).get_agent(FORGE_SCOPE, "coder")
+    assert coder is not None
     working = store.approve_plan(
         FORGE_SCOPE,
         assignment.id,
         expected_hash=plan_hash(PLAN),
+        expected_coder_revision=coder.revision,
         base_commit=COMMIT,
         actor=FORGE_ACTOR,
         confirmation="interactive",
@@ -446,64 +456,312 @@ def test_a_refusal_at_the_gate_is_recorded_after_the_step_was_undone(planning, d
 
 
 # ================================================================ the look before a write
+def _working(db: Path, store: SQLiteForgeStore, assignment_id: str):
+    """Through gate 2, with the coder's task claimed as a worker would
+    hold it. The checkout was not read again yet."""
+    plan_ready(db, store, assignment_id)
+    working = approve_plan(store, assignment_id)
+    stage = store.get_stage(FORGE_SCOPE, assignment_id, "working")
+    assert stage is not None
+    claim_task(db, FORGE_SCOPE, stage.task_id)
+    return working, stage.task_id
+
+
 def test_nothing_is_written_until_the_checkout_was_read_again(planning, db, checkout):
     store, assignment = planning
-    plan_ready(db, store, assignment.id)
-    working = approve_plan(store, assignment.id)
-    stage = store.get_stage(FORGE_SCOPE, assignment.id, "working")
-    assert stage is not None
-    calls = Calls(store, working, task_id=stage.task_id)
+    working, task_id = _working(db, store, assignment.id)
+    calls = Calls(store, working)
     held = content_hash(CALC)
     result = calls("repo_write", path="src/calc.py", expected_sha256=held, content=ADDED)
     assert "written" not in result and "nothing is written" in refused(result)
     assert records(db)[-1][1]["reason"] == "state"
     assert (checkout / "src" / "calc.py").read_text(encoding="utf-8") == CALC
-    # Another commit, another task, another state: no mark.
-    for commit, task_id, reason in (
-        (OTHER_COMMIT, stage.task_id, "checkout_moved"),
-        ("", stage.task_id, "checkout_moved"),
-        (COMMIT, "task-of-nobody", "stage_closed"),
-    ):
-        with pytest.raises(ForgeRefused) as caught:
-            store.check_base(FORGE_SCOPE, assignment.id, task_id=task_id, commit=commit)
-        assert caught.value.reason == reason
-        kind, data = records(db)[-1]
-        assert kind == "forge.refused"
-        assert data == {
+    # Nor is anything read for a run the checkout was not read for (L3).
+    assert "was not read again" in refused(calls("repo_read", path="src/calc.py"))
+    # A look by something that is not the stage's task marks nothing, and
+    # is none of the assignment's business.
+    with pytest.raises(ForgeRefused) as caught:
+        store.check_base(FORGE_SCOPE, assignment.id, task_id="task-of-nobody", commit=COMMIT)
+    assert caught.value.reason == "stage_closed"
+    assert records(db)[-1] == (
+        "forge.refused",
+        {
             "assignment": assignment.id,
             "what": "run",
-            "reason": reason,
-            "task": task_id,
-        }
-    assert raw(db, "SELECT checked_at FROM forge_stages WHERE stage = 'working'") == [(None,)]
+            "reason": "stage_closed",
+            "task": "task-of-nobody",
+        },
+    )
+    assert status(store, assignment.id) == "working"
+    assert raw(db, "SELECT checked_at, checked_run FROM forge_stages WHERE stage = 'working'") == [
+        (None, 0)
+    ]
     assert "forge.base.checked" not in trail(db)
-    # At the approved commit: marked once, with its record.
-    assert store.check_base(FORGE_SCOPE, assignment.id, task_id=stage.task_id, commit=COMMIT)
+    # At the approved commit: marked once, with its record, for this run.
+    assert store.check_base(FORGE_SCOPE, assignment.id, task_id=task_id, commit=COMMIT)
     kind, data = records(db)[-1]
     assert kind == "forge.base.checked"
     assert data == {
         "assignment": assignment.id,
         "repo": "sandbox",
+        "stage": "working",
         "base_commit": COMMIT,
-        "task": stage.task_id,
+        "task": task_id,
     }
-    marked = raw(db, "SELECT checked_at FROM forge_stages WHERE stage = 'working'")
-    assert marked != [(None,)]
-    assert not store.check_base(FORGE_SCOPE, assignment.id, task_id=stage.task_id, commit=COMMIT)
-    assert raw(db, "SELECT checked_at FROM forge_stages WHERE stage = 'working'") == marked
+    marked = raw(db, "SELECT checked_at, checked_run FROM forge_stages WHERE stage = 'working'")
+    assert marked[0][0] is not None and marked[0][1] == 1
+    assert not store.check_base(FORGE_SCOPE, assignment.id, task_id=task_id, commit=COMMIT)
+    assert raw(db, "SELECT checked_at, checked_run FROM forge_stages WHERE stage = 'working'") == (
+        marked
+    )
     assert trail(db).count("forge.base.checked") == 1
+    assert calls("repo_read", path="src/calc.py")["sha256"] == held
     result = calls("repo_write", path="src/calc.py", expected_sha256=held, content=ADDED)
     assert result["written"]
     assert (checkout / "src" / "calc.py").read_text(encoding="utf-8") == ADDED
 
 
-def test_the_checkout_is_not_marked_for_an_assignment_that_is_not_working(planning, db):
+@pytest.mark.parametrize("commit", [OTHER_COMMIT, ""])
+def test_a_checkout_that_moved_fails_the_assignment_in_the_same_write(
+    planning, db, checkout, commit
+):
+    """Review L1: the refusal and the move to ``failed`` are one
+    transaction, so no run of the assignment, not one that was already
+    going, writes after a look that found another commit."""
+    store, assignment = planning
+    working, task_id = _working(db, store, assignment.id)
+    assert store.check_base(FORGE_SCOPE, assignment.id, task_id=task_id, commit=COMMIT)
+    going = Calls(store, working)  # the tools of a run that passed its look
+    with pytest.raises(ForgeRefused) as caught:
+        store.check_base(FORGE_SCOPE, assignment.id, task_id=task_id, commit=commit)
+    assert caught.value.reason == "checkout_moved"
+    assert records(db)[-2:] == [
+        (
+            "forge.refused",
+            {
+                "assignment": assignment.id,
+                "what": "run",
+                "reason": "checkout_moved",
+                "task": task_id,
+            },
+        ),
+        (
+            "forge.stage.failed",
+            {
+                "assignment": assignment.id,
+                "repo": "sandbox",
+                "stage": "working",
+                "reason": "run_refused",
+                "refused": "checkout_moved",
+                "task": task_id,
+            },
+        ),
+    ]
+    assert status(store, assignment.id) == "failed"
+    result = going("repo_write", path="src/n.py", expected_sha256=ABSENT, content="x = 1\n")
+    assert "written" not in result and "is failed: nothing is written" in refused(result)
+    assert "is failed: nothing of it is read" in refused(going("repo_read", path="src/calc.py"))
+    assert not (checkout / "src" / "n.py").exists()
+    assert store.list_changes(FORGE_SCOPE, assignment.id) == ()
+    # Settling finds nothing left to do.
+    assert store.settle_stage(FORGE_SCOPE, assignment.id) is None
+
+
+def test_a_tool_writes_only_for_the_run_that_holds_the_stages_task(planning, db, checkout):
+    """Review L1: the mark is for one run of one task. A tool built for
+    another task, one without the lease, and one kept from a run that is
+    over write nothing, and the next run reads the checkout again first."""
+    store, assignment = planning
+    working, task_id = _working(db, store, assignment.id)
+    assert store.check_base(FORGE_SCOPE, assignment.id, task_id=task_id, commit=COMMIT)
+    token = lease_of(db, task_id)
+
+    def write(calls: Calls, path: str) -> dict:
+        return calls("repo_write", path=path, expected_sha256=ABSENT, content="x = 1\n")
+
+    other = Calls(store, working, task_id="some-other-task", lease_token=token)
+    assert "not the task of the working stage" in refused(write(other, "src/a.py"))
+    for bad in ("", "x" * 32):
+        stale = Calls(store, working, lease_token=bad)
+        assert "its claim was lost" in refused(write(stale, "src/a.py"))
+        assert "its claim was lost" in refused(stale("repo_list", path="src"))
+    first = Calls(store, working)
+    assert write(first, "src/a.py")["written"]
+    # The run ends as a failed attempt and the task is claimed again: a
+    # second run of the same task, under another lease.
+    agents = SQLiteAgentStore(db)
+    raw(db, "UPDATE agent_tasks SET max_attempts = 3 WHERE id = ?", task_id)
+    again = agents.finish(FORGE_SCOPE, task_id, token, TaskOutcome(state="failed", error_code="x"))
+    assert again.accepted and again.task is not None and again.task.status == "queued"
+    forget_claim(db, task_id)
+    raw(db, "UPDATE agent_tasks SET available_at = created_at WHERE id = ?", task_id)
+    assert "its claim was lost" in refused(write(first, "src/b.py"))
+    second_claim = claim_task(db, FORGE_SCOPE, task_id)
+    assert second_claim.run == 2 and second_claim.lease_token != token
+    second = Calls(store, working)
+    # Run 1's tools hold a lease that is over, and run 2 has not looked yet.
+    assert "its claim was lost" in refused(write(first, "src/b.py"))
+    assert "was not read again" in refused(write(second, "src/b.py"))
+    assert "was not read again" in refused(second("repo_read", path="src/calc.py"))
+    assert not store.check_base(FORGE_SCOPE, assignment.id, task_id=task_id, commit=COMMIT)
+    assert raw(db, "SELECT checked_run FROM forge_stages WHERE stage = 'working'") == [(2,)]
+    assert write(second, "src/b.py")["written"]
+    assert "its claim was lost" in refused(write(first, "src/c.py"))
+    assert [row.path for row in store.list_changes(FORGE_SCOPE, assignment.id)] == [
+        "src/a.py",
+        "src/b.py",
+    ]
+    # No record and no row holds a lease.
+    assert token not in str(records(db)) and second_claim.lease_token not in str(records(db))
+    assert token not in str(raw(db, "SELECT * FROM forge_changes"))
+
+
+def test_the_tools_that_read_stop_with_the_assignment(db, checkout, tmp_path):
+    """Review L3: a read asks the store first. After a cancel, a removed
+    repository or the end of the stage, the tools of a run read nothing."""
+    store, assignment = approved_assignment(db, checkout, working=False, start=True)
+    stage = store.get_stage(FORGE_SCOPE, assignment.id, "planning")
+    assert stage is not None
+    claim_task(db, FORGE_SCOPE, stage.task_id)
+    # The planner's run has its look too (L4), and reads after it.
+    calls = Calls(store, assignment, write=False)
+    assert "was not read again" in refused(calls("repo_read", path="src/calc.py"))
+    assert store.check_base(FORGE_SCOPE, assignment.id, task_id=stage.task_id, commit=COMMIT)
+    assert records(db)[-1][1]["stage"] == "planning"
+    assert calls("repo_read", path="src/calc.py")["sha256"] == content_hash(CALC)
+    assert calls("repo_list", path="src")["entries"] and calls("repo_search", text="sub")["matches"]
+    store.remove_repo(FORGE_SCOPE, "sandbox", actor=FORGE_ACTOR)
+    for name, arguments in (
+        ("repo_read", {"path": "src/calc.py"}),
+        ("repo_list", {"path": "src"}),
+        ("repo_search", {"text": "sub"}),
+    ):
+        assert "is not registered (any more)" in refused(calls(name, **arguments)), name
+    assert store.cancel(FORGE_SCOPE, assignment.id, actor=FORGE_ACTOR)
+    assert "is cancelled: nothing of it is read" in refused(calls("repo_read", path="src/calc.py"))
+    # And at the end of a stage: the planner's tools are of no use in
+    # `plan_ready` or in the coder's stage.
+    other = make_checkout((tmp_path / "other-checkout").resolve())
+    (other / "a.py").write_text("x = 1\n", encoding="utf-8", newline="\n")
+    _store, second = approved_assignment(db, other, working=False, start=True, name="other")
+    stage = store.get_stage(FORGE_SCOPE, second.id, "planning")
+    assert stage is not None
+    claim_task(db, FORGE_SCOPE, stage.task_id)
+    assert store.check_base(FORGE_SCOPE, second.id, task_id=stage.task_id, commit=COMMIT)
+    planner = Calls(store, second, write=False)
+    assert planner("repo_read", path="a.py")["text"] == "x = 1"
+    complete_task(db, FORGE_SCOPE, stage.task_id, PLAN)
+    assert "its claim was lost" in refused(planner("repo_read", path="a.py"))
+    assert store.settle_stage(FORGE_SCOPE, second.id) == "plan_ready"
+    assert "is plan_ready: nothing of it is read" in refused(planner("repo_read", path="a.py"))
+
+
+def test_a_planning_run_does_not_start_on_a_checkout_that_moved(planning, db):
+    """Review L4: the plan is about the commit a person approved."""
     store, assignment = planning
     stage = store.get_stage(FORGE_SCOPE, assignment.id, "planning")
     assert stage is not None
+    claim_task(db, FORGE_SCOPE, stage.task_id)
+    with pytest.raises(ForgeRefused) as caught:
+        store.check_base(FORGE_SCOPE, assignment.id, task_id=stage.task_id, commit=OTHER_COMMIT)
+    assert caught.value.reason == "checkout_moved"
+    assert status(store, assignment.id) == "failed"
+    kind, data = records(db)[-1]
+    assert kind == "forge.stage.failed"
+    assert (data["stage"], data["reason"], data["refused"]) == (
+        "planning",
+        "run_refused",
+        "checkout_moved",
+    )
+    assert raw(db, "SELECT plan, checked_at, checked_run FROM forge_stages") == [(None, None, 0)]
+
+
+@pytest.mark.parametrize(
+    "reason", ["runs_off", "provider_not_local", "tool_name_taken", "repo_removed", "invalid"]
+)
+def test_a_run_that_was_refused_fails_its_assignment_with_the_refusal(planning, db, reason):
+    """Review L2: a stage whose task was claimed and not run is over. It
+    does not wait for the task's attempts."""
+    store, assignment = planning
+    stage = store.get_stage(FORGE_SCOPE, assignment.id, "planning")
+    assert stage is not None
+    # About another task: recorded, and no assignment changes.
+    assert not store.refuse_run(FORGE_SCOPE, assignment.id, reason, task_id="task-of-nobody")
+    assert status(store, assignment.id) == "planning"
+    assert store.refuse_run(FORGE_SCOPE, assignment.id, reason, task_id=stage.task_id)
+    assert status(store, assignment.id) == "failed"
+    assert [(kind, data.get("reason"), data.get("refused")) for kind, data in records(db)[-2:]] == [
+        ("forge.refused", reason, None),
+        ("forge.stage.failed", "run_refused", reason),
+    ]
+    # Once: an assignment that is over is not failed again.
+    assert not store.refuse_run(FORGE_SCOPE, assignment.id, reason, task_id=stage.task_id)
+    assert trail(db).count("forge.stage.failed") == 1
+    assert not store.refuse_run(FORGE_SCOPE, "not an id", reason, task_id=stage.task_id)
+
+
+def test_the_plan_is_approved_for_the_coder_as_it_was_shown(planning, db):
+    """Review L5: gate 2 prints the coder's tools, so it binds the coder's
+    revision, as gate 1 binds every agent it printed."""
+    store, assignment = planning
+    plan_ready(db, store, assignment.id)
+    agents = SQLiteAgentStore(db)
+    shown = agents.get_agent(FORGE_SCOPE, "coder")
+    assert shown is not None
+    agents.update_agent(
+        FORGE_SCOPE,
+        "coder",
+        expected_revision=shown.revision,
+        config=shown.config.model_copy(update={"max_tool_calls": 99}),
+        actor=FORGE_ACTOR,
+        confirmation="preapproved",
+    )
+    _refused_plan(
+        store, db, assignment.id, "agents_changed", expected_coder_revision=shown.revision
+    )
+    _refused_plan(store, db, assignment.id, "agents_changed", expected_coder_revision="")
+    # Shown again, as it is now, it is approved.
+    assert approve_plan(store, assignment.id).status == "working"
+
+
+def test_an_answer_that_is_not_text_never_becomes_a_plan(planning, db):
+    """Review L7: the answer is read as bytes and decoded strictly."""
+    store, assignment = planning
+    stage = store.get_stage(FORGE_SCOPE, assignment.id, "planning")
+    assert stage is not None
+    complete_task(db, FORGE_SCOPE, stage.task_id, PLAN)
+    raw(db, "UPDATE agent_tasks SET result = X'31FFFE' WHERE id = ?", stage.task_id)
+    assert store.settle_stage(FORGE_SCOPE, assignment.id) == "failed"
+    assert records(db)[-1][1]["reason"] in {"plan_not_shown", "invalid"}
+    assert raw(db, "SELECT plan FROM forge_stages") == [(None,)]
+
+
+def test_a_coder_that_wrote_nothing_does_not_make_an_assignment_ready(db, checkout):
+    """Review L7: `ready` means there is a change set to read. A coder
+    whose every call was denied answers all the same."""
+    store, working = approved_assignment(db, checkout)
+    stage = store.get_stage(FORGE_SCOPE, working.id, "working")
+    assert stage is not None
+    complete_task(db, FORGE_SCOPE, stage.task_id, "Done.")
+    assert store.settle_stage(FORGE_SCOPE, working.id) == "failed"
+    kind, data = records(db)[-1]
+    assert kind == "forge.stage.failed" and data["reason"] == "no_changes"
+    assert status(store, working.id) == "failed"
+
+
+def test_the_checkout_is_not_marked_for_an_assignment_that_is_in_no_stage(planning, db):
+    store, assignment = planning
+    stage = store.get_stage(FORGE_SCOPE, assignment.id, "planning")
+    assert stage is not None
+    # A task that is not running is no run to look for.
     with pytest.raises(ForgeRefused) as caught:
         store.check_base(FORGE_SCOPE, assignment.id, task_id=stage.task_id, commit=COMMIT)
     assert caught.value.reason == "stage_closed"
+    plan_ready(db, store, assignment.id)
+    with pytest.raises(ForgeRefused) as caught:
+        store.check_base(FORGE_SCOPE, assignment.id, task_id=stage.task_id, commit=COMMIT)
+    assert caught.value.reason == "stage_closed"
+    assert status(store, assignment.id) == "plan_ready"
     with pytest.raises(StorageError, match="no assignment"):
         store.check_base(FORGE_SCOPE, "fa_000000000000", task_id="t", commit=COMMIT)
 
@@ -624,7 +882,9 @@ def test_a_stage_row_is_inserted_once_and_never_deleted():
     for statement in statements:
         assert not statement.startswith("DELETE")
         if statement.startswith("UPDATE forge_stages"):
-            assert "IS NULL" in statement
+            # Written once, or (the run the checkout was read for) a
+            # number that only grows.
+            assert "IS NULL" in statement or statement.endswith("AND checked_run < ?")
     # Text is read as bytes and checked, never as SQLite decodes it.
     assert "CAST(plan AS BLOB)" in _sql("_SQL_STAGE_COLUMNS")
 

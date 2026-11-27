@@ -933,30 +933,43 @@ vanthor forge changes ID | show ID | export ID --to FILE [--sha256 HASH]
 
 Everything here does nothing unless `VANTHOR_FORGE_RUNS` is set (`Settings.forge_runs`,
 `False` by default), because whether a model gets file tools at all is the founder's
-decision 7 (ADR-0022, section 17.1).
+decision 7 (ADR-0022, section 17.1). And with it set, a stage runs only with the mock
+provider or Ollama on this machine, because decision 5 (repository text sent to a model
+provider) is the founder's too (decision 64).
 
 ```text
 vanthor forge assign approve ID          a person                       GATE 1
+    planner's and coder's model on this machine? no -> refused before the question
     store.approve(start=True), one write:
         draft -> planning + a task for the planner + forge_stages(planning)
 vanthor agents run-due                   the worker, like every task
     forge_run.prepare(claim, registry)
-        forge_stages names this task?  no -> an ordinary task, no file tool
-        switch on? still in this stage? registration unchanged? no plugin tool of that name?
-        -> repo_list | repo_read | repo_search into THIS run's registry, and no other tool
+        forge_stages names this task? (a store that only reads)
+                                       no -> an ordinary task, no file tool, nothing opened
+        switch on? still in this stage? registration unchanged? model on this machine?
+        no plugin tool of that name?
+        store.check_base: the checkout's commit, read again (as below)
+        -> repo_list | repo_read | repo_search into THIS run's registry, and no other tool,
+           bound to this task and its lease token
+        any "no": forge.refused + the assignment fails + the task ends, attempts or not
     the planner's answer is stored with its task (cleaned of secrets, as always)
     forge_run.settle_stages -> store.settle_stage(ID): reads its own rows
         planning -> plan_ready (the answer, unchanged, is the plan)  | failed
 vanthor forge plan show ID               the plan as data, with its sha256
 vanthor forge plan approve ID            a person                       GATE 2
-    store.approve_plan, one write: the plan's hash, the registration, the coder, the commit
+    store.approve_plan, one write: the plan's hash, the registration, the coder AS SHOWN
+                                   (its revision), the commit
         plan_ready -> working + a task for the coder + forge_stages(working)
 vanthor agents run-due
     forge_run.prepare: as above, and BEFORE THE RUN the checkout's commit is read again
-        store.check_base: not the approved commit -> checkout_moved, no run
-                          else forge_stages.checked_at (once) + forge.base.checked
-        -> the four file tools; store.record_write refuses until checked_at is set
-    settle_stage: working -> ready | failed
+        store.check_base: not the approved commit -> checkout_moved, no run, and the
+                          assignment fails in that transaction
+                          else forge_stages.checked_at (once) + forge.base.checked,
+                          and checked_run = the number of this run
+        -> the four file tools; store.record_write refuses unless the task is the
+           stage's, the lease token is the queue's current one, and checked_run is
+           this run. The tools that read ask store.why_not_open before each call
+    settle_stage: working -> ready (at least one row was written) | failed
 vanthor forge show ID | export ID --to FILE --sha256 HASH      as in 12.1
 ```
 
@@ -966,6 +979,9 @@ vanthor forge show ID | export ID --to FILE --sha256 HASH      as in 12.1
   The queue (`memory/sqlite_agents.py`) knows nothing of Forge: an assignment is moved by
   the forge store after the task ended, from stored rows, never by `finish` and never by a
   value a caller passes.
+- **A tool needs a stored rule.** The four file tools are in no workspace's default
+  policy (`cli/security.load_policy`): `VANTHOR_ALLOWED_TOOLS` is needed and is not
+  enough, and a person stores each rule with `vanthor policy allow`.
 - **A stage's run has the file tools and nothing else**, and the working stage is one task
   for the coder: no lead and no delegation yet.
 - **Final states.** `ready` and `failed` only take a cancel. A failed assignment keeps its

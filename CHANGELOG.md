@@ -146,7 +146,20 @@ All notable changes to VANTHOR are documented here. The format follows
   - `VANTHOR_FORGE_RUNS` (`Settings.forge_runs`, default off). With it off the four file
     tools are not tools, an approval queues nothing, a plan can't be approved and the
     worker runs no task of an assignment. With it on a write still needs the tool given
-    to the agent, a policy rule, `VANTHOR_ALLOWED_TOOLS` and `--approve repo_write`.
+    to the agent, a stored policy rule, `VANTHOR_ALLOWED_TOOLS` and `--approve repo_write`.
+  - **Review fixes** (ADR-0022, section 17.11, decisions 63 to 70). The four file tools
+    are in no workspace's default policy: each needs `vanthor policy allow`, and naming
+    them in `VANTHOR_ALLOWED_TOOLS` is no longer enough. A stage runs only with the mock
+    provider or Ollama at a loopback address while the founder's decision 5 is open
+    (`provider_not_local`, at both gates and in the worker). A write is bound to the
+    stage's task, its lease token and a look at the checkout made for that run (column
+    `checked_run`, in migration 17, which is unreleased). A refused run fails its
+    assignment and its task is not retried (`TaskOutcome.final`). The reading tools stop
+    at their next call after a cancel or `repo remove`. A planning run checks the commit
+    too. Gate 2 binds the coder's revision. A coder that wrote nothing fails its stage
+    (`no_changes`). The planner's answer is read as bytes. `prepare` opens nothing that
+    writes for an ordinary task. With the switch off again, stored file tools and rules
+    are tolerated and marked in `policy show`.
   - With it on, `forge assign approve` queues one task for the planner in the write that
     approves (`planning`). Its objective frames the requirement as data with a token
     chosen for that task.

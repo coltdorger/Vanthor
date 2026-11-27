@@ -9,6 +9,15 @@ queued, as the worker builds ``delegate``. It does so only where
 are in no registry, no agent can be given one, and no policy rule can name
 one (ADR-0022, decision 7, which is the founder's).
 
+**The tools are one run's** (ADR-0022, section 17.11). They are made with
+the claimed task's ID and its lease token, and no argument of a model's
+names either. The store refuses a write that does not come from the
+stage's task, with the queue's current token for it, in the run for which
+the checkout was looked at. The three tools that read ask the store before
+each call whether the assignment is still open for this run
+(:meth:`vanthor.memory.forge.Changes.why_not_open`), so a cancel stops
+them too.
+
 What a model chooses with them, and all it chooses: a path, a literal
 text to look for, and the new text of a file. What it does not choose: the
 checkout, the assignment, which paths may be read or written, any bound,
@@ -195,13 +204,21 @@ class _FileTools:
     was fixed when this was built: nothing a model sends changes it."""
 
     def __init__(
-        self, port: Changes, assignment: Assignment, approval: Approval, task_id: str
+        self,
+        port: Changes,
+        assignment: Assignment,
+        approval: Approval,
+        task_id: str,
+        lease_token: str,
     ) -> None:
         self._port = port
         self._assignment = assignment
         self._approval = approval
         self._root = Path(approval.checkout)
         self._task_id = task_id
+        # Handed on to the store and to nothing else: never in a result,
+        # a message or a record.
+        self._lease_token = lease_token
 
     # ------------------------------------------------------------ refusing
     def _refuse(
@@ -226,6 +243,22 @@ class _FileTools:
         scope = self._assignment.scope
         if (context.user_id, context.workspace_id) != (scope.user_id, scope.workspace_id):
             raise self._refuse(tool, context, "", "this tool belongs to another workspace")
+        if tool == REPO_WRITE:
+            # A write is checked by the store under its write lock, for
+            # all of this and more, and its refusal is recorded there.
+            return
+        # Asked of the store before every call that reads (review L3): the
+        # assignment is still in the stage this run was started for, and
+        # this run still holds its task. A tool that outlives a cancel, a
+        # removed repository or its own run reads nothing more.
+        try:
+            closed = self._port.why_not_open(
+                scope, self._assignment.id, task_id=self._task_id, lease_token=self._lease_token
+            )
+        except StorageError:
+            closed = ("invalid", "the assignment could not be looked at")
+        if closed is not None:
+            raise self._refuse(tool, context, *closed)
 
     def _closed(self, path: str, *, directory: bool) -> tuple[ToolRefusal, str] | None:
         """Why ``path`` is not read, or None. A directory is also closed
@@ -497,6 +530,7 @@ class _FileTools:
             after_bytes=len(data),
             task_id=self._task_id,
             execution_id=context.execution_id,
+            lease_token=self._lease_token,
         )
         root = self._root
         try:
@@ -546,6 +580,7 @@ def file_tools(
     *,
     data_directory: Path,
     task_id: str = "",
+    lease_token: str = "",
     write: bool = False,
 ) -> tuple[Tool, ...]:
     """The file tools of one assignment that holds its checkout: the three
@@ -557,6 +592,9 @@ def file_tools(
     built for a checkout that holds it or is inside it, whatever a
     registration says. It is resolved here, and must be absolute. Raises
     :class:`ValueError` for an assignment that holds no checkout.
+    ``task_id`` and ``lease_token`` name the one run the tools are for:
+    the store answers a call only while that run holds the task of the
+    stage the assignment is in.
 
     Building the tools authorizes nothing. A run calls one only through
     the registry it was handed, the policy of its workspace, and for
@@ -579,7 +617,7 @@ def file_tools(
         raise ValueError(
             "the checkout holds, or is inside, the directory VANTHOR keeps its own data in"
         )
-    handlers = _FileTools(port, assignment, approval, task_id)
+    handlers = _FileTools(port, assignment, approval, task_id, lease_token)
     tools = [
         Tool(
             name=REPO_LIST,

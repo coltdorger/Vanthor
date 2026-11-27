@@ -29,6 +29,7 @@ from tests.forge_helpers import (
 from vanthor.cli import forge_run, worker
 from vanthor.cli.policy import known_tools
 from vanthor.config.settings import Settings, env_name
+from vanthor.core.errors import StorageError
 from vanthor.memory import SQLiteSecurityStore
 from vanthor.memory.forge import FILE_TOOLS, WRITE_TOOL
 from vanthor.memory.sqlite_agents import SQLiteAgentStore
@@ -74,10 +75,10 @@ def test_the_four_names_are_tools_only_where_the_switch_is_on(tmp_path):
 
 
 # ================================================================ the worker's side
-def test_with_the_switch_off_a_stages_task_is_not_run_and_no_tool_is_built(tmp_path):
+def _claimed_planner(tmp_path: Path, name: str = "sandbox"):
     db = tmp_path / "data" / "vanthor.db"
-    checkout = make_checkout((tmp_path / "forge-checkout").resolve())
-    store, assignment = approved_assignment(db, checkout, working=False, start=True)
+    checkout = make_checkout((tmp_path / f"checkout-{name}").resolve())
+    store, assignment = approved_assignment(db, checkout, working=False, start=True, name=name)
     stage = store.get_stage(FORGE_SCOPE, assignment.id, "planning")
     assert stage is not None
     agents = SQLiteAgentStore(db)
@@ -85,28 +86,154 @@ def test_with_the_switch_off_a_stages_task_is_not_run_and_no_tool_is_built(tmp_p
     assert planner is not None
     claim = agents.claim(FORGE_SCOPE, stage.task_id, worker="w", agent_revision=planner.revision)
     assert claim is not None
+    return db, store, assignment, claim
+
+
+def _forge_records(db: Path) -> list[tuple[str, dict]]:
+    found = SQLiteSecurityStore(db).list_records(FORGE_SCOPE, limit=100, type_prefix="forge.")
+    return [(record.type, record.data) for record in sorted(found, key=lambda r: r.sequence)]
+
+
+def test_with_the_switch_off_a_stages_task_is_not_run_and_no_tool_is_built(tmp_path):
+    db, store, assignment, claim = _claimed_planner(tmp_path)
     registry = ToolRegistry([])
     with pytest.raises(forge_run.NotRun) as caught:
         forge_run.prepare(settings_for(db), FORGE_SCOPE, claim, registry)
     assert caught.value.code == "forge_runs_off"
     assert "VANTHOR_FORGE_RUNS" in str(caught.value) and "decision 7" in str(caught.value)
     assert list(registry.names()) == []
-    last = max(
-        SQLiteSecurityStore(db).list_records(FORGE_SCOPE, limit=100, type_prefix="forge."),
-        key=lambda record: record.sequence,
+    # The refusal, and with it the end of the assignment (review L2): a
+    # stage whose task is not run does not wait for another attempt.
+    refusal, failed = _forge_records(db)[-2:]
+    assert refusal == (
+        "forge.refused",
+        {
+            "assignment": assignment.id,
+            "what": "run",
+            "reason": "runs_off",
+            "task": claim.task.id,
+        },
     )
-    assert last.type == "forge.refused"
-    assert last.data == {
-        "assignment": assignment.id,
-        "what": "run",
-        "reason": "runs_off",
-        "task": stage.task_id,
-    }
-    # Switched on, the same claim is given the three tools that read: the
-    # switch is the only difference.
+    assert failed[0] == "forge.stage.failed" and failed[1]["refused"] == "runs_off"
+    found = store.get_assignment(FORGE_SCOPE, assignment.id)
+    assert found is not None and found.status == "failed"
+    # Switched on afterwards, that task is still not run: the assignment is over.
+    with pytest.raises(forge_run.NotRun) as caught:
+        forge_run.prepare(settings_for(db, VANTHOR_FORGE_RUNS="1"), FORGE_SCOPE, claim, registry)
+    assert caught.value.code == "forge_stage_closed" and list(registry.names()) == []
+
+
+def test_with_the_switch_on_the_same_kind_of_claim_gets_the_three_tools_that_read(tmp_path):
+    """The switch is the only difference to the test above."""
+    db, _store, _assignment, claim = _claimed_planner(tmp_path)
+    registry = ToolRegistry([])
     run = forge_run.prepare(settings_for(db, VANTHOR_FORGE_RUNS="1"), FORGE_SCOPE, claim, registry)
     assert run is not None and run.stage == "planning"
     assert run.tools == frozenset(READ_TOOLS) == frozenset(registry.names())
+    # The planner's run had its look at the checkout too (review L4).
+    assert _forge_records(db)[-1][0] == "forge.base.checked"
+
+
+# ================================================================ decision 5: where the model is
+def _agent_with(tmp_path: Path, provider: str | None):
+    db, _store, _assignment, claim = _claimed_planner(tmp_path)
+    agent = claim.agent.model_copy(
+        update={"config": claim.agent.config.model_copy(update={"provider": provider})}
+    )
+    return db, claim.model_copy(update={"agent": agent})
+
+
+def test_a_stage_runs_only_with_the_mock_provider_or_a_local_one(tmp_path):
+    """Review M2. What a file tool reads is sent to the agent's model
+    provider, and whether repository text may be sent to one is founder
+    decision 5, which is open. The switch alone opens nothing to a
+    provider off this machine."""
+    db = tmp_path / "vanthor.db"
+    agent = _claimed_planner(tmp_path)[3].agent
+
+    def named(provider: str | None):
+        return agent.model_copy(
+            update={"config": agent.config.model_copy(update={"provider": provider})}
+        )
+
+    on = {"VANTHOR_FORGE_RUNS": "1"}
+    local = forge_run.provider_refusal
+    assert local(settings_for(db, **on), named(None)) == ""
+    assert local(settings_for(db, **on), named("mock")) == ""
+    assert local(settings_for(db, VANTHOR_PROVIDER="ollama", **on), named(None)) == ""
+    for url in ("http://localhost:11434", "http://127.0.0.1:11434", "http://[::1]:11434"):
+        assert local(settings_for(db, VANTHOR_OLLAMA_BASE_URL=url, **on), named("ollama")) == ""
+    for url in (
+        "http://ollama.example:11434",
+        "https://10.0.0.5:11434",
+        "http://localhost.example:11434",
+        "http://127.0.0.1.example",
+    ):
+        why = local(settings_for(db, VANTHOR_OLLAMA_BASE_URL=url, **on), named("ollama"))
+        assert "not this machine" in why and "decision 5" in why, url
+    for provider in ("anthropic", "router"):
+        assert "decision 5" in local(settings_for(db, **on), named(provider))
+    # The worker's own provider counts when the agent names none.
+    assert "decision 5" in local(settings_for(db, VANTHOR_PROVIDER="anthropic", **on), named(None))
+    # And the agent's own wins over the worker's.
+    assert local(settings_for(db, VANTHOR_PROVIDER="anthropic", **on), named("mock")) == ""
+
+
+def test_a_stages_task_is_not_run_for_an_agent_whose_model_is_elsewhere(tmp_path):
+    db, claim = _agent_with(tmp_path, "anthropic")
+    registry = ToolRegistry([])
+    with pytest.raises(forge_run.NotRun) as caught:
+        forge_run.prepare(settings_for(db, VANTHOR_FORGE_RUNS="1"), FORGE_SCOPE, claim, registry)
+    assert caught.value.code == "forge_provider_not_local"
+    assert "decision 5" in str(caught.value) and list(registry.names()) == []
+    kinds = [(kind, data.get("reason"), data.get("refused")) for kind, data in _forge_records(db)]
+    assert kinds[-2:] == [
+        ("forge.refused", "provider_not_local", None),
+        ("forge.stage.failed", "run_refused", "provider_not_local"),
+    ]
+    # Nothing of the checkout was looked at for it.
+    assert "forge.base.checked" not in [kind for kind, _reason, _refused in kinds]
+
+
+# ================================================================ ordinary tasks
+def test_an_ordinary_task_is_untouched_whatever_becomes_of_forges_tables(tmp_path, monkeypatch):
+    """Review L7. For a task that is no stage's, nothing of Forge is
+    opened for writing, no key is read, and a forge store that can't be
+    read does not fail it."""
+    db, _store, _assignment, _claim = _claimed_planner(tmp_path)
+    agents = SQLiteAgentStore(db)
+    coder = agents.get_agent(FORGE_SCOPE, "coder")
+    assert coder is not None
+    task = agents.enqueue(FORGE_SCOPE, "coder", "Say hi.", actor="os:test")
+    claim = agents.claim(FORGE_SCOPE, task.id, worker="w", agent_revision=coder.revision)
+    assert claim is not None
+    opened: list[bool] = []
+    real = forge_run.SQLiteForgeStore
+
+    class Watched(real):  # type: ignore[misc, valid-type]
+        def __init__(self, path, **options):
+            opened.append(bool(options.get("read_only")))
+            super().__init__(path, **options)
+
+    monkeypatch.setattr(forge_run, "SQLiteForgeStore", Watched)
+    monkeypatch.setattr(
+        forge_run.security,
+        "open_argument_key",
+        lambda path: pytest.fail("the audit key was opened for an ordinary task"),
+    )
+    registry = ToolRegistry([])
+    settings = settings_for(db, VANTHOR_FORGE_RUNS="1")
+    assert forge_run.prepare(settings, FORGE_SCOPE, claim, registry) is None
+    assert opened == [True]
+
+    def broken(*_args: object, **_options: object):
+        raise StorageError("the forge tables can't be read")
+
+    for name in ("has_forge_tables", "SQLiteForgeStore"):
+        with monkeypatch.context() as patch:
+            patch.setattr(forge_run, name, broken)
+            assert forge_run.prepare(settings, FORGE_SCOPE, claim, registry) is None
+    assert list(registry.names()) == []
 
 
 def test_a_task_that_is_no_stages_task_is_none_of_forges_business(tmp_path):

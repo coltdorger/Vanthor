@@ -250,6 +250,10 @@ RefusalReason = Literal[
     "stage_closed",
     # A plugin of the workspace has a tool with a file tool's name.
     "tool_name_taken",
+    # The agent's model provider is not the mock or a local one, and
+    # whether repository text may be sent to a provider is not decided
+    # (decision 5).
+    "provider_not_local",
     # Forge's runs are switched off where the worker runs (decision 7).
     "runs_off",
 ]
@@ -777,6 +781,12 @@ StageFailure = Literal[
     "plan_not_shown",
     # A stored row could not be used.
     "invalid",
+    # The stage's task was claimed and not run (``forge.refused`` names
+    # why: the checkout moved, the runs are switched off, ...).
+    "run_refused",
+    # The coder's task completed and no file was written for the
+    # assignment: there is nothing a person could read or export.
+    "no_changes",
 ]
 
 
@@ -796,6 +806,11 @@ class Stage(_Frozen):
     # approved commit, before the first write (section 16.11, L3). None:
     # not yet, and nothing is written for the assignment until it is.
     checked_at: datetime | None = None
+    # Which run of the stage's task the checkout was last read for (the
+    # task's own count of its runs, from 1). 0: none. A tool reads and
+    # writes only for the run this names: a later run reads the checkout
+    # again first, and an earlier one is over.
+    checked_run: int = Field(default=0, ge=0)
     created_at: datetime
 
 
@@ -924,6 +939,10 @@ class PendingWrite(_Frozen):
     after_bytes: int = Field(ge=0, le=MAX_FILE_BYTES)
     task_id: str = Field(default="", max_length=64)
     execution_id: str = Field(default="", max_length=64)
+    # The lease of the run that writes, as the queue handed it to the
+    # worker. The store compares it under its write lock: a run whose
+    # claim was lost writes nothing. Never stored, logged or printed.
+    lease_token: str = Field(default="", max_length=128, repr=False, exclude=True)
 
     @model_validator(mode="after")
     def _consistent(self) -> PendingWrite:
@@ -1005,4 +1024,15 @@ class Changes(Protocol):
     ) -> None:
         """Leave a ``forge.refused`` record for a call a tool refused
         before it reached the store. Changes no row."""
+        ...
+
+    def why_not_open(
+        self, scope: Scope, assignment_id: str, *, task_id: str, lease_token: str
+    ) -> tuple[ToolRefusal, str] | None:
+        """Why the run that holds ``lease_token`` for ``task_id`` may not
+        read a file of the assignment now, or None. Asked before every
+        call of a tool that reads: the assignment must still be in the
+        stage the task was queued for, its repository registered, the task
+        still that run's, and the checkout read again for that run. Only
+        looks."""
         ...

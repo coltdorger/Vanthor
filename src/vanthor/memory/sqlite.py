@@ -874,6 +874,7 @@ MIGRATIONS: tuple[Migration, ...] = (
                 plan          TEXT,
                 plan_sha256   TEXT NOT NULL DEFAULT '',
                 checked_at    TEXT,
+                checked_run   INTEGER NOT NULL DEFAULT 0,
                 created_at    TEXT NOT NULL,
                 PRIMARY KEY (user_id, workspace_id, assignment_id, stage)
             )

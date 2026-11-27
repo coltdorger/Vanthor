@@ -185,9 +185,9 @@ def test_the_rows_of_a_change_set_are_listed_in_the_order_they_were_written(writ
         (row["seq"], row["path"], row["created"], row["bytes"], row["task"], row["execution"])
         for row in document["changes"]
     ] == [
-        (1, "src/calc.py", False, len(ADDED), "task-1", "exec-1"),
-        (2, "src/new.py", True, len(NEW), "task-1", "exec-1"),
-        (3, "src/new.py", False, 6, "task-1", "exec-1"),
+        (1, "src/calc.py", False, len(ADDED), calls.task_id, "exec-1"),
+        (2, "src/new.py", True, len(NEW), calls.task_id, "exec-1"),
+        (3, "src/new.py", False, 6, calls.task_id, "exec-1"),
     ]
     assert document["changes"][0]["before_sha256"] == content_hash(CALC)
     assert document["changes"][1]["before_sha256"] == ABSENT

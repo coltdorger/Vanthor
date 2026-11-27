@@ -1461,11 +1461,15 @@ def _run_claim(
     # file tools of that one assignment in this run's registry, and no
     # other tool. For every other task this is None and changes nothing.
     stage: forge_run.StageRun | None = None
+    # A stage's task that was refused is not tried again, whatever
+    # attempts it has: its assignment failed with the refusal.
+    stage_refused = False
     if not unrunnable:
         try:
             stage = forge_run.prepare(settings, scope, claim, parts.registry)
         except forge_run.NotRun as exc:
             unrunnable, unrunnable_code = str(exc), exc.code
+            stage_refused = True
     known = set(parts.registry.names())
     # The delegate tool is built per run, and only for an agent that has
     # someone to delegate to: its absence is not a tool that went missing.
@@ -1568,6 +1572,7 @@ def _run_claim(
                 state="failed",
                 error_code=unrunnable_code,
                 error_message=str(exc)[:MAX_ERROR_CHARS],
+                final=stage_refused,
             )
         except Exception as exc:
             # The runtime does not raise for a run that failed. Whatever this
@@ -1637,7 +1642,7 @@ def _run_claim(
     report.tasks.append(entry)
     if stage is not None:
         entry["assignment"], entry["stage"] = stage.assignment, stage.stage
-    if stage is not None or unrunnable_code.startswith("forge_"):
+    if stage is not None or stage_refused:
         # In the same start, so that the summary of this start is true of
         # the assignment too. The store decides, from the stored rows.
         forge_run.settle_stages(settings, scope, say)
