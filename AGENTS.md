@@ -133,7 +133,10 @@ is read in `config/` and `cli/` only: a tool or plugin gets a secret from `ToolC
 and the plugin host is handed the environment by `cli` and passes on an allowlist of names.
 `memory` imports only `core`, and `gateway` and `memory` never import each other: what one needs
 from the other (an embedder) is a protocol in `memory`, implemented in `gateway`, wired in `cli`.
-Only `cli` reads files a user names. The model gets no file or knowledge tool.
+Only `cli` reads files a user names. The model gets no knowledge tool, and no file tool except
+the four forge tools (`repo_list`, `repo_read`, `repo_search`, `repo_write`): built by the worker
+for one claimed task of one approved assignment, confined to that assignment's checkout, and
+never available to `vanthor run` (founder decision 7 of ADR-0022, 2026-12-01).
 The one named addition: `forge/checkout.py` reads the few files under a registered
 checkout's `.git` that say which commit it is at, and only `cli/forge.py` and
 `cli/forge_run.py` call it.
@@ -141,21 +144,13 @@ checkout's `.git` that say which commit it is at, and only `cli/forge.py` and
 and only `cli/forge.py` calls it, and `cli/forge_run.py` for the diff a reviewer is shown
 (ADR-0022, section 18.4).
 
-> **PENDING founder decision 7 (ADR-0022). Not in force.** "The model gets no file or
-> knowledge tool" above is still the rule, and it is true wherever `VANTHOR_FORGE_RUNS` is
-> not set, which is the default: slice 2 built four file tools (`forge/tools.py`), and
-> slice 3 built the one module that calls them (`cli/forge_run.py`), which does nothing
-> while that setting is off (ADR-0022, section 17.1). When the founder
-> confirms decision 7, the sentence becomes: *"The model gets no knowledge tool, and no
-> file tool except the four forge tools (`repo_list`, `repo_read`, `repo_search`,
-> `repo_write`): built by the worker for one claimed task of one approved assignment,
-> confined to that assignment's checkout, and never available to `vanthor run`."*
-> Until then: never call `file_tools` from anywhere but `cli/forge_run.py`, never register
-> one of the four names anywhere else, never change the default of `forge_runs`, and never
-> add a second switch, a command or a stored flag that turns it on. (This note used to say
-> "never add a flag that does either". Slice 3 was asked for an opt-in gate and built one
-> setting, off by default: whether that setting may exist before decision 7 is answered is
-> itself put to the founder, ADR-0022 decision 48.)
+> **Decision 7 (ADR-0022) was decided by the founder on 2026-12-01: a model may have file
+> tools, only for an approved assignment.** The sentence above is the rule. Never call
+> `file_tools` from anywhere but `cli/forge_run.py`, never register one of the four names
+> anywhere else, and never add a second switch, a command or a stored flag that turns Forge's
+> runs on. The one switch, `VANTHOR_FORGE_RUNS`, stays off by default (decision 48), and while
+> decision 5 is open a stage runs only with the mock provider or Ollama on this machine
+> (decision 64).
 Only `cli/agents.py` creates or changes an agent and queues, cancels or retries a task, and only
 `cli/worker.py` claims, extends and finishes one (ADR-0020). (One addition, ADR-0022 slice 3:
 a person's approval in `cli/forge.py` queues the one task of an assignment's stage, in the

@@ -2420,7 +2420,8 @@ the recommended way when their slice is built, and are easy to change.
 
 ### Not blocking: built the recommended way, easy to change
 
-7. **A model gets file tools at all.** This replaces "The model gets no file or knowledge
+7. **A model gets file tools at all. DECIDED (founder, 2026-12-01): yes, only for approved
+   assignments.** AGENTS.md §5 now carries the replacement sentence. This replaces "The model gets no file or knowledge
    tool" (AGENTS.md §5) with "only the forge tools, only for an approved assignment, only
    inside its checkout". **Recommendation:** approve it when slice 2 is merged: without it
    there is no Forge. The tools are built dark. **Revert:** remove the four tools from
@@ -2433,6 +2434,10 @@ the recommended way when their slice is built, and are easy to change.
    of one assignment, and only where `VANTHOR_FORGE_RUNS` is set. It is not set by
    default. The sentence in AGENTS.md is unchanged. **Still open**, and decision 48 is how
    the switch itself is put to the founder.
+   *Decided (2026-12-01):* the founder chose "yes, only for approved assignments". The
+   sentence in AGENTS.md §5 is replaced as proposed above. Nothing else changes:
+   `VANTHOR_FORGE_RUNS` stays off by default (decision 48 is still the founder's), and
+   while decision 5 is open a stage runs only with a local provider (decision 64).
 8. **The push is typed by a person every time** (gate 3). **Recommendation:** keep it for
    v0.7. It costs up to four commands per assignment and keeps the token out of the
    worker. **Revert:** a stored flag per repository (`--push with-assignment`) that lets

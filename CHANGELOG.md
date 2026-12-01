@@ -6,6 +6,14 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Founder decision 7 (ADR-0022): a model may have file tools, only for an approved
+  assignment** (2026-12-01). AGENTS.md §5 now says so: the four forge tools, built by the
+  worker for one claimed task of one approved assignment, confined to its checkout, never in
+  `vanthor run`. No code changed: `VANTHOR_FORGE_RUNS` is still off by default (decision 48),
+  and a stage still runs only with a local provider while decision 5 is open (decision 64).
+
 ### Fixed
 
 - **Review fixes for v0.7 slice 4** (ADR-0022, section 18.12, with nine more decisions,
