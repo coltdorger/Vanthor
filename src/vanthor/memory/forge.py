@@ -278,9 +278,10 @@ RefusalReason = Literal[
     "stage_closed",
     # A plugin of the workspace has a tool with a file tool's name.
     "tool_name_taken",
-    # The agent's model provider is not the mock or a local one, and
-    # whether repository text may be sent to a provider is not decided
-    # (decision 5).
+    # The agent's model provider is not the mock or a local one, and the
+    # repository is not the one a person marked as the sandbox, or was not
+    # when the assignment was approved (decision 5: a hosted provider may
+    # be sent the sandbox repository's text and no other's).
     "provider_not_local",
     # Forge's runs are switched off where the worker runs (decision 7).
     "runs_off",
@@ -598,6 +599,14 @@ class RepoConfig(_Frozen):
     # Never read by an agent. What is read goes to a model provider.
     unreadable: Patterns = ()
     roles: Roles = Roles()
+    # Whether a person marked this repository as the sandbox (ADR-0022,
+    # decision 5, decided 2026-12-01: "yes, sandbox repo only"). Only for
+    # the sandbox may what an agent reads be sent to a model provider that
+    # is not on this machine. False unless a person's own command set it
+    # (``vanthor forge repo sandbox``): a registration never sets it, and
+    # registering a name again starts without it. At most one registered
+    # repository of a workspace has it.
+    sandbox: bool = False
 
     @model_validator(mode="after")
     def _no_repeats(self) -> RepoConfig:
@@ -652,6 +661,11 @@ class Approval(_Frozen):
     protected: tuple[PathPattern, ...] = Field(max_length=MAX_PATTERNS + len(PROTECTED_PATHS))
     unreadable: Patterns = ()
     bounds: Bounds = Bounds()
+    # Whether the repository was marked as the sandbox when this was
+    # approved, and the person was shown that. An approval from before the
+    # mark existed has none. This alone allows nothing: the mark is read
+    # again before every run (:func:`hosted_allowed`).
+    sandbox: bool = False
 
     def all_protected(self) -> tuple[str, ...]:
         """What is protected **now**: today's built-in list, then what the
@@ -674,6 +688,31 @@ class Approval(_Frozen):
             max_total_bytes=min(self.bounds.max_total_bytes, MAX_ASSIGNMENT_BYTES),
             max_fix_rounds=min(self.bounds.max_fix_rounds, MAX_FIX_ROUNDS),
         )
+
+
+def hosted_allowed(repo: ForgeRepo, approval: Approval | None) -> bool:
+    """Whether what an agent reads of ``repo`` may be sent to a model
+    provider that is not on this machine (ADR-0022, decision 5 as the
+    founder decided it: the sandbox repository only).
+
+    ``approval`` is the approval of the assignment that is about to run,
+    or None where there is none yet (the requirement's gate, which is
+    about to store one). Three things must all hold:
+
+    * the repository is registered and **marked as the sandbox now**: a
+      mark a person cleared stops the next run, also in the middle of an
+      assignment;
+    * the assignment **was approved while it was marked**, by a person who
+      was shown that: marking a repository later does not widen an
+      assignment that is under way (what :class:`Approval` is for);
+    * the approval is of **this registration**. A name that was removed
+      and registered again is another registration, and starts unmarked.
+    """
+    if repo.status != "registered" or not repo.config.sandbox:
+        return False
+    if approval is None:
+        return True
+    return approval.sandbox and approval.repo_revision == repo.revision
 
 
 def read_refusal(approval: Approval, path: str) -> tuple[ToolRefusal, str] | None:

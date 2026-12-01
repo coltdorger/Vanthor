@@ -14,6 +14,7 @@ The whole flow with the switch on is
 
 from __future__ import annotations
 
+import argparse
 import ast
 import inspect
 import re
@@ -24,19 +25,22 @@ import pytest
 from tests.forge_helpers import (
     FORGE_SCOPE,
     Calls,
+    approve_draft,
     approved_assignment,
     complete_task,
     make_checkout,
 )
+from vanthor.cli import forge as forge_cli
 from vanthor.cli import forge_run, worker
 from vanthor.cli.policy import known_tools
 from vanthor.config.settings import Settings, env_name
 from vanthor.core.errors import StorageError
 from vanthor.memory import SQLiteSecurityStore
 from vanthor.memory.agents import HAND_BACK_CODES
-from vanthor.memory.forge import FILE_TOOLS, WRITE_TOOL
+from vanthor.memory.forge import FILE_TOOLS, WRITE_TOOL, Changes, RepoConfig
 from vanthor.memory.knowledge import content_hash
 from vanthor.memory.sqlite_agents import SQLiteAgentStore
+from vanthor.memory.sqlite_forge import SQLiteForgeStore
 from vanthor.security.workspace import WorkspacePolicy
 from vanthor.tools import ToolRegistry
 from vanthor.tools.builtin import builtin_registry
@@ -79,7 +83,7 @@ def test_the_four_names_are_tools_only_where_the_switch_is_on(tmp_path):
 
 
 # ================================================================ the worker's side
-def _claimed_planner(tmp_path: Path, name: str = "sandbox"):
+def _claimed_planner(tmp_path: Path, *, name: str = "sandbox"):
     db = tmp_path / "data" / "vanthor.db"
     checkout = make_checkout((tmp_path / f"checkout-{name}").resolve())
     store, assignment = approved_assignment(db, checkout, working=False, start=True, name=name)
@@ -147,13 +151,27 @@ def _agent_with(tmp_path: Path, provider: str | None):
     return db, claim.model_copy(update={"agent": agent})
 
 
-def test_a_stage_runs_only_with_the_mock_provider_or_a_local_one(tmp_path):
-    """Review M2. What a file tool reads is sent to the agent's model
-    provider, and whether repository text may be sent to one is founder
-    decision 5, which is open. The switch alone opens nothing to a
-    provider off this machine."""
-    db = tmp_path / "vanthor.db"
-    agent = _claimed_planner(tmp_path)[3].agent
+HOSTED_OLLAMA = (
+    "http://ollama.example:11434",
+    "https://10.0.0.5:11434",
+    "http://localhost.example:11434",
+    "http://127.0.0.1.example",
+)
+
+
+def test_a_stage_on_a_repository_that_is_not_the_sandbox_runs_only_with_a_local_model(tmp_path):
+    """Review M2, and founder decision 5 as decided on 2026-12-01 ("yes,
+    sandbox repo only"). What a file tool reads is sent to the agent's
+    model provider. For a repository nobody marked as the sandbox, that
+    provider is the mock one or Ollama on this machine, as before the
+    decision: the switch alone opens nothing to a provider off this
+    machine. (The helper's repository is *named* "sandbox". A name marks
+    nothing.)"""
+    db, store, assignment, claim = _claimed_planner(tmp_path)
+    agent = claim.agent
+    repo = store.get_repo(FORGE_SCOPE, "sandbox")
+    assert repo is not None and repo.config.sandbox is False
+    assert assignment.approval is not None and assignment.approval.sandbox is False
 
     def named(provider: str | None):
         return agent.model_copy(
@@ -161,26 +179,279 @@ def test_a_stage_runs_only_with_the_mock_provider_or_a_local_one(tmp_path):
         )
 
     on = {"VANTHOR_FORGE_RUNS": "1"}
-    local = forge_run.provider_refusal
+
+    def local(settings: Settings, who) -> str:
+        # With the approval (the worker, gate 2) and without (gate 1).
+        answers = {
+            forge_run.provider_refusal(settings, who, repo, approval)
+            for approval in (assignment.approval, None)
+        }
+        (answer,) = answers
+        return answer
+
     assert local(settings_for(db, **on), named(None)) == ""
     assert local(settings_for(db, **on), named("mock")) == ""
     assert local(settings_for(db, VANTHOR_PROVIDER="ollama", **on), named(None)) == ""
     for url in ("http://localhost:11434", "http://127.0.0.1:11434", "http://[::1]:11434"):
         assert local(settings_for(db, VANTHOR_OLLAMA_BASE_URL=url, **on), named("ollama")) == ""
-    for url in (
-        "http://ollama.example:11434",
-        "https://10.0.0.5:11434",
-        "http://localhost.example:11434",
-        "http://127.0.0.1.example",
-    ):
+    for url in HOSTED_OLLAMA:
         why = local(settings_for(db, VANTHOR_OLLAMA_BASE_URL=url, **on), named("ollama"))
         assert "not this machine" in why and "decision 5" in why, url
+        assert "repository sandbox is not marked as the sandbox" in why
     for provider in ("anthropic", "router"):
-        assert "decision 5" in local(settings_for(db, **on), named(provider))
+        why = local(settings_for(db, **on), named(provider))
+        assert "decision 5" in why and "only the sandbox repository" in why
+        # It says what a person would do, and no variable is named: there
+        # is no setting for it.
+        assert "`vanthor forge repo sandbox sandbox`" in why and "VANTHOR_" not in why
     # The worker's own provider counts when the agent names none.
     assert "decision 5" in local(settings_for(db, VANTHOR_PROVIDER="anthropic", **on), named(None))
     # And the agent's own wins over the worker's.
     assert local(settings_for(db, VANTHOR_PROVIDER="anthropic", **on), named("mock")) == ""
+
+
+def _marked(repo, approval, *, now: bool, approved: bool):
+    """The registration and the approval as they would be stored with the
+    mark set now, and with it set when the assignment was approved."""
+    return (
+        repo.model_copy(update={"config": repo.config.model_copy(update={"sandbox": now})}),
+        approval.model_copy(update={"sandbox": approved}),
+    )
+
+
+def test_a_hosted_provider_is_allowed_only_for_the_sandbox_as_approved_and_as_it_is_now(
+    tmp_path,
+):
+    """Decision 5, decided: a hosted provider (Anthropic, Ollama on
+    another host, the router) for the sandbox repository only. Three
+    things must hold together: marked now, approved while marked, and the
+    approval is of this registration."""
+    db, store, assignment, claim = _claimed_planner(tmp_path)
+    stored = store.get_repo(FORGE_SCOPE, "sandbox")
+    assert stored is not None and assignment.approval is not None
+    on = {"VANTHOR_FORGE_RUNS": "1"}
+    hosted = [
+        (settings_for(db, **on), "anthropic"),
+        (settings_for(db, **on), "router"),
+        *((settings_for(db, VANTHOR_OLLAMA_BASE_URL=url, **on), "ollama") for url in HOSTED_OLLAMA),
+    ]
+
+    def refusal(settings: Settings, provider: str, repo, approval) -> str:
+        agent = claim.agent.model_copy(
+            update={"config": claim.agent.config.model_copy(update={"provider": provider})}
+        )
+        return forge_run.provider_refusal(settings, agent, repo, approval)
+
+    for settings, provider in hosted:
+        # (a) The sandbox, approved as the sandbox: allowed.
+        repo, approval = _marked(stored, assignment.approval, now=True, approved=True)
+        assert refusal(settings, provider, repo, approval) == ""
+        # Gate 1 has no approval yet: the mark as it is now.
+        assert refusal(settings, provider, repo, None) == ""
+        # (b) Not the sandbox: refused, whatever an approval says.
+        for approved in (False, True):
+            repo, approval = _marked(stored, assignment.approval, now=False, approved=approved)
+            assert "is not marked as the sandbox" in refusal(settings, provider, repo, approval)
+        assert "is not marked as the sandbox" in refusal(settings, provider, repo, None)
+        # Marked after the approval: an assignment under way is not widened.
+        repo, approval = _marked(stored, assignment.approval, now=True, approved=False)
+        why = refusal(settings, provider, repo, approval)
+        assert "was not when this assignment was approved" in why and "decision 5" in why
+        # Another registration of the name (removed, registered again).
+        repo, approval = _marked(stored, assignment.approval, now=True, approved=True)
+        again = repo.model_copy(update={"revision": "f" * 32})
+        assert refusal(settings, provider, again, approval) != ""
+        # A removed repository is nobody's sandbox.
+        gone = repo.model_copy(update={"status": "removed"})
+        assert refusal(settings, provider, gone, approval) != ""
+        assert refusal(settings, provider, gone, None) != ""
+
+
+def _hosted_planner(tmp_path: Path, monkeypatch=None):
+    """A planner's claimed task of an assignment that was approved on the
+    sandbox, with the mark a person's step of the store wrote, and a
+    worker whose provider is Ollama on another host."""
+    db = tmp_path / "data" / "vanthor.db"
+    checkout = make_checkout((tmp_path / "checkout-throwaway").resolve())
+    store, draft = approved_assignment(db, checkout, name="throwaway", approve=False)
+    assert store.mark_sandbox(
+        FORGE_SCOPE, "throwaway", sandbox=True, actor="os:test", confirmation="interactive"
+    )
+    assignment = approve_draft(db, store, draft, start=True, sandbox_shown=True)
+    stage = store.get_stage(FORGE_SCOPE, assignment.id, "planning")
+    assert stage is not None
+    agents = SQLiteAgentStore(db)
+    planner = agents.get_agent(FORGE_SCOPE, "planner")
+    assert planner is not None
+    claim = agents.claim(FORGE_SCOPE, stage.task_id, worker="w", agent_revision=planner.revision)
+    assert claim is not None
+    settings = settings_for(
+        db,
+        VANTHOR_FORGE_RUNS="1",
+        VANTHOR_PROVIDER="ollama",
+        VANTHOR_MODEL="llama3",
+        VANTHOR_OLLAMA_BASE_URL="http://ollama.example:11434",
+    )
+    return db, store, assignment, claim, settings
+
+
+def test_the_worker_sets_up_a_run_with_a_hosted_provider_for_the_sandbox(tmp_path):
+    """(a) The whole of `prepare`, with a provider that is not on this
+    machine: the three tools that read are built for the planner."""
+    db, _store, assignment, claim, settings = _hosted_planner(tmp_path)
+    assert assignment.approval is not None and assignment.approval.sandbox is True
+    registry = ToolRegistry([])
+    run = forge_run.prepare(settings, FORGE_SCOPE, claim, registry)
+    assert run is not None and run.stage == "planning"
+    assert run.tools == frozenset(READ_TOOLS) == frozenset(registry.names())
+    assert "forge.refused" not in [kind for kind, _data in _forge_records(db)]
+    # The switch is still the first thing asked: the mark switches nothing on.
+    with pytest.raises(forge_run.NotRun) as caught:
+        forge_run.prepare(
+            settings.model_copy(update={"forge_runs": False}), FORGE_SCOPE, claim, ToolRegistry([])
+        )
+    assert caught.value.code == "forge_runs_off"
+
+
+def test_a_cleared_mark_stops_the_next_run_of_an_assignment_that_is_under_way(tmp_path):
+    """(c) The mark is read before every run, from the row as it is then.
+    A person who clears it in the middle of an assignment stops the next
+    hosted run: nothing is built, nothing of the checkout is looked at,
+    and the assignment fails with `provider_not_local`."""
+    db, store, assignment, claim, settings = _hosted_planner(tmp_path)
+    before = store.get_repo(FORGE_SCOPE, "throwaway")
+    assert store.mark_sandbox(
+        FORGE_SCOPE, "throwaway", sandbox=False, actor="os:test", confirmation="not_asked"
+    )
+    after = store.get_repo(FORGE_SCOPE, "throwaway")
+    # The registration is the one that was approved: it is the mark alone
+    # that refuses, with its own word.
+    assert before is not None and after is not None and before.revision == after.revision
+    registry = ToolRegistry([])
+    with pytest.raises(forge_run.NotRun) as caught:
+        forge_run.prepare(settings, FORGE_SCOPE, claim, registry)
+    assert caught.value.code == "forge_provider_not_local"
+    assert "is not marked as the sandbox" in str(caught.value) and list(registry.names()) == []
+    kinds = [(kind, data.get("reason"), data.get("refused")) for kind, data in _forge_records(db)]
+    assert kinds[-2:] == [
+        ("forge.refused", "provider_not_local", None),
+        ("forge.stage.failed", "run_refused", "provider_not_local"),
+    ]
+    assert "forge.base.checked" not in [kind for kind, _reason, _refused in kinds]
+    found = store.get_assignment(FORGE_SCOPE, assignment.id)
+    assert found is not None and found.status == "failed"
+
+
+def test_a_cleared_mark_leaves_a_local_run_of_the_same_assignment_alone(tmp_path):
+    """(c), the other half: clearing the mark sends an assignment back to
+    local-only. It does not end one whose model is on this machine."""
+    db, store, _assignment, claim, _settings = _hosted_planner(tmp_path)
+    store.mark_sandbox(
+        FORGE_SCOPE, "throwaway", sandbox=False, actor="os:test", confirmation="not_asked"
+    )
+    registry = ToolRegistry([])
+    run = forge_run.prepare(settings_for(db, VANTHOR_FORGE_RUNS="1"), FORGE_SCOPE, claim, registry)
+    assert run is not None and run.tools == frozenset(READ_TOOLS)
+
+
+def test_a_mark_set_after_the_approval_does_not_widen_that_assignment(tmp_path):
+    """An approval copies what the person was shown, so that a later
+    change does not widen an assignment that is under way. The mark is
+    one more such thing."""
+    db, store, assignment, claim = _claimed_planner(tmp_path, name="later")
+    assert store.mark_sandbox(
+        FORGE_SCOPE, "later", sandbox=True, actor="os:test", confirmation="interactive"
+    )
+    settings = settings_for(
+        db,
+        VANTHOR_FORGE_RUNS="1",
+        VANTHOR_PROVIDER="ollama",
+        VANTHOR_MODEL="llama3",
+        VANTHOR_OLLAMA_BASE_URL="http://ollama.example:11434",
+    )
+    with pytest.raises(forge_run.NotRun) as caught:
+        forge_run.prepare(settings, FORGE_SCOPE, claim, ToolRegistry([]))
+    assert caught.value.code == "forge_provider_not_local"
+    assert "was not when this assignment was approved" in str(caught.value)
+    found = store.get_assignment(FORGE_SCOPE, assignment.id)
+    assert found is not None and found.status == "failed"
+
+
+# ================================================================ decision 5: who sets the mark
+def _calls_of(tree: ast.AST, name: str) -> int:
+    return sum(
+        isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Attribute) and node.func.attr == name)
+            or (isinstance(node.func, ast.Name) and node.func.id == name)
+        )
+        for node in ast.walk(tree)
+    )
+
+
+def test_only_a_persons_command_marks_the_sandbox():
+    """(d) The mark is what lets repository text leave the machine, so it
+    is written in one place, by one command a person types, after a
+    question. Read from the source: nothing else calls the store's
+    method, nothing else writes the field, no tool is handed a way to it,
+    and no setting stands in for it."""
+    callers = {
+        path.relative_to(SRC).as_posix(): _calls_of(
+            ast.parse(path.read_text(encoding="utf-8")), "mark_sandbox"
+        )
+        for path in sorted(SRC.rglob("*.py"))
+    }
+    # Twice in the one command: to set, and to clear.
+    assert {name: count for name, count in callers.items() if count} == {"cli/forge.py": 2}
+    # The one statement that rewrites a registered repository's document
+    # is used by that method and by nothing else.
+    store_source = (SRC / "memory" / "sqlite_forge.py").read_text(encoding="utf-8")
+    assert store_source.count("_SQL_MARK_SANDBOX") == 2
+    method = inspect.getsource(SQLiteForgeStore.mark_sandbox)
+    assert "_SQL_MARK_SANDBOX" in method and "FORGE_REPO_SANDBOX" in method
+    # Setting it asks a person first. (Clearing narrows, and asks nothing.)
+    command = inspect.getsource(forge_cli._repo_sandbox)
+    assert command.index("_confirmed(") < command.index("sandbox=True")
+    # What a tool is handed (the protocol `Changes`) has no way to it, and
+    # nothing under forge/, agents/, tools/, runtime/ or plugins/ names it.
+    assert not hasattr(Changes, "mark_sandbox")
+    for package in ("forge", "agents", "tools", "runtime", "plugins", "gateway"):
+        for path in sorted((SRC / package).rglob("*.py")):
+            text = path.read_text(encoding="utf-8")
+            assert "mark_sandbox" not in text and "hosted_allowed" not in text, path
+    # The file tools and the rest of forge/ know nothing of the mark at all.
+    for path in sorted((SRC / "forge").rglob("*.py")):
+        assert "sandbox" not in path.read_text(encoding="utf-8").lower(), path
+    # No setting: the answer to decision 5 is not something `.env` holds.
+    assert not [name for name in Settings.model_fields if "sandbox" in name or "hosted" in name]
+    example = (REPO / ".env.example").read_text(encoding="utf-8")
+    assert not re.findall(r"^\s*#?\s*VANTHOR_\w*(SANDBOX|HOSTED)\w*\s*=", example, re.MULTILINE)
+    # The worker never marks anything: it only asks.
+    for module in (forge_run, worker):
+        assert "mark_sandbox" not in inspect.getsource(module)
+
+
+def test_a_registration_never_marks_the_sandbox(tmp_path):
+    """(d) Neither the store's registration nor the command's: `repo add`
+    has no option for it, and a document that claims the mark is not
+    stored."""
+    db = tmp_path / "data" / "vanthor.db"
+    checkout = make_checkout((tmp_path / "checkout-x").resolve())
+    store, _draft = approved_assignment(db, checkout, name="first", approve=False)
+    with pytest.raises(StorageError, match="does not mark a repository as the sandbox"):
+        store.register_repo(
+            FORGE_SCOPE,
+            "second",
+            path=str(tmp_path / "elsewhere"),
+            config=RepoConfig(sandbox=True),
+            actor="os:test",
+            confirmation="preapproved",
+        )
+    assert store.get_repo(FORGE_SCOPE, "second") is None
+    parser = argparse.ArgumentParser()
+    forge_cli.add_parser(parser.add_subparsers(dest="command"))
+    with pytest.raises(SystemExit):
+        parser.parse_args(["forge", "repo", "add", "x", "--path", "checkout", "--sandbox"])
 
 
 def test_a_stages_task_is_not_run_for_an_agent_whose_model_is_elsewhere(tmp_path):

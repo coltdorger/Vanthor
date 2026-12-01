@@ -8,6 +8,12 @@ file tools at all is decision 7, and it is the founder's):
 * ``forge repo add`` registers a dedicated checkout: which directory, which
   paths under it may ever be written, which agents work on it. It shows
   what it would store and asks.
+* ``forge repo sandbox`` marks one registered repository of the workspace
+  as the sandbox, or takes the mark away (``--clear``). Only an assignment
+  on the sandbox may run with a hosted model provider (the founder's
+  decision 5, 2026-12-01: "yes, sandbox repo only"). It shows what the
+  mark means and asks: it is a person's consent, stored with an audit
+  record, and no setting, no registration and no tool can give it.
 * ``forge assign create`` stores a requirement, from a file a person names,
   as a draft. ``forge assign approve`` shows the requirement, the
   repository, the commit the checkout is at, the agents and the bounds, and
@@ -86,7 +92,7 @@ from pydantic import ValidationError
 
 from vanthor.cli import security
 from vanthor.cli.approval import confirm
-from vanthor.cli.forge_run import RUNS_OFF, SWITCH, provider_refusal
+from vanthor.cli.forge_run import LOCAL_ONLY, RUNS_OFF, SWITCH, provider_refusal
 from vanthor.cli.worker import read_store as read_agents
 from vanthor.config.settings import Settings
 from vanthor.core.errors import StorageError
@@ -121,6 +127,7 @@ from vanthor.memory.forge import (
     Review,
     Roles,
     Stage,
+    hosted_allowed,
     is_within,
     paths_overlap,
     plan_hash,
@@ -175,6 +182,15 @@ _SWITCHED_OFF = (
     "now stays `approved` and is never started: cancel it and create it again once runs "
     "are on."
 )
+
+
+# What a repository's sheet says about decision 5 (decided 2026-12-01:
+# "yes, sandbox repo only"), at `repo show` and before both approvals.
+_SANDBOX_YES = (
+    "yes: what an assignment's agents read here may be sent to a hosted model provider "
+    "(ADR-0022, decision 5)"
+)
+_SANDBOX_NO = f"no: an assignment here {LOCAL_ONLY}"
 
 
 class _UsageError(Exception):
@@ -246,6 +262,27 @@ def _add_repo_parser(groups: argparse._SubParsersAction[argparse.ArgumentParser]
     show.add_argument("repo", metavar="NAME")
     for parser in (listing, show):
         parser.add_argument("--json", action="store_true", help="print JSON")
+
+    sandbox = verbs.add_parser(
+        "sandbox",
+        help="mark a registered repository as the sandbox of this workspace (shows what "
+        "that means and asks first), or take the mark away with --clear. Only an "
+        "assignment on the sandbox may run with a hosted model provider, which is then "
+        "sent what its agents read (ADR-0022, decision 5); every other repository runs "
+        "only with the mock provider or Ollama on this machine. One per workspace",
+    )
+    sandbox.add_argument("repo", metavar="NAME")
+    sandbox.add_argument(
+        "--clear",
+        action="store_true",
+        help="take the mark away: from the next run on, also of an assignment that is "
+        "under way, nothing of this repository is sent to a hosted provider",
+    )
+    sandbox.add_argument(
+        "--yes",
+        action="store_true",
+        help="confirm without being asked (needed when there is no terminal)",
+    )
 
     remove = verbs.add_parser(
         "remove",
@@ -406,6 +443,8 @@ def run(
                 return _repo_add(args, settings, out, err, stdin)
             if args.forge_action == "remove":
                 return _repo_remove(args, settings, out)
+            if args.forge_action == "sandbox":
+                return _repo_sandbox(args, settings, out, err, stdin)
             return _repo_view(args, settings, out, err)
         if args.forge_action == "create":
             return _create(args, settings, out, err)
@@ -531,6 +570,7 @@ def _repo_lines(name: str, path: str, config: RepoConfig, status: str = "") -> l
         "                (never writable, even inside a writable pattern)",
         f"  unreadable:   {listed(config.unreadable, '(none added)')}",
         f"  agents:       {', '.join(roles) if roles else '(none: an assignment names its own)'}",
+        f"  sandbox:      {_SANDBOX_YES if config.sandbox else _SANDBOX_NO}",
     ]
 
 
@@ -546,6 +586,7 @@ def _repo_json(repo: ForgeRepo | InvalidRow) -> dict[str, object]:
         "protected": list(repo.config.all_protected()),
         "protected_builtin": list(PROTECTED_PATHS),
         "unreadable": list(repo.config.unreadable),
+        "sandbox": repo.status == "registered" and repo.config.sandbox,
         **{role: agent or None for role, agent in repo.config.roles.named()},
         "revision": repo.revision,
         "created_at": repo.created_at.isoformat(),
@@ -654,6 +695,105 @@ def _repo_remove(args: argparse.Namespace, settings: Settings, out: TextIO) -> i
     return EXIT_OK
 
 
+def _repo_sandbox(
+    args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
+) -> int:
+    """Mark a repository as the sandbox, or take the mark away. The mark
+    is the founder's decision 5 made concrete: "yes, sandbox repo only".
+
+    Setting it widens what may leave the machine, so it shows what it
+    means and asks, like a registration. Clearing it only narrows, so it
+    asks nothing, like ``repo remove``."""
+    path, scope = settings.database_path(), settings.scope()
+    found = _stored_repo(settings, args.repo)
+    if found is None:
+        raise StorageError(f"there is no repository {args.repo} for {scope}")
+    if isinstance(found, InvalidRow) or found.status != "registered":
+        raise StorageError(
+            f"repository {args.repo} is not a registered repository this VANTHOR can read: "
+            "only a registered repository is, or stops being, the sandbox"
+        )
+    if args.clear:
+        if not found.config.sandbox:
+            print(
+                terminal_safe(
+                    f"Nothing to change: repository {found.name} is not marked as the sandbox."
+                ),
+                file=out,
+            )
+            return EXIT_OK
+        open_store(path).mark_sandbox(
+            scope, found.name, sandbox=False, actor=security.actor(), confirmation="not_asked"
+        )
+        print(
+            terminal_safe(
+                f"Repository {found.name} is not the sandbox any more. From the next run on, "
+                f"also of an assignment that is under way, an assignment on it {LOCAL_ONLY}: "
+                "a run that would use another provider is refused, and a planner's or a "
+                "coder's assignment fails with it."
+            ),
+            file=out,
+        )
+        return EXIT_OK
+    if found.config.sandbox:
+        print(
+            terminal_safe(
+                f"Nothing to change: repository {found.name} is already marked as the sandbox."
+            ),
+            file=out,
+        )
+        return EXIT_OK
+    # Said before the question. The store looks again under its lock.
+    reader = read_store(path)
+    for other in () if reader is None else reader.list_repos(scope):
+        if (
+            isinstance(other, ForgeRepo)
+            and other.status == "registered"
+            and other.name != found.name
+            and other.config.sandbox
+        ):
+            raise StorageError(
+                f"repository {other.name} is the sandbox of {scope}, and a workspace has "
+                f"one: `vanthor forge repo sandbox {other.name} --clear` takes its mark "
+                "away first"
+            )
+    for line in (
+        *_repo_lines(found.name, found.path, found.config)[:-1],
+        "  Marking this repository as the sandbox means: for an assignment approved on it "
+        "from now on, an agent may use a model provider that is not on this machine (the "
+        "Anthropic provider, Ollama on another host, the router). Every file such an agent "
+        "reads here, except what is unreadable, and every diff its reviewer is shown, is "
+        "then sent to that provider. That can't be taken back once it is sent.",
+        "  Mark only a throwaway repository with nothing of value in it. Never an "
+        "employer's code, and not VANTHOR's own repository: the founder's decision "
+        "(ADR-0022, decision 5, 2026-12-01) is the sandbox repository only.",
+        f"  It switches nothing on: runs still need {SWITCH}, a stored policy rule and "
+        "both approvals. `--clear` takes the mark away, and the next run is local again.",
+    ):
+        print(terminal_safe(line), file=err)
+    method = _confirmed(
+        f"Mark repository {found.name} as the sandbox of {scope}, whose text may be sent "
+        "to a hosted model provider?",
+        args,
+        stdin,
+        err,
+    )
+    if method is None:
+        return EXIT_FAILED
+    open_store(path).mark_sandbox(
+        scope, found.name, sandbox=True, actor=security.actor(), confirmation=method
+    )
+    print(
+        terminal_safe(
+            f"Repository {found.name} is the sandbox of {scope}. An assignment approved on "
+            "it from now on may run with a hosted model provider. One that is already "
+            "approved stays local: cancel it and create it again."
+        ),
+        file=out,
+    )
+    return EXIT_OK
+
+
 def _stored_repo(settings: Settings, name: str) -> ForgeRepo | InvalidRow | None:
     """The stored row with this name, valid or not, or None."""
     store = read_store(settings.database_path())
@@ -680,6 +820,7 @@ def _repo_view(args: argparse.Namespace, settings: Settings, out: TextIO, err: T
                 if isinstance(repo, InvalidRow)
                 else f"  {repo.name:<20} {repo.status:<11} {len(repo.config.writable)} "
                 f"writable pattern(s)  {repo.path}"
+                + ("  (the sandbox)" if repo.status == "registered" and repo.config.sandbox else "")
             )
             print(terminal_safe(line), file=out)
         return EXIT_OK
@@ -978,6 +1119,13 @@ def _print_assignment(
             "  writable:     " + (", ".join(approval.writable) or "(nothing)"),
             "  protected:    " + ", ".join(approval.protected),
             "  unreadable:   " + (", ".join(approval.unreadable) or "(none added)"),
+            "  sandbox:      "
+            + (
+                "approved as the sandbox: a hosted model provider may be used while the "
+                "repository stays marked"
+                if approval.sandbox
+                else f"not approved as the sandbox: it {LOCAL_ONLY}"
+            ),
         ]
     if assignment.status == "cancelled":
         when = (
@@ -1402,11 +1550,15 @@ def _approve(
     start = settings.forge_runs
     planner = assignment.config.roles.planner
     if start:
-        # Decision 5 is open too: what the planner reads goes to its model
-        # provider. Said here, before the question, and not only by the
-        # worker afterwards, which would fail the assignment for it.
+        # Decision 5 (decided: the sandbox repository only): what the
+        # planner reads goes to its model provider. Said here, before the
+        # question, and not only by the worker afterwards, which would
+        # fail the assignment for it. There is no approval yet, so the
+        # mark is the row's, as the sheet below prints it. (A reviewer is
+        # not asked about here: a review that is refused fails nothing,
+        # decision 76. The worker asks for it like for every stage.)
         for role, agent in agents:
-            elsewhere = provider_refusal(settings, agent) if role != "reviewer" else ""
+            elsewhere = provider_refusal(settings, agent, repo, None) if role != "reviewer" else ""
             if elsewhere:
                 raise StorageError(f"{elsewhere}. Nothing was approved")
     starting = (
@@ -1421,7 +1573,8 @@ def _approve(
     for line in (
         # The repository as registered, without the agents it defaults to:
         # the assignment's own are above.
-        *_repo_lines(repo.name, repo.path, repo.config)[1:-1],
+        *_repo_lines(repo.name, repo.path, repo.config)[1:-2],
+        f"  sandbox:      {_SANDBOX_YES if repo.config.sandbox else _SANDBOX_NO}",
         f"  base commit:  {_at(checked)}",
         *(_agent_line(role, agent) for role, agent in agents),
         f"  bounds:       at most {MAX_FILES} files, {MAX_FILE_BYTES} bytes a file, "
@@ -1468,6 +1621,9 @@ def _approve(
         digest_key=key,
         # As the sheet said, and as the setting was read before the question.
         start=start,
+        # What the sheet said of the mark. The store keeps it only if the
+        # row still has it.
+        sandbox_shown=repo.config.sandbox,
     )
     print(
         terminal_safe(
@@ -1651,7 +1807,14 @@ def _plan_approve(
             + ("does not exist" if coder is None else "is disabled")
             + ": nothing was approved"
         )
-    elsewhere = provider_refusal(settings, coder)
+    reader = read_store(path)
+    repo = None if reader is None else reader.get_repo(scope, assignment.repo)
+    if repo is None or repo.status != "registered":
+        raise StorageError(
+            f"repository {assignment.repo} is not registered (any more): nothing was approved"
+        )
+    # Decision 5, with the mark as it is now and as gate 1 stored it.
+    elsewhere = provider_refusal(settings, coder, repo, approval)
     if elsewhere:
         raise StorageError(f"{elsewhere}. Nothing was approved")
     root = Path(approval.checkout)
@@ -1674,6 +1837,7 @@ def _plan_approve(
     for line in (
         f"  checkout:     {approval.checkout}",
         "  writable:     " + (", ".join(approval.writable) or "(nothing)"),
+        f"  sandbox:      {_SANDBOX_YES if hosted_allowed(repo, approval) else _SANDBOX_NO}",
         _agent_line("coder", coder),
         f"  bounds:       at most {bounds.max_files} files, {bounds.max_file_bytes} bytes a "
         f"file, {bounds.max_total_bytes} bytes in all, {MAX_WRITES} writes",

@@ -100,6 +100,7 @@ from vanthor.memory.audit import (
     FORGE_REFUSED,
     FORGE_REPO_REGISTERED,
     FORGE_REPO_REMOVED,
+    FORGE_REPO_SANDBOX,
     FORGE_REVIEW_QUEUED,
     FORGE_REVIEW_SHOWN,
     FORGE_REVIEW_SKIPPED,
@@ -221,6 +222,21 @@ _SQL_REGISTER_AGAIN = (
     "UPDATE forge_repos SET status = 'registered', path = ?, config = ?, revision = ?, "
     "updated_at = ? "
     "WHERE user_id = ? AND workspace_id = ? AND name = ? AND status = 'removed'"
+)
+# Setting or clearing the sandbox mark (decision 94). The one statement
+# that rewrites the document of a registered repository, and it is handed
+# the stored document with that one field changed. It leaves ``revision``
+# alone on purpose: the mark is no part of what an approval's revision
+# binds, and is read again before every run instead (decision 96).
+_SQL_MARK_SANDBOX = (
+    "UPDATE forge_repos SET config = ?, updated_at = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND name = ? AND status = 'registered'"
+)
+# The documents of the workspace's other registered repositories: at most
+# one of them is the sandbox.
+_SQL_REGISTERED_CONFIGS = (
+    "SELECT CAST(name AS BLOB), CAST(config AS BLOB) FROM forge_repos "
+    "WHERE user_id = ? AND workspace_id = ? AND status = 'registered' AND name != ?"
 )
 _SQL_REMOVE_REPO = (
     "UPDATE forge_repos SET status = 'removed', revision = ?, updated_at = ? "
@@ -608,6 +624,13 @@ class SQLiteForgeStore:
                 "a repository's name must be 1 to 64 letters, digits, dots, dashes or "
                 "underscores, and start with a letter or a digit"
             )
+        if config.sandbox:
+            # Decision 95. The mark is a consent of its own, about what a
+            # checkout holds, with its own question and its own record.
+            raise StorageError(
+                "a registration does not mark a repository as the sandbox: `vanthor forge "
+                f"repo sandbox {name}` does, once it is registered"
+            )
         key = (scope.user_id, scope.workspace_id)
         document = config.model_dump_json()
         with self._database.transaction(write=True) as connection:
@@ -701,6 +724,77 @@ class SQLiteForgeStore:
                     # The name was matched against a stored row, and may be
                     # one no command would have stored.
                     data={"repo": name if _NAME.fullmatch(name) else "(not a name)"},
+                ),
+                now,
+            )
+            return True
+
+    def mark_sandbox(
+        self, scope: Scope, name: str, *, sandbox: bool, actor: str, confirmation: str
+    ) -> bool:
+        """Mark a registered repository as the sandbox of its workspace, or
+        take the mark away, by a person's decision and with its record.
+        False when there is nothing to change. Raises :class:`StorageError`.
+
+        The founder's answer to decision 5 of ADR-0022 (2026-12-01) is
+        "yes, sandbox repo only": what an agent reads of a repository may
+        be sent to a hosted model provider only if a person marked that
+        repository as the sandbox. This is where the mark is written, and
+        ``cli/forge.py`` is its one caller.
+
+        * **Only a registered repository** can be marked, and the row must
+          be one that can be read.
+        * **At most one per workspace.** Marking a second is refused, and
+          names the first: the mark is not moved silently.
+        * **The revision stays.** Assignments that are under way are not
+          refused as ``registration_changed`` by this. They do not need to
+          be: every run asks :func:`vanthor.memory.forge.hosted_allowed`,
+          with the row as it is then.
+        * **Registering the name again does not bring it back**
+          (:meth:`register_repo` writes a document without it).
+        """
+        key = (scope.user_id, scope.workspace_id)
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            repo = _get_repo(connection, scope, name)
+            if repo is None:
+                raise StorageError(f"there is no repository {name} for {scope}")
+            if repo.status != "registered":
+                raise StorageError(
+                    f"repository {name} is not registered (any more): only a registered "
+                    "repository is, or stops being, the sandbox"
+                )
+            if repo.config.sandbox == sandbox:
+                return False
+            if sandbox:
+                for other, document in connection.execute(
+                    _SQL_REGISTERED_CONFIGS, (*key, name)
+                ).fetchall():
+                    try:
+                        marked = RepoConfig.model_validate_json(_shown(document)).sandbox
+                    except ValueError:
+                        # A row that can't be read is no repository an
+                        # assignment runs on, so it is no sandbox either.
+                        continue
+                    if marked:
+                        raise StorageError(
+                            f"repository {_shown(other)} is the sandbox of {scope}, and a "
+                            "workspace has one: `vanthor forge repo sandbox "
+                            f"{_shown(other)} --clear` takes its mark away first"
+                        )
+            document = repo.config.model_copy(update={"sandbox": sandbox}).model_dump_json()
+            changed = connection.execute(
+                _SQL_MARK_SANDBOX, (document, _stamp(now), *key, name)
+            ).rowcount
+            if changed != 1:  # pragma: no cover - it was registered under this write lock
+                raise StorageError(f"repository {name} disappeared while it was marked")
+            append_record(
+                connection,
+                scope,
+                AuditEntry(
+                    type=FORGE_REPO_SANDBOX,
+                    actor=actor,
+                    data={"repo": name, "sandbox": sandbox, "confirmation": confirmation},
                 ),
                 now,
             )
@@ -829,6 +923,7 @@ class SQLiteForgeStore:
         confirmation: str,
         digest_key: bytes | None = None,
         start: bool = False,
+        sandbox_shown: bool = False,
     ) -> Assignment:
         """Approve a draft, by a person's decision.
 
@@ -846,6 +941,13 @@ class SQLiteForgeStore:
         check fails: what the step wrote is undone, and a ``forge.refused``
         record with the reason is written in its place. Raises
         :class:`StorageError` for an assignment that does not exist.
+
+        ``sandbox_shown``: the person was shown that the repository is
+        marked as the sandbox (decision 5). The approval stores the mark
+        only if that is so **and** the row still has it under the write
+        lock: never more than was shown, and never more than is stored.
+        (The mark does not change the registration's revision, so the
+        revision can't stand in for it.)
 
         Without ``start`` approving queues nothing, and the assignment is
         ``approved`` (ADR-0022, decision 23): what a command does while
@@ -879,6 +981,7 @@ class SQLiteForgeStore:
                         digest_key=digest_key,
                         now=now,
                         start=start,
+                        sandbox_shown=sandbox_shown,
                     )
             except ForgeRefused as exc:
                 refusal = exc
@@ -910,6 +1013,7 @@ class SQLiteForgeStore:
         digest_key: bytes | None,
         now: datetime,
         start: bool = False,
+        sandbox_shown: bool = False,
     ) -> Assignment:
         what = f"assignment {assignment_id}"
         try:
@@ -994,6 +1098,7 @@ class SQLiteForgeStore:
                 writable=repo.config.writable,
                 protected=repo.config.all_protected(),
                 unreadable=repo.config.unreadable,
+                sandbox=sandbox_shown and repo.config.sandbox,
             )
         except ValidationError as exc:
             raise ForgeRefused(
@@ -1072,6 +1177,9 @@ class SQLiteForgeStore:
                     "chars": len(text),
                     "confirmation": confirmation,
                     **({"task": task_id} if task_id else {}),
+                    # Named only where it is so: this assignment's runs may
+                    # use a hosted provider while the mark stays.
+                    **({"sandbox": True} if approval.sandbox else {}),
                     **_requirement_digest(digest_key, text),
                 },
             ),

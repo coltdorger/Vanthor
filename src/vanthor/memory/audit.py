@@ -139,6 +139,11 @@ KNOWLEDGE_PROPOSAL_REJECTED = "knowledge.proposal_rejected"
 # undone.
 FORGE_REPO_REGISTERED = "forge.repo.registered"
 FORGE_REPO_REMOVED = "forge.repo.removed"
+# A person marked a repository as the sandbox, or took the mark away
+# (ADR-0022, decision 5 as decided on 2026-12-01: only the sandbox
+# repository's text may be sent to a hosted model provider). The name,
+# which of the two, and how it was confirmed.
+FORGE_REPO_SANDBOX = "forge.repo.sandbox"
 FORGE_ASSIGNMENT_CREATED = "forge.assignment.created"
 FORGE_ASSIGNMENT_APPROVED = "forge.assignment.approved"
 FORGE_ASSIGNMENT_CANCELLED = "forge.assignment.cancelled"
