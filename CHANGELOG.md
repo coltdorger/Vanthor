@@ -8,6 +8,56 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Fixed
 
+- **Review fixes for v0.7 slice 4** (ADR-0022, section 18.12, with nine more decisions,
+  85 to 93; 85 is marked for the founder). None of this was released, and all of it is
+  behind `VANTHOR_FORGE_RUNS`, which is off by default.
+  - **An assignment no longer fails with `cost_limit` because of a reservation.** What
+    settled runs were charged and what a run that has not ended holds are two sums. Only
+    the first can reach the limit. A run that finds the rest held waits
+    (`forge_cost_held`, handed back by the queue), and a dead run's reservation stops
+    counting against the assignment when it expires. `forge assign show` prints both
+    amounts (`cost_held` beside `cost_counted` in `--json`).
+  - **`forge assign show` and the worker's "is ready, verdict: ..." line compare the
+    verdict with the files as they are now**, as `forge show` does: after an edit all
+    three say `not fully shown`.
+  - **A reviewer no run can be set up for** (a missing key, a provider that can't be
+    built) no longer leaves the assignment `reviewing` for ever: the review ends as
+    `none` (`reviewer_unopened`) and the change set is `ready`.
+  - **A secret of several lines is not sent to the reviewer.** A file in whose diff a
+    line of a secret would still stand is not shown at all, and the verdict is then
+    `not fully shown`.
+  - The 24,000-character bound is measured on the diff as it is sent, behind its gutter.
+  - A lone carriage return (and every other line break) in what a reviewer is shown gets
+    a gutter of its own.
+  - A task whose stage can't be confirmed (the forge tables can't be read) is handed
+    back and looked at again, never run as an ordinary task with its agent's own tools.
+    A refusal of a reviewer's task before its store is open sets off no trigger.
+  - Cancelling an assignment under review, and failing one there for the cost limit,
+    write the review's ending: `forge show` no longer says "queued or running".
+
+- **Review fixes for v0.7 slice 2** (ADR-0022, section 16.11). None of this was released,
+  and no run could reach any of it: the file tools are switched on for nobody.
+  - **A file below a directory whose name is on the unreadable list could be read by its
+    full path** (`.envs/.production/.postgres`, `config/.env.d/db`). A list that takes
+    away is now asked about every directory on the way to a path: a denied name closes
+    everything below it, for reading, searching, listing and writing.
+  - The same for protected paths: nothing is created below a protected name
+    (`pyproject.toml/setup.py`), and a protected directory's name is not created as a file.
+  - `forge export --sha256 ""` is refused: a hash that is given binds.
+  - `forge export` no longer says the patch is a diff against the approved commit. It is
+    a diff from each file as it was at the assignment's first write, and nothing has
+    checked the commit then.
+  - A passage edit counts occurrences that overlap, and refuses a passage that stands at
+    two places.
+  - The data directory is resolved before it is compared with a checkout, and must be
+    absolute.
+  - A refused replacement of a file makes no directory.
+  - `COM0`, `LPT0` and the superscript-digit device names are refused in a path.
+  - `forge export` looks for a symbolic link at its destination before it writes, on every
+    platform: Windows has no `O_NOFOLLOW` and would create a file through one.
+  - The forge tests on Windows: fixtures write `\n` as `\n`, and the cases that need
+    POSIX's `dir_fd` are skipped there by name while every test still runs the fallback.
+
 - **Review fixes for v0.6 slice 4** (ADR-0021, section 18.10). None of this was released.
   - **A proposal could spell a redacted secret plainly.** Secrets were removed from the raw
     answer, and the proposal was then put in a document's form, which folds fullwidth
@@ -88,6 +138,19 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Changed
 
+- **`forge export` needs `--sha256`** with the hash `forge show` printed (ADR-0022,
+  decision 44, now 58). It was optional while nothing could write between `show` and
+  `export`. It says "a diff against commit BASE" again, but only for an assignment whose
+  checkout was read again before its first write, and it says that an uncommitted edit
+  would not have been noticed.
+- **A file is written only for an assignment in `working`** whose checkout was found at
+  the approved commit (was: `approved`, in slice 2, where nothing could call the tool).
+- **`plugins enable` refuses a plugin that declares a tool named `repo_list`,
+  `repo_read`, `repo_search` or `repo_write`** (decision 47), and no stage of an
+  assignment runs beside a plugin's tool with one of those names.
+- `forge assign show` and `assign create --help` say that an assignment's cost limit is
+  stored and not enforced in this version.
+
 - **An agent with a budget of its own can be delegated to** (slice 1 refused it with
   `target_budget`, and held a queued task whose agent was given a budget afterwards). Its
   delegated runs are now counted against both budgets. An agent's own budget therefore
@@ -100,6 +163,176 @@ All notable changes to VANTHOR are documented here. The format follows
   turn, and quotes every delegated answer it is shown (it quoted the first).
 
 ### Added
+
+- **v0.7 slice 4: review as verification, and the cost limit** (ADR-0022, section 18,
+  with fourteen more decisions, 71 to 84; settles decision 61). **Behind the same switch
+  as slice 3** (`VANTHOR_FORGE_RUNS`, off by default), with the same policy rule and the
+  same local-provider rule. It has run with scripted providers only.
+  - When the coder's stage ends with a change set, the same write queues a task for the
+    assignment's reviewer, and the assignment is `reviewing` (a new state) until that
+    task is over. Never the agent that planned or wrote the change, and never one that
+    is off.
+  - The reviewer's run has **no tool**. It is shown the approved requirement and a diff
+    the harness makes from the change set (10 lines of context, at most 24,000
+    characters, each file whole or not at all), both framed as untrusted data behind a
+    gutter. Its verdict line must carry a token chosen after the work was written.
+  - The verdict (`accepted`, `rejected`, `unsure`) is stored with the assignment and
+    printed by `forge show` and `forge assign show` (`review` in `--json`). **It decides
+    nothing**: a rejected change set is as ready as an accepted one. A verdict that is
+    not about every file of the change set as it is on disk is printed as `not fully
+    shown`. A missing or garbled verdict line is `unsure`, never `accepted`.
+  - **A review that can't be made holds nothing back**: the assignment is `ready` with
+    the verdict `none` and a reason (the reviewer was off, the diff could not be shown,
+    its task failed or was not run).
+  - **`forge assign create --cost-limit` is enforced.** Every stage's run reserves
+    against it in the usage ledger (`usage_runs.assignment_id`), under the same lock as
+    every other budget. An assignment that reaches it fails with `cost_limit`, in
+    whatever stage, and `plan approve` is refused once it is reached. It needs a price
+    for every model that may answer (`no_price`), and can be passed by one model call.
+    `assign show` prints what the runs have taken (`cost_counted` in `--json`).
+  - Migration 18: the table `forge_reviews` and the column `usage_runs.assignment_id`. A
+    version 17 database is read as it is by a command that only looks.
+  - Audit: `forge.review.queued`, `forge.review.shown`, `forge.review.verdict`,
+    `forge.review.skipped`. None holds the token, a path, a line of the diff or the
+    reviewer's reason.
+  - Tests: `provider_not_local` is now tested end to end through `agents run-due`
+    (issue #86).
+
+- **v0.7 slice 3: the dry run, switched off by default** (ADR-0022, section 17, with
+  fifteen more decisions, 48 to 62). A planner writes a plan, a person approves it, and a
+  coder writes files in the checkout, through the ordinary worker. **All of it does
+  nothing unless `VANTHOR_FORGE_RUNS` is set, and it is not by default**: whether a model
+  gets file tools at all is the founder's decision 7, which is still open. It has run with
+  the scripted mock provider only.
+  - `VANTHOR_FORGE_RUNS` (`Settings.forge_runs`, default off). With it off the four file
+    tools are not tools, an approval queues nothing, a plan can't be approved and the
+    worker runs no task of an assignment. With it on a write still needs the tool given
+    to the agent, a stored policy rule, `VANTHOR_ALLOWED_TOOLS` and `--approve repo_write`.
+  - **Review fixes** (ADR-0022, section 17.11, decisions 63 to 70). The four file tools
+    are in no workspace's default policy: each needs `vanthor policy allow`, and naming
+    them in `VANTHOR_ALLOWED_TOOLS` is no longer enough. A stage runs only with the mock
+    provider or Ollama at a loopback address while the founder's decision 5 is open
+    (`provider_not_local`, at both gates and in the worker). A write is bound to the
+    stage's task, its lease token and a look at the checkout made for that run (column
+    `checked_run`, in migration 17, which is unreleased). A refused run fails its
+    assignment and its task is not retried (`TaskOutcome.final`). The reading tools stop
+    at their next call after a cancel or `repo remove`. A planning run checks the commit
+    too. Gate 2 binds the coder's revision. A coder that wrote nothing fails its stage
+    (`no_changes`). The planner's answer is read as bytes. `prepare` opens nothing that
+    writes for an ordinary task. With the switch off again, stored file tools and rules
+    are tolerated and marked in `policy show`.
+  - With it on, `forge assign approve` queues one task for the planner in the write that
+    approves (`planning`). Its objective frames the requirement as data with a token
+    chosen for that task.
+  - `forge plan show` and `forge plan approve` (gate 2): the planner's stored answer,
+    printed as a model's text behind the gutter with its SHA-256, approved by a person
+    with `--yes --sha256` or on a terminal. An answer that is empty, longer than 8,000
+    characters or holds characters a terminal does not draw fails the stage: it is never
+    cut or cleaned.
+  - The worker gives a stage's task the file tools of that one assignment (three that read
+    for the planner, four for the coder) and no other tool. A task is a stage's only if
+    the approval's write queued it.
+  - **Before every run that may write, the checkout's commit is read again** (read-only,
+    no git). Another commit starts no run (`checkout_moved`), and the store refuses every
+    write until that look is recorded (`forge.base.checked`).
+  - New states `planning`, `plan_ready`, `working`, `ready`, `failed`, moved by the store
+    from its own rows after a task ended. New records `forge.plan.ready`,
+    `forge.plan.approved`, `forge.base.checked`, `forge.stage.completed`,
+    `forge.stage.failed`. Migration 17 adds one table, `forge_stages`, and changes none. A
+    version 16 database is read as it is by a command that only looks.
+  - `assign show` names each stage's task and whether the checkout was read again.
+
+- **v0.7 slice 2: the change set and the file tools, built dark** (ADR-0022, section 16,
+  with twelve more decisions, 36 to 47). **No model can write a file yet**: nothing calls
+  the function that builds the tools, they are in no registry, and no agent can be given
+  one. Whether a model gets file tools at all is the founder's decision 7.
+  - Four tools for one approved assignment, in `forge/tools.py`: `repo_list`, `repo_read`,
+    `repo_search` (a literal text, never a pattern) and `repo_write` (a whole file, or one
+    exact passage, with the SHA-256 the model last read). No delete, rename or move.
+  - **Path confinement**, every rule a refusal and none a repair. A path is relative and
+    spelled in ASCII letters, digits, `.`, `_` and `-`. A part that is `.git`, in any
+    case, is refused before any pattern, for reading too. A built-in list of paths that
+    are never read (`.env*`, keys, certificates), plus `--unreadable`. Protected paths
+    from today's built-in list and the approval's, in any case. Writing is default-deny.
+  - **No symbolic link is followed, anywhere on the way** (`forge/files.py`): each part is
+    opened from the directory before it with `O_NOFOLLOW`, and what was opened must be a
+    regular file with one name. Where a platform can't do that, each part is looked at
+    and then opened. Not run on Windows.
+  - **The change set**: every write is a `forge_changes` row with the hash before and
+    after, in one step with its `forge.file.written` record and the file. A file that is
+    not what the model read, or not what the change set last recorded, refuses the write.
+    Bounds: 200,000 bytes per file, 40 files, 1,000,000 bytes and 400 writes per
+    assignment. A refusal leaves `forge.refused` with a word and never the path.
+  - `vanthor forge changes ID`, `forge show ID` and `forge export ID --to FILE
+    [--sha256 HASH]`. The diff is built by the harness with `difflib`, in the format `git
+    apply` reads, and printed as untrusted text: made safe, a gutter on every row, a fresh
+    token in the delimiter lines. `show` prints the patch's SHA-256 with it and `export
+    --sha256` writes that patch or nothing: only to a new file, never inside the checkout
+    or the data directory, recorded as `forge.patch.exported`. A file that changed outside
+    VANTHOR is named and nothing is exported.
+  - Migration 16: `forge_changes`. Nothing existing changes, and a version 15 database is
+    read as it is by a command that only looks.
+  - `vanthor audit list` shows `what` and `seq` when a record has them.
+  - AGENTS.md §5: the replacement for "The model gets no file or knowledge tool" is
+    written beside it and marked pending. The sentence itself is unchanged and still true.
+- **v0.7 slice 1: assignments and the requirement gate** (ADR-0022, section 15, with ten
+  more decisions for the founder, 23 to 32). The first slice of "Forge". **Rows and a
+  person's commands only: an approval is stored and nothing runs from it.** No tool, no
+  agent run, no network, no process.
+  - `vanthor forge repo add | list | show | remove` registers a dedicated checkout: the
+    directory, the path patterns that may ever be written there (`--writable`, none by
+    default), patterns added to the built-in protected list (`--protected`), patterns no
+    agent may read (`--unreadable`), and the planner, coder and reviewer. `add` shows what
+    it stores and asks. A pattern is refused, never repaired: no `..`, no absolute path,
+    nothing under `.git`, not "everything".
+  - `vanthor forge assign create | list | show | approve | cancel`. A requirement comes
+    from a file you name (at most 8,000 characters, only what a terminal draws) and is
+    written once. `approve` shows the requirement as data, the repository, the commit the
+    checkout is at, the agents and the bounds, and asks. Without a terminal it needs
+    `--yes` and all 64 characters of `--sha256`, which only `show` prints, with the text.
+  - The approval is checked under the write lock against what was shown: the hash of the
+    text, the revision of the registration, the agents, and that no other assignment holds
+    the checkout (also held by a unique index, across workspaces). The commit is read
+    again after the answer. A refused approval undoes its step and leaves a `forge.refused`
+    record with one of eleven reasons.
+  - **VANTHOR never runs git.** `forge/checkout.py` reads which commit a checkout is at
+    from `HEAD`, a ref file or `packed-refs`, in a clone or a worktree: read-only, with a
+    bound on each file, following no link, and passing on nothing but a commit and a
+    branch name.
+  - Audit records `forge.repo.registered | removed`, `forge.assignment.created | approved |
+    cancelled` and `forge.refused`, each in the transaction of its change: names, a commit,
+    counts and keyed digests. Never a requirement's text, a path or a pattern. `vanthor
+    audit list` shows `repo`, `assignment`, `base_commit` and `was`.
+  - Migration 15: `forge_repos` and `forge_assignments`. Nothing existing changes, and a
+    command that only looks reads a version 14 database as it is.
+  - A new package `forge/`, which only `cli` imports. The types and the store are in
+    `memory/forge.py` and `memory/sqlite_forge.py`, and only `cli/forge.py` reaches them:
+    the worker, the runtime and every tool name nothing of Forge.
+  - Not built, on purpose: the file tools, the change set, any agent run, the plan gate,
+    GitHub (`--github` and `--token-env` are not options yet), and running code.
+  - **Fixed after an independent review** (ADR-0022, section 15.10, decisions 33 to 35;
+    no High finding):
+    - One stored cell that is not UTF-8 no longer stops `assign list`, `repo add`,
+      `repo remove` or `assign cancel`: text is selected as bytes and decoded row by row.
+    - A path pattern can't name `.git` at any depth or in any case, can't use `*` in a
+      part that starts with a dot, and can't spell a protected path in another case. A
+      `*` in a writable pattern never matches a hidden name, and protected patterns are
+      matched in any case (`path_matches`, with the rules slice 2 must enforce).
+      `.claude/**`, `.gitmodules`, `.gitattributes` and `tests/conftest.py` are protected.
+    - A checkout inside or around another registered one is refused, and approving looks
+      for a held checkout inside or around this one in every workspace.
+    - `show` and `approve` break a requirement's lines at 72 columns and put a gutter on
+      every row (`  | ` starts a line, `  : ` continues one), so a long line can't draw
+      text at the margin of a terminal 80 columns wide. The first line says how many lines
+      follow. A title is at most 60 characters (it was 120).
+    - The `.git` reader follows no link in a directory on the way to a file, opens with
+      `O_NOFOLLOW | O_NONBLOCK` and reads only a regular file, refuses a `.git` file or
+      `commondir` that leads through a link, and no longer says whether the directory a
+      `.git` file names exists. An empty directory where a packed branch's ref file would
+      be is no longer an error.
+    - An approval is bound to the revision of each agent that was shown (`forge.refused`,
+      reason `agents_changed`: twelve reasons now).
+    - `--cost-limit` takes plain ASCII digits only.
 
 - **v0.6 slice 4: shared context and conflicts** (ADR-0021, section 18, with fifteen more
   decisions for the founder, 44 to 58). The last slice of v0.6. Tried with the mock provider

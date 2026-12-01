@@ -13,7 +13,7 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 | v0.4 | Extensibility & security | Feb 2027 | Controlled plugins, enforceable permissions across isolated workspaces | 🟡 |
 | v0.5 | Persistent agents | Mar 2027 | A background agent completes bounded tasks without an interactive session | 🟡 |
 | v0.6 | Multi-agent orchestration | Apr 2027 | Specialized agents collaborate with observable histories | 🟡 |
-| v0.7 | Forge | May 2027 | Approved engineering assignment, from requirements to tested PR | ⬜ |
+| v0.7 | Forge | May 2027 | Approved engineering assignment, from requirements to tested PR | 🟡 slices 1 to 3 of 7 built, slice 3 switched off by default ([ADR-0022](docs/decisions/0022-v07-plan-forge.md)) |
 | v0.8 | Enterprise & Mission Control | Jun – Jul 2027 | Simulated end-to-end enterprise workflow | ⬜ |
 | v0.9 | Ambient intelligence | Aug – Sep 2027 | Personalized voice interaction and authorized device automation | ⬜ |
 | v1.0 | Operational platform | Oct – Nov 2027 | Stable, documented, independently evaluated platform | ⬜ |
@@ -237,3 +237,103 @@ delegation row, and two flaky tests). Two more decisions for the founder came ou
 review fixes (section 16). Slice 3 is on `feat/v06-verify`, merged with its review fixes
 (section 17.11). Slice 4 is on `feat/v06-context`, with the fixes of its review (section
 18.10).
+
+## v0.7 Forge: plan
+
+Planned in [ADR-0022](docs/decisions/0022-v07-plan-forge.md). **Slices 1 to 3 are built: the
+requirement gate, the change set and the file tools, and the dry run (planner, plan gate,
+coder) with the mock provider.** Everything slice 3 added is off unless `VANTHOR_FORGE_RUNS`
+is set, and it is not by default: there an approval is stored and nothing runs from it. The release gate needs slices 5 to 7 and the founder's decisions. A person
+approves a requirement, VANTHOR agents plan, write code and have it reviewed, a person
+pushes it as a draft pull request, CI tests it, and a person reviews and merges. Agents
+never merge: VANTHOR has no code that can.
+
+| Slice | Contents | Status |
+|---|---|---|
+| 1. Assignments and the requirement gate | Registered repositories, assignments, their states, `vanthor forge repo` and `forge assign`, audit records. Migration 15. The commit a checkout is at is read from `.git` without git | ✅ built on `feat/v07-assign` (ADR-0022, section 15). Not merged, not reviewed |
+| 2. The change set and the file tools | Path confinement, three read tools and one write tool limited to an approved checkout and to paths a person listed, a change set with hashes (migration 16), a diff built by the harness, `forge changes`, `forge show`, `forge export` | ✅ built on `feat/v07-changeset` (ADR-0022, section 16), **dark**: nothing calls the tools and no agent can be given one. Not merged, not reviewed. **Waiting on decision 7** (a model gets file tools at all), which rewrites one sentence of AGENTS.md §5 |
+| 3. The dry run | Planner, coder and the plan gate through the worker, with the mock provider, on a fixture repository | ✅ built on `feat/v07-dryrun` (ADR-0022, section 17), **switched off by default** (`VANTHOR_FORGE_RUNS`): founder decision 7 is open, and decision 48 asks whether the switch itself may exist before it. Decision 5 is open too, so a stage runs only with the mock provider or a local Ollama model (decision 64). Migration 17. Reviewed, findings fixed (17.11). Not merged |
+| 4. Review as verification | The reviewer is a v0.6 verifier that is shown the requirement and the diff, built by the harness. The verdict is stored with the assignment and printed by `forge show`. The assignment's cost limit is enforced in every stage | ✅ built on `feat/v07-review` (ADR-0022, section 18), **behind the same switch** (`VANTHOR_FORGE_RUNS`, off by default), the same policy rule and the same local-provider rule as slice 3. Migration 18. Not merged, not reviewed |
+| 5. Branch and draft pull request | A commit on `vanthor/<assignment>` and a draft pull request through GitHub's API, with a pinned list of calls and no merge | ⛔ blocked: decisions 2, 3 and 4 |
+| 6. Tested: CI results and fix rounds | Reads the checks of the pushed commit, at most 3 fix rounds | ⛔ blocked: slice 5 (decision 1 is decided: tests run on GitHub CI only) |
+| 7. The real-model trial | The open v0.6 questions and one real assignment | ⛔ blocked: decisions 5 and 6 |
+
+**Decided by the founder:** **1. how tests are run**: on GitHub CI only (2026-11-26).
+VANTHOR runs no tests locally and reads CI's result, so the no-subprocess rule gets no
+second exception.
+
+**Waiting on the founder** (ADR-0022, "Decisions for the founder"). Blocking, each marked
+"FOUNDER DECISION REQUIRED BEFORE BUILDING": **2. GitHub as an external system with a token** (fine-grained, one repository, no merge
+in VANTHOR's code), **3. which repository first** (a throwaway private one), **4. whose
+identity, and a rule on `main`**, before Forge points at this repository, **5. source code
+sent to a model provider**, and **6. the real-model trial** (ADR-0021, decisions 16, 26,
+42 and 58, still open: Forge can't be shown with the mock provider). Not blocking (7 to
+22): a model getting file tools at all, every push typed by a person, the plan gate, the
+protected paths, the bounds, a reviewer without tools, a `rejected` verdict blocking
+nothing, no delete tool, the CI log shown to the coder, a dedicated checkout, the `forge/`
+package, the harness writing the pull request's text, the pull request staying a draft,
+one assignment per checkout, Actions minutes, and cleaning up branches.
+
+Slice 1 added decisions 23 to 32, none blocking: an approval stops at `approved` and
+queues nothing, where the `.git` reader lives, no GitHub name or token variable in a
+registration yet, two tables in migration 15, how a requirement's text is normalized and
+what is refused, a repository is removed and registered again instead of updated, three
+different agents, one assignment per checkout across workspaces, no `CHECK` on a status,
+and `--yes --sha256` binding the text and not the commit.
+
+Slice 4 added decisions 71 to 84 and **settled 61**: the assignment's cost limit is
+enforced, and an assignment that reaches it fails in whatever stage. One is marked for
+the founder to confirm, **77**, with three choices inside it: the limit also fails an
+assignment whose *review* did not fit (the one exception to "a review holds nothing
+back"), it can be passed by one model call, and it needs a price for every model. The
+others: the state `reviewing`, the review as a third stage with its own table instead of
+a delegation row, who may review, what the reviewer is shown and the bound of 24,000
+characters with "a file whole or not at all", failing open, a refused review not failing
+the assignment, migration 18 and a version 17 database read as it is, no second look at
+the commit before a review, a reviewer switched off while its task waits, and a check
+that sets off no trigger.
+
+Slice 3 added decisions 48 to 62 and settled 23, 32, 34, 43, 44, 45 and 47 the way each
+recommended. Two are marked for the founder: **48, the switch `VANTHOR_FORGE_RUNS`** (a
+default-off setting is how slice 3 exists while decision 7 is open), and **61, the
+assignment's cost limit is stored and not yet enforced** (to be built before any real
+model is used). The others: the store moves an assignment after its task ended and not
+the queue's `finish`, one coder task and no lead, a stage's run has only the file tools,
+a plan of at most 8,000 characters that is never repaired, no `plan reject`, `failed` is
+final, an assignment approved with the switch off is never started, no `--base-commit`,
+no second check of agent revisions, what "against commit BASE" does and does not mean,
+`export --sha256` required, the reserved tool names, a version 16 database read as it is,
+and switching the runs off fails a running stage.
+
+An independent review of slice 3 found no High issue. Its two Medium and seven Low
+findings are fixed (ADR-0022, section 17.11), with decisions 63 to 70: the file tools need
+a policy rule a person stored (the allowlist alone allowed them before), **64, for the
+founder: a stage runs only with the mock provider or Ollama on this machine while decision
+5 is open**, a write is bound to one run by the task's lease, a refused run fails its
+assignment and is not retried, the reading tools stop with the assignment, the planner's
+run checks the commit too, a coder that wrote nothing fails, and what was stored stays
+usable when the switch is off again.
+
+An independent review of slice 1 found no High issue. Its eight findings are fixed
+(ADR-0022, section 15.10), with decisions 33 to 35: four more protected paths (a question
+for the founder, built as recommended), an approval bound to each agent's revision, and
+the command breaking a requirement's lines at 72 columns. Section 15.10 also states four
+rules the file tools of slice 2 must enforce.
+
+Slice 2 added decisions 36 to 47, none blocking: a built-in list of paths that are never
+read, 400 writes per assignment and how the 1 MB is counted, no hard-linked files, missing
+directories are created, a path in ASCII letters, digits, `.`, `_` and `-` only, written
+text with Unix line endings and nothing a terminal does not draw, the change set keeping
+the text before and not after, writes in the state `approved` until slice 3 adds
+`working`, the three commands and where `export` may write, a version 15 database read as
+it is, `repo_write` asking for approval with refusals in the audit log, and a question for
+slice 3 (reserve the four tool names against plugins). **Decision 7 is the one to answer
+when slice 2 is merged.**
+
+An independent review of slice 2 found no High issue. Its one Medium and six Low findings
+are fixed (ADR-0022, section 16.11): a denied name now closes everything below it, for
+the unreadable and the protected list. It also sets a rule for slice 3: read the
+checkout's commit again before the first write.
+
+**Agent:** Claude Code. The plan is on `feat/v07-plan`, slice 1 on `feat/v07-assign`,
+slice 2 on `feat/v07-changeset`.

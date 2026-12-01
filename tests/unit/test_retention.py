@@ -783,7 +783,7 @@ def test_a_version_9_database_is_read_as_it_is_and_gives_the_migrated_rows(db, m
     a version 9 database with the newest statements, and sees exactly what
     it sees after the migration."""
     at_version(db, 9, monkeypatch)
-    assert version(db) == 9 and LATEST_VERSION == 14
+    assert version(db) == 9 and LATEST_VERSION == 18
     schema = raw(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name")
     reader = SQLiteAgentStore(db, read_only=True)
     seen = (

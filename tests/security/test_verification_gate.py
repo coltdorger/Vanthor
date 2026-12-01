@@ -350,7 +350,28 @@ def test_only_the_end_of_a_task_queues_a_check_and_reads_a_verdict():
     read where the checking task is completed, and nowhere else."""
     assert _callers("queue_verification") == {"memory/sqlite_agents.py"}
     assert _callers("_record_verdict") == {"memory/sqlite_agents.py"}
-    assert _callers("parse_verdict") == {"memory/sqlite_agents.py"}
+    # Two stores read a verdict, each where its checking task is settled and
+    # nowhere else: the queue's `finish` (a delegated answer's check), and
+    # since ADR-0022 slice 4 the Forge store's `_settle_review` (the review
+    # of a change set). Both through the one parser, with a token that was
+    # stored before the model answered.
+    assert _callers("parse_verdict") == {"memory/sqlite_agents.py", "memory/sqlite_forge.py"}
+    forge = ast.parse(_sources()["memory/sqlite_forge.py"])
+    for wanted, where in (("parse_verdict", "_settle_review"), ("record_shown", None)):
+        inside = {
+            function.name
+            for function in ast.walk(forge)
+            if isinstance(function, ast.FunctionDef)
+            and any(
+                isinstance(node, ast.Call)
+                and (getattr(node.func, "id", None) or getattr(node.func, "attr", None)) == wanted
+                for node in ast.walk(function)
+            )
+        }
+        assert inside == ({where} if where else set()), wanted
+    # The token of a review leaves the store one way: to the run that shows
+    # the reviewer its diff.
+    assert _callers("record_shown") == {"cli/forge_run.py"}
     tree = ast.parse(inspect.getsource(sqlite_agents))
     for wanted in ("queue_verification", "_record_verdict"):
         inside = {

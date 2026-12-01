@@ -138,6 +138,10 @@ def _verdict_on_delegated(messages: Sequence[Message]) -> str:
         stated = _VERDICT_TOKEN.search(message.text[: block.start()])
         line = "VERDICT: " if stated is None else f"VERDICT {stated.group(1)}: "
         number, token, agent, _task, _status, body = block.groups()
+        if f"<<<VANTHOR_DELEGATED_DIFF {number} {token}>>>" in body:
+            # A change to files (a diff the harness made). The mock reads
+            # no code: it can't tell, and says so in the form a check must.
+            return f"I am the mock and do not judge the change of agent {agent}.\n{line}unsure"
         answer = re.search(_DELEGATED_ANSWER.format(number, token), body, re.DOTALL)
         if answer is None:
             return f"Agent {agent} gave no answer to check.\n{line}unsure"

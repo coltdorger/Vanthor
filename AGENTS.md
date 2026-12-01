@@ -95,12 +95,21 @@ src/vanthor/
   memory/         durable sessions, project knowledge, workspace policies, the audit log,
                   budgets and the usage ledger, registered agents, their task queue,
                   their schedules and triggers, the stored event log of their runs,
-                  retention (what a prune removes), delegations between agents, and
-                  proposals of knowledge with the conflicts between answers:
+                  retention (what a prune removes), delegations between agents,
+                  proposals of knowledge with the conflicts between answers, and
+                  registered repositories with their assignments (ADR-0022):
                   the storage protocols, their SQLite adapters (sqlite.py is the only module
                   that may import sqlite3), chunking and retrieval
   agents/         what one agent can do with another: the `delegate` tool, built for one
                   claimed task (ADR-0021). The store it calls is in memory/
+  forge/          engineering assignments (ADR-0022): reading which commit a registered
+                  checkout is at, from the plain files under `.git`. The file tools
+                  of one assignment (called only by cli/forge_run.py, and only where
+                  VANTHOR_FORGE_RUNS is set: off by default), the code that opens a
+                  file of a checkout without following a link, the diff, and the
+                  change set as a person is shown it.
+                  The types and the store are in memory/, the commands in cli/forge.py,
+                  what the worker does for an assignment's task in cli/forge_run.py
   runtime/        execution record, state machine, the agent loop (Core)
   observability/  structured events and sinks
   config/         validated settings from VANTHOR_* env vars
@@ -111,7 +120,7 @@ tests/unit | integration | security | contract (every provider must pass tests/c
 ```
 
 **Dependency direction** (imports flow downward only):
-`cli → {runtime, plugins, agents} → {context, gateway, tools, security, observability, memory} → core`.
+`cli → {runtime, plugins, agents, forge} → {context, gateway, tools, security, observability, memory} → core`.
 `gateway`, `tools`, `security` and `memory` must never import `runtime`.
 `plugins` imports only `tools` and `core`, and only `cli` imports `plugins`: the runtime is
 handed a registry and never loads code. It does not know whether a tool's handler runs in this
@@ -125,8 +134,32 @@ and the plugin host is handed the environment by `cli` and passes on an allowlis
 `memory` imports only `core`, and `gateway` and `memory` never import each other: what one needs
 from the other (an embedder) is a protocol in `memory`, implemented in `gateway`, wired in `cli`.
 Only `cli` reads files a user names. The model gets no file or knowledge tool.
+The one named addition: `forge/checkout.py` reads the few files under a registered
+checkout's `.git` that say which commit it is at, and only `cli/forge.py` and
+`cli/forge_run.py` call it.
+`forge/changeset.py` reads the files a change set names, for `forge show` and `forge export`,
+and only `cli/forge.py` calls it, and `cli/forge_run.py` for the diff a reviewer is shown
+(ADR-0022, section 18.4).
+
+> **PENDING founder decision 7 (ADR-0022). Not in force.** "The model gets no file or
+> knowledge tool" above is still the rule, and it is true wherever `VANTHOR_FORGE_RUNS` is
+> not set, which is the default: slice 2 built four file tools (`forge/tools.py`), and
+> slice 3 built the one module that calls them (`cli/forge_run.py`), which does nothing
+> while that setting is off (ADR-0022, section 17.1). When the founder
+> confirms decision 7, the sentence becomes: *"The model gets no knowledge tool, and no
+> file tool except the four forge tools (`repo_list`, `repo_read`, `repo_search`,
+> `repo_write`): built by the worker for one claimed task of one approved assignment,
+> confined to that assignment's checkout, and never available to `vanthor run`."*
+> Until then: never call `file_tools` from anywhere but `cli/forge_run.py`, never register
+> one of the four names anywhere else, never change the default of `forge_runs`, and never
+> add a second switch, a command or a stored flag that turns it on. (This note used to say
+> "never add a flag that does either". Slice 3 was asked for an opt-in gate and built one
+> setting, off by default: whether that setting may exist before decision 7 is answered is
+> itself put to the founder, ADR-0022 decision 48.)
 Only `cli/agents.py` creates or changes an agent and queues, cancels or retries a task, and only
-`cli/worker.py` claims, extends and finishes one (ADR-0020). Only `cli/schedules.py` creates or
+`cli/worker.py` claims, extends and finishes one (ADR-0020). (One addition, ADR-0022 slice 3:
+a person's approval in `cli/forge.py` queues the one task of an assignment's stage, in the
+store's write that approves, and only where `VANTHOR_FORGE_RUNS` is set.) Only `cli/schedules.py` creates or
 changes a schedule, and only `cli/worker.py` fires one. Only `cli/triggers.py` creates or
 changes a trigger, and only the queue fires one, in the write that ends a task
 (`memory/sqlite_agents.py`): nothing of that task may go into the follow-up. Only
@@ -174,8 +207,10 @@ that would otherwise be queued again for nobody. What is below a task that faile
 `cli/worker.py` binds a ledger to a second agent (`for_agent(payer, also=runner)`): a
 delegated run is counted against the agent that pays and the agent that runs it, and a
 second agent can only narrow what a run may spend. A database at schema version 13 is read
-as it is by a store that only looks (`READABLE_VERSIONS`): whoever adds migration 15
-decides again.
+as it is by a store that only looks (`READABLE_VERSIONS`), and so is one at version 14
+(migration 15 was decided in ADR-0022, section 15.6). Only `cli/forge_run.py` binds a
+ledger to an assignment (`for_assignment`, ADR-0022, section 18.6), and it never binds one
+to an agent: that stays the worker's.
 
 Verification (ADR-0021, section 17): only `cli/agents.py` names an agent's verifier
 (`--verify-with`), and only `finish` in `memory/sqlite_agents.py` queues a check
@@ -190,7 +225,9 @@ exact line, and anything else is `unsure`, never `accepted`: do not loosen
 `parse_verdict` without an ADR. A verdict causes nothing: `agent_verdicts` has one insert
 and no update, nothing that decides (which task is due, a claim, a cancel, a trigger)
 reads it, and a checking task fires no trigger
-(`tests/security/test_verification_gate.py`).
+(`tests/security/test_verification_gate.py`). One more reader of a verdict since ADR-0022
+slice 4: `_settle_review` in `memory/sqlite_forge.py`, for the review of an assignment's
+change set, through the same `parse_verdict` and under the same rules. A third is an ADR.
 
 Shared context (ADR-0021, section 18): a model's text reaches project knowledge only as a
 proposal that a person accepts. Only `finish` in `memory/sqlite_agents.py` stores a proposal
@@ -215,6 +252,179 @@ nowhere: it marks answers (requests compared leniently, answers strictly: callin
 answers the same hides a mark), and nothing that decides (due, claim, cancel, trigger, check,
 proposal) may read it. The harness never picks between answers
 (`tests/security/test_context_gate.py`).
+
+Forge (ADR-0022, slice 1): only a person approves an assignment, and only
+`cli/forge.py` reaches the store's methods that do (`memory/sqlite_forge.py`). It and
+`cli/forge_run.py` (slice 3, below) are the only modules that import that store or the
+`forge` package, and the runtime, every tool and `agents/` name nothing of Forge. The worker
+names two functions of `cli/forge_run.py` and nothing else of it. No tool and no model can approve, cancel, create or change
+an assignment, name a state, or register a repository: never add a tool or an argument for
+any of them. `forge` imports only `memory`, `tools` and `core`, and only `cli` imports it. A requirement is written once, by one `INSERT`: no
+statement changes it, and no statement is handed a status (each names the state it sets
+and the state it leaves). Approving is checked under the write lock against what the
+person was shown (the text's SHA-256, the registration's revision, each agent's revision), `--yes` needs the whole
+`--sha256`, which only `assign show` prints, with the text: never print the hash without
+the text, and never add a way to approve several. A refused approval undoes its step and
+leaves a `forge.refused` record. Nothing of Forge is deleted, audit records hold no
+requirement text, no path and no pattern, and a requirement is printed as data: through
+`terminal_safe`, behind the gutter, between delimiter lines with a fresh token. The
+command breaks its lines itself (`TEXT_COLUMNS`) and puts a gutter on every row: never
+print a requirement's line whole, and never let a title or a text reach the margin by
+wrapping. Every statement of the store selects text as `CAST(... AS BLOB)` and decodes it
+row by row, so one cell that is not UTF-8 is one bad row: never select a text column bare.
+A path pattern never names `.git` at any depth or in any case, a writable pattern's `*`
+never matches a hidden name, and protected patterns are matched in any case
+(`path_matches`): the file tools of slice 2 must refuse a path with a `.git` part before
+any pattern, and ask `Approval.all_protected()`, not the copied list alone (ADR-0022,
+section 15.10). A checkout inside another is the same directory: registering refuses it
+within a workspace, and approving looks across all of them (`_SQL_HOLDERS`, the one
+statement that is not scoped).
+**VANTHOR never runs git**: `forge/checkout.py` opens files for reading only, follows no
+link (not in a directory on the way either, and not after the look: `O_NOFOLLOW`, then
+`fstat`), and passes on nothing it read except a commit and a branch name
+(`tests/security/test_forge_gate.py`). The bounds and `PROTECTED_PATHS` in
+`memory/forge.py` are constants: a change to one is an ADR. Who holds a checkout is said in
+three places that must agree (`FREE_OF_CHECKOUT`, the store's check, the unique index): a
+slice that adds a state decides whether it holds one. A database at schema version 14 or
+15 is read as it is by a store that only looks (migration 16 decided it for 15, ADR-0022
+decision 45), and so is version 16 (migration 17 added one table, decision 60): whoever
+adds migration 18 decides again.
+
+Forge, slice 2 (ADR-0022, section 16): the file tools are **off unless switched on**.
+`file_tools` is called by one module in `src/` (`cli/forge_run.py`, slice 3), the four
+names are in no registry of `vanthor run`, and a test holds both.
+A path a tool takes is refused, never repaired, in this order: its spelling
+(`why_not_path`: relative, `/` between parts, ASCII letters, digits, `.`, `_`, `-`), a
+`.git` part in any case before any pattern, the unreadable list, then for a write
+`Approval.all_protected()` and last the writable patterns (default-deny). Use
+`read_refusal` and `write_refusal` in `memory/forge.py` and never match a pattern
+yourself: a list that takes away is asked about a path and every directory on the way to
+it (`taken_away`), so a denied name closes what is below it. A rule about paths goes into
+those functions, never into one tool that showed the problem. Only `forge/files.py` opens a file of a checkout: from directory to directory
+with `O_NOFOLLOW`, then `fstat` (a regular file with one name), with the look-then-open
+fallback where a platform has no `dir_fd`. Never resolve a path first and open it
+afterwards, and never write by renaming: `forge/` has no call that removes, renames,
+moves, links or changes a mode, and none that starts anything (a source test reads for
+them). A write is one step of the store (`record_write`): the checks again under the write
+lock, the `forge_changes` row, the `forge.file.written` record and the file, or none of
+them and a `forge.refused` record after the rollback. A tool is handed the protocol
+`Changes`, never the store. Rows of the change set are inserted and never changed, audit
+records hold a keyed digest of a path and never the path, and `UNREADABLE_PATHS`,
+`MAX_WRITES` and the path's character set are constants: a change to one is an ADR.
+`forge show` and `forge export` both go through `assemble`, and neither prints or writes
+a patch for a change set with a problem: never print the patch hash without the patch,
+never let `export` overwrite a file or write into the checkout or the data directory,
+never let it say the patch is against the approved commit before a run checks that the
+checkout is still at it (ADR-0022, section 16.11: slice 3 reads the commit again before
+the first write and refuses with `checkout_moved`), and
+print a diff only as a requirement is printed (`terminal_safe`, a gutter on every row, a
+fresh token).
+
+Forge, slice 3 (ADR-0022, section 17): **everything it added is off unless
+`VANTHOR_FORGE_RUNS` is set, and the default is off** (decision 7 is the founder's). The
+setting is read in four places and nowhere else (`switched_off_tools` in `cli/policy.py`,
+`assign approve`, `plan approve`, `forge_run.prepare`): never read it somewhere new, and
+never let `prepare` build, register or mark anything for a stage before it asked
+(`tests/security/test_forge_run_gate.py`). The switch is not a permission: a tool still
+needs the agent's stored tools, **a stored policy rule**, `VANTHOR_ALLOWED_TOOLS` and, for
+`repo_write`, an approval stored with the agent. **Never put a file tool into a
+workspace's default policy** (`cli/security.load_policy` leaves the four out, decision
+63): the allowlist is an environment variable like the switch, and a rule for a file tool
+must be one a person stored with `policy allow`. **Decision 5 is the founder's too**
+(repository text sent to a model provider): until it is recorded, a stage runs only with
+the mock provider or Ollama at a loopback address (`forge_run.provider_refusal`, asked at
+both gates and in `prepare`; decision 64). Never add a setting that widens it, and change
+that function only in a commit that names the founder's answer. `prepare` must leave an
+ordinary task alone: it first asks a read-only store whether the task is a stage's, inside
+its `try`, and opens nothing that writes for any other task. With the switch off, what was
+stored while it was on (an agent's file tools, a policy rule) is tolerated and marked, not
+refused and not deleted (decision 70). A task is a stage's task only because
+`forge_stages` names its ID: never decide it from an objective, an agent or an argument.
+A stage's task is queued only by the write that approves (`approve(start=True)`,
+`approve_plan`), with the queue's own `insert_task`: this is the one place outside
+`cli/agents.py` that queues a task for a person, and it adds no harness-queued kind of
+task. A stage's run is shown the file tools and no other tool (not `delegate`, not a
+plugin's), and no stage runs beside a plugin's tool with one of the four names
+(`tool_name_taken`; `plugins enable` refuses such a manifest). **Before each run of
+either stage the checkout's commit is read again**, read-only, and `check_base` marks the
+stage's row: `checked_at` once, and `checked_run` with the number of the run it checked.
+**A write belongs to one run** (decision 65): `file_tools` is handed the claimed task's
+ID and its lease token, and `record_write` refuses unless the task is the stage's, the
+token is the queue's current one for it, and `checked_run` is the task's current run.
+Never store or print the lease token (`PendingWrite.lease_token` is excluded from every
+dump), and never let a model's argument name a task. The three tools that read ask
+`Changes.why_not_open` before each call, so a cancel or a `repo remove` stops a running
+stage at its next call. `WRITABLE_STATES` is `{"working"}`, and `export` says "a diff
+against commit BASE" only with the mark. **A refused stage's run is final** (decision 66):
+`refuse_run` (or `check_base`, in its own transaction) fails the assignment, and the
+worker ends the task with `TaskOutcome.final`, whatever attempts it has. Set `final` for
+nothing else. An
+assignment moves inside a stage only in `SQLiteForgeStore.settle_stage`, which is handed
+an ID and reads the state, the task and its answer from stored rows under the write lock:
+never pass it a status or a result, and never move an assignment from the queue's
+`finish`. A plan is the planner's stored answer, unchanged: refused if it is empty, over
+`MAX_PLAN_CHARS` or not a text a terminal draws as stored, **never cut or cleaned** (it
+was cleaned of secrets before it was stored). It is printed like a requirement
+(`_print_text`), and approved only with the whole `--sha256` that `plan show` prints.
+`failed` and `ready` are final but for a cancel, and an `approved` assignment is never
+started later. `ready` needs at least one row in the change set: a coder that wrote
+nothing fails its stage (`no_changes`). Gate 2 binds the coder's revision as gate 1 binds
+all three (`agents_changed`). A stage row is inserted once and never deleted: its plan and
+its `checked_at` are each written by a statement that only fills an empty column, and
+`checked_run` by one that only raises it.
+
+Forge, slice 4 (ADR-0022, section 18): the review of a change set, **behind the same
+switch, policy rule and local-provider rule as slice 3**. The reviewer's task is queued
+only by `settle_stage`, in the write that ends the working stage, with the queue's own
+`insert_task` and in the chain of the coder's task: the one harness-queued kind of task
+Forge adds, and never queued from a command, a tool or `finish`. Who reviews is read
+there from stored rows (`_who_reviews`): never the planner or the coder, by name or by
+the agent their tasks ran as, and never an agent that is off. **A reviewing run has no
+tool**: `prepare` returns for it before any tool is looked at, `_prepare_review` builds
+none, and the worker runs it with `for_checking`. Never give it a registry, a file tool
+or `check_base`. What it is shown is built by the harness only: the requirement and
+`review_diff` of the change set, each cleaned of secrets and **then measured, never
+cut**, a file's diff whole or not at all up to `MAX_REVIEW_DIFF_CHARS` (a constant: a
+change is an ADR), in `render_delegated`'s frame for a change (a gutter on every line,
+the verdict token in the header). Never show a reviewer the coder's answer or the plan.
+The token is in one column (`forge_reviews.verdict_token`), selected only by
+`_SQL_REVIEW_MARK`, and leaves the store only through `record_shown`, to the run that
+holds the task's lease: never put it in a `Review`, a record, a task or an output. A
+verdict is read once, by `parse_verdict`, from the task's answer as bytes. **A verdict
+decides nothing and a review fails open**: every ending without a verdict is `ready`
+with `none` and a word for why, and no code may read a verdict to choose what happens to
+an assignment. Never print a verdict as the bare word unless it was fully shown and is
+about the patch on disk: **every place that shows a verdict asks
+`Review.word_for(patch_hash)`** with the hash of the change set as it is on disk now
+(`forge show`, `forge assign show`, the worker's line), and a hash that could not be
+worked out is never "the same". The one ending that fails an assignment in `reviewing`
+is the cost limit. **The cost limit** (decision 77) is enforced by the usage ledger's
+reservation and nowhere else decides: `cost_limit_reached` and `prepare`'s look only
+save a claim. A run of an assignment with a limit is never started without a ledger or
+without a price for every model that may answer. A review's row is inserted once, never
+deleted, and its ending is written by a statement that names "no ending yet". The worker
+sets `TaskOutcome.checking` for a reviewing run and for nothing else.
+
+Review fixes of slice 4 (ADR-0022, section 18.12), which are rules now. **What a run
+holds is not what was spent**: `AssignmentUsage` keeps `charged` (settled runs) and
+`held` (a reservation of a run taken to be alive) apart. Only `charged` may reach a
+limit or fail an assignment (`_limit_reached`, `limit_reached`); never add the two to
+decide that. A run that finds the rest held is refused with `forge_cost_held`, which
+the queue hands back, and a reservation past its expiry counts for nothing against an
+assignment (decision 85; the workspace's and an agent's budget still count it until
+`vanthor budget release`). **A stage's task never runs as an ordinary task**: if
+`prepare`'s read-only look fails, it raises `NotRun("unconfirmed", hand_back=True)`
+and the task is handed back; never turn that into "not a stage's task", and give every
+`NotRun` raised after the look `checking` for a review. **A review that can't be
+started ends**: the worker hands `settle_stages` the due tasks it could open no run for
+(`unopened`), and only `end_unopened_review` decides, from stored rows, whether one is
+the queued task of an open review. It ends reviews only, never a planner's or coder's
+stage. An assignment that leaves `reviewing` any other way writes the review's ending
+in the same transaction (`_end_review`). **What a reviewer is shown**: a file whose
+cleaned diff still has a line that cleaning took out of its whole text is not shown
+(`_secret_survives`), and cleaned text is never diffed; `MAX_REVIEW_DIFF_CHARS` bounds
+the diff as it is sent (`change_frame_chars`); the gutter follows every line break
+`str.splitlines` knows.
 
 Don't create empty packages for future subsystems (scheduler, …). Create them when
 the first real code for them lands.

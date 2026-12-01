@@ -1174,7 +1174,7 @@ def test_a_look_at_a_version_12_database_reads_it_as_it_is_and_changes_nothing(
     # every look gives the rows it gave before.
     migrated = SQLiteAgentStore(db, clock=clock)
     after = SQLiteDelegationStore(db, clock=clock)
-    assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)] and LATEST_VERSION == 14
+    assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)] and LATEST_VERSION == 18
     assert look(migrated, after) == seen
     assert raw(db, "SELECT verifies FROM agent_delegations") == [("",)]
     assert raw(db, "SELECT COUNT(*) FROM agent_verdicts") == [(0,)]

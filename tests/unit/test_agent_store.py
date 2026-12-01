@@ -531,6 +531,25 @@ def test_a_task_with_attempts_left_goes_back_to_the_queue_and_waits(store, clock
         store.finish(SCOPE, "x", "y", failed(), retry_delay_seconds=-1)
 
 
+@pytest.mark.parametrize("attempted", [True, False])
+def test_an_outcome_that_is_final_ends_a_task_that_has_attempts_left(store, attempted):
+    """ADR-0022, decision 66. A run refused for a reason another attempt
+    can't change (a checkout that moved, a switch that is off) is not
+    queued again, however many attempts its task was given."""
+    register(store)
+    store.enqueue(SCOPE, "reporter", "one", actor=ACTOR, max_attempts=3)
+    claim = claim_next(store)
+    outcome = failed(error_code="forge_checkout_moved", final=True, attempted=attempted)
+    task = store.finish(
+        SCOPE, claim.task.id, claim.lease_token, outcome, retry_delay_seconds=300
+    ).task
+    assert task is not None and task.status == "failed" and task.finished_at is not None
+    assert task.error_code == "forge_checkout_moved"
+    assert store.next_due(SCOPE) is None
+    # Not final is the default, and what every other caller gets.
+    assert TaskOutcome(state="failed").final is False
+
+
 def test_a_run_that_never_called_a_model_is_handed_back_and_not_counted(store, clock):
     register(store)
     store.enqueue(SCOPE, "reporter", "one", actor=ACTOR)
@@ -616,12 +635,26 @@ def test_the_hand_back_codes_are_the_runtimes_own():
     # other).
     assert AgentBudgetExceeded.code == AGENT_BUDGET_CODE
     assert issubclass(AgentBudgetExceeded, BudgetExceeded)
+    # ADR-0022, section 18.12, added two for a task that is a stage of an
+    # engineering assignment: the rest of its cost limit is held by a run
+    # that has not ended (M1), and whether the task is a stage's could not
+    # be read (L4). Both pass by themselves, and neither is the runtime's:
+    # the ledger raises the first and the worker's stage look the second.
+    from vanthor.cli.forge_run import NotRun
+    from vanthor.core.errors import AssignmentBudgetExceeded, AssignmentBudgetHeld
+
+    assert issubclass(AssignmentBudgetHeld, BudgetExceeded)
+    assert NotRun("unconfirmed", "", hand_back=True).code == "forge_unconfirmed"
     assert {
         BudgetExceeded.code,
         AgentBudgetExceeded.code,
         runtime.STOPPED,
         "cancelled",
+        AssignmentBudgetHeld.code,
+        "forge_unconfirmed",
     } == HAND_BACK_CODES
+    # The limit itself, reached by what was spent, is never handed back.
+    assert AssignmentBudgetExceeded.code not in HAND_BACK_CODES
 
 
 def test_a_task_is_handed_back_a_bounded_number_of_times_and_waits_longer_each_time(
@@ -988,6 +1021,15 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
         "agent_verdicts",
         # And migration 14 (ADR-0021, section 18): the proposals of knowledge.
         "knowledge_proposals",
+        # And migration 15 (ADR-0022, slice 1): repositories and assignments.
+        "forge_assignments",
+        "forge_repos",
+        # And migration 16 (ADR-0022, slice 2): the change set of an assignment.
+        "forge_changes",
+        # And migration 17 (ADR-0022, slice 3): the stages of an assignment.
+        "forge_stages",
+        # And migration 18 (ADR-0022, slice 4): the review of an assignment.
+        "forge_reviews",
     ):
         connection.execute(f"DROP TABLE {table}")
     # And migration 10's column on the ledger, so that this is a version 6
@@ -997,6 +1039,9 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
     # And migration 12's (ADR-0021, section 15): the second agent of a row.
     connection.execute("DROP INDEX usage_runs_by_also_agent")
     connection.execute("ALTER TABLE usage_runs DROP COLUMN also_agent_id")
+    # And migration 18's (ADR-0022, slice 4): the assignment of a row.
+    connection.execute("DROP INDEX usage_runs_by_assignment")
+    connection.execute("ALTER TABLE usage_runs DROP COLUMN assignment_id")
     connection.execute("PRAGMA user_version = 6")
     connection.commit()
     connection.close()
