@@ -380,6 +380,7 @@ def test_the_mark_is_shown_and_does_not_outlive_its_registration(
     # A removed repository is nobody's sandbox, and can't be marked.
     ok("forge", "repo", "remove", NAME)
     assert is_sandbox() is False
+    assert "  sandbox:      no: " in ok("forge", "repo", "show", NAME)
     for extra in ((), ("--clear",)):
         code, out, err = cli("forge", "repo", "sandbox", NAME, "--yes", *extra)
         assert code == EXIT_EXECUTION_FAILED and out == ""

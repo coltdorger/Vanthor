@@ -148,9 +148,14 @@ and only `cli/forge.py` calls it, and `cli/forge_run.py` for the diff a reviewer
 > tools, only for an approved assignment.** The sentence above is the rule. Never call
 > `file_tools` from anywhere but `cli/forge_run.py`, never register one of the four names
 > anywhere else, and never add a second switch, a command or a stored flag that turns Forge's
-> runs on. The one switch, `VANTHOR_FORGE_RUNS`, stays off by default (decision 48), and while
-> decision 5 is open a stage runs only with the mock provider or Ollama on this machine
-> (decision 64).
+> runs on. The one switch, `VANTHOR_FORGE_RUNS`, stays off by default (decision 48).
+>
+> **Decision 5 (ADR-0022) was decided by the founder on 2026-12-01: "yes, sandbox repo
+> only".** What an agent reads of a repository may be sent to a hosted model provider only
+> for the one repository a person marked as the sandbox (`vanthor forge repo sandbox NAME`).
+> Every other registered repository, VANTHOR's own included, runs only with the mock provider
+> or Ollama on this machine (decision 64). Never widen that: no setting, no flag at
+> registration, no reserved name, and no second writer of the mark.
 Only `cli/agents.py` creates or changes an agent and queues, cancels or retries a task, and only
 `cli/worker.py` claims, extends and finishes one (ADR-0020). (One addition, ADR-0022 slice 3:
 a person's approval in `cli/forge.py` queues the one task of an assignment's stage, in the
@@ -325,11 +330,18 @@ needs the agent's stored tools, **a stored policy rule**, `VANTHOR_ALLOWED_TOOLS
 `repo_write`, an approval stored with the agent. **Never put a file tool into a
 workspace's default policy** (`cli/security.load_policy` leaves the four out, decision
 63): the allowlist is an environment variable like the switch, and a rule for a file tool
-must be one a person stored with `policy allow`. **Decision 5 is the founder's too**
-(repository text sent to a model provider): until it is recorded, a stage runs only with
-the mock provider or Ollama at a loopback address (`forge_run.provider_refusal`, asked at
-both gates and in `prepare`; decision 64). Never add a setting that widens it, and change
-that function only in a commit that names the founder's answer. `prepare` must leave an
+must be one a person stored with `policy allow`. **Decision 5 is decided (founder,
+2026-12-01): a hosted provider for the sandbox repository only.** A stage on any other
+repository runs only with the mock provider or Ollama at a loopback address
+(`forge_run.provider_refusal`, asked at both gates and in `prepare`; decision 64). For
+the sandbox it asks `memory.forge.hosted_allowed`: marked now, approved while marked,
+and the approval is of this registration (ADR-0022, section 19). The mark is written by
+`SQLiteForgeStore.mark_sandbox` and by nothing else, called only from `forge repo
+sandbox` in `cli/forge.py`, after a question when it sets; a registration never sets it,
+and it does not change the registration's revision (it is read again before every run
+instead). Never add a setting that widens any of this, never let anything but that
+command mark a repository, and change `provider_refusal` or `hosted_allowed` only in a
+commit that names a founder's decision. `prepare` must leave an
 ordinary task alone: it first asks a read-only store whether the task is a stage's, inside
 its `try`, and opens nothing that writes for any other task. With the switch off, what was
 stored while it was on (an agent's file tools, a policy rule) is tolerated and marked, not

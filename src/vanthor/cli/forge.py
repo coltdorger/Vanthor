@@ -570,7 +570,9 @@ def _repo_lines(name: str, path: str, config: RepoConfig, status: str = "") -> l
         "                (never writable, even inside a writable pattern)",
         f"  unreadable:   {listed(config.unreadable, '(none added)')}",
         f"  agents:       {', '.join(roles) if roles else '(none: an assignment names its own)'}",
-        f"  sandbox:      {_SANDBOX_YES if config.sandbox else _SANDBOX_NO}",
+        # A removed repository is nobody's sandbox, whatever its row holds.
+        "  sandbox:      "
+        + (_SANDBOX_YES if config.sandbox and status in ("", "registered") else _SANDBOX_NO),
     ]
 
 

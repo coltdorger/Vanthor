@@ -934,8 +934,13 @@ vanthor forge changes ID | show ID | export ID --to FILE [--sha256 HASH]
 Everything here does nothing unless `VANTHOR_FORGE_RUNS` is set (`Settings.forge_runs`,
 `False` by default), because whether a model gets file tools at all is the founder's
 decision 7 (ADR-0022, section 17.1). And with it set, a stage runs only with the mock
-provider or Ollama on this machine, because decision 5 (repository text sent to a model
-provider) is the founder's too (decision 64).
+provider or Ollama on this machine (decision 64), unless its repository is the one a
+person marked as the sandbox: the founder decided decision 5 (repository text sent to a
+model provider) on 2026-12-01 as "yes, sandbox repo only". `forge_run.provider_refusal`
+asks `memory.forge.hosted_allowed` at both gates and before every run: marked now,
+approved while marked, and the approval is of this registration (ADR-0022, section 19).
+The mark is a boolean in the registration's document, written only by `forge repo
+sandbox` with a `forge.repo.sandbox` record.
 
 ```text
 vanthor forge assign approve ID          a person                       GATE 1
