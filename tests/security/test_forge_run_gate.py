@@ -467,12 +467,17 @@ def test_a_stage_moves_only_in_the_store_and_never_inside_the_queues_writes():
     assert [keyword.arg for keyword in call.keywords] == ["digest_key"]
 
 
-def test_the_sentence_of_agents_md_is_still_the_founders_to_change():
-    """Decision 7 is open. The sentence it would replace is unchanged, and
-    its replacement is still marked as waiting."""
+def test_the_sentence_of_agents_md_says_what_the_founder_decided():
+    """Decision 7 was decided by the founder (2026-12-01): file tools only for an
+    approved assignment. The old sentence is gone, the new one names the four
+    tools and their limits, and the switch is still documented as off by default."""
     agents_md = (REPO / "AGENTS.md").read_text(encoding="utf-8")
-    assert "The model gets no file or knowledge tool." in agents_md
-    assert "PENDING founder decision 7" in agents_md
+    assert "The model gets no file or knowledge tool." not in agents_md
+    assert "PENDING founder decision 7" not in agents_md
+    assert "no file tool except\nthe four forge tools" in agents_md
+    assert "one claimed task of one approved assignment" in agents_md
+    assert "never available to `vanthor run`" in agents_md
+    assert "stays off by default (decision 48)" in agents_md
 
 
 # ================================================================ the review (slice 4)
