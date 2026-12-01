@@ -107,12 +107,14 @@ from vanthor.memory.forge import (
     FILE_TOOLS,
     MAX_REVIEW_DIFF_CHARS,
     REVIEW_CONTEXT_LINES,
+    SANDBOX_CLEARED,
     STAGE_ROLE,
     Approval,
     Assignment,
     ForgeRepo,
     RefusalReason,
     hosted_allowed,
+    sandbox_withdrawn,
 )
 from vanthor.memory.sqlite_forge import (
     ForgeRefused,
@@ -396,6 +398,16 @@ def prepare(
             "registration_changed",
             f"the registration of repository {repo.name} is not the one {what} was approved "
             "with: nothing of it runs. Cancel it and create it again",
+        )
+    if sandbox_withdrawn(repo, approval):
+        # Decision 98. A person cleared the mark of the sandbox since this
+        # assignment was approved for it: that stops the assignment, with
+        # any provider. (The store refuses every call of a run that is
+        # going on for the same reason.)
+        raise refused(
+            "sandbox_cleared",
+            f"{what} {SANDBOX_CLEARED} (`vanthor forge repo sandbox {repo.name}`): its "
+            f"{stage} task was not run",
         )
     elsewhere = provider_refusal(settings, claim.agent, repo, approval)
     if elsewhere:

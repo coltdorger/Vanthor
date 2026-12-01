@@ -339,7 +339,12 @@ and the approval is of this registration (ADR-0022, section 19). The mark is wri
 `SQLiteForgeStore.mark_sandbox` and by nothing else, called only from `forge repo
 sandbox` in `cli/forge.py`, after a question when it sets; a registration never sets it,
 and it does not change the registration's revision (it is read again before every run
-instead). Never add a setting that widens any of this, never let anything but that
+instead). Setting it names the revision that was shown (`expected_revision`), compared
+under the write lock. **Clearing it is an emergency stop** for every assignment approved
+as the sandbox's (`sandbox_withdrawn`, asked by gate 2, by `prepare` and by the store
+before every call of a file tool, in `why_not_open` and `_write`): never take one of
+those checks away, and never make it depend on where the model is. `sandbox` is a
+`StrictBool`, and is left out of `registration_hmac`. Never add a setting that widens any of this, never let anything but that
 command mark a repository, and change `provider_refusal` or `hosted_allowed` only in a
 commit that names a founder's decision. `prepare` must leave an
 ordinary task alone: it first asks a read-only store whether the task is a stage's, inside

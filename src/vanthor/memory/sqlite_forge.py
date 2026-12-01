@@ -119,6 +119,7 @@ from vanthor.memory.forge import (
     MAX_WRITES,
     REVIEW_OBJECTIVE,
     REVIEW_SKIPS,
+    SANDBOX_CLEARED,
     STAGE_ROLE,
     TOOL_REFUSALS,
     TOOL_STAGES,
@@ -148,6 +149,7 @@ from vanthor.memory.forge import (
     planning_objective,
     requirement_hash,
     requirement_text,
+    sandbox_withdrawn,
     why_not_plan,
     why_not_requirement,
     why_not_title,
@@ -527,7 +529,11 @@ def registration_hmac(key: bytes, path: str, config: RepoConfig) -> str:
     """What an audit record holds of a registration: an HMAC of where the
     checkout is and what may be done there. A path names a person's
     directories, so it is not in the log in the clear."""
-    document = {"path": path, "config": config.model_dump(mode="json")}
+    # Without the sandbox mark: the digest is of where the checkout is and
+    # what may be done there, as it was before the mark existed, so a
+    # record written by an older VANTHOR still recomputes, and marking a
+    # repository does not change the digest of its registration.
+    document = {"path": path, "config": config.model_dump(mode="json", exclude={"sandbox"})}
     return arguments_digest(key, {"forge_registration": canonical_json(document)})
 
 
@@ -730,7 +736,15 @@ class SQLiteForgeStore:
             return True
 
     def mark_sandbox(
-        self, scope: Scope, name: str, *, sandbox: bool, actor: str, confirmation: str
+        self,
+        scope: Scope,
+        name: str,
+        *,
+        sandbox: bool,
+        actor: str,
+        confirmation: str,
+        expected_revision: str | None = None,
+        digest_key: bytes | None = None,
     ) -> bool:
         """Mark a registered repository as the sandbox of its workspace, or
         take the mark away, by a person's decision and with its record.
@@ -752,6 +766,16 @@ class SQLiteForgeStore:
           with the row as it is then.
         * **Registering the name again does not bring it back**
           (:meth:`register_repo` writes a document without it).
+        * **Setting the mark is consent to the registration that was
+          shown, not to a name** (decision 99). ``expected_revision`` is
+          the revision of the registration the person was shown, and it
+          is compared under the write lock: a name that was removed and
+          registered again in between, perhaps for another directory, is
+          not marked. Setting without it is refused. Clearing needs none:
+          it only narrows, whatever the name now stands for.
+        * The record names the revision and, with ``digest_key``, the
+          keyed digest of the registration, as ``forge.repo.registered``
+          does: which registration was marked can be asked of the log.
         """
         key = (scope.user_id, scope.workspace_id)
         with self._database.transaction(write=True) as connection:
@@ -767,6 +791,11 @@ class SQLiteForgeStore:
             if repo.config.sandbox == sandbox:
                 return False
             if sandbox:
+                if expected_revision is None or repo.revision != expected_revision:
+                    raise StorageError(
+                        f"the registration of repository {name} is not the one that was "
+                        "shown: nothing was marked. Look at it again"
+                    )
                 for other, document in connection.execute(
                     _SQL_REGISTERED_CONFIGS, (*key, name)
                 ).fetchall():
@@ -794,7 +823,21 @@ class SQLiteForgeStore:
                 AuditEntry(
                     type=FORGE_REPO_SANDBOX,
                     actor=actor,
-                    data={"repo": name, "sandbox": sandbox, "confirmation": confirmation},
+                    data={
+                        "repo": name,
+                        "sandbox": sandbox,
+                        "confirmation": confirmation,
+                        "revision": repo.revision,
+                        **(
+                            {}
+                            if digest_key is None
+                            else {
+                                "registration_hmac_sha256": registration_hmac(
+                                    digest_key, repo.path, repo.config
+                                )
+                            }
+                        ),
+                    },
                 ),
                 now,
             )
@@ -1272,6 +1315,10 @@ class SQLiteForgeStore:
                         f"repository {assignment.repo} is not registered (any more): nothing "
                         "of it is read",
                     )
+                if sandbox_withdrawn(repo, assignment.approval):
+                    # Decision 98: the mark a person cleared stops a run
+                    # that is going on, at its next call.
+                    return "state", f"{what} {SANDBOX_CLEARED}"
                 return _run_refusal(
                     connection,
                     scope,
@@ -2421,6 +2468,18 @@ class SQLiteForgeStore:
             )
         if write.checkout != approval.checkout:
             raise FileRefused("state", f"{what} was approved for another checkout")
+        if approval.sandbox:
+            # Decision 98, as `why_not_open` asks it for a read: asked only
+            # for an assignment approved as the sandbox's, so that nothing
+            # changes for any other.
+            try:
+                repo = _get_repo(connection, scope, assignment.repo)
+            except StorageError as exc:
+                raise FileRefused(
+                    "invalid", f"the stored repository of {what} can't be read"
+                ) from exc
+            if sandbox_withdrawn(repo, approval):
+                raise FileRefused("state", f"{what} {SANDBOX_CLEARED}")
         # Nothing is written before the checkout was read again and found
         # at the approved commit (section 16.11, L3): the mark is the
         # store's own row, set by ``check_base``, not something a tool says.

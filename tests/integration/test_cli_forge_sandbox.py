@@ -18,10 +18,12 @@ which one test here holds; the others call theirs "throwaway".
 from __future__ import annotations
 
 import io
+import json
 
 from tests.forge_helpers import make_checkout
 from tests.integration.test_cli_forge_review import review_of, verdict_line
 from tests.integration.test_cli_forge_run import (
+    ADDED,
     CALC,
     CODER_SCRIPT,
     PLANNER_SCRIPT,
@@ -29,6 +31,7 @@ from tests.integration.test_cli_forge_run import (
     approve,
     approve_plan,
     audit,
+    call,
     checkout,  # noqa: F401 - a fixture
     cli,
     db,  # noqa: F401 - the fixture that points every command at tmp_path
@@ -43,7 +46,10 @@ from tests.integration.test_cli_forge_run import (
     status,
     team,
 )
+from vanthor.cli import forge as forge_cli
 from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK, main
+from vanthor.gateway.mock import ScriptedMockProvider, final, tool_use
+from vanthor.memory.knowledge import content_hash
 
 NAME = "throwaway"
 
@@ -195,16 +201,16 @@ def test_the_sandbox_of_a_workspace_opens_nothing_for_its_other_repositories(
 
 
 # ================================================================ (c) the mark is cleared
-def test_clearing_the_mark_before_the_plan_gate_refuses_a_hosted_coder(
+def test_clearing_the_mark_stops_the_assignment_at_the_plan_gate(
     db,  # noqa: F811
     checkout,  # noqa: F811
     tmp_path,
     monkeypatch,
 ):
     """In the middle of an assignment. The planner ran hosted; a person
-    clears the mark; gate 2 does not queue a hosted coder. With a local
-    model the same assignment goes on: it is back to local-only, not
-    ended."""
+    clears the mark; gate 2 queues no coder for it, hosted or local
+    (decision 98: the stop does not depend on where the model is). Marked
+    again by a person, the same assignment goes on."""
     models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
     team()
     register(checkout, NAME)
@@ -213,18 +219,25 @@ def test_clearing_the_mark_before_the_plan_gate_refuses_a_hosted_coder(
     assignment = draft(tmp_path, NAME)
     approve(assignment)
     assert run_due()[0] == EXIT_OK and status(assignment) == "plan_ready"
-    said = clear()
+    said = " ".join(clear().split())
     assert "is not the sandbox any more" in said and is_sandbox() is False
+    # It says what it stops, and what it can't.
+    assert "Every assignment that was approved as the sandbox's is stopped" in said
+    assert "a run that is going on now is refused every further read and write" in said
+    assert "What a run was already sent can't be taken back" in said
     assert marks() == [(True, "preapproved"), (False, "not_asked")]
     digest = shown("forge", "plan", "show", assignment)["sha256"]
-    code, out, err = cli("forge", "plan", "approve", assignment, "--yes", "--sha256", digest)
-    assert code == EXIT_EXECUTION_FAILED and out == ""
-    assert f"repository {NAME} is not marked as the sandbox" in " ".join(err.split())
-    assert status(assignment) == "plan_ready" and models.asked("coder") == []
-    local(monkeypatch)
-    code, _out, err = cli("forge", "plan", "approve", assignment, "--yes", "--sha256", digest)
-    assert code == EXIT_OK, err
-    assert "sandbox: no:" in " ".join(err.split())
+    for where in (hosted, local):
+        where(monkeypatch)
+        code, out, err = cli("forge", "plan", "approve", assignment, "--yes", "--sha256", digest)
+        assert code == EXIT_EXECUTION_FAILED and out == ""
+        said = " ".join(err.split())
+        assert "was approved as the sandbox's" in said
+        assert "is not marked as the sandbox any more" in said and "Nothing was approved" in said
+        assert status(assignment) == "plan_ready" and models.asked("coder") == []
+    hosted(monkeypatch)
+    mark()
+    approve_plan(assignment)
     assert run_due()[0] == EXIT_OK and status(assignment) == "ready"
 
 
@@ -236,7 +249,7 @@ def test_clearing_the_mark_after_the_plan_gate_stops_the_coder_in_the_worker(
 ):
     """Both gates were passed while the repository was the sandbox. The
     worker asks again before the run: the coder's model is asked nothing,
-    no file changes, and the assignment fails with `provider_not_local`."""
+    no file changes, and the assignment fails with `sandbox_cleared`."""
     models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
     team()
     register(checkout, NAME)
@@ -251,14 +264,83 @@ def test_clearing_the_mark_after_the_plan_gate_stops_the_coder_in_the_worker(
     _code, summary, _err = run_due()
     (entry,) = summary["tasks"]
     assert (entry["agent"], entry["status"]) == ("coder", "failed")
-    assert entry["error_code"] == "forge_provider_not_local"
+    assert entry["error_code"] == "forge_sandbox_cleared"
     assert models.asked("coder") == [] and files(checkout) == before
     assert (checkout / "src" / "calc.py").read_text(encoding="utf-8") == CALC
-    assert status(assignment) == "failed" and ("run", "provider_not_local") in refusals()
+    assert status(assignment) == "failed" and ("run", "sandbox_cleared") in refusals()
     assert forge_trail()[-2:] == ["forge.refused", "forge.stage.failed"]
     # Marking it again does not bring a failed assignment back.
     mark()
     assert run_due()[1]["tasks"] == [] and status(assignment) == "failed"
+
+
+class ClearsDuringItsRun(ScriptedMockProvider):
+    """A coder's model, and a person at another terminal: before the
+    model's step number ``at`` is answered, the mark is cleared, with the
+    command a person types. The run that is going on knows nothing of it."""
+
+    def __init__(self, steps, *, at: int) -> None:
+        super().__init__(list(steps))
+        self.at = at
+        self.said: list[str] = []
+
+    def _next_step(self, request):
+        if len(self.requests) == self.at:
+            self.said.append(clear())
+        return super()._next_step(request)
+
+
+def test_clearing_the_mark_while_the_coder_runs_stops_its_next_call(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """Review M1, through the worker: the mark is cleared *while* the
+    coder's run is going on, between two of the model's steps. The read
+    before it answered with the file's text. Every call after it is
+    refused: the model is told nothing more of the checkout (so its
+    provider is sent nothing more of it), and no file is written."""
+    coder = ClearsDuringItsRun(
+        (
+            tool_use(call("repo_read", path="src/calc.py")),
+            tool_use(call("repo_read", path="src/calc.py", max_lines=5)),
+            tool_use(call("repo_search", text="return")),
+            tool_use(
+                call(
+                    "repo_write",
+                    path="src/calc.py",
+                    expected_sha256=content_hash(CALC),
+                    content=ADDED,
+                )
+            ),
+            final("Done."),
+        ),
+        # After the first read was answered, before the second is asked for.
+        at=1,
+    )
+    models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=coder)
+    team()
+    register(checkout, NAME)
+    mark()
+    hosted(monkeypatch)
+    assignment = draft(tmp_path, NAME)
+    approve(assignment)
+    assert run_due()[0] == EXIT_OK
+    approve_plan(assignment)
+    before = files(checkout)
+    run_due("--agent", "coder")
+    assert len(coder.said) == 1 and is_sandbox() is False
+    first, *later = models.results("coder")
+    assert first["text"] + "\n" == CALC
+    assert len(later) == 3
+    for answer in later:
+        assert "is not marked as the sandbox any more" in answer["error"]["message"]
+        assert "return a - b" not in json.dumps(answer)
+    assert files(checkout) == before
+    assert "forge.file.written" not in forge_trail()
+    # A coder that could change nothing has not done the work.
+    assert status(assignment) == "failed"
 
 
 def test_clearing_the_mark_before_the_review_ends_the_review_without_a_verdict(
@@ -285,9 +367,9 @@ def test_clearing_the_mark_before_the_review_ends_the_review_without_a_verdict(
     run_due()
     assert models.asked("reviewer") == [] and status(assignment) == "ready"
     review = review_of(assignment)
-    assert (review["why_none"], review["refused"]) == ("run_refused", "provider_not_local")
+    assert (review["why_none"], review["refused"]) == ("run_refused", "sandbox_cleared")
     assert verdict_line(assignment) == (
-        "  verdict:      none (the reviewer's task was not run: provider_not_local)"
+        "  verdict:      none (the reviewer's task was not run: sandbox_cleared)"
     )
 
 
@@ -361,6 +443,47 @@ def test_marking_asks_a_person_and_does_nothing_without_an_answer(
     assert "Nothing to change" in mark()
     assert "is not the sandbox any more" in clear() and "Nothing to change" in clear()
     assert marks() == [(True, "interactive"), (False, "not_asked")]
+
+
+def test_a_yes_marks_the_registration_that_was_shown_and_no_other(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """Review M2 (decision 99). While the question is open, the name is
+    removed and registered again for another directory. The "yes" was to
+    the registration on the sheet: the store compares its revision under
+    the write lock, and marks nothing."""
+    team()
+    register(checkout, NAME)
+    elsewhere = make_checkout((tmp_path / "a-checkout-nobody-was-shown").resolve())
+    asked = forge_cli._confirmed
+
+    def meanwhile(question, args, stdin, err):
+        if "as the sandbox" in question:
+            ok("forge", "repo", "remove", NAME)
+            register(elsewhere, NAME)
+        return asked(question, args, stdin, err)
+
+    monkeypatch.setattr(forge_cli, "_confirmed", meanwhile)
+    code, out, err = cli("forge", "repo", "sandbox", NAME, "--yes")
+    assert code == EXIT_EXECUTION_FAILED and out == ""
+    assert "is not the one that was shown: nothing was marked" in " ".join(err.split())
+    # The sheet named the first directory, and the row now names the other.
+    assert str(checkout) in err and str(elsewhere) not in err
+    assert shown("forge", "repo", "show", NAME)["path"] == str(elsewhere)
+    assert is_sandbox() is False and marks() == []
+    # Asked again, about the registration as it is now, it is marked, and
+    # the record says which registration that was.
+    monkeypatch.setattr(forge_cli, "_confirmed", asked)
+    mark()
+    record = next(r for r in audit() if r["type"] == "forge.repo.sandbox")
+    assert record["data"]["revision"] == shown("forge", "repo", "show", NAME)["revision"]
+    registered = [r for r in audit() if r["type"] == "forge.repo.registered"][-1]
+    assert (
+        record["data"]["registration_hmac_sha256"] == registered["data"]["registration_hmac_sha256"]
+    )
 
 
 def test_the_mark_is_shown_and_does_not_outlive_its_registration(

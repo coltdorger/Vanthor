@@ -10,14 +10,17 @@ of day: every store has its clock handed in.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 
 import pytest
+from pydantic import ValidationError
 
 from tests.unit.test_forge_store import (
     ACTOR,
     CHECKOUT,
     CONFIG,
+    KEY,
     OTHER,
     SCOPE,
     approve,
@@ -37,18 +40,31 @@ from vanthor.memory.audit import (
     FORGE_REPO_REGISTERED,
     FORGE_REPO_REMOVED,
     FORGE_REPO_SANDBOX,
+    arguments_digest,
+    canonical_json,
 )
-from vanthor.memory.forge import Approval, ForgeRepo, RepoConfig, hosted_allowed
-from vanthor.memory.sqlite_forge import SQLiteForgeStore
+from vanthor.memory.forge import (
+    Approval,
+    ForgeRepo,
+    RepoConfig,
+    hosted_allowed,
+    sandbox_withdrawn,
+)
+from vanthor.memory.sqlite_forge import SQLiteForgeStore, registration_hmac
 
 
 def mark(store: SQLiteForgeStore, name: str = "sandbox", *, sandbox: bool = True, scope=SCOPE):  # noqa: F811
+    """As the command does it: with the revision of the registration as
+    it is stored now, which is what a person who just looked was shown."""
+    shown = store.get_repo(scope, name) if store.path.exists() else None
     return store.mark_sandbox(
         scope,
         name,
         sandbox=sandbox,
         actor=ACTOR,
         confirmation="interactive" if sandbox else "not_asked",
+        expected_revision=None if shown is None else shown.revision,
+        digest_key=KEY,
     )
 
 
@@ -89,9 +105,19 @@ def test_marking_stores_the_mark_and_its_record_in_one_write(store, db):  # noqa
     assert after.config == CONFIG.model_copy(update={"sandbox": True})
     assert (after.revision, after.path, after.status) == (before.revision, CHECKOUT, "registered")
     assert after.updated_at > before.updated_at and after.created_at == before.created_at
+    # Which registration was marked can be asked of the log: its revision,
+    # and the keyed digest `forge.repo.registered` holds of it (decision 99).
+    digest = registration_hmac(KEY, CHECKOUT, CONFIG)
+    assert records(db)[0][1]["registration_hmac_sha256"] == digest
     assert records(db)[-1] == (
         FORGE_REPO_SANDBOX,
-        {"repo": "sandbox", "sandbox": True, "confirmation": "interactive"},
+        {
+            "repo": "sandbox",
+            "sandbox": True,
+            "confirmation": "interactive",
+            "revision": before.revision,
+            "registration_hmac_sha256": digest,
+        },
     )
     # Marking again changes nothing and records nothing.
     assert mark(store) is False
@@ -101,7 +127,13 @@ def test_marking_stores_the_mark_and_its_record_in_one_write(store, db):  # noqa
     assert mark(store, sandbox=False) is False
     assert records(db)[-1] == (
         FORGE_REPO_SANDBOX,
-        {"repo": "sandbox", "sandbox": False, "confirmation": "not_asked"},
+        {
+            "repo": "sandbox",
+            "sandbox": False,
+            "confirmation": "not_asked",
+            "revision": before.revision,
+            "registration_hmac_sha256": digest,
+        },
     )
     cleared = store.get_repo(SCOPE, "sandbox")
     assert cleared is not None and cleared.revision == before.revision
@@ -182,6 +214,102 @@ def test_a_registration_does_not_carry_the_mark(store, db):  # noqa: F811
     assert mark(store, "second") is True
 
 
+# ================================================================ consent to a registration
+def test_the_mark_is_for_the_registration_that_was_shown_not_for_a_name(store, db):  # noqa: F811
+    """Decision 99 (review M2). A person is shown a registration: a
+    directory and its patterns. If the name is removed and registered
+    again while the question is open, for another directory, the "yes"
+    was to something else. The revision that was shown is compared under
+    the write lock, as an approval's is."""
+    shown = register(store)
+    store.remove_repo(SCOPE, "sandbox", actor=ACTOR)
+    again = register(store, path="/srv/a-directory-nobody-was-shown")
+    assert again.revision != shown.revision
+    with pytest.raises(StorageError, match="is not the one that was shown: nothing was marked"):
+        store.mark_sandbox(
+            SCOPE,
+            "sandbox",
+            sandbox=True,
+            actor=ACTOR,
+            confirmation="preapproved",
+            expected_revision=shown.revision,
+        )
+    # Setting without saying what was shown is refused too.
+    with pytest.raises(StorageError, match="is not the one that was shown"):
+        store.mark_sandbox(SCOPE, "sandbox", sandbox=True, actor=ACTOR, confirmation="preapproved")
+    assert is_sandbox(store) is False
+    assert FORGE_REPO_SANDBOX not in [kind for kind, _ in records(db)]
+    # With the registration as it is now, it is marked, and the record
+    # names that registration.
+    assert mark(store) is True
+    _kind, data = records(db)[-1]
+    assert data["revision"] == again.revision
+    assert data["registration_hmac_sha256"] == registration_hmac(
+        KEY, "/srv/a-directory-nobody-was-shown", CONFIG
+    )
+    # Clearing needs no revision: it only narrows, whatever the name is now.
+    assert (
+        store.mark_sandbox(SCOPE, "sandbox", sandbox=False, actor=ACTOR, confirmation="not_asked")
+        is True
+    )
+    # Without a key the record holds the revision and no digest.
+    assert "registration_hmac_sha256" not in records(db)[-1][1]
+
+
+def test_the_digest_of_a_registration_is_what_it_was_before_the_mark_existed(store):  # noqa: F811
+    """Review L2. `forge.repo.registered` holds a keyed digest of the
+    registration. The mark is no part of it: a record an older VANTHOR
+    wrote still recomputes, and marking changes no digest."""
+    # The document as it was digested before `sandbox` existed, by hand.
+    legacy = {
+        "path": CHECKOUT,
+        "config": {
+            "writable": ["src/**", "tests/**"],
+            "protected": [],
+            "unreadable": [],
+            "roles": {"planner": "planner", "coder": "coder", "reviewer": "reviewer"},
+        },
+    }
+    before = arguments_digest(KEY, {"forge_registration": canonical_json(legacy)})
+    assert registration_hmac(KEY, CHECKOUT, CONFIG) == before
+    marked = CONFIG.model_copy(update={"sandbox": True})
+    assert registration_hmac(KEY, CHECKOUT, marked) == before
+    # It is still a digest of everything else.
+    assert registration_hmac(KEY, "/srv/elsewhere", CONFIG) != before
+    assert registration_hmac(KEY, CHECKOUT, RepoConfig(writable=("src/**",))) != before
+
+
+@pytest.mark.parametrize("value", ["yes", "true", "1", 1, 0, "", None, "no"])
+def test_the_mark_is_strictly_a_boolean(value):
+    """Review L3. A stored document that says `"sandbox": "yes"` or `1`
+    is not a marked repository: it is a row that is not valid. The same
+    for an approval's copy."""
+    with pytest.raises(ValidationError):
+        RepoConfig.model_validate({"sandbox": value})
+    with pytest.raises(ValidationError):
+        RepoConfig.model_validate_json(json.dumps({"sandbox": value}))
+    approval = {
+        "base_commit": "a" * 40,
+        "checkout": CHECKOUT,
+        "repo_revision": "r1",
+        "protected": [],
+        "sandbox": value,
+    }
+    with pytest.raises(ValidationError):
+        Approval.model_validate(approval)
+    with pytest.raises(ValidationError):
+        Approval.model_validate_json(json.dumps(approval))
+
+
+def test_a_stored_mark_that_is_not_a_boolean_marks_nothing(store, db):  # noqa: F811
+    register(store)
+    raw(db, """UPDATE forge_repos SET config = '{"sandbox": "yes"}' WHERE name = 'sandbox'""")
+    with pytest.raises(StorageError, match="not valid"):
+        store.get_repo(SCOPE, "sandbox")
+    assert RepoConfig.model_validate_json('{"sandbox": true}').sandbox is True
+    assert RepoConfig.model_validate_json('{"sandbox": false}').sandbox is False
+
+
 # ================================================================ the approval
 @pytest.mark.parametrize(
     ("marked", "shown", "stored"),
@@ -244,6 +372,26 @@ def _pair(*, now: bool, approved: bool, status: str = "registered", revision: st
         sandbox=approved,
     )
     return repo, approval
+
+
+def test_a_cleared_mark_is_withdrawn_only_from_what_was_approved_for_the_sandbox():
+    """Decision 98: the emergency stop is for assignments approved as the
+    sandbox's, and for no other."""
+    for now, approved, status, revision, withdrawn in (
+        (True, True, "registered", "r1", False),
+        (False, True, "registered", "r1", True),
+        (True, True, "removed", "r1", True),
+        (True, True, "registered", "r0", True),
+        # Approved as local-only: never touched by the mark.
+        (False, False, "registered", "r1", False),
+        (True, False, "registered", "r1", False),
+        (True, False, "removed", "r1", False),
+    ):
+        repo, approval = _pair(now=now, approved=approved, status=status, revision=revision)
+        assert sandbox_withdrawn(repo, approval) is withdrawn
+    _repo, approval = _pair(now=True, approved=True)
+    assert sandbox_withdrawn(None, approval) is True
+    assert sandbox_withdrawn(None, approval.model_copy(update={"sandbox": False})) is False
 
 
 def test_hosted_is_allowed_only_marked_now_approved_as_marked_and_of_this_registration():

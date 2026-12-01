@@ -26,7 +26,7 @@
   approved assignments). **Decision 5 is decided** (founder, 2026-12-01: "yes, sandbox
   repo only"): a hosted model provider may be sent the text of the one repository a
   person marked as the sandbox, and of no other. Section 19 is how that is built, with
-  decisions 94 to 97. What the paragraphs above say of decisions 7 and 5 being open is
+  decisions 94 to 97, and 98 to 100 from its review (19.6). What the paragraphs above say of decisions 7 and 5 being open is
   how each slice was built, and is no longer so.
 - **Deciders:** claude (the plan), founder (everything under "Decisions for the founder")
 
@@ -818,7 +818,7 @@ The status columns have no `CHECK` (decision 31).
 |---|---|
 | `forge.repo.registered` | The name, whether the name was registered before, how many patterns of each kind, the agents' names, how it was confirmed, an HMAC of the registration under the audit key |
 | `forge.repo.removed` | The name |
-| `forge.repo.sandbox` | *(Added with decision 5, section 19.)* The name, whether the mark was set or cleared, how it was confirmed |
+| `forge.repo.sandbox` | *(Added with decision 5, section 19.)* The name, whether the mark was set or cleared, how it was confirmed, the registration's revision, and the HMAC of the registration under the audit key |
 | `forge.assignment.created` | The assignment, the repository, the agents' names, the cost limit, the requirement's length, an HMAC of the requirement |
 | `forge.assignment.approved` | The same, and the base commit, the pattern counts, how it was confirmed |
 | `forge.assignment.cancelled` | The assignment, the repository, the state it was in |
@@ -2397,6 +2397,12 @@ It is asked where decision 64 was asked, and nowhere new: gate 1 (planner and co
 with no approval yet, so the mark as the sheet prints it), gate 2 (coder), and
 `forge_run.prepare` for every stage's run, the reviewer's included.
 
+*Amended by the review (19.6, decision 98):* before that question, the same three places
+ask whether an assignment that was **approved as the sandbox's** still has its sandbox
+(`memory.forge.sandbox_withdrawn`). If a person cleared the mark it does not run, with
+any provider: `sandbox_cleared`. And the store asks the same before **every call of a
+file tool**, so a run that is going on is stopped too.
+
 #### 19.2 The mark
 
 `vanthor forge repo sandbox NAME` marks a registered repository as the sandbox of its
@@ -2421,9 +2427,10 @@ source for each of these (`tests/security/test_forge_run_gate.py`).
 
 | A person | An assignment that is under way |
 |---|---|
-| clears the mark | Its next hosted run is refused: at gate 2, or by the worker with `provider_not_local` (a planner's or coder's assignment fails, a review ends as `none`). A run with a local model goes on. It is back to local-only, not ended |
+| clears the mark, and the assignment was approved as the sandbox's | **Stopped, with any provider** (decision 98, which replaced the first version of this row: see 19.6). No run of it is started: gate 2 refuses, and the worker refuses with `sandbox_cleared` (a planner's or coder's assignment fails, a review ends as `none`). **A run that is going on is refused every further read and write**, at its next call |
+| clears the mark, and the assignment was approved as local-only | Nothing: it never could use a hosted provider, and goes on |
 | marks the repository after the approval | Stays local-only: its approval has no mark. Cancel it and create it again |
-| clears and marks again | Hosted again, for an assignment that was approved as the sandbox's: both are the person's commands, each with a record |
+| clears and marks again | An assignment that was approved as the sandbox's, and has not failed in between, runs again, hosted or local: both are the person's commands, each with a record |
 | removes the repository and registers the name again | `registration_changed`, as before. The new registration starts unmarked |
 
 #### 19.4 What it does not do
@@ -2438,6 +2445,11 @@ source for each of these (`tests/security/test_forge_run_gate.py`).
 - **It does not bound what is sent.** The `unreadable` patterns and the built-in list
   still keep files from being read at all. Everything else in the checkout can be read
   by an agent that asks, and is then sent.
+- **It can't recall what was sent.** Clearing the mark stops the next call of a tool. A
+  model call that is under way is not interrupted, the conversation a hosted run already
+  holds stays with its provider, and that run can still answer with what it has read
+  (a planner's answer becomes a plan a person is shown). `vanthor stop` and `forge
+  assign cancel` end a run.
 - **It has not met a real model.** Every test puts a script in the provider's place:
   they show which runs are started and which are refused before anything is sent.
   Whether a hosted model can do an assignment is still slice 7.
@@ -2449,19 +2461,50 @@ source for each of these (`tests/security/test_forge_run_gate.py`).
 - `tests/unit/test_forge_sandbox.py`: the store. The default, the mark with its record
   in one write and an unchanged revision, at most one per workspace, only a registered
   and readable row, a registration never carries it, the approval stores it only as shown
-  and as stored, and the truth table of `hosted_allowed`.
+  and as stored, the truth tables of `hosted_allowed` and `sandbox_withdrawn`, the
+  revision that was shown, the digest unchanged from before the mark existed, and the
+  strict boolean.
 - `tests/security/test_forge_run_gate.py`: `provider_refusal` for a repository that is
   not the sandbox (decision 64, unchanged, also for one *named* "sandbox"), for the
   sandbox in every combination of marked now and approved as marked, `prepare` with a
-  hosted provider, a mark cleared in the middle of an assignment (the hosted run is
-  refused and the assignment fails; a local run of the same assignment goes on), a mark
-  set after the approval, and who can set the mark, read from the source.
+  hosted provider, a mark cleared in the middle of an assignment (the next run is
+  refused with either provider and the assignment fails; the reads and the writes of a
+  run that is going on are refused at its next call; an assignment approved as
+  local-only goes on: decision 98), a mark set after the approval, and who can set the
+  mark, read from the source of the whole package (19.6, L1).
 - `tests/integration/test_cli_forge_sandbox.py`: through the CLI and the worker. All
   three stages on the sandbox with a provider that is not on this machine; both gates
   refusing on an unmarked repository; the sandbox opening nothing for a second
-  repository; the mark cleared before gate 2, after gate 2 and before the review; a mark
+  repository; the mark cleared before gate 2, after gate 2, **while the coder's run is
+  going on**, and before the review; a name registered again while the question is open
+  (decision 99); a mark
   set after the approval; the question, its "no", and no terminal; the mark not outliving
   its registration; and the switch still being asked first.
+
+#### 19.6 Review findings and what changed
+
+An independent review of this section's first version (commit `72c1020`) found no way to
+start a hosted run on a repository that is not marked. It found five things that were
+wrong or weaker than claimed. All are fixed.
+
+| | What was wrong | What is built now | Decision |
+|---|---|---|---|
+| **M1** | Clearing the mark stopped the *next* run only. `why_not_open` and the write step checked the stage, the registration and the lease, not the mark, so a hosted run that was already going on kept getting `repo_read` and `repo_search` results after `--clear`. The reviewer's probe read a file's text after the clear | The store asks `sandbox_withdrawn` before every call of a file tool, for a read and under the write lock for a write. `prepare` and gate 2 ask it too, before the provider is looked at. An assignment approved as the sandbox's is stopped by the clear, hosted or local. New refusal `sandbox_cleared` | 98 |
+| **M2** | The mark was consent to a name. `mark_sandbox(scope, name)` marked whatever the name stood for when the write ran: a name removed and registered again for another directory while the question was open (or under a stale `--yes`) was marked unseen | `mark_sandbox(expected_revision=...)`: the revision of the registration on the sheet, compared under the write lock, as an approval's is. The record holds the revision and the registration's keyed digest | 99 |
+| **L1** | The source test "only a person's command marks the sandbox" proved less than its name: it counted one constant's name and scanned six packages | It reads every string constant of the package for an `UPDATE forge_repos`, asserts exactly one writes the document of a *registered* row, exactly one place tells an approval the mark was shown (and from what), and names every module that may mention the functions that read the mark. `memory/`, `cli/`, `context/` and `security/` are in the scan | - |
+| **L2** | `registration_hmac_sha256` digested the whole document, which now had `"sandbox": false` in it: the digest in every older `forge.repo.registered` record no longer recomputed | The mark is left out of the digested document. A test builds the document as it was before and compares | 100 |
+| **L3** | `sandbox` was a lax boolean: a stored `"yes"` or `1` read as marked | `StrictBool`, for the registration and the approval. Such a row is not valid | 100 |
+
+**The tradeoff of M1, which the founder should know about.** The first version said "a
+run with a local model goes on: back to local-only, not ended". That is no longer so for
+an assignment approved as the sandbox's. The store is asked by a tool, and a tool does
+not know where the model of its run is; `prepare` knows, but a stop that works in one
+place and not the other is not one a person can rely on in a hurry. So the rule is one
+sentence: **clear the mark, and everything approved as the sandbox's stops**. The cost
+is an assignment on a local model that is stopped although nothing of it would have
+left the machine. Mark the repository again and it goes on, if it has not failed in
+between; a planner's or coder's assignment whose task the worker refused has failed,
+and is created again.
 
 ## Alternatives considered
 
@@ -3109,7 +3152,8 @@ Numbered on from 93. Section 19 has what each one is part of.
     is told what the sheet showed and stores `shown and stored`: never more than the
     person saw, never more than the row has under the write lock. **What this allows,
     stated:** clear and mark again, and an assignment approved as the sandbox's is
-    hosted again without a new approval. Both steps are a person's, each with a record.
+    hosted again without a new approval. (*Amended by decision 98:* between the two it
+    does not run at all, with any provider.) Both steps are a person's, each with a record.
     **Revert:** bump the revision in `_SQL_MARK_SANDBOX`; every change of the mark then
     ends the assignments under way.
 97. **For the sandbox the router is allowed, and for every other repository it is still
@@ -3122,6 +3166,41 @@ Numbered on from 93. Section 19 has what each one is part of.
     machine is off this machine, whoever runs the host. **The cost:** an all-local
     router still can't run a stage on an ordinary repository. **Revert:** refuse
     `router` before `hosted_allowed` is asked.
+
+### Added by the review of decision 5's build: built the recommended way, easy to change
+
+Numbered on from 97 (19.6 has what was wrong in each case).
+
+98. **Clearing the mark is an emergency stop for every assignment approved as the
+    sandbox's: no run of it starts, with any provider, and a run that is going on is
+    refused every further read and write** (amends decision 96, which let a local run go
+    on). Asked by `prepare` and gate 2 (`sandbox_cleared`, a refusal of its own because
+    for a local model `provider_not_local` would be untrue), and by the store before
+    every call of a file tool (`state`, like a cancelled assignment's calls). An
+    assignment approved as local-only is not touched. **Why not only for hosted runs:**
+    the store can't know where a run's model is, and I did not want a stop whose effect
+    depends on which of two places noticed. **The cost:** a local run on a sandbox
+    assignment is stopped too, and each refused call of a running model is one more
+    request to its provider (carrying no repository text) until the run ends by itself.
+    It can't recall what was sent. **Revert:** drop the `sandbox_withdrawn` checks in
+    `why_not_open`, `_write`, `prepare` and `_plan_approve`; decision 96 is then as it
+    was, and M1 is open again.
+99. **Setting the mark names the registration that was shown, by its revision, and the
+    record holds it.** Refused under the write lock if the row has another, like
+    `registration_changed` at an approval. Clearing needs none: it only narrows, and a
+    person stopping something should not be refused because the row changed. The
+    `forge.repo.sandbox` record holds the revision and the keyed digest of the
+    registration (the same digest `forge.repo.registered` holds), so "which directory
+    was marked" can be asked of the log by someone with the audit key, and the path
+    itself is still in no record. **The cost:** none that I see; `--yes` in a script now
+    fails if the registration changes under it, which is the point. **Revert:** drop
+    `expected_revision`.
+100. **The registration's digest leaves the mark out, and the mark is strictly a
+    boolean.** The digest says "where, and what may be done there", and the mark has a
+    record of its own; leaving it out keeps every older record recomputable. A stored
+    `"sandbox": "yes"` or `1` is a row that is not valid, not a marked repository: the
+    one field that lets text leave the machine is not read generously. **Revert:**
+    `exclude={"sandbox"}` in `registration_hmac`, and `bool` for `StrictBool`.
 
 ## Consequences
 

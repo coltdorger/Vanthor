@@ -116,6 +116,7 @@ from vanthor.memory.forge import (
     NOT_FULLY_SHOWN,
     PROTECTED_PATHS,
     ROLES,
+    SANDBOX_CLEARED,
     Assignment,
     AssignmentConfig,
     AssignmentStatus,
@@ -133,6 +134,7 @@ from vanthor.memory.forge import (
     plan_hash,
     requirement_hash,
     requirement_text,
+    sandbox_withdrawn,
     title_text,
     why_not_pattern,
     why_not_requirement,
@@ -725,17 +727,25 @@ def _repo_sandbox(
             )
             return EXIT_OK
         open_store(path).mark_sandbox(
-            scope, found.name, sandbox=False, actor=security.actor(), confirmation="not_asked"
+            scope,
+            found.name,
+            sandbox=False,
+            actor=security.actor(),
+            confirmation="not_asked",
+            digest_key=security.open_argument_key(path),
         )
-        print(
-            terminal_safe(
-                f"Repository {found.name} is not the sandbox any more. From the next run on, "
-                f"also of an assignment that is under way, an assignment on it {LOCAL_ONLY}: "
-                "a run that would use another provider is refused, and a planner's or a "
-                "coder's assignment fails with it."
-            ),
-            file=out,
-        )
+        for line in (
+            f"Repository {found.name} is not the sandbox any more. An assignment approved on "
+            f"it from now on {LOCAL_ONLY}.",
+            "  Every assignment that was approved as the sandbox's is stopped, with any "
+            "provider: no run of it is started (a planner's or a coder's assignment fails "
+            "with `sandbox_cleared`, a review ends without a verdict), and a run that is "
+            "going on now is refused every further read and write of the checkout.",
+            "  What a run was already sent can't be taken back, and a model call that is "
+            "under way is not interrupted: `vanthor stop` and `vanthor forge assign cancel "
+            "ID` end a run.",
+        ):
+            print(terminal_safe(line), file=out)
         return EXIT_OK
     if found.config.sandbox:
         print(
@@ -770,7 +780,8 @@ def _repo_sandbox(
         "employer's code, and not VANTHOR's own repository: the founder's decision "
         "(ADR-0022, decision 5, 2026-12-01) is the sandbox repository only.",
         f"  It switches nothing on: runs still need {SWITCH}, a stored policy rule and "
-        "both approvals. `--clear` takes the mark away, and the next run is local again.",
+        "both approvals. `--clear` takes the mark away, and stops every assignment that was "
+        "approved as the sandbox's.",
     ):
         print(terminal_safe(line), file=err)
     method = _confirmed(
@@ -783,7 +794,16 @@ def _repo_sandbox(
     if method is None:
         return EXIT_FAILED
     open_store(path).mark_sandbox(
-        scope, found.name, sandbox=True, actor=security.actor(), confirmation=method
+        scope,
+        found.name,
+        sandbox=True,
+        actor=security.actor(),
+        confirmation=method,
+        # The registration as it was printed above. The store compares it
+        # under its write lock: a name removed and registered again while
+        # the question was open is not marked.
+        expected_revision=found.revision,
+        digest_key=security.open_argument_key(path),
     )
     print(
         terminal_safe(
@@ -1814,6 +1834,11 @@ def _plan_approve(
     if repo is None or repo.status != "registered":
         raise StorageError(
             f"repository {assignment.repo} is not registered (any more): nothing was approved"
+        )
+    if sandbox_withdrawn(repo, approval):
+        raise StorageError(
+            f"assignment {assignment.id} {SANDBOX_CLEARED} (`vanthor forge repo sandbox "
+            f"{repo.name}`), or cancel it. Nothing was approved"
         )
     # Decision 5, with the mark as it is now and as gate 1 stored it.
     elsewhere = provider_refusal(settings, coder, repo, approval)

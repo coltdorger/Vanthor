@@ -42,7 +42,14 @@ from itertools import takewhile
 from pathlib import PurePath
 from typing import Annotated, Final, Literal, Protocol
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    model_validator,
+)
 
 from vanthor.core.errors import VanthorError
 from vanthor.memory.agents import Amount
@@ -283,6 +290,10 @@ RefusalReason = Literal[
     # when the assignment was approved (decision 5: a hosted provider may
     # be sent the sandbox repository's text and no other's).
     "provider_not_local",
+    # The assignment was approved as the sandbox's, and a person took the
+    # sandbox mark away since (decision 98): nothing of it runs, with any
+    # provider, until the repository is marked again.
+    "sandbox_cleared",
     # Forge's runs are switched off where the worker runs (decision 7).
     "runs_off",
     # Slice 4. What the assignment's settled runs were charged has reached
@@ -605,8 +616,9 @@ class RepoConfig(_Frozen):
     # is not on this machine. False unless a person's own command set it
     # (``vanthor forge repo sandbox``): a registration never sets it, and
     # registering a name again starts without it. At most one registered
-    # repository of a workspace has it.
-    sandbox: bool = False
+    # repository of a workspace has it. Strictly a boolean: a stored "yes"
+    # or 1 is no mark, it is a row that is not valid.
+    sandbox: StrictBool = False
 
     @model_validator(mode="after")
     def _no_repeats(self) -> RepoConfig:
@@ -664,8 +676,8 @@ class Approval(_Frozen):
     # Whether the repository was marked as the sandbox when this was
     # approved, and the person was shown that. An approval from before the
     # mark existed has none. This alone allows nothing: the mark is read
-    # again before every run (:func:`hosted_allowed`).
-    sandbox: bool = False
+    # again before every run (:func:`hosted_allowed`). Strictly a boolean.
+    sandbox: StrictBool = False
 
     def all_protected(self) -> tuple[str, ...]:
         """What is protected **now**: today's built-in list, then what the
@@ -713,6 +725,29 @@ def hosted_allowed(repo: ForgeRepo, approval: Approval | None) -> bool:
     if approval is None:
         return True
     return approval.sandbox and approval.repo_revision == repo.revision
+
+
+def sandbox_withdrawn(repo: ForgeRepo | None, approval: Approval) -> bool:
+    """Whether ``approval`` was given for the sandbox and the repository
+    is not the sandbox (any more): a person cleared the mark since, or
+    the row is gone, removed, or another registration.
+
+    Clearing the mark is how a person stops text from leaving the
+    machine, so it is an emergency stop for every assignment that was
+    approved as the sandbox's (decision 98): no run of it is started, and
+    **a run that is going on gets nothing more read or written**, since
+    the store asks this before every call of a file tool. With a local
+    model too: whether the run that is going on is a hosted one is not
+    something the store can know, and a stop that depends on it would not
+    be one. An assignment approved as local-only is not touched by this.
+    """
+    return approval.sandbox and (repo is None or not hosted_allowed(repo, approval))
+
+
+SANDBOX_CLEARED: Final = (
+    "was approved as the sandbox's, and its repository is not marked as the sandbox any "
+    "more: nothing of it is read, written or run until a person marks it again"
+)
 
 
 def read_refusal(approval: Approval, path: str) -> tuple[ToolRefusal, str] | None:

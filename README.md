@@ -565,9 +565,10 @@ vanthor forge show ID                      # what it wrote, as a diff
   the workspace as the sandbox (it says what that means and asks first). An assignment
   approved on it afterwards may run with a hosted provider, and every file its agents
   read there is then sent to that provider. Mark only a throwaway repository with nothing
-  of value in it. `vanthor forge repo sandbox NAME --clear` takes the mark away, and the
-  next run is local-only again, also for an assignment that is under way (ADR-0022,
-  decision 5 and section 19).
+  of value in it. `vanthor forge repo sandbox NAME --clear` takes the mark away. That
+  is an emergency stop: every assignment that was approved as the sandbox's is stopped,
+  a run that is going on gets nothing more read or written, and what was already sent
+  can't be taken back (ADR-0022, decision 5 and section 19).
 - **The first `policy allow` stores this workspace's policy.** From then on only what
   that policy names is allowed here, so check `vanthor policy show` if you use other
   tools.
