@@ -26,6 +26,14 @@ All notable changes to VANTHOR are documented here. The format follows
   is pushed from** (decision 101; founder decision 4 is open), and the GitHub repository
   must be private. No worker, tool or model can cause a request. **Tested against an
   in-process fake GitHub only: nothing has spoken to the real API yet.**
+  Review fixes (section 20.12, decisions 117 to 123), before any release: one deadline
+  per request that a dripping answer can't stretch; an answer nested too deep to parse,
+  and any other error after the intent record, is a recorded `forge.push.failed`
+  instead of a traceback; `GH-12` in a title is neutralised like `#12`; a branch found
+  at a resume is used only if its commit message is this push's, and a pull request
+  found there is recorded as VANTHOR's only if it is a draft with this push's title and
+  body; the note about a moved base branch says what was not checked; the `.env` reader
+  reads to the end of the file; the client checks the token's shape itself.
 - **`vanthor forge repo github NAME --repo OWNER/REPO --token-env VARIABLE [--clear]`**
   links a registered repository to a GitHub repository (it says what that means and
   asks; `forge.repo.github`). What is stored is the *name* of the environment variable
@@ -41,7 +49,8 @@ All notable changes to VANTHOR are documented here. The format follows
   change set that contains it is not pushed. VANTHOR's settings still come from the
   environment only.
 - **The value of every `VANTHOR_..._TOKEN` environment variable is removed from what a
-  background run stores**, like a provider's API key.
+  background run stores**, like a provider's API key. Only a variable that is exported
+  where the worker runs: the worker does not read `.env`.
 - **Migration 19**: `forge_remotes` and `forge_pushes`. A version 18 database is read as
   it is, and migrated at the first write.
 - **`vanthor forge repo sandbox NAME [--clear]`: one repository of a workspace can be

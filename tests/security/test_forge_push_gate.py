@@ -23,6 +23,7 @@ from __future__ import annotations
 import ast
 import inspect
 import re
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -234,6 +235,60 @@ def test_the_transport_verifies_tls_and_goes_nowhere_but_the_one_host():
     # a Location header.
     assert isinstance(made.args[0], ast.Name) and made.args[0].id == "HOST"
     assert "location" not in [word.lower() for word in strings(tree)]
+
+
+def test_every_read_of_an_answer_is_held_to_the_requests_deadline():
+    """Review fix M2 (ADR-0022, 20.12): the response is read through the
+    reader that gives each ``recv`` only the time that is left, and the
+    body in pieces of whatever arrived, never with a ``read(n)`` that
+    waits for n bytes."""
+    send = ast.parse(textwrap.dedent(inspect.getsource(github.HttpsTransport.send)))
+    assigned = [
+        node
+        for node in ast.walk(send)
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Attribute) and t.attr == "response_class" for t in node.targets)
+    ]
+    assert len(assigned) == 1 and "_TimedResponse" in ast.unparse(assigned[0].value)
+    assert calls_of(send, "read1") and not calls_of(send, "read")
+    assert calls_of(send, "_within")
+    reader = inspect.getsource(github._DeadlineReader.readinto)
+    assert reader.index("_within(") < reader.index("readinto(buffer)")
+
+
+def test_nothing_raised_after_the_intent_goes_unrecorded():
+    """Review fix M1: between ``start_push`` and the outcome, every error
+    is a recorded failure, and an unknown one's words are not printed."""
+    push = function(tree_of("cli/forge.py"), "_push")
+    handlers = [
+        node
+        for node in ast.walk(push)
+        if isinstance(node, ast.ExceptHandler)
+        and isinstance(node.type, ast.Name)
+        and node.type.id == "Exception"
+    ]
+    assert len(handlers) == 1
+    (handler,) = handlers
+    assert calls_of(handler, "fail_push")
+    printed = " ".join(ast.unparse(call) for call in calls_of(handler, "tell"))
+    assert "type(exc).__name__" in printed
+    assert "str(exc)" not in printed and "{exc}" not in printed and "exc.args" not in printed
+    for name in ("_call", "_said"):
+        source = inspect.getsource(getattr(github.GitHubClient, name))
+        assert "except (ValueError, RecursionError)" in source, name
+
+
+def test_the_worker_reads_no_dot_env_and_no_link():
+    """Decision 123: the process that runs model-chosen tool calls never
+    holds the token, so it has no reader of ``.env`` and no look at the
+    table that names the variable."""
+    for name in ("cli/worker.py", "cli/forge_run.py", "cli/secrets.py", "cli/agents.py"):
+        path = SRC / name
+        if not path.exists():
+            continue
+        text = path.read_text(encoding="utf-8")
+        for word in ("envfile", "read_variable", "forge_remotes", "get_remote", "token_env"):
+            assert word not in text, (name, word)
 
 
 # ================================================================ the token

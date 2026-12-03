@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from tests.forge_helpers import LINKS
+from vanthor.config import envfile
 from vanthor.config.envfile import MAX_ENV_FILE_BYTES, EnvFileError, read_variable
 
 NAME = "VANTHOR_SANDBOX_TOKEN"
@@ -144,6 +145,31 @@ def test_a_file_that_is_not_text_or_too_large_is_refused(tmp_path):
     big = f"{NAME}={VALUE}\n".encode() + b"#" * MAX_ENV_FILE_BYTES
     with pytest.raises(EnvFileError, match="too large") as caught:
         read_variable(env(tmp_path, big), NAME)
+    assert VALUE not in str(caught.value)
+
+
+def test_a_file_the_system_hands_over_in_pieces_is_read_to_its_end(tmp_path, monkeypatch):
+    """``os.read`` may give less than was asked for. The name is on the
+    last line, far past the first piece."""
+    real = os.read
+    calls: list[int] = []
+
+    def short(descriptor: int, amount: int) -> bytes:
+        calls.append(amount)
+        return real(descriptor, min(amount, 7))
+
+    monkeypatch.setattr(envfile.os, "read", short)
+    content = b"# a comment\n" * 40 + f"OTHER=1\n{NAME}={VALUE}\n".encode()
+    assert read_variable(env(tmp_path, content), NAME) == VALUE
+    assert len(calls) > len(content) // 7
+    # And the bound still holds when the file comes in pieces, for a file
+    # that grew after it was looked at.
+    small = os.lstat(env(tmp_path, b"X=1\n"))
+    path = env(tmp_path, f"{NAME}={VALUE}\n".encode() + b"#" * MAX_ENV_FILE_BYTES)
+    monkeypatch.setattr(envfile.os, "lstat", lambda _path: small)
+    monkeypatch.setattr(envfile.os, "read", lambda d, n: real(d, min(n, 4096)))
+    with pytest.raises(EnvFileError, match="too large") as caught:
+        read_variable(path, NAME)
     assert VALUE not in str(caught.value)
 
 

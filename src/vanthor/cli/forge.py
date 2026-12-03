@@ -119,6 +119,7 @@ from vanthor.forge.checkout import (
 )
 from vanthor.memory.agents import AgentRecord
 from vanthor.memory.forge import (
+    FINE_GRAINED_TOKEN_PATTERN,
     GIT_SHA_PATTERN,
     MAX_ASSIGNMENT_BYTES,
     MAX_CHECKOUT_PATH_CHARS,
@@ -223,7 +224,7 @@ ENV_FILE = ".env"
 # A fine-grained personal access token of GitHub, by its shape. A classic
 # token (``ghp_...``) reaches every repository of an account, and is
 # refused: the founder's decision 2 is a token for one repository.
-_FINE_GRAINED = re.compile(r"github_pat_[A-Za-z0-9_]{20,244}")
+_FINE_GRAINED = re.compile(FINE_GRAINED_TOKEN_PATTERN[1:-1])
 _GIT_SHA = re.compile(GIT_SHA_PATTERN[1:-1])
 _NOT_PUSHED_HERE = (
     "Until the founder decides whose identity pushes and which rule protects the base "
@@ -2560,7 +2561,12 @@ def _push_lines(push: Push | _NoPush | None) -> list[str]:
         return ["  push:         its stored row can't be read"]
     if push.status == "pushed":
         draft = "a draft" if push.pull_draft else "NOT a draft, as GitHub said then"
-        found = "" if push.pull_opened else ", found there and not opened by VANTHOR"
+        found = (
+            ""
+            if push.pull_opened
+            else ", found there with a text or a state that is not what VANTHOR opens: "
+            "opened or changed by someone else"
+        )
         when = "" if push.finished_at is None else f" {push.finished_at:%Y-%m-%d %H:%M} UTC"
         return [
             f"  push:         pushed{when}: commit {push.commit} on branch {push.branch} of "
@@ -2864,6 +2870,22 @@ def _push(
             "and nothing there is moved or deleted."
         )
         return EXIT_FAILED
+    except Exception as exc:
+        # Whatever else went wrong in between (an answer no check foresaw,
+        # a fault of this code): the intent is recorded, so the failure is
+        # too. Only the kind of the error is said: its words may hold
+        # anything.
+        with contextlib.suppress(StorageError):
+            writer.fail_push(
+                scope, assignment.id, reason="invalid_response", step="unexpected", actor=actor
+            )
+        tell(
+            f"error: the push stopped on something VANTHOR did not expect "
+            f"({type(exc).__name__}, recorded as invalid_response). Assignment "
+            f"{assignment.id} is still ready and is not recorded as pushed. Something of it "
+            f"may be on GitHub. {again} goes on from where this stopped."
+        )
+        return EXIT_FAILED
     try:
         stored = writer.finish_push(
             scope,
@@ -2871,7 +2893,9 @@ def _push(
             commit=done.commit,
             pull_number=done.pull_number,
             pull_draft=done.pull_draft,
-            pull_opened=done.pull_opened,
+            # VANTHOR's own: opened now, or found as the draft an earlier
+            # attempt opened (decision 119).
+            pull_opened=done.pull_ours,
             actor=actor,
         )
     except StorageError as exc:
@@ -2900,8 +2924,11 @@ def _push(
         say(
             f"  note:         branch {approval.base_branch} has moved on GitHub since the "
             f"approval (it is at {done.base_head}). The commit's parent is still the approved "
-            "commit, so the pull request shows the diff you were shown, and GitHub says "
-            "whether it still merges."
+            "commit. If that commit is still in the branch's history, the pull request shows "
+            "the diff you were shown, and GitHub says whether it still merges. VANTHOR did "
+            "not check that: if the branch was rewritten so that it no longer holds the "
+            "approved commit, the pull request shows more than you were shown. Look at its "
+            "diff on GitHub before anything else."
         )
     say(
         "  tests:        not run by VANTHOR. The repository's CI runs on the branch, and "

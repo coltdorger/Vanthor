@@ -70,6 +70,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import http.client
+import io
 import json
 import re
 import ssl
@@ -80,6 +81,7 @@ from typing import Any, Final, Protocol
 
 from vanthor.core.errors import VanthorError
 from vanthor.memory.forge import (
+    FINE_GRAINED_TOKEN_PATTERN,
     GIT_SHA_PATTERN,
     PUSH_BRANCH_PREFIX,
     PushFailure,
@@ -127,6 +129,7 @@ _BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
 # The modes of a file in a git tree that this module goes on from: a
 # regular file, and one that may be executed. Not a link (120000) and not
 # a submodule (160000).
+_TOKEN = re.compile(FINE_GRAINED_TOKEN_PATTERN[1:-1])
 _FILE_MODES = frozenset({"100644", "100755"})
 _NEW_FILE_MODE = "100644"
 
@@ -169,14 +172,74 @@ class Transport(Protocol):
         ...
 
 
+class _DeadlineReader(io.RawIOBase):
+    """What an answer is read through: **every** ``recv`` is given only
+    the time that is left until ``deadline``, so a server that sends a
+    byte now and then can't keep a request open past it. The status line
+    and the headers are read through this too."""
+
+    def __init__(self, raw: io.RawIOBase, sock: Any, deadline: float) -> None:
+        super().__init__()
+        self._raw = raw
+        self._sock = sock
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int | None:
+        _within(self._sock, self._deadline)
+        return self._raw.readinto(buffer)
+
+    def close(self) -> None:
+        try:
+            self._raw.close()
+        finally:
+            super().close()
+
+
+def _within(sock: Any, deadline: float) -> None:
+    """Give ``sock``'s next operation the time left until ``deadline``.
+    Raises :class:`TimeoutError` if none is."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError
+    sock.settimeout(left)
+
+
+class _TimedResponse(http.client.HTTPResponse):
+    """An answer whose every read is bounded by :attr:`deadline`: the
+    file ``http.client`` reads from is put behind a
+    :class:`_DeadlineReader`. A class per request carries the deadline
+    (``http.client`` builds the response itself, from the socket)."""
+
+    deadline: float = 0.0
+
+    def __init__(self, sock: Any, *args: Any, **kwargs: Any) -> None:
+        super().__init__(sock, *args, **kwargs)
+        # The raw file of the socket is kept (it is what keeps the socket
+        # open for this answer) and read only through the deadline.
+        raw = self.fp.detach()
+        self.fp = io.BufferedReader(_DeadlineReader(raw, sock, self.deadline))
+
+
 class HttpsTransport:
     """HTTPS to ``api.github.com``, and to nothing else.
 
     It has no parameter for a host, a URL or a proxy. The certificate is
-    verified against the system's store with the host's name
-    (``ssl.create_default_context``), and no redirect is followed:
-    ``http.client`` returns a 3xx like any other status, and the client
-    refuses it.
+    verified with the host's name against the certificates
+    ``ssl.create_default_context`` loads: the system's store, **and what
+    the variables SSL_CERT_FILE and SSL_CERT_DIR of the person's
+    environment name**, as for every program that uses OpenSSL (ADR-0022,
+    decision 122). No redirect is followed: ``http.client`` returns a 3xx
+    like any other status, and the client refuses it.
+
+    **One request has one deadline** (``timeout_seconds`` from its
+    start), for the whole of it: sending, the status line, the headers
+    and the body. Before each read the socket's timeout is set to what is
+    left, so an answer that drips is given up at the deadline and not a
+    timeout later for each byte. Connecting is bounded by the same number
+    of seconds for each address the host's name has.
     """
 
     def __init__(self, *, timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS) -> None:
@@ -188,17 +251,23 @@ class HttpsTransport:
         connection = http.client.HTTPSConnection(
             HOST, PORT, timeout=self._timeout, context=self._tls
         )
+        connection.response_class = type("_Timed", (_TimedResponse,), {"deadline": deadline})
         try:
+            connection.connect()
+            _within(connection.sock, deadline)
             connection.request(method, path, body=body, headers=dict(headers))
             with connection.getresponse() as response:
                 chunks: list[bytes] = []
                 size = 0
-                # In pieces, so that an answer that never ends is given up
-                # at the bound and one that drips is given up at the time.
+                # In pieces of whatever has arrived (``read1``: one read of
+                # the socket, never a wait until a piece is full), so that
+                # an answer that never ends is given up at the bound, and
+                # one that drips at the deadline: each read is given the
+                # time that is left (:class:`_DeadlineReader`).
                 while size <= MAX_RESPONSE_BYTES:
                     if time.monotonic() > deadline:
                         raise TransportFailed("timeout")
-                    chunk = response.read(min(65_536, MAX_RESPONSE_BYTES + 1 - size))
+                    chunk = response.read1(min(65_536, MAX_RESPONSE_BYTES + 1 - size))
                     if not chunk:
                         break
                     chunks.append(chunk)
@@ -215,6 +284,9 @@ class HttpsTransport:
             raise TransportFailed("timeout") from None
         except (OSError, http.client.HTTPException):
             raise TransportFailed("network") from None
+        except ValueError:
+            # http.client refuses a header or a path it can't write.
+            raise TransportFailed("invalid_response") from None
         finally:
             connection.close()
 
@@ -273,9 +345,12 @@ class GitHubClient:
         problem = why_not_github(owner, repo)
         if problem is not None:
             raise ValueError(problem)
-        if not token or any(ch.isspace() or not ch.isprintable() for ch in token):
-            # A value with a line break in it would be a second header.
-            raise ValueError("a token is one word")
+        if _TOKEN.fullmatch(token) is None:
+            # Checked here too, whatever the caller checked: a fine-grained
+            # token, which is plain ASCII letters, digits and underscores.
+            # A value with a line break in it would be a second header,
+            # and one outside latin-1 could not be written as a header.
+            raise ValueError("a token is one fine-grained GitHub token")
         self._transport = transport
         self._token = token
         self._owner = owner
@@ -341,7 +416,8 @@ class GitHubClient:
         if 200 <= status <= 299:
             try:
                 return json.loads(reply.body.decode("utf-8"))
-            except ValueError:
+            except (ValueError, RecursionError):
+                # RecursionError: an answer nested thousands deep.
                 raise GitHubError(
                     "invalid_response", step, "GitHub's answer could not be read", status=status
                 ) from None
@@ -377,7 +453,7 @@ class GitHubClient:
         Cleaned of the token, on one line, cut short. Untrusted."""
         try:
             parsed = json.loads(body.decode("utf-8"))
-        except ValueError:
+        except (ValueError, RecursionError):
             return ""
         message = parsed.get("message") if isinstance(parsed, dict) else None
         if not isinstance(message, str):
@@ -411,9 +487,9 @@ class GitHubClient:
             raise GitHubError("invalid_response", step, "that branch does not name a commit")
         return _sha(target.get("sha"), step)
 
-    def commit(self, step: str, sha: str) -> tuple[str, tuple[str, ...]] | None:
-        """A commit's tree and its parents, or None if GitHub has no such
-        commit."""
+    def commit(self, step: str, sha: str) -> tuple[str, tuple[str, ...], str] | None:
+        """A commit's tree, its parents and its message, or None if GitHub
+        has no such commit."""
         found = self._call(
             step,
             "GET",
@@ -427,9 +503,14 @@ class GitHubClient:
         tree, parents = answer.get("tree"), answer.get("parents")
         if answer.get("sha") != sha or not isinstance(tree, dict) or not isinstance(parents, list):
             raise GitHubError("invalid_response", step, "GitHub's answer is not that commit")
-        return _sha(tree.get("sha"), step), tuple(
-            _sha(parent.get("sha") if isinstance(parent, dict) else None, step)
-            for parent in parents
+        message = answer.get("message")
+        return (
+            _sha(tree.get("sha"), step),
+            tuple(
+                _sha(parent.get("sha") if isinstance(parent, dict) else None, step)
+                for parent in parents
+            ),
+            message if isinstance(message, str) else "",
         )
 
     def tree(self, step: str, sha: str) -> dict[str, tuple[str, str, str]]:
@@ -663,10 +744,14 @@ class Pushed:
     commit: str
     pull_number: int
     # What GitHub says of the pull request, and whether this call opened
-    # it (False: it was there already, from an earlier attempt or opened
-    # by a person).
+    # it (False: it was there already).
     pull_draft: bool
     pull_opened: bool
+    # Whether the pull request is VANTHOR's: opened by this call, or found
+    # as a draft with exactly the title and body this push sends (opened
+    # by an earlier attempt whose answer was lost). False: someone else
+    # opened it, or changed its text since.
+    pull_ours: bool
     # Whether the branch was there already, at the commit this push makes.
     branch_found: bool
     # The commit the base branch is at on GitHub now. Not the base commit
@@ -792,7 +877,7 @@ def push(
             f"GitHub does not have commit {plan.base_commit}, which the assignment was "
             "approved at: push that commit from the checkout's repository first",
         )
-    base_tree, _ = base
+    base_tree, _parents, _message = base
     entries = client.tree("base_tree", base_tree)
     to_send: list[tuple[str, str]] = []
     for file in plan.files:
@@ -833,9 +918,16 @@ def push(
     else:
         # The branch is there. It is this push's (an attempt that got this
         # far) if its commit is the one this push would make: the base
-        # commit as its only parent, and this tree. Never moved otherwise.
+        # commit as its only parent, this tree, and this message (the
+        # digest a person's yes was recorded with covers the message, so a
+        # commit with other words is not what was approved). Never moved
+        # otherwise.
         found = client.commit("branch", existing)
-        if found is None or found != (tree, (plan.base_commit,)):
+        if (
+            found is None
+            or found[:2] != (tree, (plan.base_commit,))
+            or not _same_text(found[2], plan.message)
+        ):
             raise GitHubError(
                 "branch_exists",
                 "branch",
@@ -879,14 +971,34 @@ def push(
             f"this change set against {plan.base_branch}: VANTHOR records none. Look at "
             "the branch on GitHub",
         )
+    # A pull request that was there already is VANTHOR's own (an earlier
+    # attempt opened it, and the answer was lost) if it is a draft with
+    # exactly the title and the body this push sends. Anything else was
+    # opened, or changed, by someone else, and is recorded as that.
+    ours = opened or (
+        pull.get("draft") is True
+        and _same_text(pull.get("title"), plan.title)
+        and _same_text(pull.get("body"), plan.body)
+    )
     return Pushed(
         commit=commit,
         pull_number=number,
         pull_draft=pull.get("draft") is True,
         pull_opened=opened,
+        pull_ours=ours,
         branch_found=existing is not None,
         base_head=base_head,
     )
+
+
+def _same_text(found: object, sent: str) -> bool:
+    """Whether a text GitHub holds is the text this push sends. Compared
+    without the line endings' form and without space at either end, which
+    GitHub may change when it stores a text; every other difference is
+    one."""
+    if not isinstance(found, str):
+        return False
+    return found.replace("\r\n", "\n").strip() == sent.replace("\r\n", "\n").strip()
 
 
 def _mismatch(path: str) -> GitHubError:

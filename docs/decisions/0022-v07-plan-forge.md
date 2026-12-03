@@ -32,7 +32,8 @@
   a draft pull request on a new private repository `vanthor-forge-sandbox`, with a
   fine-grained token for that one repository). **Slice 5 is built** (section 20, on
   `feat/v07-push`): `vanthor forge repo github` and `vanthor forge push`, with decisions
-  101 to 116 (101 and 114 are marked for the founder). **Decision 4 is still open**, and
+  101 to 116 (101 and 114 are marked for the founder), and 117 to 123 from its review
+  (20.12). **Decision 4 is still open**, and
   the code holds its "no": only the repository marked as the sandbox is pushed from
   (decision 101). Slice 6 (CI results, fix rounds, `forge sync`) is not built.
   `VANTHOR_FORGE_RUNS` is still off by default (decision 48).
@@ -2658,8 +2659,9 @@ or logs (slice 6), no blob read. No merge, no force, no ready-for-review, no com
 label, no reviewer, as section 7 said.
 
 **The transport.** `http.client.HTTPSConnection` to the constant `api.github.com:443`
-with `ssl.create_default_context()` (certificates and host name verified), a timeout,
-and a cap on the answer's size. Section 7 said `urllib`; `http.client` is the layer
+with `ssl.create_default_context()` (certificates and host name verified), one deadline
+for the whole request that every read is held to (decision 117), and a cap on the
+answer's size. Section 7 said `urllib`; `http.client` is the layer
 under it, and I used it directly because **`urllib` follows redirects and honours proxy
 variables by default, and this must do neither** (decision 115). A redirect (any 3xx) is
 a refusal, `redirect`, and its `Location` is never read. The cost is in 20.10: behind a
@@ -2714,9 +2716,10 @@ itself, whatever its caller did. The base branch is never written to: there is n
 that could.
 
 **If the base branch moved** on GitHub since the approval, the push goes on (decision
-108): the commit's parent is still the approved base commit, so the pull request shows
-exactly the diff the person was shown, and GitHub says whether it still merges. The
-command says so afterwards. VANTHOR does not rebase: that would produce files nobody
+108): the commit's parent is still the approved base commit. As long as that commit is
+still in the branch's history, the pull request shows exactly the diff the person was
+shown, and GitHub says whether it still merges. VANTHOR does not check that it is
+(decision 121), and the command says so afterwards. VANTHOR does not rebase: that would produce files nobody
 was shown.
 
 **The texts** (decision 110). The commit message and the pull request's title and body
@@ -2743,12 +2746,15 @@ it is not needed to settle a push.
   by an earlier attempt and never pointed at by a branch is unreachable garbage GitHub
   collects.
 - If the branch is there, it is this push's only if its commit has the approved base as
-  its single parent and exactly this tree. Then it is used. **Otherwise it is left
+  its single parent, exactly this tree and this commit message (decision 119). Then it
+  is used. **Otherwise it is left
   alone** (`branch_exists`): VANTHOR never moves or deletes a branch, and says to delete
   it on GitHub.
 - If a pull request for the branch exists, it is recorded only if it is open, at this
-  commit and against the base branch (decision 114). One a person opened by hand is
-  recorded as "not opened by VANTHOR", and as "NOT a draft" if it is not one.
+  commit and against the base branch (decision 114). It is recorded as VANTHOR's own
+  if it is a draft with exactly the title and body this push sends (an earlier attempt
+  opened it and the answer was lost), and otherwise as "opened or changed by someone
+  else", and as "NOT a draft" if it is not one (decision 119).
 - A push goes on **only as it was begun**: to the same GitHub repository, with the same
   patch hash and the same texts (a digest of everything sent is stored with the intent).
 - While a push is started and not finished, `forge show` says so, with the number of
@@ -2852,6 +2858,13 @@ That is what 20.11 is for.
   confinement tests, but that is not the same as an attack tried there. The sandbox
   checkout holds nothing of value, which is the point of it.
 
+- **Ctrl-C in the middle** is not a recorded failure: the record says "started", which
+  is true, and the same command goes on.
+- **Which certificates are trusted** is the machine's and the environment's choice
+  (decision 122): `SSL_CERT_FILE` and `SSL_CERT_DIR` are honoured.
+- **A token that is only in `.env` is not in the worker's redaction set** (decision
+  123). The worker has no way to come by it either.
+
 #### 20.11 How to try it on the sandbox (Windows, PowerShell)
 
 What you need: the VANTHOR folder with its `.env` (the line
@@ -2923,6 +2936,28 @@ case nothing is half-recorded: run the same command again when the cause is gone
 
 **To take it all back:** revoke the token on GitHub. `vanthor forge repo github sandbox
 --clear` takes the link away. Delete the branch and the pull request on GitHub.
+
+#### 20.12 Review fixes (slice 5)
+
+An independent review of `1ff5684` found no way for a token to leak and no way for a
+model, a tool or the worker to cause a request. It found two faults of medium weight
+and six smaller ones. All are fixed or answered here, on top of that commit.
+
+| | What was wrong | What changed |
+|---|---|---|
+| M1 | An answer nested thousands deep (`[[[[...`) makes Python's JSON parser raise `RecursionError`, which is not a `ValueError`. `forge push` died with a traceback **after** `forge.push.started`, and no `forge.push.failed` was written | Both places that parse an answer catch it (`invalid_response`; for an error status, GitHub's words are just not shown). And `_push` now records a failure for **any** exception between the intent and the outcome (decision 118) |
+| M2 | The 30 second timeout was per `recv`, not per request: a server sending one byte every few seconds could hold a request open for as long as it liked, and the headers had no deadline at all. `read(65536)` also waited for a full piece | One deadline per request. Every read of the socket (status line, headers, body) is first given only the time left (`_DeadlineReader`), and the body is read with `read1` (decision 117). Tested against a dripping server on loopback |
+| L1 | `plain_title` left `GH-12`, GitHub's other spelling of `#12`, so "fixes GH-1" in a title would close an issue on merge | `GH-` before a digit becomes `GH(-)`, in any case (decision 120). `owner/repo#12` and `owner/repo@sha` were already covered by `#` and `@` |
+| L2 | A branch found at a resume was adopted on its tree and parent alone, though the recorded digest covers the commit message. And a pull request opened by an earlier attempt whose answer was lost was recorded as "not opened by VANTHOR" | The commit's message must be this push's, or `branch_exists`. A found pull request is VANTHOR's if it is a draft with exactly this title and body (decision 119) |
+| L3 | "The pull request shows the diff you were shown" was said without knowing that the approved commit is still in the base branch's history | The sentence now says what was not checked and what follows if it is not so. No call was added (decision 121) |
+| L4 | SECURITY.md said the token's value is removed from what a background run stores. That is only so if the variable is exported where the worker runs, and the founder's token is only in `.env` | The documents say exactly that. The worker was **not** taught to read `.env` (decision 123) |
+| L5 | The `.env` reader made one `os.read`, which may return less than the file | It reads until the end or one byte past the bound. Tested with a reader that returns seven bytes at a time |
+| L6 | `GitHubClient` took any token that was "one word". And nothing said that `ssl.create_default_context` honours `SSL_CERT_FILE` and `SSL_CERT_DIR` | The client checks the fine-grained shape itself (one shared pattern, which also rules out anything that is not ASCII). The trust in those variables is documented, not removed (decision 122) |
+
+**What I take from M1 and M2:** I tested "each kind of answer" by status and by shape,
+and "a timeout" by raising `TimeoutError` from a fake. Neither test could have found
+these, because both faults are in what the real libraries do between my code and the
+socket. The drip test uses a real socket on loopback for that reason.
 
 ## Alternatives considered
 
@@ -3747,6 +3782,74 @@ for the founder.**
     looks like a `VANTHOR_...SANDBOX...=` setting, so that nobody adds a switch for
     where a model may be. A commented `# VANTHOR_SANDBOX_TOKEN=` would match it. I kept
     the test as it is and wrote the variable in prose. **Revert:** none needed.
+
+### Added by the review of slice 5: built the recommended way, easy to change
+
+Numbered on from 116 (20.12 has what was wrong in each case).
+
+117. **One request has one deadline, and every read is held to it.** `HttpsTransport`
+    sets the socket's timeout to the time that is left before each `recv`, through a
+    small reader put under `http.client`'s response, so the status line, the headers
+    and the body share the 30 seconds. **Why not a watchdog thread or `signal.alarm`:**
+    threads that close sockets under a reader are hard to reason about, and signals do
+    not exist on Windows. **The cost:** it reaches into how `http.client` builds a
+    response (a subclass that replaces its file object), which a new Python version
+    could change; the loopback test would fail if it did. Connecting is still bounded
+    per address, not in total, and a large honest answer on a slow line is given up at
+    30 seconds. **Revert:** remove `response_class` in `send`.
+118. **Whatever is raised between the intent record and the outcome is recorded as a
+    failed push** (`invalid_response`, step `unexpected`), and only the error's class
+    name is printed: an unknown error's words may hold anything, the token included.
+    **The cost:** a bug of VANTHOR's own is recorded under a word that blames the
+    answer; the class name in the output and the step tell them apart. Ctrl-C is not
+    caught, on purpose: "started and not finished" is then the true record.
+    **Revert:** the `except Exception` in `_push`.
+119. **A branch is adopted only if its commit also has this push's message, and a pull
+    request that was found is VANTHOR's by its text.** Both make the record say what
+    is true: `sent_sha256` covers the message, the title and the body. Texts are
+    compared without the form of their line endings and without space at either end,
+    because GitHub may change those when it stores them. **The cost:** if GitHub
+    changes a text in some other way, a resume refuses with `branch_exists` (delete
+    the branch on GitHub and push again) or records its own pull request as someone
+    else's; and a person who copies the title and body exactly into a draft opened by
+    hand is recorded as VANTHOR, which harms nothing. A pull request that is not
+    VANTHOR's is still recorded (decision 114), now as "opened or changed by someone
+    else". The stored column keeps its name, `pull_opened`, and means "VANTHOR's".
+    **Revert:** drop the two `_same_text` checks in `push`.
+120. **`GH-12` in a title is spelled `GH(-)12`**, like `#12` is spelled `(#)12`.
+    **The cost:** a title that really is about "GH-1" reads oddly. **Revert:**
+    `_GH_REFERENCE`.
+121. **The note about a moved base branch states the limitation, and no call was
+    added.** GitHub's compare call would answer "is the approved commit an ancestor
+    of the branch". I did not add it: it is an eleventh call on a list whose value is
+    being short, it would be made after the push only to word a note, and the pull
+    request's own page shows the diff. **The cost:** the person has to look, and is
+    told to. **Revert:** add `GET /repos/{owner}/{repo}/compare/{base}...{head}` to
+    `CALLS`, the pin and this ADR, and refuse or note by its `status`.
+122. **TLS trusts what `ssl.create_default_context` trusts, including `SSL_CERT_FILE`
+    and `SSL_CERT_DIR` from the environment.** Pinning to the compiled-in paths would
+    need a private function on Windows, and would take away the one honest way to use
+    VANTHOR on a network that inspects TLS: its administrator's certificate, named in
+    that variable. Whoever sets a person's environment can already set the token's
+    variable. **The cost:** on such a network the inspecting proxy reads the token and
+    the code, and VANTHOR can't tell. Setting those variables is a decision about who
+    may read the token: say so wherever it is suggested. **Revert:** build the context
+    by hand in `HttpsTransport.__init__`.
+123. **The worker does not read `.env` or `forge_remotes` to learn the token.** The
+    review suggested it, so that a token that is only in `.env` would be redacted from
+    what runs store. I did not build it. Today the worker **never holds the token**
+    (section 8, decision 8), and that is the stronger property: this would put the
+    token into the memory of the one process that runs model-chosen tool calls, in
+    order to remove it from text it has no way to appear in. A run can't read the
+    file: `.env*` is on the built-in unreadable list of the file tools, and the `.env`
+    that is read is never inside a checkout. It would also be a second caller of the
+    token's reader and a second reader of `forge_remotes`, against two pins. **The
+    cost:** if a token reaches a run some other way (a person pastes it into a
+    requirement, or commits it into the sandbox), only `forge push`, which does hold
+    the token, catches it: it refuses a change set that contains it and cleans the
+    title and the requirement. A variable that is exported where the worker runs is
+    redacted as before (decision 113). **Revert:** not a revert, an addition, and the
+    founder's to ask for.
 
 ## Consequences
 

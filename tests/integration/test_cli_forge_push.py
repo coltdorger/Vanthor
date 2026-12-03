@@ -56,7 +56,7 @@ from tests.integration.test_cli_forge_run import (
 )
 from vanthor.cli import forge as forge_cli
 from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK, EXIT_USAGE
-from vanthor.forge.github import TransportFailed
+from vanthor.forge.github import Reply, TransportFailed
 from vanthor.memory.knowledge import content_hash
 
 REPO = "sandbox"
@@ -746,6 +746,9 @@ def test_a_base_branch_that_moved_is_said_and_never_moved_or_pushed_to(
     code, out, err = push(assignment)
     assert code == EXIT_OK, err
     assert "has moved on GitHub" in out and OTHER_COMMIT in out
+    # What is said of the diff is what is known: nobody checked that the
+    # approved commit is still in the branch's history.
+    assert "VANTHOR did not check that" in out and "so the pull request shows" not in out
     assert hub.refs["refs/heads/main"] == OTHER_COMMIT
     commit = hub.refs[f"refs/heads/vanthor/{assignment}"]
     assert hub.commits[commit][1] == (COMMIT,)
@@ -789,7 +792,7 @@ def test_a_pull_request_a_person_opened_after_a_refusal_is_found_and_recorded(
     hub.add_pull(f"vanthor/{assignment}", "main", draft=False)
     code, out, err = push(assignment)
     assert code == EXIT_OK, err
-    assert "NOT a draft" in out and "not opened by VANTHOR" in out
+    assert "NOT a draft" in out and "opened or changed by someone else" in out
     view = shown("forge", "assign", "show", assignment)["push"]
     assert (view["pull_draft"], view["pull_opened_by_vanthor"]) == (False, False)
     # The record says what it is: found there, not opened by VANTHOR.
@@ -799,6 +802,110 @@ def test_a_pull_request_a_person_opened_after_a_refusal_is_found_and_recorded(
         False,
     )
     assert len(hub.pulls) == 1
+
+
+def test_a_pull_request_whose_answer_was_lost_is_recorded_as_vanthors_own(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    hub,
+):
+    """GitHub opened the pull request and the answer never arrived. Run
+    again, the command finds a draft with exactly its own title and body,
+    and records it as opened by VANTHOR."""
+    assignment = ready(tmp_path, checkout, monkeypatch)
+    monkeypatch.setenv(VARIABLE, TOKEN)
+    real, lost = hub.send, []
+
+    def lose_the_answer(method, path, headers, body):
+        answer = real(method, path, headers, body)
+        if method == "POST" and path.endswith("/pulls") and not lost:
+            lost.append(path)
+            raise TransportFailed("timeout")
+        return answer
+
+    monkeypatch.setattr(hub, "send", lose_the_answer)
+    code, _out, err = push(assignment)
+    assert code == EXIT_EXECUTION_FAILED and "(timeout, at pull_request)" in err
+    assert len(hub.pulls) == 1 and status(assignment) == "ready"
+    code, out, err = push(assignment)
+    assert code == EXIT_OK, err
+    assert len(hub.pulls) == 1 and "(a draft)" in out and "someone else" not in out
+    view = shown("forge", "assign", "show", assignment)["push"]
+    assert (view["pull_draft"], view["pull_opened_by_vanthor"]) == (True, True)
+    assert push_records()[-1]["data"]["opened"] is True
+
+
+def test_a_branch_whose_commit_has_other_words_is_not_adopted(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    hub,
+):
+    assignment = ready(tmp_path, checkout, monkeypatch)
+    monkeypatch.setenv(VARIABLE, TOKEN)
+    hub.fail_next("POST", r"/pulls", TransportFailed("network"))
+    assert push(assignment)[0] == EXIT_EXECUTION_FAILED
+    commit = hub.refs[f"refs/heads/vanthor/{assignment}"]
+    tree, parents, _message = hub.commits[commit]
+    hub.commits[commit] = (tree, parents, "closes #1\n")
+    code, _out, err = push(assignment)
+    assert code == EXIT_EXECUTION_FAILED and "(branch_exists, at branch)" in err
+    assert hub.pulls == [] and status(assignment) == "ready"
+
+
+@pytest.mark.parametrize("status_code", [200, 500])
+def test_an_answer_nested_too_deep_is_a_recorded_failure_and_no_traceback(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    hub,
+    status_code,
+):
+    assignment = ready(tmp_path, checkout, monkeypatch)
+    monkeypatch.setenv(VARIABLE, TOKEN)
+    hub.fail_next(
+        "GET", r"/repos/[^/]+/[^/]+$", Reply(status=status_code, headers={}, body=b"[" * 200_000)
+    )
+    code, out, err = push(assignment)
+    assert code == EXIT_EXECUTION_FAILED and out == ""
+    assert "Traceback" not in err and "the push did not finish" in err
+    assert [r["type"] for r in push_records()] == ["forge.push.started", "forge.push.failed"]
+    reason = "invalid_response" if status_code == 200 else "server_error"
+    assert push_records()[-1]["data"]["reason"] == reason
+    assert hub.writes() == []
+    assert push(assignment)[0] == EXIT_OK
+
+
+def test_whatever_goes_wrong_after_the_intent_is_recorded_as_a_failure(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    hub,
+):
+    """An error no check foresaw, with the token in its words: the push is
+    recorded as failed, and only the kind of the error is said."""
+    assignment = ready(tmp_path, checkout, monkeypatch)
+    monkeypatch.setenv(VARIABLE, TOKEN)
+
+    def broken(_seen) -> None:
+        raise RuntimeError(f"unforeseen, with Bearer {TOKEN} in it")
+
+    hub.before = broken
+    code, out, err = push(assignment)
+    assert code == EXIT_EXECUTION_FAILED and out == ""
+    assert "RuntimeError" in err and "unforeseen" not in err and "Traceback" not in err
+    assert [r["type"] for r in push_records()] == ["forge.push.started", "forge.push.failed"]
+    failed = push_records()[-1]["data"]
+    assert (failed["reason"], failed["step"]) == ("invalid_response", "unexpected")
+    assert status(assignment) == "ready"
+    nowhere(db, out, err)
+    hub.before = None
+    assert push(assignment)[0] == EXIT_OK
 
 
 def test_a_push_that_was_started_goes_on_only_as_it_was_begun(

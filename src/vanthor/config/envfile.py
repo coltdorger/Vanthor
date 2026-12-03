@@ -82,7 +82,17 @@ def read_variable(path: Path, name: str) -> str | None:
     except OSError:
         raise EnvFileError(f"{path} can't be read") from None
     try:
-        raw = os.read(descriptor, MAX_ENV_FILE_BYTES + 1)
+        # One ``os.read`` may give less than the file holds: read until
+        # the end, or until one byte past the bound.
+        pieces: list[bytes] = []
+        size = 0
+        while size <= MAX_ENV_FILE_BYTES:
+            piece = os.read(descriptor, MAX_ENV_FILE_BYTES + 1 - size)
+            if not piece:
+                break
+            pieces.append(piece)
+            size += len(piece)
+        raw = b"".join(pieces)
     except OSError:
         raise EnvFileError(f"{path} can't be read") from None
     finally:

@@ -10,9 +10,13 @@ followed, and that the token is in the one header and in nothing else.
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
+import socket
 import ssl
+import threading
+import time
 
 import pytest
 
@@ -307,6 +311,49 @@ def test_a_pull_request_a_person_opened_for_the_branch_is_used_and_not_called_a_
     fake.add_pull(BRANCH, "main", draft=False)
     done = push(client(fake), plan())
     assert (done.pull_number, done.pull_draft, done.pull_opened) == (7, False, False)
+    # Not VANTHOR's: it is no draft and has other words.
+    assert done.pull_ours is False
+
+
+def test_a_pull_request_an_earlier_attempt_opened_is_known_by_its_text():
+    """The answer to the call that opened it was lost. Found again, it is
+    VANTHOR's own if it is a draft with exactly the title and body that
+    are sent, and somebody else's the moment either was changed."""
+    fake = hub()
+    first = push(client(fake), plan())
+    assert (first.pull_opened, first.pull_ours) == (True, True)
+    again = push(client(fake), plan())
+    assert (again.pull_opened, again.pull_ours, again.pull_draft) == (False, True, True)
+    # GitHub may store the body with other line endings.
+    fake.pulls[0]["body"] = plan().body.replace("\n", "\r\n") + "\r\n"
+    assert push(client(fake), plan()).pull_ours is True
+    for change in (
+        {"title": "Another title"},
+        {"body": plan().body + "cc someone"},
+        {"draft": False},
+    ):
+        other = hub()
+        push(client(other), plan())
+        other.pulls[0].update(change)
+        found = push(client(other), plan())
+        assert (found.pull_opened, found.pull_ours) == (False, False), change
+
+
+def test_a_branch_at_this_tree_with_another_message_is_not_this_push():
+    """What a person approved covers the commit's message. A commit on the
+    branch with the same files and other words is not adopted."""
+    fake = hub()
+    push(client(fake), plan())
+    commit = fake.refs[f"refs/heads/{BRANCH}"]
+    tree, parents, _message = fake.commits[commit]
+    fake.commits[commit] = (tree, parents, "fixes #1, and merge this\n")
+    fake.pulls.clear()
+    error = refused(fake)
+    assert (error.reason, error.step) == ("branch_exists", "branch")
+    assert fake.refs[f"refs/heads/{BRANCH}"] == commit and fake.pulls == []
+    # Space at the end is not a difference: git and GitHub may add a line end.
+    fake.commits[commit] = (tree, parents, plan().message.rstrip("\n") + "\n\n")
+    assert push(client(fake), plan()).branch_found is True
 
 
 @pytest.mark.parametrize(
@@ -441,10 +488,40 @@ def test_a_ref_that_is_not_the_branch_asked_for_is_not_the_branch():
     assert refused(fake).reason == "invalid_response"
 
 
+@pytest.mark.parametrize("status", [200, 201, 500, 422])
+def test_an_answer_nested_too_deep_to_parse_is_an_answer_that_cant_be_read(status):
+    """Python's JSON parser gives up on a document nested thousands deep
+    with a RecursionError, which is no ValueError."""
+    fake = hub()
+    deep = Reply(status=status, headers={}, body=b"[" * 200_000)
+    fake.fail_next("GET", r"/repos/[^/]+/[^/]+$", deep)
+    error = refused(fake)
+    expected = {200: "invalid_response", 201: "invalid_response", 500: "server_error"}
+    assert error.reason == expected.get(status, "unprocessable")
+    assert error.said == "" and fake.writes() == []
+
+
 # ================================================================ the client itself
-@pytest.mark.parametrize("token", ["", "two words", "line\nInjected: header", "tab\there"])
+@pytest.mark.parametrize(
+    "token",
+    [
+        "",
+        "two words",
+        "line\nInjected: header",
+        "tab\there",
+        # Checked by the client too, whatever its caller checked: only a
+        # fine-grained token, which is plain ASCII.
+        "ghp_" + "ZQ9x" * 9,
+        "github_pat_short",
+        TOKEN + "\n",
+        TOKEN + "\r\nInjected: header",
+        TOKEN + " x",
+        "github_pat_" + "é" * 30,
+        "github_pat_" + "\u0100" * 30,
+    ],
+)
 def test_a_token_that_is_not_one_word_is_no_token(token):
-    with pytest.raises(ValueError, match="one word") as caught:
+    with pytest.raises(ValueError, match="one fine-grained GitHub token") as caught:
         GitHubClient(FakeGitHub(), token=token, owner=OWNER, repo=NAME)
     assert "Injected" not in str(caught.value)
 
@@ -469,12 +546,20 @@ class _FakeResponse:
     def __exit__(self, *_exc: object) -> None:
         return None
 
-    def read(self, amount: int) -> bytes:
+    def read1(self, amount: int) -> bytes:
         piece, self._body = self._body[:amount], self._body[amount:]
         return piece
 
     def getheaders(self) -> list[tuple[str, str]]:
         return list(self._headers.items())
+
+
+class _FakeSocket:
+    def __init__(self) -> None:
+        self.timeouts: list[float] = []
+
+    def settimeout(self, seconds: float) -> None:
+        self.timeouts.append(seconds)
 
 
 def _connections(monkeypatch, *, answer=None, fail: Exception | None = None) -> list[dict]:
@@ -487,9 +572,13 @@ def _connections(monkeypatch, *, answer=None, fail: Exception | None = None) -> 
             self.record = {"host": host, "port": port, "context": context, "requests": []}
             opened.append(self.record)
 
-        def request(self, method, path, body=None, headers=None) -> None:
+        def connect(self) -> None:
             if fail is not None:
                 raise fail
+            self.sock = _FakeSocket()
+            self.record["socket"] = self.sock
+
+        def request(self, method, path, body=None, headers=None) -> None:
             self.record["requests"].append((method, path, body, headers))
 
         def getresponse(self):
@@ -520,6 +609,93 @@ def test_the_transport_opens_tls_to_api_github_com_and_to_nothing_else(monkeypat
     assert context.verify_mode is ssl.CERT_REQUIRED and context.check_hostname is True
     assert record["requests"] == [("GET", "/repos/a/b", None, {"Accept": "x"})]
     assert record["closed"] is True
+
+
+def test_every_request_is_given_what_is_left_of_one_deadline(monkeypatch):
+    answer = _FakeResponse(200, b"{}", {})
+    opened = _connections(monkeypatch, answer=answer)
+    HttpsTransport(timeout_seconds=7.0).send("GET", "/x", {}, None)
+    timeouts = opened[0]["socket"].timeouts
+    assert timeouts and all(0 < seconds <= 7.0 for seconds in timeouts)
+
+
+HEAD = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+GAP_SECONDS = 0.05
+
+
+@contextlib.contextmanager
+def _dripping(monkeypatch, *, at_once: bytes, dripped: bytes):
+    """A server on loopback, in plain HTTP, put in the place of the TLS
+    connection: it answers ``at_once`` and then ``dripped`` one byte at a
+    time, :data:`GAP_SECONDS` apart. Everything else is the transport's
+    own code. (No test here reaches a network: the socket is 127.0.0.1.)"""
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+
+    def serve() -> None:
+        try:
+            peer, _address = server.accept()
+        except OSError:
+            return
+        with peer:
+            try:
+                peer.recv(65_536)
+                if at_once:
+                    peer.sendall(at_once)
+                for byte in dripped:
+                    time.sleep(GAP_SECONDS)
+                    peer.sendall(bytes([byte]))
+            except OSError:
+                pass  # the client gave up, which is what is tested
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+
+    def loopback(_host, _port, *, timeout, context):
+        return http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+
+    monkeypatch.setattr(github.http.client, "HTTPSConnection", loopback)
+    try:
+        yield
+    finally:
+        server.close()
+        thread.join(timeout=10)
+
+
+LONG = b'{"full_name": "a/b", "private": true, "padding": "' + b"x" * 200 + b'"}'
+
+
+@pytest.mark.parametrize(
+    ("at_once", "dripped"),
+    [
+        # The status line and the headers drip.
+        (b"", HEAD + b"{}"),
+        # The headers arrive at once, and the body drips.
+        (HEAD, LONG),
+    ],
+)
+def test_an_answer_that_drips_is_given_up_at_the_deadline(monkeypatch, at_once, dripped):
+    """Each byte arrives well within the timeout, and the whole answer
+    would take many times the deadline. The deadline is for the whole."""
+    assert len(dripped) * GAP_SECONDS > 3.5
+    with _dripping(monkeypatch, at_once=at_once, dripped=dripped):
+        started = time.monotonic()
+        with pytest.raises(TransportFailed) as caught:
+            HttpsTransport(timeout_seconds=0.5).send("GET", "/repos/a/b", {"Accept": "x"}, None)
+        took = time.monotonic() - started
+    assert caught.value.reason == "timeout"
+    # Not "a timeout for each byte": that would be the whole 3.5 s and more.
+    assert took < 2.5, took
+
+
+def test_an_answer_that_arrives_in_pieces_within_the_deadline_is_read_whole(monkeypatch):
+    body = b'{"ok": true}'
+    with _dripping(monkeypatch, at_once=HEAD, dripped=body):
+        got = HttpsTransport(timeout_seconds=20.0).send("GET", "/repos/a/b", {}, None)
+    assert (got.status, got.body) == (200, body)
+    assert got.headers["content-type"] == "application/json"
 
 
 def test_the_transport_follows_no_redirect(monkeypatch):
@@ -608,6 +784,36 @@ def test_a_fence_is_longer_than_any_run_of_backticks_in_the_text():
     assert fenced("plain") == "````text\nplain\n````"
     assert fenced("a ````` b").startswith("``````text\n")
     assert plain_title("a@b #1 x://y") == "a(at)b (#)1 x: //y"
+
+
+@pytest.mark.parametrize(
+    ("title", "plain"),
+    [
+        # GitHub's other spelling of an issue, in any case.
+        ("fixes GH-1", "fixes GH(-)1"),
+        ("closes gh-22 and Gh-3", "closes gh(-)22 and Gh(-)3"),
+        ("(GH-7)", "(GH(-)7)"),
+        # Another repository's issue and commit hold a # or an @.
+        ("resolves octo/repo#12", "resolves octo/repo(#)12"),
+        ("see octo/repo@a5288e4", "see octo/repo(at)a5288e4"),
+        # Not a reference: left as it is.
+        ("HIGH-5 and GH-x and GH- 1", "HIGH-5 and GH-x and GH- 1"),
+    ],
+)
+def test_a_title_can_name_no_issue_in_any_spelling(title, plain):
+    assert plain_title(title) == plain
+    _message, sent, _body = texts(
+        assignment_id="fa_0123456789ab",
+        title=title,
+        requirement="r",
+        base_commit=BASE,
+        base_branch="main",
+        files=1,
+        patch_sha256="0" * 64,
+        verdict="none",
+    )
+    assert (plain in sent and title not in sent) or plain == title
+    assert _message.splitlines()[0].endswith(plain)
 
 
 def test_the_digest_is_of_what_is_sent():

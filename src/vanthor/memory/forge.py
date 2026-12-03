@@ -1334,6 +1334,11 @@ _GITHUB_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,99}")
 # GitHub, and every variable of that shape is one whose value is cleaned
 # out of stored text (``cli/secrets.py``). Never the value.
 TOKEN_VARIABLE_PATTERN: Final = r"^VANTHOR_[A-Z0-9_]{1,48}_TOKEN$"  # noqa: S105 - a name's shape
+# A fine-grained personal access token of GitHub, by its shape: the only
+# kind of token that is sent. A classic one (``ghp_``) reaches every
+# repository of an account. Asked by the command that reads the token and
+# again by the client that sends it.
+FINE_GRAINED_TOKEN_PATTERN: Final = r"^github_pat_[A-Za-z0-9_]{20,244}$"  # noqa: S105 - a shape
 # A git commit on GitHub: SHA-1. A checkout with SHA-256 objects is not one
 # GitHub hosts.
 GIT_SHA_PATTERN: Final = r"^[0-9a-f]{40}$"
@@ -1377,6 +1382,9 @@ def why_not_token_variable(name: str) -> str | None:
     return None
 
 
+_GH_REFERENCE: Final = re.compile(r"(?i)(?<![A-Za-z0-9])(GH)-(?=[0-9])")
+
+
 def plain_title(title: str) -> str:
     """An assignment's title as it is put into a commit message and a pull
     request's title: with nothing GitHub would turn into a notification, a
@@ -1384,10 +1392,14 @@ def plain_title(title: str) -> str:
 
     A title is a person's text, typed or pasted. ``@name`` would mention
     an account, ``#12`` and a URL would name an issue (and after "fixes",
-    close it on a merge). The three are spelled so that GitHub reads none
-    of them, and nothing else is changed. The command prints the result
+    close it on a merge), and so would ``GH-12``. ``owner/repo#12`` and
+    ``owner/repo@commit`` hold a ``#`` or an ``@``. They are spelled so
+    that GitHub reads none of them, and nothing else is changed. The command prints the result
     before it asks: what is approved is what is sent."""
-    return title.replace("@", "(at)").replace("#", "(#)").replace("://", ": //")
+    plain = title.replace("@", "(at)").replace("#", "(#)").replace("://", ": //")
+    # ``GH-12`` is GitHub's other spelling of ``#12`` (in any case), and
+    # closes an issue after "fixes" just the same.
+    return _GH_REFERENCE.sub(r"\1(-)", plain)
 
 
 def fenced(text: str) -> str:
@@ -1505,8 +1517,11 @@ class Push(_Frozen):
     # The outcome. "" and 0 until the push is recorded as done.
     commit: str = Field(default="", pattern=r"^([0-9a-f]{40})?$")
     pull_number: int = Field(default=0, ge=0)
-    # Whether GitHub says the pull request is a draft, and whether this
-    # push opened it (False: it was found there already).
+    # Whether GitHub says the pull request is a draft, and whether it is
+    # VANTHOR's: opened by this push, in the attempt that finished or in
+    # an earlier one (then found as a draft with exactly the title and
+    # body VANTHOR sends). False: found there with other texts or not as
+    # a draft, so opened or changed by someone else.
     pull_draft: bool = False
     pull_opened: bool = False
     started_at: datetime

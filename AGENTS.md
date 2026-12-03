@@ -467,7 +467,15 @@ reads included. Only the repository marked as the sandbox is pushed from (decisi
 until the founder answers decision 4). A push that stopped is gone on with by the same
 command, and what is on GitHub is used only if it is exactly this change set: never
 move, delete or overwrite anything there to make it so. No model's text goes into a
-commit message or a pull request. Migration 19 added `forge_remotes` and `forge_pushes`
+commit message or a pull request. Review fixes of slice 5 (ADR-0022, section 20.12),
+which are rules now: **one request has one deadline**, and every read of the socket is
+given only what is left of it (`_DeadlineReader`; read the body with `read1`, never
+`read(n)`); **whatever is raised between `start_push` and the outcome is recorded with
+`fail_push`**, and an unknown error's words are never printed, only its class; a branch
+found at a resume is this push's only with the same parent, tree **and message**, and a
+pull request found there is VANTHOR's only as a draft with the same title and body;
+the client checks the token's shape itself; and **the worker never reads `.env` or
+`forge_remotes`** (decision 123). Migration 19 added `forge_remotes` and `forge_pushes`
 (no column for a token), and a version 18 database is read as it is by a store that only
 looks: whoever adds migration 20 decides again.
 

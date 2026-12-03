@@ -1430,8 +1430,9 @@ class SQLiteForgeStore:
                         "github": stored.remote,
                         "number": pull_number,
                         "draft": pull_draft,
-                        # False: found there already, not opened by this
-                        # attempt (an earlier one's, or a person's).
+                        # True: VANTHOR's, opened by this attempt or found
+                        # as the draft an earlier attempt opened (same
+                        # title and body). False: someone else's.
                         "opened": pull_opened,
                     },
                 ),

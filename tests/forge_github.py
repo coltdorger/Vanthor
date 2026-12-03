@@ -159,7 +159,12 @@ class FakeGitHub:
         tree, parents, _message = self.commits[sha]
         return _json(
             200,
-            {"sha": sha, "tree": {"sha": tree}, "parents": [{"sha": one} for one in parents]},
+            {
+                "sha": sha,
+                "tree": {"sha": tree},
+                "parents": [{"sha": one} for one in parents],
+                "message": _message,
+            },
         )
 
     def _tree(self, _seen: Seen, sha: str) -> Reply:
