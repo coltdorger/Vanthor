@@ -222,7 +222,7 @@ def test_the_states_of_slice_4_and_the_moves_between_them():
 
 
 def test_migration_18_adds_one_table_and_one_column_of_the_ledger():
-    assert LATEST_VERSION == 19 and REVIEWS_VERSION == 18 and 18 in READABLE_VERSIONS
+    assert LATEST_VERSION == 20 and REVIEWS_VERSION == 18 and 18 in READABLE_VERSIONS
     migration = MIGRATIONS[17]
     statements = [" ".join(s.split()) for s in migration.statements]
     assert migration.version == 18 and statements[-1] == "PRAGMA user_version = 18"
@@ -641,8 +641,19 @@ def test_every_statement_of_a_review_names_what_it_leaves():
     ]
     assert len(statements) >= 6
     assert not any(s.startswith("DELETE") for s in statements)
-    # The token is selected by one statement and written by one.
-    assert sum("verdict_token" in s for s in statements) == 2
+    # The token is selected by one statement and written by two: the
+    # insert, and (slice 6) the one that writes a fix round's review over
+    # the row, which leaves no column of the earlier review and is never
+    # for the work task the row is already about.
+    assert sum("verdict_token" in s for s in statements) == 3
+    again = sql("_SQL_REVIEW_AGAIN")
+    assert again.startswith("UPDATE forge_reviews SET ") and again.endswith("AND work_task_id != ?")
+    columns = sql("_SQL_REVIEW_COLUMNS").replace("CAST(", "").split(", ")
+    assert all(
+        column.split(" ")[0] in again
+        for column in columns
+        if column.split(" ")[0] not in ("user_id", "workspace_id", "assignment_id")
+    )
     assert "verdict_token" not in sql("_SQL_REVIEW_COLUMNS")
     # Text is read as bytes and checked, never as SQLite decodes it.
     assert sql("_SQL_REVIEW_COLUMNS").count("AS BLOB)") == 17

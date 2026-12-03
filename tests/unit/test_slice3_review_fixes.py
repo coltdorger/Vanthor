@@ -860,8 +860,14 @@ def test_m3_every_version_since_the_agents_tables_has_a_way_to_be_read():
     database is read as it is. Migration 19 added two tables
     (``forge_remotes`` and ``forge_pushes``) and changed no column, and a
     look at a version 18 database finds no linked GitHub repository and no
-    push. ``tests/unit/test_forge_push.py`` shows that."""
+    push. ``tests/unit/test_forge_push.py`` shows that.
+
+    Decided for migration 20 (ADR-0022, slice 6, section 21): a version 19
+    database is read as it is. Migration 20 added two tables
+    (``forge_checks`` and ``forge_rounds``) and changed no column, and a
+    look at a version 19 database finds no CI outcome and no fix round.
+    ``tests/unit/test_forge_ci_store.py`` shows that."""
     assert OLDEST_READABLE_VERSION == 7
-    versions = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    versions = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     assert list(range(OLDEST_READABLE_VERSION, LATEST_VERSION + 1)) == versions
     assert sorted(READABLE_VERSIONS) == versions

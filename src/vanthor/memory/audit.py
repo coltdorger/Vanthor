@@ -203,6 +203,19 @@ FORGE_PUSH_STARTED = "forge.push.started"
 FORGE_PUSH_FAILED = "forge.push.failed"
 FORGE_PUSHED = "forge.pushed"
 FORGE_PR_OPENED = "forge.pr.opened"
+# v0.7 slice 6: CI results and fix rounds (ADR-0022, sections 6, 11 and
+# 21). ``forge.checks.read``: a person typed ``forge sync`` and GitHub
+# answered: the commit, one word for how its workflow runs had ended
+# (``passed``, ``failed``, ``pending``, ``none``), counts, how the pull
+# request and the branch were found, and a keyed digest of the failure
+# text, never the text: it is output of code that ran elsewhere.
+# ``forge.sync.failed``: a sync that read nothing it could record, with
+# one word for why and the step, never what GitHub answered.
+# ``forge.fix.queued``: a person started a fix round: its number, the
+# commit CI failed on, and the coder's task.
+FORGE_CHECKS_READ = "forge.checks.read"
+FORGE_SYNC_FAILED = "forge.sync.failed"
+FORGE_FIX_QUEUED = "forge.fix.queued"
 
 
 class _Frozen(BaseModel):

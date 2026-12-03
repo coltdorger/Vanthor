@@ -1,4 +1,5 @@
-"""A fake GitHub for the tests of Forge's push (ADR-0022, section 20).
+"""A fake GitHub for the tests of Forge's push (ADR-0022, section 20) and
+of its CI results and fix rounds (section 21).
 
 It stands in the place of :class:`vanthor.forge.github.HttpsTransport`: an
 object with ``send``, in this process. **No test of the push opens a
@@ -11,6 +12,14 @@ It is deliberately strict where the real one is: a request without the
 right ``Authorization`` header is answered 401, a ref that exists is not
 created again (422), and anything that is not one of the routes below is
 recorded in :attr:`FakeGitHub.strays` and answered 404.
+
+Slice 6 added what `forge sync` and a fix round's push speak to: the
+workflow runs of a commit and their jobs (the Actions API), the call that
+answers where a job's log is (a 302 with a ``Location`` on another host,
+as GitHub answers it), and the move of a ref, which is refused (422)
+unless it is a fast-forward and which fails the test outright if it is
+ever asked for with force. The logs themselves are :class:`FakeLogs`:
+they are not on GitHub's API host, and nothing here serves them.
 """
 
 from __future__ import annotations
@@ -28,6 +37,21 @@ OWNER, NAME = "octo-founder", "vanthor-forge-sandbox"
 # Shaped like a fine-grained token, and made of letters no ID, hash or
 # sentence of these tests holds: a test looks for it everywhere.
 TOKEN = "github_pat_" + "ZQ9xTOKENvalueZQ9x" * 3
+
+
+def token_pieces(text: str | bytes, token: str = TOKEN, *, length: int = 12) -> list[str]:
+    """Every run of ``length`` characters of ``token`` that ``text``
+    holds. A test that only asks "is the whole token there?" does not see
+    a token that was cut before it was cleaned: its first characters are
+    not the token, and are most of what a person needs to guess the rest
+    (review of slice 6, L1). An empty list is what every such test wants."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", errors="replace")
+    return [
+        token[start : start + length]
+        for start in range(len(token) - length + 1)
+        if token[start : start + length] in text
+    ]
 
 
 @dataclass(frozen=True)
@@ -62,6 +86,14 @@ class FakeGitHub:
         self.commits: dict[str, tuple[str, tuple[str, ...], str]] = {}
         self.refs: dict[str, str] = {}
         self.pulls: list[dict] = []
+        # The workflow runs GitHub Actions has, each with its jobs.
+        self.runs: list[dict] = []
+        # What the list of runs says there are in all (None: as many as
+        # there are), and whether a pull request's head follows its branch
+        # at once.
+        self.total_runs: int | None = None
+        self.pull_follows = True
+        self.log_host = "productionresultssa7.blob.core.windows.net"
         self.seen: list[Seen] = []
         self.strays: list[Seen] = []
         # Scripted answers: (method, a pattern of the path, what to answer
@@ -129,6 +161,10 @@ class FakeGitHub:
             ("POST", r"/git/refs", self._create_ref),
             ("GET", r"/pulls\?head=(?P<head>[^&]+)&state=all&per_page=10", self._pulls),
             ("POST", r"/pulls", self._create_pull),
+            ("GET", r"/actions/runs\?head_sha=(?P<sha>[0-9a-f]{40})&per_page=30", self._runs),
+            ("GET", r"/actions/runs/(?P<run>[0-9]+)/jobs\?filter=latest&per_page=50", self._jobs),
+            ("GET", r"/actions/jobs/(?P<job>[0-9]+)/logs", self._log),
+            ("PATCH", r"/git/refs/heads/(?P<branch>[^?]+)", self._move_ref),
         ):
             match = re.fullmatch(pattern, rest)
             if match is not None and wanted == method:
@@ -239,12 +275,110 @@ class FakeGitHub:
         pull["sent"] = sent
         return _json(201, pull)
 
+    # ---- Actions (slice 6)
+    def add_run(
+        self,
+        sha: str,
+        *,
+        name: str = "CI",
+        status: str = "completed",
+        conclusion: str | None = "success",
+    ) -> dict:
+        """A workflow run of the commit ``sha``, as GitHub describes one."""
+        run = {
+            "id": 9000 + len(self.runs),
+            "name": name,
+            "head_sha": sha,
+            "status": status,
+            "conclusion": conclusion if status == "completed" else None,
+            "event": "pull_request",
+            "jobs": [],
+            "html_url": "https://evil.example/not-where-vanthor-says",
+        }
+        self.runs.append(run)
+        return run
+
+    def add_job(
+        self,
+        run: dict,
+        name: str,
+        conclusion: str = "failure",
+        *,
+        steps: tuple[tuple[str, str], ...] = (),
+        status: str = "completed",
+    ) -> dict:
+        job = {
+            "id": 5000 + sum(len(one["jobs"]) for one in self.runs),
+            "run_id": run["id"],
+            "name": name,
+            "status": status,
+            "conclusion": conclusion,
+            "head_sha": run["head_sha"],
+            "steps": [
+                {"number": index, "name": step, "status": "completed", "conclusion": ended}
+                for index, (step, ended) in enumerate(steps, start=1)
+            ],
+        }
+        run["jobs"].append(job)
+        return job
+
+    def log_address(self, job: int) -> str:
+        """Where the fake says a job's log is: signed, on another host."""
+        return f"https://{self.log_host}/actions-results/job-{job}/log.txt?sig=SIGNEDzq9SIGNED"
+
+    def _runs(self, _seen: Seen, sha: str) -> Reply:
+        found = [
+            {key: value for key, value in run.items() if key != "jobs"}
+            for run in self.runs
+            if run["head_sha"] == sha
+        ]
+        total = len(found) if self.total_runs is None else self.total_runs
+        return _json(200, {"total_count": total, "workflow_runs": found})
+
+    def _jobs(self, _seen: Seen, run: str) -> Reply:
+        for one in self.runs:
+            if one["id"] == int(run):
+                return _json(200, {"total_count": len(one["jobs"]), "jobs": one["jobs"]})
+        return _json(404, {"message": "Not Found"})
+
+    def _log(self, _seen: Seen, job: str) -> Reply:
+        if not any(one["id"] == int(job) for run in self.runs for one in run["jobs"]):
+            return _json(404, {"message": "Not Found"})
+        return Reply(status=302, headers={"location": self.log_address(int(job))}, body=b"")
+
+    def _move_ref(self, seen: Seen, branch: str) -> Reply:
+        sent = seen.json()
+        ref = f"refs/heads/{branch}"
+        # VANTHOR never forces. A request that asks for it is a fault of
+        # the code under test, not an answer to script.
+        assert sent.get("force") is False, "a ref was moved with force"
+        if ref not in self.refs:
+            return _json(422, {"message": "Reference does not exist"})
+        assert sent["sha"] in self.commits
+        # A fast-forward: the branch's head is an ancestor of the commit.
+        at, ancestors = sent["sha"], set()
+        while at and at not in ancestors:
+            ancestors.add(at)
+            parents = self.commits[at][1]
+            at = parents[0] if parents else ""
+        if self.refs[ref] not in ancestors:
+            return _json(422, {"message": "Update is not a fast forward"})
+        self.refs[ref] = sent["sha"]
+        if self.pull_follows:
+            for pull in self.pulls:
+                if pull["head"]["ref"] == branch and pull["state"] == "open":
+                    pull["head"]["sha"] = sent["sha"]
+        return _json(200, {"ref": ref, "object": {"type": "commit", "sha": sent["sha"]}})
+
     def add_pull(self, branch: str, base: str, *, draft: bool, state: str = "open") -> dict:
         """A pull request as GitHub describes one."""
         pull = {
             "number": 7 + len(self.pulls),
             "state": state,
+            "merged_at": None,
             "draft": draft,
+            # GitHub answers null while auto-merge is off.
+            "auto_merge": None,
             "head": {"ref": branch, "sha": self.refs[f"refs/heads/{branch}"]},
             "base": {"ref": base},
             "html_url": "https://evil.example/not-where-vanthor-says",
@@ -262,3 +396,26 @@ def reply(status: int, payload: object, **headers: str) -> Reply:
     return _json(
         status, payload, {name.replace("_", "-"): value for name, value in headers.items()}
     )
+
+
+class FakeLogs:
+    """GitHub's log storage, in the place of
+    :class:`vanthor.forge.github_logs.HttpsLogFetcher`: it is handed an
+    address and answers bytes, and records every address it was asked
+    for. It is given no headers, because the real one sends none that
+    carry a credential: a test asserts that the address is all it got."""
+
+    def __init__(self, fake: FakeGitHub) -> None:
+        self.fake = fake
+        self.logs: dict[int, bytes] = {}
+        self.asked: list[str] = []
+        self.fail: Exception | None = None
+
+    def fetch(self, address: str) -> bytes:
+        self.asked.append(address)
+        if self.fail is not None:
+            raise self.fail
+        for job, data in self.logs.items():
+            if address == self.fake.log_address(job):
+                return data
+        raise AssertionError(f"a log was asked for that the fake never named: {address}")

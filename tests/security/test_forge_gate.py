@@ -208,6 +208,12 @@ def test_the_forge_package_imports_little_and_only_the_cli_imports_it():
         # Slice 5: the GitHub client. The types and an error, nothing else:
         # no store, no tool, no settings, and nothing of the other modules.
         "github.py": core,
+        # Slice 6. The text of a CI failure: the client's type of a failed
+        # job and the types, nothing that reaches anything. And the one
+        # module that reads a log from GitHub's log storage, which takes
+        # two helpers of the client and never its token.
+        "ci.py": {"vanthor.forge.github", "vanthor.memory.forge"},
+        "github_logs.py": {"vanthor.forge.github"},
         "tools.py": {
             *core,
             "vanthor.forge",
@@ -603,4 +609,10 @@ def test_the_forge_command_never_prints_a_hash_without_the_text():
     assert forge_cli.TEXT_GUTTER != forge_cli.MORE_GUTTER
     assert len(forge_cli.TEXT_GUTTER) + forge_cli.TEXT_COLUMNS < 80
     assert "secrets.token_hex(_TEXT_TOKEN_BYTES)" in printing
-    assert source.count("sha256:") == 1
+    # Slice 6 prints one more hash that approves, of what CI reported: in
+    # `forge fix`, with the text it is of, before the question. (`forge
+    # show` prints that hash beside the same text, as part of the view.)
+    assert len(re.findall(r'f"  sha256:\s+\{', source)) == 2
+    fix = source[source.index("def _fix(") :]
+    assert fix.count('f"  sha256:') == 1
+    assert fix.index('f"  sha256:') < fix.index('"CI FAILURE",') < fix.index("_confirmed(")
