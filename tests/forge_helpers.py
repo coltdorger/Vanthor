@@ -147,8 +147,11 @@ def approved_assignment(
     working: bool = True,
     start: bool = False,
     cost_limit: Decimal | None = None,
+    approve: bool = True,
 ) -> tuple[SQLiteForgeStore, Assignment]:
-    """A store, and one assignment a person approved on ``checkout``. With
+    """A store, and one assignment a person approved on ``checkout``
+    (``approve=False``: the draft, for a test that approves it itself with
+    :func:`approve_draft`). With
     ``working`` (the default) its plan is approved too and its checkout was
     found at the base commit: the state in which a file may be written.
     ``start`` without ``working``: stopped in ``planning``, with the
@@ -160,7 +163,7 @@ def approved_assignment(
                 scope, agent, AgentConfig(), actor=FORGE_ACTOR, confirmation="preapproved"
             )
     store = SQLiteForgeStore(db, clock=Ticking(), digest_key=FORGE_KEY)
-    repo = store.register_repo(
+    store.register_repo(
         scope,
         name,
         path=str(checkout),
@@ -181,12 +184,35 @@ def approved_assignment(
         config=AssignmentConfig(cost_limit=cost_limit),
         actor=FORGE_ACTOR,
     )
+    if not approve:
+        return store, draft
+    done = approve_draft(db, store, draft, start=working or start)
+    if not working:
+        return store, done
+    return store, to_working(db, store, done)
+
+
+def approve_draft(
+    db: Path,
+    store: SQLiteForgeStore,
+    draft: Assignment,
+    *,
+    start: bool = False,
+    sandbox_shown: bool = False,
+) -> Assignment:
+    """Approve ``draft`` as a person's command does: with the registration
+    and the agents as they are stored now. ``sandbox_shown``: the person
+    was shown that the repository is marked as the sandbox (decision 5)."""
+    scope = draft.scope
+    agents = SQLiteAgentStore(db, clock=lambda: FORGE_START)
+    repo = store.get_repo(scope, draft.repo)
+    assert repo is not None
     revisions = {}
     for agent in _TEAM:
         found = agents.get_agent(scope, agent)
         assert found is not None
         revisions[agent] = found.revision
-    done = store.approve(
+    return store.approve(
         scope,
         draft.id,
         expected_hash=requirement_hash(draft.requirement),
@@ -196,11 +222,9 @@ def approved_assignment(
         base_branch="main",
         actor=FORGE_ACTOR,
         confirmation="interactive",
-        start=working or start,
+        start=start,
+        sandbox_shown=sandbox_shown,
     )
-    if not working:
-        return store, done
-    return store, to_working(db, store, done)
 
 
 PLAN = "1. Add add() to src/calc.py.\n2. Test it."

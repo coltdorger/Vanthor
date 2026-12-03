@@ -22,6 +22,12 @@
   provider or with Ollama on this machine.** Slice 4 added 71 to 84 and **settled 61**
   (the cost limit is enforced: decision 77, marked for the founder to confirm). The
   review of slice 4 added 85 to 93 (18.12; 85 is marked for the founder).
+  **Decision 7 is decided** (founder, 2026-12-01: a model gets file tools, only for
+  approved assignments). **Decision 5 is decided** (founder, 2026-12-01: "yes, sandbox
+  repo only"): a hosted model provider may be sent the text of the one repository a
+  person marked as the sandbox, and of no other. Section 19 is how that is built, with
+  decisions 94 to 97, and 98 to 100 from its review (19.6). What the paragraphs above say of decisions 7 and 5 being open is
+  how each slice was built, and is no longer so.
 - **Deciders:** claude (the plan), founder (everything under "Decisions for the founder")
 
 ## Context
@@ -535,7 +541,8 @@ What is left, stated as limits for SECURITY.md:
   control.** The realistic failure is the one ADR-0021 named for proposals: a person who
   stops reading.
 - Model-written tests run on a CI runner with the network (section 6).
-- Repository source is sent to the model provider (decision 5).
+- Repository source is sent to the model provider (decision 5; decided 2026-12-01: to a
+  hosted provider for the sandbox repository only, section 19).
 - All repository text is shown to a model as tool results, which the system prompt already
   calls untrusted. That is an instruction to the model, not a boundary.
 
@@ -811,6 +818,7 @@ The status columns have no `CHECK` (decision 31).
 |---|---|
 | `forge.repo.registered` | The name, whether the name was registered before, how many patterns of each kind, the agents' names, how it was confirmed, an HMAC of the registration under the audit key |
 | `forge.repo.removed` | The name |
+| `forge.repo.sandbox` | *(Added with decision 5, section 19.)* The name, whether the mark was set or cleared, how it was confirmed, the registration's revision, and the HMAC of the registration under the audit key |
 | `forge.assignment.created` | The assignment, the repository, the agents' names, the cost limit, the requirement's length, an HMAC of the requirement |
 | `forge.assignment.approved` | The same, and the base commit, the pattern counts, how it was confirmed |
 | `forge.assignment.cancelled` | The assignment, the repository, the state it was in |
@@ -1374,7 +1382,9 @@ which the switch gives:
 5. a registered checkout with a writable pattern;
 6. an approved requirement and an approved plan;
 7. a model that is on this machine: the mock provider, or Ollama at a loopback address
-   (decision 64, while decision 5 is open).
+   (decision 64). *Since decision 5 was decided (2026-12-01, section 19):* or any
+   provider, where the repository is the one a person marked as the sandbox and the
+   assignment was approved while it was.
 
 *What the first version of this paragraph got wrong* (review M1). It listed "a rule of the
 workspace's policy" and the allowlist as two conditions. They were one: a workspace that
@@ -1441,7 +1451,8 @@ assignment waits in `plan_ready`.
   `registration_changed`, `agent_unavailable`, `agents_changed`, `checkout_moved` or
   `failed`.
 - Before any of that, and before the question, both gates refuse an agent whose model is
-  not on this machine (decision 64). That refusal is a plain error of the command, like a
+  not on this machine (decision 64; since 2026-12-01 unless the repository is the
+  sandbox, section 19). That refusal is a plain error of the command, like a
   missing agent: nothing was asked, nothing changed, and it leaves no record.
 
 *A plan is refused, never repaired.* A planner's answer that is empty, longer than 8,000
@@ -1483,7 +1494,9 @@ run is built:
    what stops the task of a cancelled or failed assignment.
 4. **Is the registration the one it was approved with?** `repo_removed`,
    `registration_changed`.
-5. **Is the agent's model on this machine?** `provider_not_local` (decision 64).
+5. **Is the agent's model on this machine, or is the repository the sandbox?**
+   `provider_not_local` (decision 64, and section 19 for the sandbox: marked now, and
+   approved while it was marked).
 6. **Does the run's registry already hold a tool with one of the four names?** Then a
    plugin brought it, and the stage does not run: `tool_name_taken` (17.7).
 7. **Read the checkout's commit again**, for the planning stage as for the working one
@@ -1763,6 +1776,9 @@ Also corrected: ROADMAP.md still listed decision 1 as blocking.
   reading its routes the way the router does, and a second reading can disagree with the
   first. And "local" is judged by the host name in `VANTHOR_OLLAMA_BASE_URL`: a `localhost`
   that a hosts file points elsewhere, or a local proxy that forwards, is not seen.
+  *The founder recorded decision 5 on 2026-12-01 ("yes, sandbox repo only"), and the
+  change was made to that one function as this paragraph said it would be: section 19.
+  There is still no setting.*
 - *L1 changes the schema of an unreleased migration* (17.8).
 - *L2's `final` is a field any caller of `finish` could set.* It is set in one place, for
   a `NotRun`. It can only end a task earlier, never keep one alive, so the worst a wrong
@@ -1800,6 +1816,8 @@ show` print it. The slice also enforces the assignment's cost limit, which settl
 decision 61. **Everything in this section is behind the same switch as slice 3**
 (`VANTHOR_FORGE_RUNS`, off by default), with the same policy rule (decision 63) and the
 same local-provider rule (decision 64). Decisions 7 and 5 are still the founder's.
+(Both were decided on 2026-12-01. For decision 5 and the reviewer, see section 19: a
+reviewer may use a hosted provider for the sandbox repository only.)
 
 It has been run with scripted providers only. A scripted reviewer that reads a token and
 answers "accepted" proves that the rows, the frame and the parser connect. It says nothing
@@ -2011,8 +2029,8 @@ is printed where `accepted` would be.
 **A refused reviewing run does not fail the assignment**, which amends decision 66 for
 this stage. In the first two stages a refusal fails the assignment because the stage
 can't be done. A review that can't be done is "no verdict". So with the switch turned
-off, or a reviewer whose provider is not local (decision 64: the reviewer is shown
-repository text), the review ends as `none` and the locally written change set stays
+off, or a reviewer whose provider is not local for a repository that is not the sandbox
+(decision 64 and section 19: the reviewer is shown repository text), the review ends as `none` and the locally written change set stays
 `ready`. The one exception is the cost limit (18.6).
 
 **A reviewer that changes while its task waits** (ADR-0021, decision 43):
@@ -2343,6 +2361,151 @@ Not tested, and stated: Windows by me (CI runs it); a real model; two workers re
 the same unopened task at once, beyond what the write lock and the statements' `WHERE`
 give.
 
+### 19. Decision 5 as built: the sandbox mark
+
+Built on `feat/v07-decision-5`, on 2026-12-01, the day the founder answered decision 5:
+**"Yes, sandbox repo only."** Until then the code held the "no" in one function
+(`provider_refusal`, decision 64). This section is the change to that function and the
+one new stored fact it reads. It adds no network call, no token and no write to GitHub
+(slices 5 to 7 are separate), and it switches nothing on.
+
+**The answer is narrower than the recommendation.** Decision 5 recommended "the sandbox
+repository and VANTHOR's own". The founder said the sandbox only. So nothing here knows
+VANTHOR's repository, and a registration of it is local-only like any other.
+
+#### 19.1 The rule
+
+A stage's run, of any of the three stages, is started
+
+- with **the mock provider, or Ollama at a loopback address**: for every repository, as
+  before;
+- with **any other provider** (the Anthropic provider, Ollama at another host, the
+  router): only if `memory.forge.hosted_allowed(repo, approval)` says so. Three things
+  must hold together:
+  1. the repository is registered and **marked as the sandbox now**;
+  2. the assignment **was approved while it was marked**, by a person whose sheet said so
+     (`Approval.sandbox`);
+  3. the approval is of **this registration** (the revision it copied).
+
+Otherwise the refusal is the one it always was: `provider_not_local`. I kept the word.
+It is stored in `forge.refused` records and in `forge_reviews.refused`, a second word
+for "the same refusal, for a repository that is not the sandbox" would split one reason
+over two names in the log, and the sentence that goes with it now says what was decided
+and what a person would do (`vanthor forge repo sandbox NAME`).
+
+It is asked where decision 64 was asked, and nowhere new: gate 1 (planner and coder,
+with no approval yet, so the mark as the sheet prints it), gate 2 (coder), and
+`forge_run.prepare` for every stage's run, the reviewer's included.
+
+*Amended by the review (19.6, decision 98):* before that question, the same three places
+ask whether an assignment that was **approved as the sandbox's** still has its sandbox
+(`memory.forge.sandbox_withdrawn`). If a person cleared the mark it does not run, with
+any provider: `sandbox_cleared`. And the store asks the same before **every call of a
+file tool**, so a run that is going on is stopped too.
+
+#### 19.2 The mark
+
+`vanthor forge repo sandbox NAME` marks a registered repository as the sandbox of its
+workspace. It prints the registration and what the mark means (every file an agent reads
+there and every diff a reviewer is shown may be sent to a provider off this machine, and
+that can't be taken back; only a throwaway repository; never employer code and not
+VANTHOR's own), then asks, like `repo add`. `--clear` takes the mark away and asks
+nothing, like `repo remove`: it only narrows. Both write `forge.repo.sandbox` with the
+row, in one transaction.
+
+The mark is one boolean in the registration's stored document (`RepoConfig.sandbox`),
+`False` unless that command set it. No migration: a row from before has no such key and
+reads as not marked. `forge repo show | list` and both approval sheets print it.
+
+**Who can set it.** `SQLiteForgeStore.mark_sandbox` is the one writer, `cli/forge.py`
+its one caller, and the command asks before it sets. No tool is handed a way to it (the
+protocol `Changes` has none), no setting stands in for it, `repo add` has no option for
+it, and the store refuses a registration whose document claims it. A test reads the
+source for each of these (`tests/security/test_forge_run_gate.py`).
+
+#### 19.3 What happens when the mark changes
+
+| A person | An assignment that is under way |
+|---|---|
+| clears the mark, and the assignment was approved as the sandbox's | **Stopped, with any provider** (decision 98, which replaced the first version of this row: see 19.6). No run of it is started: gate 2 refuses, and the worker refuses with `sandbox_cleared` (a planner's or coder's assignment fails, a review ends as `none`). **A run that is going on is refused every further read and write**, at its next call |
+| clears the mark, and the assignment was approved as local-only | Nothing: it never could use a hosted provider, and goes on |
+| marks the repository after the approval | Stays local-only: its approval has no mark. Cancel it and create it again |
+| clears and marks again | An assignment that was approved as the sandbox's, and has not failed in between, runs again, hosted or local: both are the person's commands, each with a record |
+| removes the repository and registers the name again | `registration_changed`, as before. The new registration starts unmarked |
+
+#### 19.4 What it does not do
+
+- **It does not check what the repository is.** VANTHOR can't know that a directory is
+  a throwaway. The mark is a person's word, like a registration's paths, and the command
+  says what it means before it asks.
+- **It does not narrow which provider.** Decision 5 says "a hosted model provider", so
+  the sandbox may be read by whichever provider the agent or the worker is configured
+  with. Which one, with which key, is `VANTHOR_PROVIDER` and the agent's own setting, as
+  for every run.
+- **It does not bound what is sent.** The `unreadable` patterns and the built-in list
+  still keep files from being read at all. Everything else in the checkout can be read
+  by an agent that asks, and is then sent.
+- **It can't recall what was sent.** Clearing the mark stops the next call of a tool. A
+  model call that is under way is not interrupted, the conversation a hosted run already
+  holds stays with its provider, and that run can still answer with what it has read
+  (a planner's answer becomes a plan a person is shown). `vanthor stop` and `forge
+  assign cancel` end a run.
+- **It has not met a real model.** Every test puts a script in the provider's place:
+  they show which runs are started and which are refused before anything is sent.
+  Whether a hosted model can do an assignment is still slice 7.
+- **`VANTHOR_FORGE_RUNS` is still off by default** (decision 48), and is still the first
+  thing asked.
+
+#### 19.5 Tests
+
+- `tests/unit/test_forge_sandbox.py`: the store. The default, the mark with its record
+  in one write and an unchanged revision, at most one per workspace, only a registered
+  and readable row, a registration never carries it, the approval stores it only as shown
+  and as stored, the truth tables of `hosted_allowed` and `sandbox_withdrawn`, the
+  revision that was shown, the digest unchanged from before the mark existed, and the
+  strict boolean.
+- `tests/security/test_forge_run_gate.py`: `provider_refusal` for a repository that is
+  not the sandbox (decision 64, unchanged, also for one *named* "sandbox"), for the
+  sandbox in every combination of marked now and approved as marked, `prepare` with a
+  hosted provider, a mark cleared in the middle of an assignment (the next run is
+  refused with either provider and the assignment fails; the reads and the writes of a
+  run that is going on are refused at its next call; an assignment approved as
+  local-only goes on: decision 98), a mark set after the approval, and who can set the
+  mark, read from the source of the whole package (19.6, L1).
+- `tests/integration/test_cli_forge_sandbox.py`: through the CLI and the worker. All
+  three stages on the sandbox with a provider that is not on this machine; both gates
+  refusing on an unmarked repository; the sandbox opening nothing for a second
+  repository; the mark cleared before gate 2, after gate 2, **while the coder's run is
+  going on**, and before the review; a name registered again while the question is open
+  (decision 99); a mark
+  set after the approval; the question, its "no", and no terminal; the mark not outliving
+  its registration; and the switch still being asked first.
+
+#### 19.6 Review findings and what changed
+
+An independent review of this section's first version (commit `72c1020`) found no way to
+start a hosted run on a repository that is not marked. It found five things that were
+wrong or weaker than claimed. All are fixed.
+
+| | What was wrong | What is built now | Decision |
+|---|---|---|---|
+| **M1** | Clearing the mark stopped the *next* run only. `why_not_open` and the write step checked the stage, the registration and the lease, not the mark, so a hosted run that was already going on kept getting `repo_read` and `repo_search` results after `--clear`. The reviewer's probe read a file's text after the clear | The store asks `sandbox_withdrawn` before every call of a file tool, for a read and under the write lock for a write. `prepare` and gate 2 ask it too, before the provider is looked at. An assignment approved as the sandbox's is stopped by the clear, hosted or local. New refusal `sandbox_cleared` | 98 |
+| **M2** | The mark was consent to a name. `mark_sandbox(scope, name)` marked whatever the name stood for when the write ran: a name removed and registered again for another directory while the question was open (or under a stale `--yes`) was marked unseen | `mark_sandbox(expected_revision=...)`: the revision of the registration on the sheet, compared under the write lock, as an approval's is. The record holds the revision and the registration's keyed digest | 99 |
+| **L1** | The source test "only a person's command marks the sandbox" proved less than its name: it counted one constant's name and scanned six packages | It reads every string constant of the package for an `UPDATE forge_repos`, asserts exactly one writes the document of a *registered* row, exactly one place tells an approval the mark was shown (and from what), and names every module that may mention the functions that read the mark. `memory/`, `cli/`, `context/` and `security/` are in the scan | - |
+| **L2** | `registration_hmac_sha256` digested the whole document, which now had `"sandbox": false` in it: the digest in every older `forge.repo.registered` record no longer recomputed | The mark is left out of the digested document. A test builds the document as it was before and compares | 100 |
+| **L3** | `sandbox` was a lax boolean: a stored `"yes"` or `1` read as marked | `StrictBool`, for the registration and the approval. Such a row is not valid | 100 |
+
+**The tradeoff of M1, which the founder should know about.** The first version said "a
+run with a local model goes on: back to local-only, not ended". That is no longer so for
+an assignment approved as the sandbox's. The store is asked by a tool, and a tool does
+not know where the model of its run is; `prepare` knows, but a stop that works in one
+place and not the other is not one a person can rely on in a hurry. So the rule is one
+sentence: **clear the mark, and everything approved as the sandbox's stops**. The cost
+is an assignment on a local model that is stopped although nothing of it would have
+left the machine. Mark the repository again and it goes on, if it has not failed in
+between; a planner's or coder's assignment whose task the worker refused has failed,
+and is created again.
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -2404,14 +2567,26 @@ the recommended way when their slice is built, and are easy to change.
    **Recommendation:** your own fine-grained token for the sandbox repository now. A
    separate identity and the rule before the VANTHOR repository, not after. **Revert:**
    remove the identity's access.
-5. **FOUNDER DECISION REQUIRED BEFORE a real model reads a repository: source code sent
-   to a model provider** (blocks slice 7, part 2). Every file an agent reads is sent to
+5. **Source code sent to a model provider. DECIDED (founder, 2026-12-01): yes, sandbox
+   repository only.** (It blocked slice 7, part 2.) Every file an agent reads is sent to
    the provider the agent is configured with. **Recommendation:** yes for the sandbox
    repository and for VANTHOR's own, with the Anthropic provider or a local Ollama model.
    Never employer code: FOUNDATION already rules that out. **Revert:** configure the
    agents with the Ollama provider, and nothing leaves the machine. *Until this is
    answered, the code holds the "no": a stage's run is refused for any provider but the
    mock one and Ollama on this machine (decision 64).*
+   *Decided (2026-12-01):* the founder chose **"Yes, sandbox repo only."** That is
+   narrower than the recommendation above, which also named VANTHOR's own repository: a
+   hosted provider may be sent the text of the one repository a person marked as the
+   sandbox, and **every other registered repository, VANTHOR's own included, stays
+   local-only** (the mock provider, or Ollama at a loopback address), exactly as decision
+   64 held it. The change is to `provider_refusal` in `cli/forge_run.py`, as decision 64
+   said it would be, and to nothing that switches anything on: `VANTHOR_FORGE_RUNS` stays
+   off by default (decision 48 is still the founder's), and there is still no setting for
+   where a model may be. How "the sandbox" is stored and read is section 19, with
+   decisions 94 to 97. **Revert:** `vanthor forge repo sandbox NAME --clear`, and nothing
+   leaves the machine from the next run on; or make `hosted_allowed` in `memory/forge.py`
+   return `False`, which is decision 64 again.
 6. **FOUNDER DECISION REQUIRED: the real-model trial** (section 13; ADR-0021, decisions
    16, 26, 42 and 58, all still open; blocks calling v0.7 done, and I recommend it before
    slice 5). **Recommendation:** one afternoon: the v0.6 questions first, then one small
@@ -2438,6 +2613,8 @@ the recommended way when their slice is built, and are easy to change.
    sentence in AGENTS.md §5 is replaced as proposed above. Nothing else changes:
    `VANTHOR_FORGE_RUNS` stays off by default (decision 48 is still the founder's), and
    while decision 5 is open a stage runs only with a local provider (decision 64).
+   (Decision 5 was decided the same day: a hosted provider for the sandbox repository
+   only. See decision 5 and section 19.)
 8. **The push is typed by a person every time** (gate 3). **Recommendation:** keep it for
    v0.7. It costs up to four commands per assignment and keeps the token out of the
    worker. **Revert:** a stored flag per repository (`--push with-assignment`) that lets
@@ -2679,7 +2856,9 @@ onward", which matches no number in this ADR: I continued the list and say so.)
     **Two decisions of yours are open behind it, not one: decision 7 (a model gets file
     tools) and decision 5 (repository text is sent to a model provider).** The switch
     stands in for 7. Decision 64 stands in for 5: with the switch on, a stage still runs
-    only with the mock provider or a local Ollama model.
+    only with the mock provider or a local Ollama model. (Both were decided on
+    2026-12-01. The switch itself, this decision, is still open, and stays off by
+    default.)
     **Recommendation:** answer decision 7 first. If yes: keep the switch for one release as
     a way to turn the feature off on a machine, then decide whether it stays. If no, or
     not yet: do not merge this branch, or merge it knowing that what stands between a
@@ -2775,6 +2954,11 @@ Numbered on from 62, as the review asked (17.11 has what was wrong in each case)
     editing `.env`. **Recommendation:** keep it until you answer decision 5, then change
     `provider_refusal` in `cli/forge_run.py` in a commit that names your answer.
     **Revert:** make that function return `""`.
+    *Amended by decision 5 (founder, 2026-12-01: "yes, sandbox repo only"):* the rule
+    now reads **"a stage on a repository that is not the sandbox runs only with the mock
+    provider or with Ollama at a loopback address"**. It is unchanged for every
+    repository nobody marked: same function, same three places it is asked, same refusal
+    `provider_not_local`, and still no setting. For the sandbox, see section 19.
 65. **A write belongs to one run: the stage's task, its lease token, and a look at the
     checkout made for that run** (17.6; column `checked_run`). **Recommendation:** keep
     it. It is the same fencing the queue already uses for `finish` and `delegate`.
@@ -2925,6 +3109,98 @@ answer to decision 61, and it contains choices only the founder should confirm.
 93. **Every line break `str.splitlines` knows gets a gutter in a change to review**, and
     the break is kept as it is (18.12, L3). **Recommendation:** keep it. **Revert:**
     `_LINE_BREAK` in `context/builder.py`.
+
+### Added with decision 5 (the sandbox mark): built the recommended way, easy to change
+
+Numbered on from 93. Section 19 has what each one is part of.
+
+94. **"The sandbox" is a mark a person sets on a registered repository, stored in the
+    registration's document, at most one per workspace.** The founder's answer names a
+    repository VANTHOR can't recognise, so something a person does has to say which one
+    it is. The alternatives were a setting (`VANTHOR_FORGE_SANDBOX=name`), which is
+    decision 5 answered again by whoever edits `.env` and leaves no record (the reason
+    decision 64 had no setting); a reserved name ("the repository called `sandbox`"),
+    which makes a name a permission, and every test fixture here is called that; and a
+    new column in a migration 19, which is the same fact with a schema change and a
+    version every reading store must learn. One boolean in the stored document needs no
+    migration, and an older row reads as not marked. One per workspace because the
+    founder said "the sandbox repo", singular: a second is refused and names the first,
+    so the mark is never moved silently. **The cost:** a workspace that wants two
+    throwaway repositories has to move the mark by hand. **Recommendation:** keep it.
+    **Revert:** drop the loop over the other rows in `mark_sandbox`.
+95. **Only `vanthor forge repo sandbox NAME` sets the mark, after a question, and a
+    registration never does.** `repo add` has no `--sandbox`, the store refuses a
+    registration whose document claims the mark, and registering a name again starts
+    without it. A registration is consent to a directory and its paths; the mark is
+    consent about what the directory holds leaving the machine, and I did not want one
+    "yes" to give both. And a name registered again may point at another directory, so
+    the consent does not carry over. `--clear` asks nothing, like `repo remove`: taking
+    a permission away needs no confirmation, and a person who has to stop something
+    should not meet a prompt. **The cost:** two commands to set up a sandbox instead of
+    one. **Revert:** an option on `repo add` that calls `mark_sandbox` after the
+    registration.
+96. **The mark does not change the registration's revision. It is read again before
+    every run, and the approval copies it.** Two simpler designs were both wrong in one
+    direction. *Bump the revision on every change of the mark:* clearing it would refuse
+    every assignment under way with `registration_changed`, a local one too, when the
+    intent is "back to local-only". *Copy the mark into the approval and read only the
+    copy:* a cleared mark would go on allowing hosted runs for assignments already
+    approved, which is the one thing clearing must stop. So both are read: the row, now
+    (narrowing takes effect at the next run), and the approval's copy (marking later
+    does not widen an assignment a person approved as local-only, which is what
+    `Approval` has always been for). Because the revision can't bind the mark, `approve`
+    is told what the sheet showed and stores `shown and stored`: never more than the
+    person saw, never more than the row has under the write lock. **What this allows,
+    stated:** clear and mark again, and an assignment approved as the sandbox's is
+    hosted again without a new approval. (*Amended by decision 98:* between the two it
+    does not run at all, with any provider.) Both steps are a person's, each with a record.
+    **Revert:** bump the revision in `_SQL_MARK_SANDBOX`; every change of the mark then
+    ends the assignments under way.
+97. **For the sandbox the router is allowed, and for every other repository it is still
+    refused as a whole.** Decision 64 refused the router even with only local routes,
+    because checking that means reading its routes a second time, and a second reading
+    can disagree with the first. That reason still holds, so I still do not read the
+    routes: the router counts as "a provider that is not on this machine". For the
+    sandbox, every provider a route can name is allowed anyway, so there is nothing to
+    check. Ollama at a host that is not loopback is treated the same way: off this
+    machine is off this machine, whoever runs the host. **The cost:** an all-local
+    router still can't run a stage on an ordinary repository. **Revert:** refuse
+    `router` before `hosted_allowed` is asked.
+
+### Added by the review of decision 5's build: built the recommended way, easy to change
+
+Numbered on from 97 (19.6 has what was wrong in each case).
+
+98. **Clearing the mark is an emergency stop for every assignment approved as the
+    sandbox's: no run of it starts, with any provider, and a run that is going on is
+    refused every further read and write** (amends decision 96, which let a local run go
+    on). Asked by `prepare` and gate 2 (`sandbox_cleared`, a refusal of its own because
+    for a local model `provider_not_local` would be untrue), and by the store before
+    every call of a file tool (`state`, like a cancelled assignment's calls). An
+    assignment approved as local-only is not touched. **Why not only for hosted runs:**
+    the store can't know where a run's model is, and I did not want a stop whose effect
+    depends on which of two places noticed. **The cost:** a local run on a sandbox
+    assignment is stopped too, and each refused call of a running model is one more
+    request to its provider (carrying no repository text) until the run ends by itself.
+    It can't recall what was sent. **Revert:** drop the `sandbox_withdrawn` checks in
+    `why_not_open`, `_write`, `prepare` and `_plan_approve`; decision 96 is then as it
+    was, and M1 is open again.
+99. **Setting the mark names the registration that was shown, by its revision, and the
+    record holds it.** Refused under the write lock if the row has another, like
+    `registration_changed` at an approval. Clearing needs none: it only narrows, and a
+    person stopping something should not be refused because the row changed. The
+    `forge.repo.sandbox` record holds the revision and the keyed digest of the
+    registration (the same digest `forge.repo.registered` holds), so "which directory
+    was marked" can be asked of the log by someone with the audit key, and the path
+    itself is still in no record. **The cost:** none that I see; `--yes` in a script now
+    fails if the registration changes under it, which is the point. **Revert:** drop
+    `expected_revision`.
+100. **The registration's digest leaves the mark out, and the mark is strictly a
+    boolean.** The digest says "where, and what may be done there", and the mark has a
+    record of its own; leaving it out keeps every older record recomputable. A stored
+    `"sandbox": "yes"` or `1` is a row that is not valid, not a marked repository: the
+    one field that lets text leave the machine is not read generously. **Revert:**
+    `exclude={"sandbox"}` in `registration_hmac`, and `bool` for `StrictBool`.
 
 ## Consequences
 

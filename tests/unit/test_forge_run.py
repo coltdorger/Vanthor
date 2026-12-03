@@ -686,7 +686,15 @@ def test_a_planning_run_does_not_start_on_a_checkout_that_moved(planning, db):
 
 
 @pytest.mark.parametrize(
-    "reason", ["runs_off", "provider_not_local", "tool_name_taken", "repo_removed", "invalid"]
+    "reason",
+    [
+        "runs_off",
+        "provider_not_local",
+        "sandbox_cleared",
+        "tool_name_taken",
+        "repo_removed",
+        "invalid",
+    ],
 )
 def test_a_run_that_was_refused_fails_its_assignment_with_the_refusal(planning, db, reason):
     """Review L2: a stage whose task was claimed and not run is over. It

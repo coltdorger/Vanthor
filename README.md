@@ -499,9 +499,10 @@ Slice 3 built the step behind the approval, a planner that writes a plan, a seco
 where you approve that plan, and a coder that then writes files in the checkout. **It is
 switched off unless you set `VANTHOR_FORGE_RUNS=1`**, because whether a model gets file
 tools at all is a decision the project's founder has not made yet (ADR-0022, decision 7).
-A second one is open too (decision 5: may repository text be sent to a model provider?),
-so even switched on it runs **only with the mock provider or with Ollama on this
-machine**. It has only ever run with the scripted mock provider: it shows that the gates
+A second one was decided on 2026-12-01 (decision 5: may repository text be sent to a
+model provider? "Yes, sandbox repo only"), so even switched on it runs **only with the
+mock provider or with Ollama on this machine, unless the repository is the one you marked
+as the sandbox** (`vanthor forge repo sandbox NAME`). It has only ever run with the scripted mock provider: it shows that the gates
 hold, not that a model can code. See "With Forge's runs switched on" below.
 
 ```bash
@@ -559,7 +560,15 @@ vanthor forge show ID                      # what it wrote, as a diff
 
 - **The model must be on this machine**: `VANTHOR_PROVIDER=mock`, or `ollama` at a
   loopback address. With any other provider both approvals refuse, and so does the
-  worker. Nothing switches this off: it waits for the founder's decision 5.
+  worker. No setting switches this off.
+- **Except for the sandbox.** `vanthor forge repo sandbox NAME` marks one repository of
+  the workspace as the sandbox (it says what that means and asks first). An assignment
+  approved on it afterwards may run with a hosted provider, and every file its agents
+  read there is then sent to that provider. Mark only a throwaway repository with nothing
+  of value in it. `vanthor forge repo sandbox NAME --clear` takes the mark away. That
+  is an emergency stop: every assignment that was approved as the sandbox's is stopped,
+  a run that is going on gets nothing more read or written, and what was already sent
+  can't be taken back (ADR-0022, decision 5 and section 19).
 - **The first `policy allow` stores this workspace's policy.** From then on only what
   that policy names is allowed here, so check `vanthor policy show` if you use other
   tools.

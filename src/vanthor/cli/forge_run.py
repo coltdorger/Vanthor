@@ -46,9 +46,14 @@ What a stage's run is held to, here and not by trust:
   objective, no agent name and no argument makes a task a coder's.
 * **Only while the assignment is in that stage**, with the registration it
   was approved with still in place.
-* **Only with a model on this machine**, while the founder's decision 5
-  (repository text sent to a model provider) is not recorded: the mock
-  provider, or Ollama at a loopback address (:func:`provider_refusal`).
+* **Only with a model on this machine, unless the repository is the
+  sandbox.** The founder decided decision 5 on 2026-12-01: "yes, sandbox
+  repo only". A stage's run on any other repository is started only with
+  the mock provider, or Ollama at a loopback address. A hosted provider
+  may be sent what a run reads only for the one repository a person
+  marked as the sandbox, for an assignment approved while it was marked,
+  and only while the mark is still there (:func:`provider_refusal`, asked
+  again before every run).
 * **Before each run, of either stage, the checkout is read again** (the
   way slice 1 reads it: plain files, read-only), and a checkout that is
   not at the approved commit starts no run and fails the assignment:
@@ -102,9 +107,14 @@ from vanthor.memory.forge import (
     FILE_TOOLS,
     MAX_REVIEW_DIFF_CHARS,
     REVIEW_CONTEXT_LINES,
+    SANDBOX_CLEARED,
     STAGE_ROLE,
+    Approval,
     Assignment,
+    ForgeRepo,
     RefusalReason,
+    hosted_allowed,
+    sandbox_withdrawn,
 )
 from vanthor.memory.sqlite_forge import (
     ForgeRefused,
@@ -129,14 +139,16 @@ RUNS_OFF = (
 )
 
 
-# Where a model may be while decision 5 is open: on this machine.
+# Where a model may be for a repository that is not the sandbox: on this
+# machine.
 LOCAL_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
-PROVIDER_UNDECIDED = (
-    "what a file tool reads is sent to the agent's model provider, and whether repository "
-    "text may be sent to one is the founder's decision (ADR-0022, decision 5), which is "
-    "not recorded. Until it is, an assignment runs only with the mock provider or with "
-    "Ollama on this machine"
+# The founder's answer to decision 5 of ADR-0022, as every refusal says it.
+SANDBOX_ONLY = (
+    "what a file tool reads is sent to the agent's model provider, and the founder's "
+    "decision (ADR-0022, decision 5, 2026-12-01) is that only the sandbox repository's "
+    "text may be sent to a provider that is not on this machine"
 )
+LOCAL_ONLY = "runs only with the mock provider or with Ollama on this machine"
 
 
 # The error code of a stage's run that the ledger refused for its
@@ -190,17 +202,38 @@ class StageRun:
     final_codes: frozenset[str] = frozenset({COST_LIMIT_CODE})
 
 
-def provider_refusal(settings: Settings, agent: AgentRecord) -> str:
-    """Why a run of ``agent`` may not be given a file tool because of
-    where its model is, or ``""``.
+def provider_refusal(
+    settings: Settings, agent: AgentRecord, repo: ForgeRepo, approval: Approval | None
+) -> str:
+    """Why a run of ``agent`` for an assignment on ``repo`` may not be
+    started because of where its model is, or ``""``.
 
     Whatever a file tool reads is sent to the model provider of the agent
-    that reads it. Whether repository text may be sent to a provider at
-    all is decision 5 of ADR-0022, and it is the founder's, like decision
-    7. Until it is recorded, a stage's run is started only with a model
-    that sends nothing off the machine: the mock provider, or Ollama at a
-    loopback address. The router is refused as a whole: its routes can
-    name any provider.
+    that reads it, and a reviewer is sent the diff. Decision 5 of ADR-0022
+    asked whether repository text may be sent to a hosted provider at all.
+    **The founder decided it on 2026-12-01: "yes, sandbox repo only".**
+    That is narrower than the ADR recommended (the sandbox and VANTHOR's
+    own repository), and this function is where it holds:
+
+    * A model that sends nothing off the machine is allowed for every
+      repository, as before the decision (decision 64): the mock
+      provider, or Ollama at a loopback address.
+    * Any other provider is allowed only where
+      :func:`vanthor.memory.forge.hosted_allowed` says so: ``repo`` is
+      marked as the sandbox **now**, and ``approval`` (the assignment's,
+      or None at the requirement's gate, where there is none yet) was
+      given while it was marked. The worker asks before every run, so a
+      mark a person clears stops the next run of an assignment that is
+      under way.
+    * The router is judged as a whole, as before: its routes can name any
+      provider, and reading them a second time here could disagree with
+      how the router reads them. So it counts as a provider that is not
+      on this machine: allowed for the sandbox (where every provider a
+      route can name is allowed), refused for every other repository
+      (decision 97).
+
+    There is still no setting for any of this: the mark is a stored fact a
+    person's command wrote, with an audit record, and not a variable.
 
     Worked out as the worker works it out: the agent's own provider if it
     names one, otherwise the worker's.
@@ -215,11 +248,26 @@ def provider_refusal(settings: Settings, agent: AgentRecord) -> str:
             host = ""
         if host.lower() in LOCAL_HOSTS:
             return ""
-        return (
-            f"agent {agent.id} would use Ollama at a host that is not this machine: "
-            f"{PROVIDER_UNDECIDED}"
+        uses = "Ollama at a host that is not this machine"
+    else:
+        uses = f"the provider {provider}"
+    if hosted_allowed(repo, approval):
+        return ""
+    if repo.status == "registered" and repo.config.sandbox:
+        # Marked now, and the approval does not have it (or is of another
+        # registration of the name): marked after the approval.
+        why = (
+            f"repository {repo.name} is marked as the sandbox now, and was not when this "
+            f"assignment was approved, so the assignment {LOCAL_ONLY}. Cancel it and create "
+            "it again to use a hosted provider"
         )
-    return f"agent {agent.id} would use the provider {provider}: {PROVIDER_UNDECIDED}"
+    else:
+        why = (
+            f"repository {repo.name} is not marked as the sandbox, so an assignment on it "
+            f"{LOCAL_ONLY}. For a throwaway repository, `vanthor forge repo sandbox "
+            f"{repo.name}` marks it"
+        )
+    return f"agent {agent.id} would use {uses}: {SANDBOX_ONLY}; {why}"
 
 
 def _ledger(
@@ -351,10 +399,23 @@ def prepare(
             f"the registration of repository {repo.name} is not the one {what} was approved "
             "with: nothing of it runs. Cancel it and create it again",
         )
-    elsewhere = provider_refusal(settings, claim.agent)
+    if sandbox_withdrawn(repo, approval):
+        # Decision 98. A person cleared the mark of the sandbox since this
+        # assignment was approved for it: that stops the assignment, with
+        # any provider. (The store refuses every call of a run that is
+        # going on for the same reason.)
+        raise refused(
+            "sandbox_cleared",
+            f"{what} {SANDBOX_CLEARED} (`vanthor forge repo sandbox {repo.name}`): its "
+            f"{stage} task was not run",
+        )
+    elsewhere = provider_refusal(settings, claim.agent, repo, approval)
     if elsewhere:
-        # Decision 5. A planner's run reads the repository too: what it
-        # reads goes where its model is.
+        # Decision 5: a hosted provider for the sandbox repository only.
+        # Asked here before every run, of every stage, with the row as it
+        # is now: a planner's run reads the repository too, a reviewer's
+        # is sent the diff, and a mark a person cleared since the approval
+        # stops the next run.
         raise refused("provider_not_local", f"{elsewhere}: the {stage} task of {what} was not run")
     # The cost limit (section 18). First a look, which costs nothing: an
     # assignment that has nothing left starts no run. Then the ledger that
