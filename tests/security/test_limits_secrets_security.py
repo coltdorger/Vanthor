@@ -712,7 +712,18 @@ def test_the_environment_is_read_for_secrets_in_exactly_one_place():
         for path in sorted(SRC.rglob("*.py"))
         if _reads_environment(path.read_text(encoding="utf-8"))
     }
-    assert readers == {"config/paths.py", "config/settings.py", "cli/main.py", "cli/secrets.py"}
+    # One more since ADR-0022 slice 5: `cli/forge.py` reads the one variable
+    # a person named for the token a change set is pushed with, at the
+    # moment of a push (section 8: "read in cli/forge.py only").
+    # tests/security/test_forge_push_gate.py holds that it is one read, in
+    # one function, and that no run is handed the value.
+    assert readers == {
+        "config/paths.py",
+        "config/settings.py",
+        "cli/main.py",
+        "cli/secrets.py",
+        "cli/forge.py",
+    }
     example = Path(__file__).resolve().parents[2] / "examples" / "plugins"
     for path in example.rglob("*.py"):
         assert "environ" not in path.read_text(encoding="utf-8"), path

@@ -162,7 +162,10 @@ def test_the_states_of_slice_3_and_the_moves_between_them():
     assert not may_move("draft", "working") and not may_move("approved", "working")
     # Failed and ready are over: only a person's cancel follows.
     assert TRANSITIONS["failed"] == frozenset({"cancelled"})
-    assert TRANSITIONS["ready"] == frozenset({"cancelled"})
+    # (Slice 5 added the one move out of `ready` that is not a cancel: a
+    # person's push. No stage's task leads there.)
+    assert TRANSITIONS["ready"] == frozenset({"pushed", "cancelled"})
+    assert TRANSITIONS["pushed"] == frozenset({"cancelled"})
     assert TRANSITIONS["cancelled"] == frozenset()
     # Every state of slice 3 holds its checkout (migration 15's index).
     assert frozenset({"draft", "cancelled"}) == FREE_OF_CHECKOUT
@@ -686,7 +689,15 @@ def test_a_planning_run_does_not_start_on_a_checkout_that_moved(planning, db):
 
 
 @pytest.mark.parametrize(
-    "reason", ["runs_off", "provider_not_local", "tool_name_taken", "repo_removed", "invalid"]
+    "reason",
+    [
+        "runs_off",
+        "provider_not_local",
+        "sandbox_cleared",
+        "tool_name_taken",
+        "repo_removed",
+        "invalid",
+    ],
 )
 def test_a_run_that_was_refused_fails_its_assignment_with_the_refusal(planning, db, reason):
     """Review L2: a stage whose task was claimed and not run is over. It

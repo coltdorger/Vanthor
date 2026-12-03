@@ -205,6 +205,9 @@ def test_the_forge_package_imports_little_and_only_the_cli_imports_it():
         "files.py": {"vanthor.memory.forge"},
         "diff.py": set(),
         "changeset.py": {"vanthor.forge.diff", "vanthor.forge.files", "vanthor.memory.forge"},
+        # Slice 5: the GitHub client. The types and an error, nothing else:
+        # no store, no tool, no settings, and nothing of the other modules.
+        "github.py": core,
         "tools.py": {
             *core,
             "vanthor.forge",

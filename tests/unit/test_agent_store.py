@@ -1030,6 +1030,10 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
         "forge_stages",
         # And migration 18 (ADR-0022, slice 4): the review of an assignment.
         "forge_reviews",
+        # And migration 19 (ADR-0022, slice 5): a linked GitHub repository
+        # and the push of a change set.
+        "forge_remotes",
+        "forge_pushes",
     ):
         connection.execute(f"DROP TABLE {table}")
     # And migration 10's column on the ledger, so that this is a version 6

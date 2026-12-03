@@ -22,6 +22,21 @@
   provider or with Ollama on this machine.** Slice 4 added 71 to 84 and **settled 61**
   (the cost limit is enforced: decision 77, marked for the founder to confirm). The
   review of slice 4 added 85 to 93 (18.12; 85 is marked for the founder).
+  **Decision 7 is decided** (founder, 2026-12-01: a model gets file tools, only for
+  approved assignments). **Decision 5 is decided** (founder, 2026-12-01: "yes, sandbox
+  repo only"): a hosted model provider may be sent the text of the one repository a
+  person marked as the sandbox, and of no other. Section 19 is how that is built, with
+  decisions 94 to 97, and 98 to 100 from its review (19.6). What the paragraphs above say of decisions 7 and 5 being open is
+  how each slice was built, and is no longer so.
+  **Decisions 2 and 3 are decided** (founder, 2026-12-01: Forge may push a branch and open
+  a draft pull request on a new private repository `vanthor-forge-sandbox`, with a
+  fine-grained token for that one repository). **Slice 5 is built** (section 20, on
+  `feat/v07-push`): `vanthor forge repo github` and `vanthor forge push`, with decisions
+  101 to 116 (101 and 114 are marked for the founder), and 117 to 123 from its review
+  (20.12). **Decision 4 is still open**, and
+  the code holds its "no": only the repository marked as the sandbox is pushed from
+  (decision 101). Slice 6 (CI results, fix rounds, `forge sync`) is not built.
+  `VANTHOR_FORGE_RUNS` is still off by default (decision 48).
 - **Deciders:** claude (the plan), founder (everything under "Decisions for the founder")
 
 ## Context
@@ -144,7 +159,7 @@ four times per assignment. Section 6 says why I still recommend it for v0.7.
 | **2. The change set and the file tools** | Path confinement as pure functions, with a security test file of its own. The read tools and the one write tool (section 5). The change set: one row per file written, with the hash before and after. A unified diff made with `difflib`. `forge show`, and `forge export` (a patch file a person can apply with `git apply`) | **No to build.** It changes one sentence of AGENTS.md §5, which decision 7 asks the founder to confirm when the branch is merged. Built "dark": no workspace allows the tools by default, and the worker builds them only for an approved assignment |
 | **3. The dry run** | The planner, the coder and the plan gate, wired through the worker, with the mock provider, against a fixture repository in a temporary directory. Ends at "a change set a person can read and export". This is the gate without its last two words | **No.** Mock provider, no network, no process |
 | **4. Review as verification** | The reviewer is a v0.6 verifier. New: the harness builds what it is shown (the requirement and the diff), and the verdict is stored with the assignment and printed by `forge show` | **No.** An extension of ADR-0021 section 17 that loosens none of its rules |
-| **5. Branch and draft pull request** | A GitHub client on `urllib`, pinned to one host and a short list of calls. `forge push`: commit on `vanthor/<assignment>`, draft pull request. No merge function exists | **BLOCKED: decisions 2, 3 and 4** (a credential, an external system, which repository) |
+| **5. Branch and draft pull request** | A GitHub client on `urllib`, pinned to one host and a short list of calls. `forge push`: commit on `vanthor/<assignment>`, draft pull request. No merge function exists | Decisions 2 and 3 were decided on 2026-12-01. **Built: section 20.** Decision 4 is open, so only the sandbox is pushed from (decision 101). As built it uses `http.client`, not `urllib` (decision 115) |
 | **6. Tested: CI results and fix rounds** | `forge sync` reads the check results of the pushed commit. A failure can be handed to a fix round, at most 3. The pull request body says which commit was tested and how it ended | **BLOCKED: it needs slice 5** (decisions 2, 3 and 4). Decision 1 (how tests are run) is decided: on GitHub CI only |
 | **7. The real-model trial** | One afternoon: the v0.6 questions that are still open, and the first assignment written by a real model | **BLOCKED: decisions 5 and 6** (source code sent to a model provider, spending) |
 | **Not planned for v0.7: a local test runner** | Options (b), (c) and (d) of section 6 | **BLOCKED: decision 1.** Needs an ADR of its own, as the plugin host did (ADR-0019) |
@@ -535,7 +550,8 @@ What is left, stated as limits for SECURITY.md:
   control.** The realistic failure is the one ADR-0021 named for proposals: a person who
   stops reading.
 - Model-written tests run on a CI runner with the network (section 6).
-- Repository source is sent to the model provider (decision 5).
+- Repository source is sent to the model provider (decision 5; decided 2026-12-01: to a
+  hosted provider for the sandbox repository only, section 19).
 - All repository text is shown to a model as tool results, which the system prompt already
   calls untrusted. That is an instruction to the model, not a boundary.
 
@@ -811,6 +827,7 @@ The status columns have no `CHECK` (decision 31).
 |---|---|
 | `forge.repo.registered` | The name, whether the name was registered before, how many patterns of each kind, the agents' names, how it was confirmed, an HMAC of the registration under the audit key |
 | `forge.repo.removed` | The name |
+| `forge.repo.sandbox` | *(Added with decision 5, section 19.)* The name, whether the mark was set or cleared, how it was confirmed, the registration's revision, and the HMAC of the registration under the audit key |
 | `forge.assignment.created` | The assignment, the repository, the agents' names, the cost limit, the requirement's length, an HMAC of the requirement |
 | `forge.assignment.approved` | The same, and the base commit, the pattern counts, how it was confirmed |
 | `forge.assignment.cancelled` | The assignment, the repository, the state it was in |
@@ -1374,7 +1391,9 @@ which the switch gives:
 5. a registered checkout with a writable pattern;
 6. an approved requirement and an approved plan;
 7. a model that is on this machine: the mock provider, or Ollama at a loopback address
-   (decision 64, while decision 5 is open).
+   (decision 64). *Since decision 5 was decided (2026-12-01, section 19):* or any
+   provider, where the repository is the one a person marked as the sandbox and the
+   assignment was approved while it was.
 
 *What the first version of this paragraph got wrong* (review M1). It listed "a rule of the
 workspace's policy" and the allowlist as two conditions. They were one: a workspace that
@@ -1441,7 +1460,8 @@ assignment waits in `plan_ready`.
   `registration_changed`, `agent_unavailable`, `agents_changed`, `checkout_moved` or
   `failed`.
 - Before any of that, and before the question, both gates refuse an agent whose model is
-  not on this machine (decision 64). That refusal is a plain error of the command, like a
+  not on this machine (decision 64; since 2026-12-01 unless the repository is the
+  sandbox, section 19). That refusal is a plain error of the command, like a
   missing agent: nothing was asked, nothing changed, and it leaves no record.
 
 *A plan is refused, never repaired.* A planner's answer that is empty, longer than 8,000
@@ -1483,7 +1503,9 @@ run is built:
    what stops the task of a cancelled or failed assignment.
 4. **Is the registration the one it was approved with?** `repo_removed`,
    `registration_changed`.
-5. **Is the agent's model on this machine?** `provider_not_local` (decision 64).
+5. **Is the agent's model on this machine, or is the repository the sandbox?**
+   `provider_not_local` (decision 64, and section 19 for the sandbox: marked now, and
+   approved while it was marked).
 6. **Does the run's registry already hold a tool with one of the four names?** Then a
    plugin brought it, and the stage does not run: `tool_name_taken` (17.7).
 7. **Read the checkout's commit again**, for the planning stage as for the working one
@@ -1763,6 +1785,9 @@ Also corrected: ROADMAP.md still listed decision 1 as blocking.
   reading its routes the way the router does, and a second reading can disagree with the
   first. And "local" is judged by the host name in `VANTHOR_OLLAMA_BASE_URL`: a `localhost`
   that a hosts file points elsewhere, or a local proxy that forwards, is not seen.
+  *The founder recorded decision 5 on 2026-12-01 ("yes, sandbox repo only"), and the
+  change was made to that one function as this paragraph said it would be: section 19.
+  There is still no setting.*
 - *L1 changes the schema of an unreleased migration* (17.8).
 - *L2's `final` is a field any caller of `finish` could set.* It is set in one place, for
   a `NotRun`. It can only end a task earlier, never keep one alive, so the worst a wrong
@@ -1800,6 +1825,8 @@ show` print it. The slice also enforces the assignment's cost limit, which settl
 decision 61. **Everything in this section is behind the same switch as slice 3**
 (`VANTHOR_FORGE_RUNS`, off by default), with the same policy rule (decision 63) and the
 same local-provider rule (decision 64). Decisions 7 and 5 are still the founder's.
+(Both were decided on 2026-12-01. For decision 5 and the reviewer, see section 19: a
+reviewer may use a hosted provider for the sandbox repository only.)
 
 It has been run with scripted providers only. A scripted reviewer that reads a token and
 answers "accepted" proves that the rows, the frame and the parser connect. It says nothing
@@ -2011,8 +2038,8 @@ is printed where `accepted` would be.
 **A refused reviewing run does not fail the assignment**, which amends decision 66 for
 this stage. In the first two stages a refusal fails the assignment because the stage
 can't be done. A review that can't be done is "no verdict". So with the switch turned
-off, or a reviewer whose provider is not local (decision 64: the reviewer is shown
-repository text), the review ends as `none` and the locally written change set stays
+off, or a reviewer whose provider is not local for a repository that is not the sandbox
+(decision 64 and section 19: the reviewer is shown repository text), the review ends as `none` and the locally written change set stays
 `ready`. The one exception is the cost limit (18.6).
 
 **A reviewer that changes while its task waits** (ADR-0021, decision 43):
@@ -2343,6 +2370,595 @@ Not tested, and stated: Windows by me (CI runs it); a real model; two workers re
 the same unopened task at once, beyond what the write lock and the statements' `WHERE`
 give.
 
+### 19. Decision 5 as built: the sandbox mark
+
+Built on `feat/v07-decision-5`, on 2026-12-01, the day the founder answered decision 5:
+**"Yes, sandbox repo only."** Until then the code held the "no" in one function
+(`provider_refusal`, decision 64). This section is the change to that function and the
+one new stored fact it reads. It adds no network call, no token and no write to GitHub
+(slices 5 to 7 are separate), and it switches nothing on.
+
+**The answer is narrower than the recommendation.** Decision 5 recommended "the sandbox
+repository and VANTHOR's own". The founder said the sandbox only. So nothing here knows
+VANTHOR's repository, and a registration of it is local-only like any other.
+
+#### 19.1 The rule
+
+A stage's run, of any of the three stages, is started
+
+- with **the mock provider, or Ollama at a loopback address**: for every repository, as
+  before;
+- with **any other provider** (the Anthropic provider, Ollama at another host, the
+  router): only if `memory.forge.hosted_allowed(repo, approval)` says so. Three things
+  must hold together:
+  1. the repository is registered and **marked as the sandbox now**;
+  2. the assignment **was approved while it was marked**, by a person whose sheet said so
+     (`Approval.sandbox`);
+  3. the approval is of **this registration** (the revision it copied).
+
+Otherwise the refusal is the one it always was: `provider_not_local`. I kept the word.
+It is stored in `forge.refused` records and in `forge_reviews.refused`, a second word
+for "the same refusal, for a repository that is not the sandbox" would split one reason
+over two names in the log, and the sentence that goes with it now says what was decided
+and what a person would do (`vanthor forge repo sandbox NAME`).
+
+It is asked where decision 64 was asked, and nowhere new: gate 1 (planner and coder,
+with no approval yet, so the mark as the sheet prints it), gate 2 (coder), and
+`forge_run.prepare` for every stage's run, the reviewer's included.
+
+*Amended by the review (19.6, decision 98):* before that question, the same three places
+ask whether an assignment that was **approved as the sandbox's** still has its sandbox
+(`memory.forge.sandbox_withdrawn`). If a person cleared the mark it does not run, with
+any provider: `sandbox_cleared`. And the store asks the same before **every call of a
+file tool**, so a run that is going on is stopped too.
+
+#### 19.2 The mark
+
+`vanthor forge repo sandbox NAME` marks a registered repository as the sandbox of its
+workspace. It prints the registration and what the mark means (every file an agent reads
+there and every diff a reviewer is shown may be sent to a provider off this machine, and
+that can't be taken back; only a throwaway repository; never employer code and not
+VANTHOR's own), then asks, like `repo add`. `--clear` takes the mark away and asks
+nothing, like `repo remove`: it only narrows. Both write `forge.repo.sandbox` with the
+row, in one transaction.
+
+The mark is one boolean in the registration's stored document (`RepoConfig.sandbox`),
+`False` unless that command set it. No migration: a row from before has no such key and
+reads as not marked. `forge repo show | list` and both approval sheets print it.
+
+**Who can set it.** `SQLiteForgeStore.mark_sandbox` is the one writer, `cli/forge.py`
+its one caller, and the command asks before it sets. No tool is handed a way to it (the
+protocol `Changes` has none), no setting stands in for it, `repo add` has no option for
+it, and the store refuses a registration whose document claims it. A test reads the
+source for each of these (`tests/security/test_forge_run_gate.py`).
+
+#### 19.3 What happens when the mark changes
+
+| A person | An assignment that is under way |
+|---|---|
+| clears the mark, and the assignment was approved as the sandbox's | **Stopped, with any provider** (decision 98, which replaced the first version of this row: see 19.6). No run of it is started: gate 2 refuses, and the worker refuses with `sandbox_cleared` (a planner's or coder's assignment fails, a review ends as `none`). **A run that is going on is refused every further read and write**, at its next call |
+| clears the mark, and the assignment was approved as local-only | Nothing: it never could use a hosted provider, and goes on |
+| marks the repository after the approval | Stays local-only: its approval has no mark. Cancel it and create it again |
+| clears and marks again | An assignment that was approved as the sandbox's, and has not failed in between, runs again, hosted or local: both are the person's commands, each with a record |
+| removes the repository and registers the name again | `registration_changed`, as before. The new registration starts unmarked |
+
+#### 19.4 What it does not do
+
+- **It does not check what the repository is.** VANTHOR can't know that a directory is
+  a throwaway. The mark is a person's word, like a registration's paths, and the command
+  says what it means before it asks.
+- **It does not narrow which provider.** Decision 5 says "a hosted model provider", so
+  the sandbox may be read by whichever provider the agent or the worker is configured
+  with. Which one, with which key, is `VANTHOR_PROVIDER` and the agent's own setting, as
+  for every run.
+- **It does not bound what is sent.** The `unreadable` patterns and the built-in list
+  still keep files from being read at all. Everything else in the checkout can be read
+  by an agent that asks, and is then sent.
+- **It can't recall what was sent.** Clearing the mark stops the next call of a tool. A
+  model call that is under way is not interrupted, the conversation a hosted run already
+  holds stays with its provider, and that run can still answer with what it has read
+  (a planner's answer becomes a plan a person is shown). `vanthor stop` and `forge
+  assign cancel` end a run.
+- **It has not met a real model.** Every test puts a script in the provider's place:
+  they show which runs are started and which are refused before anything is sent.
+  Whether a hosted model can do an assignment is still slice 7.
+- **`VANTHOR_FORGE_RUNS` is still off by default** (decision 48), and is still the first
+  thing asked.
+
+#### 19.5 Tests
+
+- `tests/unit/test_forge_sandbox.py`: the store. The default, the mark with its record
+  in one write and an unchanged revision, at most one per workspace, only a registered
+  and readable row, a registration never carries it, the approval stores it only as shown
+  and as stored, the truth tables of `hosted_allowed` and `sandbox_withdrawn`, the
+  revision that was shown, the digest unchanged from before the mark existed, and the
+  strict boolean.
+- `tests/security/test_forge_run_gate.py`: `provider_refusal` for a repository that is
+  not the sandbox (decision 64, unchanged, also for one *named* "sandbox"), for the
+  sandbox in every combination of marked now and approved as marked, `prepare` with a
+  hosted provider, a mark cleared in the middle of an assignment (the next run is
+  refused with either provider and the assignment fails; the reads and the writes of a
+  run that is going on are refused at its next call; an assignment approved as
+  local-only goes on: decision 98), a mark set after the approval, and who can set the
+  mark, read from the source of the whole package (19.6, L1).
+- `tests/integration/test_cli_forge_sandbox.py`: through the CLI and the worker. All
+  three stages on the sandbox with a provider that is not on this machine; both gates
+  refusing on an unmarked repository; the sandbox opening nothing for a second
+  repository; the mark cleared before gate 2, after gate 2, **while the coder's run is
+  going on**, and before the review; a name registered again while the question is open
+  (decision 99); a mark
+  set after the approval; the question, its "no", and no terminal; the mark not outliving
+  its registration; and the switch still being asked first.
+
+#### 19.6 Review findings and what changed
+
+An independent review of this section's first version (commit `72c1020`) found no way to
+start a hosted run on a repository that is not marked. It found five things that were
+wrong or weaker than claimed. All are fixed.
+
+| | What was wrong | What is built now | Decision |
+|---|---|---|---|
+| **M1** | Clearing the mark stopped the *next* run only. `why_not_open` and the write step checked the stage, the registration and the lease, not the mark, so a hosted run that was already going on kept getting `repo_read` and `repo_search` results after `--clear`. The reviewer's probe read a file's text after the clear | The store asks `sandbox_withdrawn` before every call of a file tool, for a read and under the write lock for a write. `prepare` and gate 2 ask it too, before the provider is looked at. An assignment approved as the sandbox's is stopped by the clear, hosted or local. New refusal `sandbox_cleared` | 98 |
+| **M2** | The mark was consent to a name. `mark_sandbox(scope, name)` marked whatever the name stood for when the write ran: a name removed and registered again for another directory while the question was open (or under a stale `--yes`) was marked unseen | `mark_sandbox(expected_revision=...)`: the revision of the registration on the sheet, compared under the write lock, as an approval's is. The record holds the revision and the registration's keyed digest | 99 |
+| **L1** | The source test "only a person's command marks the sandbox" proved less than its name: it counted one constant's name and scanned six packages | It reads every string constant of the package for an `UPDATE forge_repos`, asserts exactly one writes the document of a *registered* row, exactly one place tells an approval the mark was shown (and from what), and names every module that may mention the functions that read the mark. `memory/`, `cli/`, `context/` and `security/` are in the scan | - |
+| **L2** | `registration_hmac_sha256` digested the whole document, which now had `"sandbox": false` in it: the digest in every older `forge.repo.registered` record no longer recomputed | The mark is left out of the digested document. A test builds the document as it was before and compares | 100 |
+| **L3** | `sandbox` was a lax boolean: a stored `"yes"` or `1` read as marked | `StrictBool`, for the registration and the approval. Such a row is not valid | 100 |
+
+**The tradeoff of M1, which the founder should know about.** The first version said "a
+run with a local model goes on: back to local-only, not ended". That is no longer so for
+an assignment approved as the sandbox's. The store is asked by a tool, and a tool does
+not know where the model of its run is; `prepare` knows, but a stop that works in one
+place and not the other is not one a person can rely on in a hurry. So the rule is one
+sentence: **clear the mark, and everything approved as the sandbox's stops**. The cost
+is an assignment on a local model that is stopped although nothing of it would have
+left the machine. Mark the repository again and it goes on, if it has not failed in
+between; a planner's or coder's assignment whose task the worker refused has failed,
+and is created again.
+
+### 20. Slice 5 as built: the push and the draft pull request
+
+Built on `feat/v07-push`, on 2026-12-03, after the founder answered decisions 2 and 3 on
+2026-12-01: **yes, Forge may push a branch and open a draft pull request, on a new private
+repository `vanthor-forge-sandbox`, with a fine-grained token for that one repository**
+(Contents and Pull requests: read and write; Actions and Metadata: read; 90 days). The
+founder created the repository and the token. Decision 4 (whose identity, and a rule on
+`main`, before Forge points at any other repository) is **not** answered, and the code
+holds its "no" (decision 101).
+
+**This is the first code in VANTHOR that writes to a system outside the machine other
+than a model provider.** What it adds, in one paragraph: a person links a registered
+repository to one on GitHub (`vanthor forge repo github`), and for an assignment that is
+`ready` a person types `vanthor forge push ID`, is shown everything that will be sent,
+says yes, and gets one commit on `vanthor/ID` and one draft pull request. Nothing else
+can cause a request to GitHub: not the worker, not a tool, not a model.
+
+**What it does not add:** reading CI results, fix rounds and `forge sync` (slice 6), a
+merge (never), and any change to `VANTHOR_FORGE_RUNS`, which is still off by default
+(decision 48 is still the founder's).
+
+#### 20.1 Where the code is
+
+| File | What is in it |
+|---|---|
+| `src/vanthor/forge/github.py` | The only module that speaks to GitHub. The literal list `CALLS`, the transport (`http.client` over TLS to `api.github.com`), the client, the texts of the commit and the pull request, and `push`, which reads, compares and then writes |
+| `src/vanthor/config/envfile.py` | `read_variable(path, name)`: one named variable out of a `.env` file, by hand. Not a loader |
+| `src/vanthor/cli/forge.py` | `forge repo github` and `forge push` (gate 3). The one place the token is read (`_token_source`) |
+| `src/vanthor/memory/forge.py`, `sqlite_forge.py` | `Remote` and `Push`, the state `pushed`, and the store's steps `link_github`, `unlink_github`, `start_push`, `fail_push`, `finish_push` |
+| `src/vanthor/memory/sqlite.py` | Migration 19: `forge_remotes` and `forge_pushes` |
+| `src/vanthor/security/secrets.py`, `cli/secrets.py` | `harness_tokens`: the value of every `VANTHOR_..._TOKEN` variable joins what is removed from stored text |
+
+`forge/` still imports only `memory`, `tools` and `core`. `forge/github.py` imports
+`core` and `memory.forge` (names and patterns), and is imported by `cli/forge.py` alone
+(`tests/security/test_forge_push_gate.py`).
+
+#### 20.2 The link: `vanthor forge repo github`
+
+```
+vanthor forge repo github NAME --repo OWNER/REPO --token-env VARIABLE
+vanthor forge repo github NAME --clear
+```
+
+Section 8 said the variable is named at `forge repo add --token-env`. It is a command of
+its own instead (decision 102), stored in a table of its own (`forge_remotes`), because
+linking is a second consent ("something of this may leave the machine for GitHub") that
+a person may want to give later, or take back, without registering the repository again
+and without changing the registration every approved assignment is bound to.
+
+- It prints what linking means and asks. `--yes` confirms. Taking the link away asks
+  nothing: it only narrows.
+- **What is stored is the variable's name.** The name must look like
+  `VANTHOR_<SOMETHING>_TOKEN` and must not be one of VANTHOR's settings (decision 103).
+  That keeps a person from naming `PATH` or `ANTHROPIC_API_KEY`, and it makes a pasted
+  token (which is not shaped like that) a usage error that is never echoed.
+- The link is bound to the registration's revision. If the registration changes, the
+  link is no link until it is made again.
+- A standing link is not overwritten: `--clear` first. Each change is one audit record,
+  `forge.repo.github`, with the GitHub repository's name, the variable's name and the
+  registration's revision.
+- Linking reads no token and makes no request.
+
+#### 20.3 The token
+
+The founder saved the token in the git-ignored `.env` of his VANTHOR folder, as
+`VANTHOR_SANDBOX_TOKEN`. VANTHOR never loaded `.env`, and still does not: settings come
+from the process environment only. One function, `_token_source` in `cli/forge.py`,
+called once, by `forge push`:
+
+1. reads the named variable from **the process environment**;
+2. if it is not set there, reads the file **`.env` in the directory the command is run
+   in**, for that one name (decision 104);
+3. refuses a value that is not a fine-grained token (`github_pat_...`). A classic token
+   (`ghp_...`) reaches every repository of an account and is never used (decision 103).
+
+**Why the working directory's `.env`.** The three candidates were the working directory,
+"next to the settings", and a path named in a setting. VANTHOR has no settings file, so
+"next to the settings" has no meaning here. A setting that names a file would be a
+second place to configure where a credential is read from, and one more thing that can
+point somewhere surprising. The working directory is where every tool that reads `.env`
+looks, it is where the founder put the file, and it is visible: the command prints
+`read from VANTHOR_SANDBOX_TOKEN in .env in this directory` before it asks.
+**The cost:** the command must be run from that folder, and whoever can put a `.env`
+into the directory you run VANTHOR in chooses the token (they could not make it reach
+another host or repository). One case is refused outright: **a `.env` is never read
+when the working directory is inside the assignment's checkout**, because that is where
+the agents write.
+
+**How the file is read** (`config/envfile.py`): at most 64 KiB, UTF-8 (a byte-order mark
+and CRLF line endings are fine, which is how an editor on Windows saves it), not a
+symbolic link, a regular file. Only lines that are exactly `NAME=value` for the one name
+are looked at; every other line is skipped unread, whatever it holds. The value may have
+one pair of matching quotes around it and is otherwise plain characters. **Anything
+that would need a shell is refused and not interpreted**: a space, `$`, a backtick, a
+backslash, `#`, an unbalanced quote, a character outside ASCII. `export NAME=...` is not
+this name's line. The name set twice is refused. Nothing is put into the environment,
+and no error message quotes the file.
+
+**Where the token is, and is not.** It is in `_push`'s frame and in the `GitHubClient`
+for the length of the command, and in one request header (`Authorization: Bearer`).
+It is read once, before the question (decision 105), so that a person is not asked
+about a push that can't be made and so that the change set can be searched for it.
+It is not in the database (the tables have no column for it, and a test reads every
+byte under the data directory after each push, successful or failed), not in an audit
+record, an event, a log or an exception: a transport error is one word raised
+`from None`, and GitHub's own words are cut to 200 characters on one line with the token
+replaced by `[token removed]` before anything else happens to them. Every line `forge
+push` prints goes through a redaction that knows the token. The tests answer requests
+with bodies that echo the `Authorization` header, and look for the token in the output,
+the database and the audit log.
+
+**The worker never needs it.** If the variable happens to be set where the worker runs,
+its value is one of the secrets removed from everything a run stores (decision 113), and
+a `.env` is not read by the worker at all.
+
+**A change set that holds a secret is not pushed** (decision 111): if any file's text
+before or after contains the token or one of the machine's other known secrets, the
+command refuses before it asks.
+
+#### 20.4 The calls
+
+`forge/github.py` can make these ten calls and no other. `GitHubClient._call` refuses a
+method and path that is not on the list, and a test pins the list as a literal:
+
+| | Call | For |
+|---|---|---|
+| GET | `/repos/{owner}/{repo}` | Is it the linked repository, private, not archived (decision 109) |
+| GET | `/repos/{owner}/{repo}/git/ref/heads/{branch}` | The base branch's head; whether `vanthor/ID` exists |
+| GET | `/repos/{owner}/{repo}/git/commits/{sha}` | The base commit's tree; an existing branch's commit |
+| GET | `/repos/{owner}/{repo}/git/trees/{sha}?recursive=1` | What the base commit holds |
+| POST | `/repos/{owner}/{repo}/git/blobs` | One per changed file |
+| POST | `/repos/{owner}/{repo}/git/trees` | One, on the base tree |
+| POST | `/repos/{owner}/{repo}/git/commits` | One, whose only parent is the approved base commit |
+| POST | `/repos/{owner}/{repo}/git/refs` | `refs/heads/vanthor/ID`, created. Never moved |
+| GET | `/repos/{owner}/{repo}/pulls?head=...` | Is there a pull request for the branch already |
+| POST | `/repos/{owner}/{repo}/pulls` | One, with `draft: true` |
+
+**This is narrower than section 7 listed.** There is no PATCH, PUT or DELETE at all, so
+nothing on GitHub can be changed in place: no fast-forward of a ref (a fix round is
+slice 6, and will have to add that call here and in the test), no reading of check runs
+or logs (slice 6), no blob read. No merge, no force, no ready-for-review, no comment, no
+label, no reviewer, as section 7 said.
+
+**The transport.** `http.client.HTTPSConnection` to the constant `api.github.com:443`
+with `ssl.create_default_context()` (certificates and host name verified), one deadline
+for the whole request that every read is held to (decision 117), and a cap on the
+answer's size. Section 7 said `urllib`; `http.client` is the layer
+under it, and I used it directly because **`urllib` follows redirects and honours proxy
+variables by default, and this must do neither** (decision 115). A redirect (any 3xx) is
+a refusal, `redirect`, and its `Location` is never read. The cost is in 20.10: behind a
+proxy the push can't connect.
+
+**Everything GitHub answers is untrusted.** Each answer is JSON of a bounded size, and
+each field used is checked for its shape (a commit is 40 hexadecimal characters, a
+number is a number). A blob GitHub says it stored is compared with the git blob ID
+computed here. A commit it says it made must have the tree and the parent that were
+sent. The address of the pull request that is printed and stored is built here from the
+stored names and the number, never taken from the answer. GitHub's message on an error
+is printed once, marked as untrusted text, and stored nowhere: the record holds a word
+from a fixed set, the step and the HTTP status.
+
+#### 20.5 Gate 3: `vanthor forge push ID`
+
+The order is the rule, and a test holds it:
+
+1. **Checks, with nothing sent.** The assignment is `ready` (its work and its review are
+   over; a verdict of `rejected` or none does not block, as in slice 4: it is shown).
+   The change set is what is in the checkout, changes something, and is within its
+   bounds. The repository is the registration that was approved, **is marked as the
+   sandbox** (decision 101) and is linked. The assignment was approved on a branch (not
+   a commit checked out directly: a pull request needs a branch to be against), and
+   that branch is not one of VANTHOR's own. A token can be read. No file holds a known
+   secret.
+2. **What will be sent is shown**: the GitHub repository, the branch, the base, where the
+   token was read from (never the token), the reviewer's verdict as slice 4 prints it,
+   the patch's SHA-256, then the commit message, the pull request's title and body, and
+   the whole diff, each between token-carrying delimiter lines behind the gutter, as a
+   plan is shown.
+3. **The question.** `--yes` needs `--sha256`, the patch hash `forge show` printed, all
+   64 characters. Without a terminal and without `--yes`, nothing happens.
+4. **The intent record**, `forge.push.started`, written by the store under its write
+   lock after it compared everything again (the state, the registration, the mark, the
+   link, the patch hash, at most 20 attempts).
+5. **Only then the first request.** Section 7 put a comparison with GitHub before the
+   question. I moved every request, the reads too, after the yes and the intent record
+   (decision 106): **a `forge push` that is answered "no" has sent nothing to anyone**,
+   and "GitHub was contacted" is always preceded by a record. The comparison still
+   happens before any write: `push` reads the repository, the base branch, the base
+   commit and its tree, and checks that every file the change set changed is, in the
+   base commit on GitHub, exactly what it was in the checkout before the first write
+   (by git blob ID), and that every file it created is not there. If not, nothing is
+   written (`base_mismatch`).
+6. **The outcome**: `forge.pushed` and `forge.pr.opened`, with the assignment moved to
+   `pushed`, in one transaction; or `forge.push.failed` with one word.
+
+**The branch** is `vanthor/<assignment id>`: made from the ID by one function, and no
+option, setting or model names it. `GitHubClient.create_branch` checks the prefix
+itself, whatever its caller did. The base branch is never written to: there is no call
+that could.
+
+**If the base branch moved** on GitHub since the approval, the push goes on (decision
+108): the commit's parent is still the approved base commit. As long as that commit is
+still in the branch's history, the pull request shows exactly the diff the person was
+shown, and GitHub says whether it still merges. VANTHOR does not check that it is
+(decision 121), and the command says so afterwards. VANTHOR does not rebase: that would produce files nobody
+was shown.
+
+**The texts** (decision 110). The commit message and the pull request's title and body
+are fixed templates of the harness with the assignment's ID, the base commit, the
+number of files, the patch hash, the verdict word and "written by VANTHOR agents, not
+reviewed by a person". Two texts of a person go in: the title, with `@` written as
+`(at)`, `#` as `(#)` and `://` broken, so that it mentions nobody, closes nothing and
+links nowhere; and the approved requirement, inside a fenced code block longer than any
+run of backticks in it, where `@name` notifies nobody. **No model's text goes in at
+all**, which is narrower than decision 18 allowed: not the plan, not the coder's
+summary, not the reviewer's reason. What a model wrote is the diff, which GitHub shows
+as code. The request that opens the pull request has six keys (`title`, `body`, `head`,
+`base`, `draft: true`, `maintainer_can_modify: false`): no reviewers, labels, assignees
+or milestone, and a test pins the keys.
+
+#### 20.6 When it stops in the middle
+
+A push is several requests, and any of them can fail. **The same command goes on**
+(decision 107): `forge push ID` again. `forge sync` is slice 6 and reads CI results;
+it is not needed to settle a push.
+
+- Blobs and trees are named by their content, so sending them again makes nothing new.
+- If the branch is not there, the commit is made and the branch created. A commit made
+  by an earlier attempt and never pointed at by a branch is unreachable garbage GitHub
+  collects.
+- If the branch is there, it is this push's only if its commit has the approved base as
+  its single parent, exactly this tree and this commit message (decision 119). Then it
+  is used. **Otherwise it is left
+  alone** (`branch_exists`): VANTHOR never moves or deletes a branch, and says to delete
+  it on GitHub.
+- If a pull request for the branch exists, it is recorded only if it is open, at this
+  commit and against the base branch (decision 114). It is recorded as VANTHOR's own
+  if it is a draft with exactly the title and body this push sends (an earlier attempt
+  opened it and the answer was lost), and otherwise as "opened or changed by someone
+  else", and as "NOT a draft" if it is not one (decision 119).
+- A push goes on **only as it was begun**: to the same GitHub repository, with the same
+  patch hash and the same texts (a digest of everything sent is stored with the intent).
+- While a push is started and not finished, `forge show` says so, with the number of
+  attempts and the last failure's word.
+
+| GitHub answers | Word | What is said |
+|---|---|---|
+| 401 | `unauthorized` | The token is wrong, revoked or expired |
+| 403 | `forbidden` | The token lacks a permission, or the repository is not its repository |
+| 403 or 429 with the rate-limit headers | `rate_limited` | Try again later. Nothing is retried by itself |
+| 404 | `not_found` | No such repository for this token (GitHub answers 404 for a private repository a token can't see) |
+| 422 | `unprocessable` | At the branch: it exists. At the pull request: see 20.10 on draft pull requests |
+| 3xx | `redirect` | Not followed |
+| 5xx | `server_error` | |
+| nothing | `timeout`, `network`, `tls` | |
+| something else | `too_large`, `invalid_response`, `blob_mismatch`, `commit_mismatch`, `pull_mismatch` | The answer was not what was sent, or could not be used |
+
+#### 20.7 The state `pushed`, and migration 19
+
+`ready` may now become `pushed`, and `pushed` only `cancelled`. **A pushed assignment
+keeps its checkout** (decision 112): slice 6 will want to write a fix round into it, and
+"one assignment per checkout" should not let a second assignment change the files under
+a pull request that is open. `forge assign cancel` frees it, and deletes nothing on
+GitHub.
+
+Migration 19 adds two tables and changes none: `forge_remotes` (one row per registered
+repository: owner, name, the variable's name, the registration's revision, linked or
+not) and `forge_pushes` (one row per assignment: started or pushed, where to, the
+hashes, the attempts, the last failure's word, the commit, the pull request's number).
+Neither has a column a token could be put in. A version 18 database is read as it is:
+no table is needed until someone links a repository, and the migration runs at the first
+write, as every one before it.
+
+#### 20.8 Audit
+
+| Record | Holds |
+|---|---|
+| `forge.repo.github` | The repository's name, linked or not, `OWNER/REPO`, the variable's name, the registration's revision, how it was confirmed |
+| `forge.push.started` | The assignment, the GitHub repository, the branch, the base commit and branch, the number of files, the patch hash, the digest of what is sent, the verdict word shown, the attempt's number, how it was confirmed |
+| `forge.push.failed` | The assignment, a word from the fixed set, the step, the HTTP status |
+| `forge.pushed` | The assignment, the GitHub repository, the branch, the commit, the hashes, the attempts |
+| `forge.pr.opened` | The pull request's number, whether it is a draft, whether this attempt opened it |
+| `forge.refused` with `what: push` | A reason word, when the store refused the intent |
+
+As section 11 said: names, IDs, hashes and words from fixed sets. Never the token, a
+path, a diff, a requirement, or anything GitHub said.
+
+#### 20.9 What is tested
+
+No test opens a socket. GitHub is `tests/forge_github.py`, an object in the transport's
+place that keeps blobs, trees, commits, refs and pull requests, answers 401 without the
+right header and 422 for a ref that exists, records every request with its headers, and
+can be scripted to fail any call once.
+
+- `tests/unit/test_forge_github.py`: the calls, their order, each kind of answer, the
+  resume cases, the checks on what GitHub answers, the transport (with `http.client`
+  replaced: TLS context, host, no redirect, no proxy).
+- `tests/unit/test_envfile.py`: the `.env` reader, every refused form.
+- `tests/unit/test_forge_push.py`: the store's steps, each refusal, migration 19.
+- `tests/integration/test_cli_forge_push.py`: the commands, end to end with scripted
+  models: the whole way; nothing sent before the yes; the intent stored before the
+  first request; the token from the environment and from `.env`; ten failures at ten
+  different calls, each resumed by the same command; and after most tests a search for
+  the token in the output, every byte under the data directory and the audit log.
+- `tests/security/test_forge_push_gate.py`: the pins of the code's shape (the list of
+  calls, who imports what, one place the token is read, the order in `_push`).
+
+**What is not tested: GitHub.** Nothing here has spoken to the real API. The fake is my
+reading of GitHub's documentation, and the first real push is the test of that reading.
+That is what 20.11 is for.
+
+#### 20.10 Limits, plainly
+
+- **A token that can push `vanthor/x` can push `main`.** The code can't; the token can.
+  That is why decision 101 keeps this to the sandbox until decision 4 is answered.
+- **Draft pull requests on a private repository may need a paid GitHub plan.** I could
+  not check this from here, and GitHub has changed it over the years. If the last call
+  is refused (422), the branch and the commit are on GitHub and the command says what
+  to do: open the pull request by hand from that branch and run `forge push` again,
+  which records it (as "NOT a draft" if it is not one). VANTHOR never opens a pull
+  request that is not a draft (decision 19). Making the sandbox repository public would
+  also work and is the founder's call, not mine: the code refuses a repository that is
+  not private (decision 109).
+- **No proxy.** On a network that only lets HTTPS out through a proxy, or that inspects
+  TLS with its own certificate (a school's may), the push fails with `network` or
+  `tls`. It does not fall back to anything. Nothing is half-done by that: the failure
+  is at the first request.
+- **Line endings.** The comparison with GitHub is byte for byte. A checkout made by git
+  on Windows with `core.autocrlf=true` has CRLF where GitHub has LF, and every push
+  will be refused with `base_mismatch`. Clone with `-c core.autocrlf=false`.
+- **The commit's author is the token's owner.** GitHub fills it in. The message says
+  agents wrote it. A separate identity is decision 4.
+- **The commit is not signed**, and VANTHOR can't sign.
+- **A file can't be deleted or made executable** by a change set (slices 2 and 3 have no
+  such tool), so a push adds and changes files only. An existing file keeps its mode.
+- **`.env` holds a secret in a plain file.** It is git-ignored in VANTHOR's repository,
+  and VANTHOR reads one line of it. Anything else on the machine that can read the
+  folder can read it. The process environment is no better at that.
+- **Slice 2's note still stands**: Forge's path confinement has a known difference on
+  Windows (a look, then an open). Windows CI runs the whole suite, including the
+  confinement tests, but that is not the same as an attack tried there. The sandbox
+  checkout holds nothing of value, which is the point of it.
+
+- **Ctrl-C in the middle** is not a recorded failure: the record says "started", which
+  is true, and the same command goes on.
+- **Which certificates are trusted** is the machine's and the environment's choice
+  (decision 122): `SSL_CERT_FILE` and `SSL_CERT_DIR` are honoured.
+- **A token that is only in `.env` is not in the worker's redaction set** (decision
+  123). The worker has no way to come by it either.
+
+#### 20.11 How to try it on the sandbox (Windows, PowerShell)
+
+What you need: the VANTHOR folder with its `.env` (the line
+`VANTHOR_SANDBOX_TOKEN=github_pat_...`), git, and the private repository
+`vanthor-forge-sandbox` with at least one commit on `main`.
+
+1. **Clone the sandbox, without line-ending conversion**, next to the VANTHOR folder,
+   not inside it:
+
+   ```
+   git clone -c core.autocrlf=false https://github.com/YOUR-NAME/vanthor-forge-sandbox C:\work\forge-sandbox
+   ```
+
+2. **In the VANTHOR folder**, in one PowerShell window. Every command below is run from
+   here, because this is where `.env` is:
+
+   ```
+   $env:VANTHOR_FORGE_RUNS = "1"
+   $env:VANTHOR_ALLOWED_TOOLS = "repo_list,repo_read,repo_search,repo_write"
+   ```
+
+   and the provider you want the agents to use (for a first try, none: the mock
+   provider proves the plumbing only, and writes nothing useful).
+
+3. **Once: the policy, the agents, the registration, the mark, the link.**
+
+   ```
+   uv run vanthor policy allow repo_list
+   uv run vanthor policy allow repo_read
+   uv run vanthor policy allow repo_search
+   uv run vanthor policy allow repo_write
+   uv run vanthor agents create planner --tool repo_list --tool repo_read --tool repo_search
+   uv run vanthor agents create coder --tool repo_list --tool repo_read --tool repo_search --tool repo_write --approve repo_write
+   uv run vanthor agents create reviewer
+   uv run vanthor forge repo add sandbox --path C:\work\forge-sandbox --writable "src/**" --writable "tests/**" --planner planner --coder coder --reviewer reviewer
+   uv run vanthor forge repo sandbox sandbox
+   uv run vanthor forge repo github sandbox --repo YOUR-NAME/vanthor-forge-sandbox --token-env VANTHOR_SANDBOX_TOKEN
+   ```
+
+   Each one that grants something prints what it means and asks.
+
+4. **An assignment**, from a small text file with what you want:
+
+   ```
+   uv run vanthor forge assign create sandbox --title "Add add()" --requirement-file req.md
+   uv run vanthor forge assign approve ID
+   uv run vanthor agents run-due
+   uv run vanthor forge plan show ID
+   uv run vanthor forge plan approve ID
+   uv run vanthor agents run-due
+   uv run vanthor forge show ID
+   ```
+
+5. **The push.** It prints everything, then asks:
+
+   ```
+   uv run vanthor forge push ID
+   ```
+
+   Afterwards `forge show ID` has the pull request's address. Look at it on GitHub.
+   Merging, closing and deleting the branch are yours, there.
+
+**If it fails**, the line says a word. `unauthorized`: the token (expired, or pasted
+with a space). `not_found`: the name after `--repo`, or the token is for another
+repository. `base_unknown`: the checkout is at a commit that was never pushed to GitHub.
+`base_mismatch`: line endings, step 1. `network` or `tls`: the laptop's network (try
+another one before anything else). `unprocessable` at the pull request: 20.10. In every
+case nothing is half-recorded: run the same command again when the cause is gone.
+
+**To take it all back:** revoke the token on GitHub. `vanthor forge repo github sandbox
+--clear` takes the link away. Delete the branch and the pull request on GitHub.
+
+#### 20.12 Review fixes (slice 5)
+
+An independent review of `1ff5684` found no way for a token to leak and no way for a
+model, a tool or the worker to cause a request. It found two faults of medium weight
+and six smaller ones. All are fixed or answered here, on top of that commit.
+
+| | What was wrong | What changed |
+|---|---|---|
+| M1 | An answer nested thousands deep (`[[[[...`) makes Python's JSON parser raise `RecursionError`, which is not a `ValueError`. `forge push` died with a traceback **after** `forge.push.started`, and no `forge.push.failed` was written | Both places that parse an answer catch it (`invalid_response`; for an error status, GitHub's words are just not shown). And `_push` now records a failure for **any** exception between the intent and the outcome (decision 118) |
+| M2 | The 30 second timeout was per `recv`, not per request: a server sending one byte every few seconds could hold a request open for as long as it liked, and the headers had no deadline at all. `read(65536)` also waited for a full piece | One deadline per request. Every read of the socket (status line, headers, body) is first given only the time left (`_DeadlineReader`), and the body is read with `read1` (decision 117). Tested against a dripping server on loopback |
+| L1 | `plain_title` left `GH-12`, GitHub's other spelling of `#12`, so "fixes GH-1" in a title would close an issue on merge | `GH-` before a digit becomes `GH(-)`, in any case (decision 120). `owner/repo#12` and `owner/repo@sha` were already covered by `#` and `@` |
+| L2 | A branch found at a resume was adopted on its tree and parent alone, though the recorded digest covers the commit message. And a pull request opened by an earlier attempt whose answer was lost was recorded as "not opened by VANTHOR" | The commit's message must be this push's, or `branch_exists`. A found pull request is VANTHOR's if it is a draft with exactly this title and body (decision 119) |
+| L3 | "The pull request shows the diff you were shown" was said without knowing that the approved commit is still in the base branch's history | The sentence now says what was not checked and what follows if it is not so. No call was added (decision 121) |
+| L4 | SECURITY.md said the token's value is removed from what a background run stores. That is only so if the variable is exported where the worker runs, and the founder's token is only in `.env` | The documents say exactly that. The worker was **not** taught to read `.env` (decision 123) |
+| L5 | The `.env` reader made one `os.read`, which may return less than the file | It reads until the end or one byte past the bound. Tested with a reader that returns seven bytes at a time |
+| L6 | `GitHubClient` took any token that was "one word". And nothing said that `ssl.create_default_context` honours `SSL_CERT_FILE` and `SSL_CERT_DIR` | The client checks the fine-grained shape itself (one shared pattern, which also rules out anything that is not ASCII). The trust in those variables is documented, not removed (decision 122) |
+
+**What I take from M1 and M2:** I tested "each kind of answer" by status and by shape,
+and "a timeout" by raising `TimeoutError` from a fake. Neither test could have found
+these, because both faults are in what the real libraries do between my code and the
+socket. The drip test uses a real socket on loopback for that reason.
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -2383,14 +2999,20 @@ the recommended way when their slice is built, and are easy to change.
    only you can approve that.** **Recommendation:** (a) for v0.7, and if it proves too
    slow, (c) in an ADR of its own, never (b) alone. **Revert:** (a) is additive, so there
    is nothing to undo: a later local runner goes in front of it.
-2. **FOUNDER DECISION REQUIRED BEFORE BUILDING: GitHub as an external system, with a
-   token** (sections 7 and 8; blocks slice 5). VANTHOR would push a branch and open a
+2. **GitHub as an external system, with a token. DECIDED (founder, 2026-12-01): yes, for
+   the sandbox repository, with a fine-grained token for that one repository** (Contents
+   and Pull requests: read and write; Actions and Metadata: read; 90 days). Built in
+   section 20: the token's rules are 20.3, the calls are 20.4. *As it was asked:*
+   (sections 7 and 8; it blocked slice 5). VANTHOR would push a branch and open a
    draft pull request with a credential you create. **Recommendation:** yes, with a
    fine-grained token for one repository: Contents and Pull requests read and write,
    Actions read, nothing else, at most 90 days, in an environment variable, used only by
    commands you type. **Revert:** revoke the token on GitHub. VANTHOR stops at "patch
    file" (slice 3), which keeps working.
-3. **FOUNDER DECISION REQUIRED BEFORE BUILDING: which repository first** (blocks slice 5).
+3. **Which repository first. DECIDED (founder, 2026-12-01): a new private repository,
+   `vanthor-forge-sandbox`, which the founder created.** VANTHOR pushes from the one
+   registered repository a person marked as the sandbox and linked to it, and from no
+   other (decision 101). *As it was asked:* (it blocked slice 5).
    **Recommendation:** a new, private, throwaway repository (for example
    `vanthor-forge-sandbox`) with a small Python project and a CI workflow without secrets.
    You create it: creating a remote resource is yours to do. The token then reaches
@@ -2404,14 +3026,26 @@ the recommended way when their slice is built, and are easy to change.
    **Recommendation:** your own fine-grained token for the sandbox repository now. A
    separate identity and the rule before the VANTHOR repository, not after. **Revert:**
    remove the identity's access.
-5. **FOUNDER DECISION REQUIRED BEFORE a real model reads a repository: source code sent
-   to a model provider** (blocks slice 7, part 2). Every file an agent reads is sent to
+5. **Source code sent to a model provider. DECIDED (founder, 2026-12-01): yes, sandbox
+   repository only.** (It blocked slice 7, part 2.) Every file an agent reads is sent to
    the provider the agent is configured with. **Recommendation:** yes for the sandbox
    repository and for VANTHOR's own, with the Anthropic provider or a local Ollama model.
    Never employer code: FOUNDATION already rules that out. **Revert:** configure the
    agents with the Ollama provider, and nothing leaves the machine. *Until this is
    answered, the code holds the "no": a stage's run is refused for any provider but the
    mock one and Ollama on this machine (decision 64).*
+   *Decided (2026-12-01):* the founder chose **"Yes, sandbox repo only."** That is
+   narrower than the recommendation above, which also named VANTHOR's own repository: a
+   hosted provider may be sent the text of the one repository a person marked as the
+   sandbox, and **every other registered repository, VANTHOR's own included, stays
+   local-only** (the mock provider, or Ollama at a loopback address), exactly as decision
+   64 held it. The change is to `provider_refusal` in `cli/forge_run.py`, as decision 64
+   said it would be, and to nothing that switches anything on: `VANTHOR_FORGE_RUNS` stays
+   off by default (decision 48 is still the founder's), and there is still no setting for
+   where a model may be. How "the sandbox" is stored and read is section 19, with
+   decisions 94 to 97. **Revert:** `vanthor forge repo sandbox NAME --clear`, and nothing
+   leaves the machine from the next run on; or make `hosted_allowed` in `memory/forge.py`
+   return `False`, which is decision 64 again.
 6. **FOUNDER DECISION REQUIRED: the real-model trial** (section 13; ADR-0021, decisions
    16, 26, 42 and 58, all still open; blocks calling v0.7 done, and I recommend it before
    slice 5). **Recommendation:** one afternoon: the v0.6 questions first, then one small
@@ -2438,6 +3072,8 @@ the recommended way when their slice is built, and are easy to change.
    sentence in AGENTS.md §5 is replaced as proposed above. Nothing else changes:
    `VANTHOR_FORGE_RUNS` stays off by default (decision 48 is still the founder's), and
    while decision 5 is open a stage runs only with a local provider (decision 64).
+   (Decision 5 was decided the same day: a hosted provider for the sandbox repository
+   only. See decision 5 and section 19.)
 8. **The push is typed by a person every time** (gate 3). **Recommendation:** keep it for
    v0.7. It costs up to four commands per assignment and keeps the token out of the
    worker. **Revert:** a stored flag per repository (`--push with-assignment`) that lets
@@ -2679,7 +3315,9 @@ onward", which matches no number in this ADR: I continued the list and say so.)
     **Two decisions of yours are open behind it, not one: decision 7 (a model gets file
     tools) and decision 5 (repository text is sent to a model provider).** The switch
     stands in for 7. Decision 64 stands in for 5: with the switch on, a stage still runs
-    only with the mock provider or a local Ollama model.
+    only with the mock provider or a local Ollama model. (Both were decided on
+    2026-12-01. The switch itself, this decision, is still open, and stays off by
+    default.)
     **Recommendation:** answer decision 7 first. If yes: keep the switch for one release as
     a way to turn the feature off on a machine, then decide whether it stays. If no, or
     not yet: do not merge this branch, or merge it knowing that what stands between a
@@ -2775,6 +3413,11 @@ Numbered on from 62, as the review asked (17.11 has what was wrong in each case)
     editing `.env`. **Recommendation:** keep it until you answer decision 5, then change
     `provider_refusal` in `cli/forge_run.py` in a commit that names your answer.
     **Revert:** make that function return `""`.
+    *Amended by decision 5 (founder, 2026-12-01: "yes, sandbox repo only"):* the rule
+    now reads **"a stage on a repository that is not the sandbox runs only with the mock
+    provider or with Ollama at a loopback address"**. It is unchanged for every
+    repository nobody marked: same function, same three places it is asked, same refusal
+    `provider_not_local`, and still no setting. For the sandbox, see section 19.
 65. **A write belongs to one run: the stage's task, its lease token, and a look at the
     checkout made for that run** (17.6; column `checked_run`). **Recommendation:** keep
     it. It is the same fencing the queue already uses for `finish` and `delegate`.
@@ -2926,6 +3569,288 @@ answer to decision 61, and it contains choices only the founder should confirm.
     the break is kept as it is (18.12, L3). **Recommendation:** keep it. **Revert:**
     `_LINE_BREAK` in `context/builder.py`.
 
+### Added with decision 5 (the sandbox mark): built the recommended way, easy to change
+
+Numbered on from 93. Section 19 has what each one is part of.
+
+94. **"The sandbox" is a mark a person sets on a registered repository, stored in the
+    registration's document, at most one per workspace.** The founder's answer names a
+    repository VANTHOR can't recognise, so something a person does has to say which one
+    it is. The alternatives were a setting (`VANTHOR_FORGE_SANDBOX=name`), which is
+    decision 5 answered again by whoever edits `.env` and leaves no record (the reason
+    decision 64 had no setting); a reserved name ("the repository called `sandbox`"),
+    which makes a name a permission, and every test fixture here is called that; and a
+    new column in a migration 19, which is the same fact with a schema change and a
+    version every reading store must learn. One boolean in the stored document needs no
+    migration, and an older row reads as not marked. One per workspace because the
+    founder said "the sandbox repo", singular: a second is refused and names the first,
+    so the mark is never moved silently. **The cost:** a workspace that wants two
+    throwaway repositories has to move the mark by hand. **Recommendation:** keep it.
+    **Revert:** drop the loop over the other rows in `mark_sandbox`.
+95. **Only `vanthor forge repo sandbox NAME` sets the mark, after a question, and a
+    registration never does.** `repo add` has no `--sandbox`, the store refuses a
+    registration whose document claims the mark, and registering a name again starts
+    without it. A registration is consent to a directory and its paths; the mark is
+    consent about what the directory holds leaving the machine, and I did not want one
+    "yes" to give both. And a name registered again may point at another directory, so
+    the consent does not carry over. `--clear` asks nothing, like `repo remove`: taking
+    a permission away needs no confirmation, and a person who has to stop something
+    should not meet a prompt. **The cost:** two commands to set up a sandbox instead of
+    one. **Revert:** an option on `repo add` that calls `mark_sandbox` after the
+    registration.
+96. **The mark does not change the registration's revision. It is read again before
+    every run, and the approval copies it.** Two simpler designs were both wrong in one
+    direction. *Bump the revision on every change of the mark:* clearing it would refuse
+    every assignment under way with `registration_changed`, a local one too, when the
+    intent is "back to local-only". *Copy the mark into the approval and read only the
+    copy:* a cleared mark would go on allowing hosted runs for assignments already
+    approved, which is the one thing clearing must stop. So both are read: the row, now
+    (narrowing takes effect at the next run), and the approval's copy (marking later
+    does not widen an assignment a person approved as local-only, which is what
+    `Approval` has always been for). Because the revision can't bind the mark, `approve`
+    is told what the sheet showed and stores `shown and stored`: never more than the
+    person saw, never more than the row has under the write lock. **What this allows,
+    stated:** clear and mark again, and an assignment approved as the sandbox's is
+    hosted again without a new approval. (*Amended by decision 98:* between the two it
+    does not run at all, with any provider.) Both steps are a person's, each with a record.
+    **Revert:** bump the revision in `_SQL_MARK_SANDBOX`; every change of the mark then
+    ends the assignments under way.
+97. **For the sandbox the router is allowed, and for every other repository it is still
+    refused as a whole.** Decision 64 refused the router even with only local routes,
+    because checking that means reading its routes a second time, and a second reading
+    can disagree with the first. That reason still holds, so I still do not read the
+    routes: the router counts as "a provider that is not on this machine". For the
+    sandbox, every provider a route can name is allowed anyway, so there is nothing to
+    check. Ollama at a host that is not loopback is treated the same way: off this
+    machine is off this machine, whoever runs the host. **The cost:** an all-local
+    router still can't run a stage on an ordinary repository. **Revert:** refuse
+    `router` before `hosted_allowed` is asked.
+
+### Added by the review of decision 5's build: built the recommended way, easy to change
+
+Numbered on from 97 (19.6 has what was wrong in each case).
+
+98. **Clearing the mark is an emergency stop for every assignment approved as the
+    sandbox's: no run of it starts, with any provider, and a run that is going on is
+    refused every further read and write** (amends decision 96, which let a local run go
+    on). Asked by `prepare` and gate 2 (`sandbox_cleared`, a refusal of its own because
+    for a local model `provider_not_local` would be untrue), and by the store before
+    every call of a file tool (`state`, like a cancelled assignment's calls). An
+    assignment approved as local-only is not touched. **Why not only for hosted runs:**
+    the store can't know where a run's model is, and I did not want a stop whose effect
+    depends on which of two places noticed. **The cost:** a local run on a sandbox
+    assignment is stopped too, and each refused call of a running model is one more
+    request to its provider (carrying no repository text) until the run ends by itself.
+    It can't recall what was sent. **Revert:** drop the `sandbox_withdrawn` checks in
+    `why_not_open`, `_write`, `prepare` and `_plan_approve`; decision 96 is then as it
+    was, and M1 is open again.
+99. **Setting the mark names the registration that was shown, by its revision, and the
+    record holds it.** Refused under the write lock if the row has another, like
+    `registration_changed` at an approval. Clearing needs none: it only narrows, and a
+    person stopping something should not be refused because the row changed. The
+    `forge.repo.sandbox` record holds the revision and the keyed digest of the
+    registration (the same digest `forge.repo.registered` holds), so "which directory
+    was marked" can be asked of the log by someone with the audit key, and the path
+    itself is still in no record. **The cost:** none that I see; `--yes` in a script now
+    fails if the registration changes under it, which is the point. **Revert:** drop
+    `expected_revision`.
+100. **The registration's digest leaves the mark out, and the mark is strictly a
+    boolean.** The digest says "where, and what may be done there", and the mark has a
+    record of its own; leaving it out keeps every older record recomputable. A stored
+    `"sandbox": "yes"` or `1` is a row that is not valid, not a marked repository: the
+    one field that lets text leave the machine is not read generously. **Revert:**
+    `exclude={"sandbox"}` in `registration_hmac`, and `bool` for `StrictBool`.
+
+### Added by slice 5 (the push): built the recommended way, easy to change
+
+Numbered on from 100. Section 20 has what each one is part of. **101 and 114 are marked
+for the founder.**
+
+101. **FOR THE FOUNDER TO CONFIRM: only the repository marked as the sandbox is pushed
+    from, until decision 4 is answered.** Decisions 2 and 3 say "the sandbox repository",
+    and decision 4 (a separate identity and a rule on `main` before Forge points at any
+    other repository) is open. VANTHOR can't recognise "the sandbox" on GitHub, but it
+    already stores which registered repository a person marked as it (decision 94), so
+    `forge push` and the store's `start_push` both ask for that mark (`not_sandbox`).
+    With "at most one mark per workspace", that is "at most one repository a workspace
+    pushes from". **Why not just "whatever is linked":** linking is one command, and then
+    the only thing between a token and VANTHOR's own repository would be which token a
+    person made. **The cost:** the mark also means "a hosted model may read this", so
+    the two permissions can't be given separately; for a throwaway repository that is
+    what the founder chose anyway. Clearing the mark stops pushes too. **Revert:** drop
+    the two `sandbox` checks (`_push`, `_start_push`); or, when decision 4 is answered,
+    replace them with whatever it says.
+102. **The link to GitHub is a command and a table of its own** (`forge repo github`,
+    `forge_remotes`), not options of `forge repo add` as section 8 and gate 0 said.
+    Putting it into the registration would change the registration's revision and
+    digest, which every approved assignment and the sandbox mark are bound to, so
+    linking would silently unbind them; and a version 18 database would have to learn a
+    new field in a document a strict reader refuses. **The cost:** one more command, and
+    gate 0 is two questions when a repository is registered and linked. **Revert:** move
+    the three columns into `RepoConfig` with a migration.
+103. **The variable must be named `VANTHOR_<SOMETHING>_TOKEN`, and only a fine-grained
+    token is used.** The name's shape keeps a person from pointing at another program's
+    secret, makes "every such variable" something the redaction can find (113), and
+    turns a pasted token into a usage error. A classic token (`ghp_...`) is refused by
+    its prefix: it can't be limited to one repository. **The cost:** a GitHub App's
+    token (`ghs_...`), which decision 4 may ask for, is refused too until the pattern
+    in `cli/forge.py` learns it. **Revert:** `TOKEN_VARIABLE_PATTERN`, `_FINE_GRAINED`.
+104. **The token is read from the environment, then from `.env` in the working
+    directory, by a reader of one line.** 20.3 has the reasons and the costs. Not a
+    loader: no other variable is read from the file, and VANTHOR's settings still come
+    from the environment only, so nothing else about VANTHOR changes when a `.env`
+    exists. **Why not `python-dotenv`:** a dependency (Pydantic is the only one), and it
+    expands `${OTHER}`. **Revert:** drop the second half of `_token_source`; the
+    variable must then be set in the shell.
+105. **The token is read once, before the question, and held until the command ends.**
+    "At the moment of a call" in section 8 is read as "in the command that makes the
+    calls, and nowhere else": reading it after the yes would ask a person about a push
+    that then fails for a missing token, and the check that no file of the change set
+    holds the token needs it first. **The cost:** it is in the process's memory while a
+    person reads the diff. **Revert:** move `_token_source` below `_confirmed`, and the
+    secret check with it (the order's test names both).
+106. **No request to GitHub before the yes and the intent record, not even a read.**
+    Section 7 compared with GitHub first (its step 1) and asked second. Built the other
+    way round, because "may this machine contact GitHub about this" is part of what is
+    asked, and because a record then always comes before a request. The comparison is
+    as strict and still precedes every write. **The cost:** a person can say yes to a
+    push that is then refused because the checkout was not clean; nothing was written
+    on GitHub, and the record says `base_mismatch`. **Revert:** a read-only `--check`
+    that runs the reads first would be the gentler form; I did not build it.
+107. **A push that stopped is gone on with by `forge push` again**, not by `forge sync`
+    (section 7 step 3). `sync` is slice 6's command for check results; a person should
+    not need a second verb to finish the first. The rules for what is "the same push"
+    are in 20.6, and all of them refuse instead of repairing. At most 20 attempts.
+    **Revert:** none needed; slice 6 can still let `sync` settle a started push.
+108. **If the base branch moved, the push goes on from the approved commit, and says
+    so.** The alternatives: refuse (then a busy repository can never be pushed to
+    without a new assignment), or rebase (then what is pushed is not what was shown).
+    A pull request from an older commit is ordinary git, and GitHub shows whether it
+    conflicts. A base commit GitHub does not have, a base branch that is gone, and an
+    assignment approved on a detached commit are refused. **Revert:** compare
+    `base_head` with the base commit in `push` and refuse.
+109. **The GitHub repository must be private, not archived, and answer to the linked
+    name**, which costs one call (`GET /repos/{owner}/{repo}`) that section 7's list did
+    not have. Model-written code that nobody has read should not be published by a
+    typo in `--repo`. A renamed repository answers under its new name and is refused.
+    **The cost:** Forge can't push to a public repository at all, which may be exactly
+    what is needed if draft pull requests turn out to need a paid plan (114).
+    **Revert:** drop the `private` check in `push`, with its test, deliberately.
+110. **No model's text is in the commit message or the pull request, not even fenced**
+    (narrows decision 18). The plan, the coder's summary and the reviewer's reason are
+    in `forge show` for whoever wants them; on GitHub they would be the one part of the
+    pull request written by something that read the repository's untrusted content.
+    The requirement (a person's, approved by its hash) is there, fenced. **The cost:**
+    the pull request does not explain itself beyond the requirement. **Revert:** add
+    the fenced texts to `texts()`; decision 18 already allows it.
+111. **A change set that contains a secret this machine knows is not pushed.** The
+    worker's redaction already keeps secrets out of what a model is shown, but a file
+    in the checkout can hold one for other reasons. Cheap, and the failure it prevents
+    can't be undone. **The cost:** it knows only this machine's secrets, and exact
+    values. **Revert:** one `if` in `_push`.
+112. **`pushed` is a state that keeps the checkout**, left only by `cancelled` (20.7).
+    **The cost:** the sandbox checkout is busy until a person cancels, so one
+    assignment at a time end to end. **Revert:** add `pushed` to the states that free
+    a checkout in `sqlite_forge.py`.
+113. **The value of every `VANTHOR_..._TOKEN` variable in the environment is removed
+    from stored text**, by the same redaction as provider keys, whether or not a
+    repository names it. The worker does not know which variable a registration
+    named (and must not read `forge_remotes` to find a credential), so it takes all of
+    that shape. Values under the redaction's minimum length are ignored, as for every
+    secret. A token that is only in `.env` is in no worker's environment to begin with.
+    **Revert:** `harness_tokens` in `cli/secrets.py`.
+114. **FOR THE FOUNDER TO CHECK: draft pull requests on the private sandbox.** VANTHOR
+    opens only drafts (decision 19) and only on a private repository (109). If your
+    GitHub plan has no draft pull requests for private repositories, the last call
+    fails with 422 and the branch is there without a pull request. The command then
+    says so, and a pull request you open by hand for that branch is found and recorded
+    by running `forge push` again, as "not opened by VANTHOR" and, if so, "NOT a
+    draft". **Your choice, if it comes to that:** open it by hand each time; or allow
+    a public sandbox (109); or allow a non-draft pull request (19). I would take the
+    first for a trial and not change either rule for it.
+115. **`http.client`, not `urllib`, and no proxy.** `urllib` follows redirects and reads
+    `HTTPS_PROXY` unless told not to, and an `Authorization` header sent after a
+    redirect or to a proxy is the token given to another host. `http.client` does
+    neither by construction. AGENTS.md §5 named `urllib` for `forge/github.py`; it now
+    names `http.client`. **The cost:** no push from behind a proxy (20.10). Supporting
+    one means a CONNECT tunnel to a host a setting names, with the token inside the
+    TLS session to GitHub; that is safe to build, and I left it until it is needed.
+    **Revert:** not a revert, an addition: `set_tunnel` in `HttpsTransport`, with a
+    setting and its test.
+116. **`.env.example` describes `VANTHOR_SANDBOX_TOKEN` in a sentence, with no line
+    that sets it.** A test from decision 5's build refuses any line in that file that
+    looks like a `VANTHOR_...SANDBOX...=` setting, so that nobody adds a switch for
+    where a model may be. A commented `# VANTHOR_SANDBOX_TOKEN=` would match it. I kept
+    the test as it is and wrote the variable in prose. **Revert:** none needed.
+
+### Added by the review of slice 5: built the recommended way, easy to change
+
+Numbered on from 116 (20.12 has what was wrong in each case).
+
+117. **One request has one deadline, and every read is held to it.** `HttpsTransport`
+    sets the socket's timeout to the time that is left before each `recv`, through a
+    small reader put under `http.client`'s response, so the status line, the headers
+    and the body share the 30 seconds. **Why not a watchdog thread or `signal.alarm`:**
+    threads that close sockets under a reader are hard to reason about, and signals do
+    not exist on Windows. **The cost:** it reaches into how `http.client` builds a
+    response (a subclass that replaces its file object), which a new Python version
+    could change; the loopback test would fail if it did. Connecting is still bounded
+    per address, not in total, and a large honest answer on a slow line is given up at
+    30 seconds. **Revert:** remove `response_class` in `send`.
+118. **Whatever is raised between the intent record and the outcome is recorded as a
+    failed push** (`invalid_response`, step `unexpected`), and only the error's class
+    name is printed: an unknown error's words may hold anything, the token included.
+    **The cost:** a bug of VANTHOR's own is recorded under a word that blames the
+    answer; the class name in the output and the step tell them apart. Ctrl-C is not
+    caught, on purpose: "started and not finished" is then the true record.
+    **Revert:** the `except Exception` in `_push`.
+119. **A branch is adopted only if its commit also has this push's message, and a pull
+    request that was found is VANTHOR's by its text.** Both make the record say what
+    is true: `sent_sha256` covers the message, the title and the body. Texts are
+    compared without the form of their line endings and without space at either end,
+    because GitHub may change those when it stores them. **The cost:** if GitHub
+    changes a text in some other way, a resume refuses with `branch_exists` (delete
+    the branch on GitHub and push again) or records its own pull request as someone
+    else's; and a person who copies the title and body exactly into a draft opened by
+    hand is recorded as VANTHOR, which harms nothing. A pull request that is not
+    VANTHOR's is still recorded (decision 114), now as "opened or changed by someone
+    else". The stored column keeps its name, `pull_opened`, and means "VANTHOR's".
+    **Revert:** drop the two `_same_text` checks in `push`.
+120. **`GH-12` in a title is spelled `GH(-)12`**, like `#12` is spelled `(#)12`.
+    **The cost:** a title that really is about "GH-1" reads oddly. **Revert:**
+    `_GH_REFERENCE`.
+121. **The note about a moved base branch states the limitation, and no call was
+    added.** GitHub's compare call would answer "is the approved commit an ancestor
+    of the branch". I did not add it: it is an eleventh call on a list whose value is
+    being short, it would be made after the push only to word a note, and the pull
+    request's own page shows the diff. **The cost:** the person has to look, and is
+    told to. **Revert:** add `GET /repos/{owner}/{repo}/compare/{base}...{head}` to
+    `CALLS`, the pin and this ADR, and refuse or note by its `status`.
+122. **TLS trusts what `ssl.create_default_context` trusts, including `SSL_CERT_FILE`
+    and `SSL_CERT_DIR` from the environment.** Pinning to the compiled-in paths would
+    need a private function on Windows, and would take away the one honest way to use
+    VANTHOR on a network that inspects TLS: its administrator's certificate, named in
+    that variable. Whoever sets a person's environment can already set the token's
+    variable. **The cost:** on such a network the inspecting proxy reads the token and
+    the code, and VANTHOR can't tell. Setting those variables is a decision about who
+    may read the token: say so wherever it is suggested. **Revert:** build the context
+    by hand in `HttpsTransport.__init__`.
+123. **The worker does not read `.env` or `forge_remotes` to learn the token.** The
+    review suggested it, so that a token that is only in `.env` would be redacted from
+    what runs store. I did not build it. Today the worker **never holds the token**
+    (section 8, decision 8), and that is the stronger property: this would put the
+    token into the memory of the one process that runs model-chosen tool calls, in
+    order to remove it from text it has no way to appear in. A run can't read the
+    file: `.env*` is on the built-in unreadable list of the file tools, and the `.env`
+    that is read is never inside a checkout. It would also be a second caller of the
+    token's reader and a second reader of `forge_remotes`, against two pins. **The
+    cost:** if a token reaches a run some other way (a person pastes it into a
+    requirement, or commits it into the sandbox), only `forge push`, which does hold
+    the token, catches it: it refuses a change set that contains it and cleans the
+    title and the requirement. A variable that is exported where the worker runs is
+    redacted as before (decision 113). **Revert:** not a revert, an addition, and the
+    founder's to ask for.
+
 ## Consequences
 
 - With slices 1 to 4, a person can approve a requirement and get back a reviewed patch
@@ -2982,5 +3907,11 @@ answer to decision 61, and it contains choices only the founder should confirm.
 - **Slice 2: confinement was tested on Linux only.** The Windows path through
   `forge/files.py` has a gap the Linux path does not (a look, then an open), and no test
   has run there. Forge should not be pointed at a checkout on Windows before one has.
+- **Slice 5: VANTHOR now writes to GitHub.** One command a person types, after a
+  question, to one branch prefix of one linked private repository, through ten pinned
+  calls with no merge, force or delete among them (section 20). The token is read by
+  that command only, from the environment or one line of `.env`, and is stored nowhere.
+  **None of it has spoken to the real GitHub yet**: the tests use a fake, and the first
+  real push is the test of my reading of GitHub's API.
 - Nothing in this plan has been tried with a real model. Slices 1 and 2 are built, and
   neither involves one.

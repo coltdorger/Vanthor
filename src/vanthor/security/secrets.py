@@ -88,6 +88,27 @@ RESERVED_VARIABLES = frozenset(
 MAX_SECRET_CHARS = 16_384
 # Shorter than this and a value is refused: see the module docstring.
 MIN_SECRET_CHARS = 8
+# The shape of the name of a variable that holds a credential of the
+# harness itself for an external system it writes to (ADR-0022, section 8:
+# the token an engineering assignment's change set is pushed with). A
+# person names such a variable, and the harness reads its value in one
+# command at the moment of a call. A name of this shape is reserved like
+# every ``VANTHOR_`` variable (no plugin is handed it), and **its value is
+# removed from everything a run stores** (:func:`harness_tokens`), whether
+# or not anything was ever pushed.
+HARNESS_TOKEN_VARIABLE = re.compile(r"VANTHOR_[A-Z0-9_]{1,48}_TOKEN")
+
+
+def harness_tokens(environ: Mapping[str, str]) -> frozenset[str]:
+    """The values of the harness's own token variables that are set in
+    ``environ``. For redaction only: the caller gets strings to remove,
+    and no names."""
+    return frozenset(
+        value
+        for name, value in environ.items()
+        if HARNESS_TOKEN_VARIABLE.fullmatch(name) is not None
+        and MIN_SECRET_CHARS <= len(value) <= MAX_SECRET_CHARS
+    )
 
 
 def reserved_variable(name: str) -> bool:

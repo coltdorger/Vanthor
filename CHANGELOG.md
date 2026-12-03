@@ -6,7 +6,85 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **`vanthor forge push ID`: a ready assignment's change set becomes one commit and one
+  draft pull request on GitHub** (v0.7 slice 5, ADR-0022, section 20, with decisions 101
+  to 116). Founder decisions 2 and 3 (2026-12-01): yes, on the private repository
+  `vanthor-forge-sandbox`, with a fine-grained token for it alone. The command checks
+  first with nothing sent, shows the destination, the branch, the commit message, the
+  pull request's text and the diff, and asks (`--yes` needs the patch's `--sha256`). It
+  records the intent (`forge.push.started`) and only then makes its first request. The
+  commit's parent is the approved base commit, the branch is `vanthor/ID`, the pull
+  request is a draft against the branch the checkout was on. **VANTHOR can't merge,
+  force, delete or move anything on GitHub**: `forge/github.py` can make ten pinned
+  calls (no PATCH, PUT or DELETE), over verified TLS to `api.github.com`, following no
+  redirect. A push that stopped is gone on with by the same command. New state `pushed`
+  (keeps the checkout until cancelled), new records `forge.push.started`,
+  `forge.push.failed`, `forge.pushed`, `forge.pr.opened`. `forge show` and `forge assign
+  show` print the push (`push` in `--json`). **Only the repository marked as the sandbox
+  is pushed from** (decision 101; founder decision 4 is open), and the GitHub repository
+  must be private. No worker, tool or model can cause a request. **Tested against an
+  in-process fake GitHub only: nothing has spoken to the real API yet.**
+  Review fixes (section 20.12, decisions 117 to 123), before any release: one deadline
+  per request that a dripping answer can't stretch; an answer nested too deep to parse,
+  and any other error after the intent record, is a recorded `forge.push.failed`
+  instead of a traceback; `GH-12` in a title is neutralised like `#12`; a branch found
+  at a resume is used only if its commit message is this push's, and a pull request
+  found there is recorded as VANTHOR's only if it is a draft with this push's title and
+  body; the note about a moved base branch says what was not checked; the `.env` reader
+  reads to the end of the file; the client checks the token's shape itself.
+- **`vanthor forge repo github NAME --repo OWNER/REPO --token-env VARIABLE [--clear]`**
+  links a registered repository to a GitHub repository (it says what that means and
+  asks; `forge.repo.github`). What is stored is the *name* of the environment variable
+  that holds the token (`VANTHOR_..._TOKEN`), never the token. `forge repo show | list`
+  print the link (`github`, `token_env` in `--json`).
+- **The token of a push is read from the environment, or from one line of `.env`.**
+  `forge push` reads the named variable from the process environment and, if it is not
+  set there, from the file `.env` of the directory the command is run in, for that one
+  name (`config/envfile.py`, by hand: nothing is expanded, executed or loaded into the
+  environment, anything a shell would have to interpret is refused, and a `.env` inside
+  the assignment's checkout is never read). Only a fine-grained token (`github_pat_...`)
+  is used. The token is in no row, audit record, event, log, exception or output, and a
+  change set that contains it is not pushed. VANTHOR's settings still come from the
+  environment only.
+- **The value of every `VANTHOR_..._TOKEN` environment variable is removed from what a
+  background run stores**, like a provider's API key. Only a variable that is exported
+  where the worker runs: the worker does not read `.env`.
+- **Migration 19**: `forge_remotes` and `forge_pushes`. A version 18 database is read as
+  it is, and migrated at the first write.
+- **`vanthor forge repo sandbox NAME [--clear]`: one repository of a workspace can be
+  marked as the sandbox** (ADR-0022, section 19, with decisions 94 to 97). The command
+  says what the mark means and asks before it sets it; `--clear` asks nothing. Stored in
+  the registration, with a `forge.repo.sandbox` audit record. At most one per workspace,
+  never set by `repo add`, and not kept when a name is registered again. Setting it is
+  bound to the registration that was shown (its revision, compared under the write
+  lock), and the record holds the revision and the registration's keyed digest. `forge repo
+  show | list` and both approval sheets print it (`sandbox` in `--json`).
+
 ### Changed
+
+- **Founder decision 5 (ADR-0022): repository text may be sent to a hosted model
+  provider for the sandbox repository only** (2026-12-01: "yes, sandbox repo only").
+  `forge_run.provider_refusal` now allows a provider that is not on this machine (the
+  Anthropic provider, Ollama at another host, the router) when the assignment's
+  repository is marked as the sandbox now **and** the assignment was approved while it
+  was. Every other repository runs only with the mock provider or Ollama at a loopback
+  address, as before (decision 64; refusal `provider_not_local`, unchanged). The mark is
+  read again at the plan's gate, by the worker before every run, and by the store before
+  every call of a file tool: **clearing it is an emergency stop** for every assignment
+  approved as the sandbox's. No run of it starts, with any provider (`sandbox_cleared`),
+  and a run that is going on is refused every further read and write.
+  Marking a repository after an approval does not widen that assignment. There is still
+  no setting for this, `VANTHOR_FORGE_RUNS` is still off by default (decision 48), and
+  nothing here makes a network call. It has run with scripted providers only.
+  - `provider_refusal(settings, agent, repo, approval)` takes the registration and the
+    approval; `Approval` has a field `sandbox` (false for every approval stored before).
+  - Review fixes (ADR-0022, section 19.6, decisions 98 to 100), none of it released: a
+    cleared mark now stops a run that is already going on; the mark is consent to the
+    registration shown and not to a name; `sandbox` is a strict boolean; and
+    `registration_hmac_sha256` leaves the mark out, so records written before still
+    recompute.
 
 - **Founder decision 7 (ADR-0022): a model may have file tools, only for an approved
   assignment** (2026-12-01). AGENTS.md §5 now says so: the four forge tools, built by the
