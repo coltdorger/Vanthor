@@ -130,6 +130,25 @@ On Windows PowerShell use `$env:ANTHROPIC_API_KEY = "..."` and `$env:VANTHOR_MOD
 The reasoning is in
 [ADR-0014](docs/decisions/0014-anthropic-adapter-and-optional-provider-dependencies.md).
 
+### Using Amazon Bedrock (Ergo, Nova and other Bedrock models)
+
+The Bedrock adapter calls Bedrock's Converse API with a **Bedrock API key** and needs no extra
+install. Make a key in the Bedrock console (a short-term key lasts up to 12 hours and works only
+in the region it was made in), then:
+
+```powershell
+$env:AWS_BEARER_TOKEN_BEDROCK = "..."        # never commit it
+$env:VANTHOR_BEDROCK_REGION = "us-east-1"    # the region the key was made in
+$env:VANTHOR_MODEL = "us.amazon.ergo-1.0"    # or us.amazon.nova-2-lite-v1:0, ...
+$env:VANTHOR_MAX_OUTPUT_TOKENS = "8192"      # Ergo always reasons first
+uv run vanthor run "What is 25 multiplied by 17?" --provider bedrock
+```
+
+- **This costs money, and your prompts leave your machine.**
+- Cross-region models need the profile prefix (`us.` or `global.`) in the model ID.
+- No streaming yet: `--stream` falls back to whole responses. The reasoning in
+  [ADR-0023](docs/decisions/0023-bedrock-adapter.md).
+
 ### Token usage, cost and routing
 
 Every run reports its token usage per provider and model, in the `[USAGE]` line, in the
