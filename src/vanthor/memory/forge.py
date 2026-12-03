@@ -40,7 +40,7 @@ from datetime import datetime
 from functools import cache
 from itertools import takewhile
 from pathlib import PurePath
-from typing import Annotated, Final, Literal, Protocol
+from typing import Annotated, Final, Literal, Protocol, get_args
 
 from pydantic import (
     AfterValidator,
@@ -194,7 +194,11 @@ RepoStatus = Literal["registered", "removed"]
 # verdict, or with none and the reason (a review never holds an assignment
 # back: ADR-0021, decision 36). ``failed``: a stage's task did not
 # complete, its answer could not be used, or the assignment's cost limit
-# was reached. A person cancels it.
+# was reached. A person cancels it. ``pushed`` (slice 5): a person typed
+# ``forge push``, and the change set is one commit on a branch
+# ``vanthor/<id>`` of the linked GitHub repository, with one pull request.
+# It keeps the checkout: what follows a push (reading CI, a fix round) is
+# slice 6, and a person cancels the assignment to free it.
 AssignmentStatus = Literal[
     "draft",
     "approved",
@@ -203,6 +207,7 @@ AssignmentStatus = Literal[
     "working",
     "reviewing",
     "ready",
+    "pushed",
     "failed",
     "cancelled",
 ]
@@ -218,7 +223,10 @@ TRANSITIONS: Final[Mapping[AssignmentStatus, frozenset[AssignmentStatus]]] = {
     "plan_ready": frozenset({"working", "cancelled"}),
     "working": frozenset({"reviewing", "ready", "failed", "cancelled"}),
     "reviewing": frozenset({"ready", "failed", "cancelled"}),
-    "ready": frozenset({"cancelled"}),
+    # Out of ``ready`` into ``pushed``: a person's command and nothing
+    # else (gate 3). No stage's task and no model's text leads there.
+    "ready": frozenset({"pushed", "cancelled"}),
+    "pushed": frozenset({"cancelled"}),
     "failed": frozenset({"cancelled"}),
     "cancelled": frozenset(),
 }
@@ -309,6 +317,21 @@ RefusalReason = Literal[
     # A reviewing run that could be shown nothing of the change set: no
     # file's diff fits the bound, or none can be read as the rows left it.
     "nothing_shown",
+    # Slice 5 (the push, section 20). The assignment is not ``ready``.
+    "not_ready",
+    # The repository is not the one a person marked as the sandbox: until
+    # decision 4 is answered, nothing else is pushed (decision 101).
+    "not_sandbox",
+    # No GitHub repository is linked to this registration, or the link is
+    # not the one the person was shown.
+    "not_linked",
+    "link_changed",
+    # What is about to be pushed is not what the person was shown, or not
+    # what a push that was started and not finished was started with.
+    "patch_changed",
+    # The assignment was pushed already, or a push was started too often.
+    "already_pushed",
+    "too_many_attempts",
 ]
 ROLES: Final[tuple[str, ...]] = ("planner", "coder", "reviewer")
 # Why a file tool, or the store behind the write tool, refused. Each is a
@@ -1288,3 +1311,218 @@ class Changes(Protocol):
         still that run's, and the checkout read again for that run. Only
         looks."""
         ...
+
+
+# ---------------------------------------------------------------- the push (slice 5)
+# ADR-0022, sections 7, 8 and 20. **GitHub is an external system VANTHOR
+# writes to, with a credential** (founder decisions 2 and 3, 2026-12-01: a
+# branch and a draft pull request, on the sandbox repository, with a
+# fine-grained token for that one repository).
+#
+# The branch an assignment is pushed to. The harness makes the name from
+# the assignment's ID: never a model, never an argument, and never the
+# base branch.
+PUSH_BRANCH_PREFIX: Final = "vanthor/"
+# A GitHub account's name and a repository's name, as GitHub allows them,
+# narrowed to what a URL path holds without escaping.
+_GITHUB_OWNER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
+_GITHUB_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,99}")
+# The name of the environment variable a token is read from. A person
+# names it when they link a repository. It has one shape, VANTHOR_..._TOKEN:
+# a variable of another program (a provider's API key, a cloud credential)
+# can't be named, so nothing but a value meant for this is ever sent to
+# GitHub, and every variable of that shape is one whose value is cleaned
+# out of stored text (``cli/secrets.py``). Never the value.
+TOKEN_VARIABLE_PATTERN: Final = r"^VANTHOR_[A-Z0-9_]{1,48}_TOKEN$"  # noqa: S105 - a name's shape
+# A fine-grained personal access token of GitHub, by its shape: the only
+# kind of token that is sent. A classic one (``ghp_``) reaches every
+# repository of an account. Asked by the command that reads the token and
+# again by the client that sends it.
+FINE_GRAINED_TOKEN_PATTERN: Final = r"^github_pat_[A-Za-z0-9_]{20,244}$"  # noqa: S105 - a shape
+# A git commit on GitHub: SHA-1. A checkout with SHA-256 objects is not one
+# GitHub hosts.
+GIT_SHA_PATTERN: Final = r"^[0-9a-f]{40}$"
+# How many times one push may be started. Each start is a person's command
+# and a record: this bounds a script in a loop, not a person.
+MAX_PUSH_ATTEMPTS = 20
+
+
+def push_branch(assignment_id: str) -> str:
+    """The branch an assignment is pushed to: ``vanthor/<assignment id>``."""
+    return f"{PUSH_BRANCH_PREFIX}{assignment_id}"
+
+
+def why_not_github(owner: str, name: str) -> str | None:
+    """Why ``owner/name`` can't be stored as a GitHub repository, in
+    words, or None. Refused, never tidied: these become part of a URL."""
+    if _GITHUB_OWNER.fullmatch(owner) is None or "--" in owner:
+        return "the owner must be a GitHub account's name (letters, digits and single dashes)"
+    if (
+        _GITHUB_NAME.fullmatch(name) is None
+        or ".." in name
+        or name == "."
+        or name.lower().endswith(".git")
+    ):
+        return (
+            "the repository's name must be as GitHub writes it: letters, digits, dots, "
+            "dashes and underscores, without .git at the end"
+        )
+    return None
+
+
+def why_not_token_variable(name: str) -> str | None:
+    """Why ``name`` can't be stored as the variable a token is read from,
+    or None."""
+    if re.fullmatch(TOKEN_VARIABLE_PATTERN, name) is None:
+        return (
+            "must be the NAME of an environment variable of the form VANTHOR_..._TOKEN "
+            "(capital letters, digits and underscores), for example VANTHOR_SANDBOX_TOKEN. "
+            "Never a token's value"
+        )
+    return None
+
+
+_GH_REFERENCE: Final = re.compile(r"(?i)(?<![A-Za-z0-9])(GH)-(?=[0-9])")
+
+
+def plain_title(title: str) -> str:
+    """An assignment's title as it is put into a commit message and a pull
+    request's title: with nothing GitHub would turn into a notification, a
+    link to an issue or a closing keyword's target.
+
+    A title is a person's text, typed or pasted. ``@name`` would mention
+    an account, ``#12`` and a URL would name an issue (and after "fixes",
+    close it on a merge), and so would ``GH-12``. ``owner/repo#12`` and
+    ``owner/repo@commit`` hold a ``#`` or an ``@``. They are spelled so
+    that GitHub reads none of them, and nothing else is changed. The command prints the result
+    before it asks: what is approved is what is sent."""
+    plain = title.replace("@", "(at)").replace("#", "(#)").replace("://", ": //")
+    # ``GH-12`` is GitHub's other spelling of ``#12`` (in any case), and
+    # closes an issue after "fixes" just the same.
+    return _GH_REFERENCE.sub(r"\1(-)", plain)
+
+
+def fenced(text: str) -> str:
+    """``text`` inside a fenced code block whose fence is longer than any
+    run of backticks in it (section 7, decision 18). In a code block
+    ``@name`` notifies nobody and ``closes #12`` closes nothing."""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * max(4, longest + 1)
+    return f"{fence}text\n{text}\n{fence}"
+
+
+class Remote(_Frozen):
+    """The GitHub repository a person linked to one registration, and the
+    name of the variable its token is read from. Never the token."""
+
+    repo: str = Field(pattern=IDENTIFIER_PATTERN)
+    owner: str = Field(min_length=1, max_length=39)
+    name: str = Field(min_length=1, max_length=100)
+    token_env: str = Field(pattern=TOKEN_VARIABLE_PATTERN)
+    # The registration this link was made for. A name removed and
+    # registered again is another registration, and has no link.
+    repo_revision: str = Field(min_length=1, max_length=64)
+    status: Literal["linked", "unlinked"]
+    created_at: datetime
+    updated_at: datetime
+
+    @model_validator(mode="after")
+    def _spelled(self) -> Remote:
+        problem = why_not_github(self.owner, self.name)
+        if problem is not None:
+            raise ValueError(problem)
+        return self
+
+    @property
+    def slug(self) -> str:
+        return f"{self.owner}/{self.name}"
+
+    def linked_to(self, repo: ForgeRepo) -> bool:
+        """Whether this is a link of ``repo`` as it is registered now."""
+        return (
+            self.status == "linked"
+            and repo.status == "registered"
+            and self.repo == repo.name
+            and self.repo_revision == repo.revision
+        )
+
+
+# Why a push that was started did not finish. A word an audit record holds
+# (``forge.push.failed``) and a push's row keeps: never what GitHub said.
+PushFailure = Literal[
+    # GitHub's answer, by its status.
+    "unauthorized",
+    "forbidden",
+    "not_found",
+    "unprocessable",
+    "rate_limited",
+    "redirect",
+    "server_error",
+    "http_error",
+    # No answer, or one that could not be used.
+    "timeout",
+    "network",
+    "tls",
+    "too_large",
+    "invalid_response",
+    # What GitHub holds is not what this push may go on from.
+    "not_private",
+    "wrong_repository",
+    "archived",
+    "base_branch_missing",
+    "base_unknown",
+    "tree_truncated",
+    "base_mismatch",
+    "branch_exists",
+    "blob_mismatch",
+    "commit_mismatch",
+    "pull_mismatch",
+    # The token could not be read, or is not a fine-grained one.
+    "no_token",
+    # The outcome could not be recorded here.
+    "not_recorded",
+]
+PUSH_FAILURES: Final[frozenset[str]] = frozenset(get_args(PushFailure))
+
+
+class Push(_Frozen):
+    """The push of one assignment's change set: what a person was shown
+    and said yes to, and what came of it. One row per assignment, inserted
+    by the write that records the intent (``forge.push.started``), before
+    anything is sent to GitHub.
+
+    ``started`` and never ``pushed`` is a state a person can see: a push
+    that failed or was interrupted. ``forge push`` goes on from it."""
+
+    assignment_id: str = Field(pattern=_ASSIGNMENT_ID_PATTERN)
+    status: Literal["started", "pushed"]
+    # The GitHub repository, as ``owner/name``, and the branch.
+    remote: str = Field(min_length=3, max_length=140)
+    branch: str = Field(pattern=rf"^{PUSH_BRANCH_PREFIX}fa_[0-9a-f]{{12}}$")
+    base_commit: str = Field(pattern=GIT_SHA_PATTERN)
+    base_branch: str = Field(pattern=BRANCH_PATTERN)
+    # The SHA-256 of the patch the person was shown, as `forge show`
+    # prints it, how many files it changes, and the verdict word that
+    # stood above it.
+    patch_sha256: str = Field(pattern=_HASH_PATTERN)
+    files: int = Field(ge=1, le=MAX_FILES)
+    verdict_shown: str = Field(max_length=32)
+    # A digest of what is sent: the branch, the base, each file's path
+    # and git blob ID, the commit message and the pull request's title and
+    # body. Worked out before the first call, compared when a push goes on.
+    sent_sha256: str = Field(pattern=_HASH_PATTERN)
+    attempts: int = Field(ge=1, le=MAX_PUSH_ATTEMPTS)
+    # Why the last attempt did not finish, or "".
+    last_failure: str = Field(default="", pattern=r"^[a-z_]{0,32}$")
+    # The outcome. "" and 0 until the push is recorded as done.
+    commit: str = Field(default="", pattern=r"^([0-9a-f]{40})?$")
+    pull_number: int = Field(default=0, ge=0)
+    # Whether GitHub says the pull request is a draft, and whether it is
+    # VANTHOR's: opened by this push, in the attempt that finished or in
+    # an earlier one (then found as a draft with exactly the title and
+    # body VANTHOR sends). False: found there with other texts or not as
+    # a draft, so opened or changed by someone else.
+    pull_draft: bool = False
+    pull_opened: bool = False
+    started_at: datetime
+    finished_at: datetime | None = None

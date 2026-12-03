@@ -162,7 +162,10 @@ def test_the_states_of_slice_3_and_the_moves_between_them():
     assert not may_move("draft", "working") and not may_move("approved", "working")
     # Failed and ready are over: only a person's cancel follows.
     assert TRANSITIONS["failed"] == frozenset({"cancelled"})
-    assert TRANSITIONS["ready"] == frozenset({"cancelled"})
+    # (Slice 5 added the one move out of `ready` that is not a cancel: a
+    # person's push. No stage's task leads there.)
+    assert TRANSITIONS["ready"] == frozenset({"pushed", "cancelled"})
+    assert TRANSITIONS["pushed"] == frozenset({"cancelled"})
     assert TRANSITIONS["cancelled"] == frozenset()
     # Every state of slice 3 holds its checkout (migration 15's index).
     assert frozenset({"draft", "cancelled"}) == FREE_OF_CHECKOUT

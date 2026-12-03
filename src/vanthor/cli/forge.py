@@ -1,7 +1,7 @@
 """``vanthor forge``: repositories a person registered, and engineering
-assignments on them (ADR-0022, slices 1 to 3).
+assignments on them (ADR-0022, slices 1 to 5).
 
-Three gates are here. What is behind them runs only where Forge's runs are
+Four gates are here. What is behind them runs only where Forge's runs are
 switched on (``VANTHOR_FORGE_RUNS``, off by default: whether a model gets
 file tools at all is decision 7, and it is the founder's):
 
@@ -22,6 +22,16 @@ file tools at all is decision 7, and it is the founder's):
 * ``forge plan show`` prints the plan the planner's task answered with,
   as a model's text, and ``forge plan approve`` asks (gate 2, decision 9).
   Only after it may a file of the checkout change.
+
+* ``forge repo github`` links a registered repository to one GitHub
+  repository and names the environment variable its token is read from
+  (never the token). ``forge push`` is gate 3 (slice 5, section 20): it
+  shows the diff, the verdict, the branch and the pull request's text,
+  asks, records the intent, and only then sends anything: one commit on
+  ``vanthor/<assignment>``, one draft pull request. **This module is the
+  only one that reads the token and the only one that calls GitHub**, and
+  a person types the command every time: the worker, a tool and a model
+  never hold the token and can't cause a call.
 
 **With Forge's runs switched off, an approval is stored and acts on
 nothing**, as in slice 1: no task is queued, no agent is run, and a plan
@@ -77,6 +87,7 @@ What holds for every command here:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -93,9 +104,12 @@ from pydantic import ValidationError
 from vanthor.cli import security
 from vanthor.cli.approval import confirm
 from vanthor.cli.forge_run import LOCAL_ONLY, RUNS_OFF, SWITCH, provider_refusal
+from vanthor.cli.secrets import stored_text_secrets
 from vanthor.cli.worker import read_store as read_agents
-from vanthor.config.settings import Settings
+from vanthor.config.envfile import EnvFileError, read_variable
+from vanthor.config.settings import Settings, env_name
 from vanthor.core.errors import StorageError
+from vanthor.forge import github
 from vanthor.forge.changeset import ChangeSet, assemble
 from vanthor.forge.checkout import (
     CheckedOut,
@@ -105,6 +119,8 @@ from vanthor.forge.checkout import (
 )
 from vanthor.memory.agents import AgentRecord
 from vanthor.memory.forge import (
+    FINE_GRAINED_TOKEN_PATTERN,
+    GIT_SHA_PATTERN,
     MAX_ASSIGNMENT_BYTES,
     MAX_CHECKOUT_PATH_CHARS,
     MAX_FILE_BYTES,
@@ -115,6 +131,7 @@ from vanthor.memory.forge import (
     NO_VERDICT,
     NOT_FULLY_SHOWN,
     PROTECTED_PATHS,
+    PUSH_BRANCH_PREFIX,
     ROLES,
     SANDBOX_CLEARED,
     Assignment,
@@ -124,6 +141,8 @@ from vanthor.memory.forge import (
     FileRefused,
     ForgeRepo,
     InvalidRow,
+    Push,
+    Remote,
     RepoConfig,
     Review,
     Roles,
@@ -132,13 +151,16 @@ from vanthor.memory.forge import (
     is_within,
     paths_overlap,
     plan_hash,
+    push_branch,
     requirement_hash,
     requirement_text,
     sandbox_withdrawn,
     title_text,
+    why_not_github,
     why_not_pattern,
     why_not_requirement,
     why_not_title,
+    why_not_token_variable,
 )
 from vanthor.memory.sqlite_agents import has_agent_tables
 from vanthor.memory.sqlite_forge import SQLiteForgeStore, has_forge_tables
@@ -146,6 +168,7 @@ from vanthor.memory.sqlite_usage import limit_reached, read_assignment_usage
 from vanthor.memory.store import IDENTIFIER_PATTERN
 from vanthor.memory.usage import AssignmentUsage
 from vanthor.observability.events import terminal_safe
+from vanthor.security.secrets import redactor
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
 STATUSES: tuple[str, ...] = get_args(AssignmentStatus)
@@ -193,6 +216,20 @@ _SANDBOX_YES = (
     "(ADR-0022, decision 5)"
 )
 _SANDBOX_NO = f"no: an assignment here {LOCAL_ONLY}"
+
+
+# The file a token is looked for in when the variable is not in the
+# environment: the one of this name in the directory the command is run in.
+ENV_FILE = ".env"
+# A fine-grained personal access token of GitHub, by its shape. A classic
+# token (``ghp_...``) reaches every repository of an account, and is
+# refused: the founder's decision 2 is a token for one repository.
+_FINE_GRAINED = re.compile(FINE_GRAINED_TOKEN_PATTERN[1:-1])
+_GIT_SHA = re.compile(GIT_SHA_PATTERN[1:-1])
+_NOT_PUSHED_HERE = (
+    "Until the founder decides whose identity pushes and which rule protects the base "
+    "branch (ADR-0022, decision 4), only the repository marked as the sandbox is pushed"
+)
 
 
 class _UsageError(Exception):
@@ -286,6 +323,32 @@ def _add_repo_parser(groups: argparse._SubParsersAction[argparse.ArgumentParser]
         help="confirm without being asked (needed when there is no terminal)",
     )
 
+    linking = verbs.add_parser(
+        "github",
+        help="link a registered repository to one GitHub repository and name the "
+        "environment variable its token is read from (asks first), or take the link "
+        "away. Stores a variable's NAME, never a token",
+    )
+    linking.add_argument("repo", metavar="NAME")
+    linking.add_argument(
+        "--repo",
+        dest="github",
+        metavar="OWNER/REPO",
+        help="the GitHub repository an assignment's change set is pushed to",
+    )
+    linking.add_argument(
+        "--token-env",
+        metavar="VARIABLE",
+        help="the NAME of the environment variable that holds the token, of the form "
+        "VANTHOR_..._TOKEN (for example VANTHOR_SANDBOX_TOKEN). Never the token itself",
+    )
+    linking.add_argument(
+        "--clear",
+        action="store_true",
+        help="take the link away: nothing of this repository is pushed until it is "
+        "linked again. Asks nothing",
+    )
+    linking.add_argument("--yes", action="store_true", help="confirm linking without being asked")
     remove = verbs.add_parser(
         "remove",
         help="take a repository away: no draft on it can be approved. Works by the name "
@@ -424,6 +487,24 @@ def _add_change_parsers(groups: argparse._SubParsersAction[argparse.ArgumentPars
         help="the patch hash `forge show` printed, all 64 characters. Needed: nothing is "
         "written unless the patch is the one that was shown",
     )
+    push = groups.add_parser(
+        "push",
+        help="gate 3: show an assignment's change set and, after a yes, send it to the "
+        "linked GitHub repository as one commit on a branch vanthor/ID with one draft "
+        "pull request. Never merges, never forces, never touches another branch",
+    )
+    push.add_argument("assignment", metavar="ID")
+    push.add_argument(
+        "--sha256",
+        metavar="HASH",
+        help="the patch hash `forge show` printed, all 64 characters: nothing is sent "
+        "unless the change set is the one that was shown. Needed with --yes",
+    )
+    push.add_argument(
+        "--yes",
+        action="store_true",
+        help="push without being asked. Only together with --sha256",
+    )
 
 
 def run(
@@ -436,6 +517,8 @@ def run(
             return _show_changes(args, settings, out, err)
         if args.forge_group == "export":
             return _export(args, settings, out, err)
+        if args.forge_group == "push":
+            return _push(args, settings, out, err, stdin)
         if args.forge_group == "plan":
             if args.forge_action == "approve":
                 return _plan_approve(args, settings, out, err, stdin)
@@ -447,6 +530,8 @@ def run(
                 return _repo_remove(args, settings, out)
             if args.forge_action == "sandbox":
                 return _repo_sandbox(args, settings, out, err, stdin)
+            if args.forge_action == "github":
+                return _repo_github(args, settings, out, err, stdin)
             return _repo_view(args, settings, out, err)
         if args.forge_action == "create":
             return _create(args, settings, out, err)
@@ -578,9 +663,10 @@ def _repo_lines(name: str, path: str, config: RepoConfig, status: str = "") -> l
     ]
 
 
-def _repo_json(repo: ForgeRepo | InvalidRow) -> dict[str, object]:
+def _repo_json(repo: ForgeRepo | InvalidRow, remote: Remote | None = None) -> dict[str, object]:
     if isinstance(repo, InvalidRow):
         return {"name": repo.id, "valid": False, "status": repo.status}
+    linked = remote is not None and remote.linked_to(repo)
     return {
         "name": repo.name,
         "valid": True,
@@ -591,6 +677,10 @@ def _repo_json(repo: ForgeRepo | InvalidRow) -> dict[str, object]:
         "protected_builtin": list(PROTECTED_PATHS),
         "unreadable": list(repo.config.unreadable),
         "sandbox": repo.status == "registered" and repo.config.sandbox,
+        # The linked GitHub repository, and the NAME of the variable its
+        # token is read from. Never a value, and not whether one is set.
+        "github": remote.slug if remote is not None and linked else None,
+        "token_env": remote.token_env if remote is not None and linked else None,
         **{role: agent or None for role, agent in repo.config.roles.named()},
         "revision": repo.revision,
         "created_at": repo.created_at.isoformat(),
@@ -816,6 +906,189 @@ def _repo_sandbox(
     return EXIT_OK
 
 
+def _remote(settings: Settings, repo: ForgeRepo) -> Remote | None:
+    """The GitHub repository linked to ``repo``, looked up without
+    changing anything. A link that can't be read is no link."""
+    store = read_store(settings.database_path())
+    if store is None:
+        return None
+    try:
+        return store.get_remote(settings.scope(), repo.name)
+    except StorageError:
+        return None
+
+
+def _token_source(variable: str, checkout: str) -> tuple[str, str]:
+    """The token a person stored under ``variable``, and where it was
+    found, in words. **The one place a token is read** (ADR-0022, sections
+    8 and 20.3), called at the moment of a push and by nothing else that
+    keeps the value.
+
+    First the process environment. If the variable is not set there, the
+    file ``.env`` of the directory the command is run in, read by hand
+    for that one name (:mod:`vanthor.config.envfile`): nothing of the
+    file is loaded into the environment, expanded or executed. Never a
+    ``.env`` inside the checkout: that directory is where agents write.
+
+    Raises :class:`StorageError` with words that never hold the value.
+    """
+    value, where = os.environ.get(variable, ""), "the environment"
+    if not value:
+        here = Path.cwd()
+        try:
+            inside = is_within(here.resolve(), Path(checkout).resolve())
+        except (OSError, RuntimeError):
+            inside = True
+        if inside:
+            raise StorageError(
+                f"{variable} is not set in the environment, and {ENV_FILE} is not read from "
+                "inside an assignment's checkout: run the command from the directory your "
+                f"own {ENV_FILE} is in, or set the variable"
+            )
+        try:
+            value = read_variable(here / ENV_FILE, variable) or ""
+        except EnvFileError as exc:
+            raise StorageError(f"the token can't be read: {exc}") from None
+        where = f"{ENV_FILE} in this directory"
+    if not value:
+        raise StorageError(
+            f"there is no token: {variable} is not set in the environment and not in a file "
+            f"{ENV_FILE} in this directory (a line `{variable}=...`). Nothing was sent"
+        )
+    if _FINE_GRAINED.fullmatch(value) is None:
+        raise StorageError(
+            f"the value of {variable} (from {where}) is not a fine-grained GitHub token: "
+            "those start with github_pat_. A classic token reaches every repository of an "
+            "account and is not used. Nothing was sent"
+        )
+    return value, where
+
+
+def _github_line(remote: Remote | None, repo: ForgeRepo) -> str:
+    """What a repository's sheet says about GitHub: the linked repository
+    and the variable's name. Not whether a token is set: the token is
+    read at a push and at no other moment."""
+    if remote is None or not remote.linked_to(repo):
+        return (
+            "  github:       (none linked: `vanthor forge repo github "
+            f"{repo.name} --repo OWNER/REPO --token-env VARIABLE` links one)"
+        )
+    return (
+        f"  github:       {remote.slug}, pushed to only by `vanthor forge push`, with the "
+        f"token in {remote.token_env}"
+    )
+
+
+def _repo_github(
+    args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
+) -> int:
+    """Link a registered repository to a GitHub repository, or take the
+    link away. Linking is consent to something leaving the machine (a
+    push, later), so it shows what it means and asks. Taking it away only
+    narrows, and asks nothing."""
+    path, scope = settings.database_path(), settings.scope()
+    found = _stored_repo(settings, args.repo)
+    if found is None:
+        raise StorageError(f"there is no repository {args.repo} for {scope}")
+    if args.clear:
+        if args.github or args.token_env:
+            raise _UsageError("--clear takes the link away: it goes with no other option")
+        if not has_forge_tables(path) or not open_store(path).unlink_github(
+            scope, args.repo, actor=security.actor()
+        ):
+            print(
+                terminal_safe(
+                    f"Nothing to change: repository {args.repo} is not linked to GitHub."
+                ),
+                file=out,
+            )
+            return EXIT_OK
+        print(
+            terminal_safe(
+                f"Repository {args.repo} is not linked to GitHub any more. Nothing of it is "
+                "pushed until it is linked again. What was pushed before stays on GitHub: "
+                "VANTHOR deletes nothing there."
+            ),
+            file=out,
+        )
+        return EXIT_OK
+    if isinstance(found, InvalidRow) or found.status != "registered":
+        raise StorageError(
+            f"repository {args.repo} is not a registered repository this VANTHOR can read: "
+            "only a registered repository is linked to GitHub"
+        )
+    if not args.github or not args.token_env:
+        raise _UsageError(
+            "linking needs --repo OWNER/REPO and --token-env VARIABLE (the NAME of the "
+            "environment variable that holds the token, never the token)"
+        )
+    owner, slash, name = args.github.partition("/")
+    problem = "write it as OWNER/REPO" if not slash else why_not_github(owner, name)
+    if problem is not None:
+        raise _UsageError(f"--repo: {problem}")
+    problem = why_not_token_variable(args.token_env)
+    if problem is None and args.token_env in {env_name(field) for field in Settings.model_fields}:
+        problem = "is one of VANTHOR's own settings"
+    if problem is not None:
+        # Not echoed: someone may have pasted the token itself here.
+        raise _UsageError(f"--token-env {problem}")
+    existing = _remote(settings, found)
+    if existing is not None and existing.linked_to(found):
+        raise StorageError(
+            f"repository {found.name} is linked to {existing.slug} already: `vanthor forge "
+            f"repo github {found.name} --clear` takes the link away first"
+        )
+    for line in (
+        *_repo_lines(found.name, found.path, found.config),
+        f"  github:       {owner}/{name}",
+        f"  token from:   the environment variable {args.token_env}, or a line "
+        f"`{args.token_env}=...` in the file {ENV_FILE} of the directory `vanthor forge push` "
+        "is run in. VANTHOR stores this name and never the token.",
+        "  Linking means: `vanthor forge push ID`, typed by a person and confirmed each "
+        "time, may send an assignment's change set to that GitHub repository: one commit "
+        f"on a new branch {PUSH_BRANCH_PREFIX}ID and one draft pull request against the "
+        "branch the checkout was on. VANTHOR can't merge, can't force, and creates no "
+        "other branch. The worker and the agents never hold the token.",
+        "  That is VANTHOR's promise about itself, not about the token: a token that can "
+        "push a branch can push any branch of its repository. Use a fine-grained token "
+        "for this one repository only (Contents and Pull requests: read and write, "
+        "Actions and Metadata: read), expiring within 90 days, and a private throwaway "
+        "repository.",
+        f"  {_NOT_PUSHED_HERE}."
+        + ("" if found.config.sandbox else f" Repository {found.name} is not marked."),
+    ):
+        print(terminal_safe(line), file=err)
+    method = _confirmed(
+        f"Link repository {found.name} of {scope} to github.com/{owner}/{name}?",
+        args,
+        stdin,
+        err,
+    )
+    if method is None:
+        return EXIT_FAILED
+    stored = open_store(path).link_github(
+        scope,
+        found.name,
+        owner=owner,
+        github_name=name,
+        token_env=args.token_env,
+        # The registration as it was printed above, compared under the
+        # store's write lock.
+        expected_revision=found.revision,
+        actor=security.actor(),
+        confirmation=method,
+    )
+    print(
+        terminal_safe(
+            f"Repository {found.name} is linked to {stored.slug}. `vanthor forge push ID` "
+            f"pushes a ready assignment's change set there, with the token in "
+            f"{stored.token_env}."
+        ),
+        file=out,
+    )
+    return EXIT_OK
+
+
 def _stored_repo(settings: Settings, name: str) -> ForgeRepo | InvalidRow | None:
     """The stored row with this name, valid or not, or None."""
     store = read_store(settings.database_path())
@@ -830,7 +1103,11 @@ def _repo_view(args: argparse.Namespace, settings: Settings, out: TextIO, err: T
     stored = () if store is None else store.list_repos(scope)
     if args.forge_action == "list":
         if args.json:
-            print(json.dumps({"repos": [_repo_json(repo) for repo in stored]}, indent=2), file=out)
+            listed = [
+                _repo_json(repo, None if isinstance(repo, InvalidRow) else _remote(settings, repo))
+                for repo in stored
+            ]
+            print(json.dumps({"repos": listed}, indent=2), file=out)
             return EXIT_OK
         print(terminal_safe(f"Repositories for {scope}:"), file=out)
         if not stored:
@@ -850,7 +1127,8 @@ def _repo_view(args: argparse.Namespace, settings: Settings, out: TextIO, err: T
     if found is None:
         raise StorageError(f"there is no repository {args.repo} for {scope}")
     if args.json:
-        print(json.dumps(_repo_json(found), indent=2), file=out)
+        remote = None if isinstance(found, InvalidRow) else _remote(settings, found)
+        print(json.dumps(_repo_json(found, remote), indent=2), file=out)
         return EXIT_OK
     if isinstance(found, InvalidRow):
         print(
@@ -866,6 +1144,7 @@ def _repo_view(args: argparse.Namespace, settings: Settings, out: TextIO, err: T
         return EXIT_OK
     for line in _repo_lines(found.name, found.path, found.config, found.status):
         print(terminal_safe(line), file=out)
+    print(terminal_safe(_github_line(_remote(settings, found), found)), file=out)
     if found.status == "registered":
         # Looked at, not relied on: the row is what is registered.
         try:
@@ -1217,6 +1496,9 @@ def _show(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
             # Only the first can reach the limit.
             "cost_counted": _counted_json(settings, assignment),
             "cost_held": _counted_json(settings, assignment, held=True),
+            # The push of the change set: null (none was started), started
+            # and not recorded as done, or done.
+            "push": _push_json(_push_of(settings, assignment.id)),
         }
         print(json.dumps(document, indent=2), file=out)
     else:
@@ -1270,6 +1552,7 @@ def _stage_lines(settings: Settings, assignment: Assignment) -> tuple[str, ...]:
         # verdict is never printed as the bare word of a change set the
         # reviewer's run was not shown (18.12, M2).
         lines += _review_lines(review, _patch_now(settings, assignment))
+    lines += _push_lines(_push_of(settings, assignment.id))
     return tuple(lines)
 
 
@@ -2041,6 +2324,7 @@ def _show_changes(args: argparse.Namespace, settings: Settings, out: TextIO, err
             **({"patch_sha256": view.sha256} if exportable else {}),
             "patch": view.patch if exportable else "",
             "review": _review_json(review, view.sha256),
+            "push": _push_json(_push_of(settings, assignment.id)),
         }
         print(json.dumps(document, indent=2), file=out)
         return EXIT_FAILED if problems else EXIT_OK
@@ -2075,20 +2359,30 @@ def _show_changes(args: argparse.Namespace, settings: Settings, out: TextIO, err
     for line in _review_lines(review, view.sha256):
         print(terminal_safe(line), file=out)
     _print_reason(review, out)
-    text_lines = view.patch.split("\n")[:-1] if view.patch else []
-    mark = secrets.token_hex(_TEXT_TOKEN_BYTES)
-    print(
-        f"----- CHANGE SET {mark}: {len(text_lines)} line(s) of a diff of files a model "
-        "wrote, data -----",
-        file=out,
+    for line in _push_lines(_push_of(settings, assignment.id)):
+        print(terminal_safe(line), file=out)
+    _print_data(
+        "CHANGE SET",
+        "a diff of files a model wrote",
+        view.patch.split("\n")[:-1] if view.patch else [],
+        out,
     )
-    for line in text_lines:
-        for index, row in enumerate(_rows(line)):
-            print((MORE_GUTTER if index else TEXT_GUTTER) + row, file=out)
-    print(f"----- END OF CHANGE SET {mark} -----", file=out)
     for problem in problems:
         print(terminal_safe(f"error: {problem}"), file=err)
     return EXIT_FAILED if problems else EXIT_OK
+
+
+def _print_data(label: str, whose: str, text_lines: list[str], out: TextIO) -> None:
+    """Lines that are data (a diff a model's files make, a text that is
+    about to be sent) as a requirement is printed: between two lines that
+    carry a token chosen for this printing, every row behind a gutter and
+    broken by this command."""
+    mark = secrets.token_hex(_TEXT_TOKEN_BYTES)
+    print(f"----- {label} {mark}: {len(text_lines)} line(s) of {whose}, data -----", file=out)
+    for line in text_lines:
+        for index, row in enumerate(_rows(line)):
+            print((MORE_GUTTER if index else TEXT_GUTTER) + row, file=out)
+    print(f"----- END OF {label} {mark} -----", file=out)
 
 
 def _destination(settings: Settings, typed: str, checkout: str) -> Path:
@@ -2232,4 +2526,412 @@ def _export(args: argparse.Namespace, settings: Settings, out: TextIO, err: Text
         "changes: read it before you apply it.",
     ):
         print(terminal_safe(line), file=out)
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------- the push (gate 3)
+class _NoPush:
+    """A push whose stored row can't be read."""
+
+
+def _push_of(settings: Settings, assignment_id: str) -> Push | _NoPush | None:
+    """The push of an assignment, looked up without changing anything.
+    None: none was started."""
+    store = read_store(settings.database_path())
+    if store is None:
+        return None
+    try:
+        return store.get_push(settings.scope(), assignment_id)
+    except StorageError:
+        return _NoPush()
+
+
+def _pull_url(remote: str, number: int) -> str:
+    """Where a pull request is, built here from stored names and a
+    number: never an address GitHub answered with."""
+    return f"https://github.com/{remote}/pull/{number}"
+
+
+def _push_lines(push: Push | _NoPush | None) -> list[str]:
+    """What `forge show` and `assign show` print of a push: the harness's
+    words and stored names, never anything GitHub said."""
+    if push is None:
+        return []
+    if isinstance(push, _NoPush):
+        return ["  push:         its stored row can't be read"]
+    if push.status == "pushed":
+        draft = "a draft" if push.pull_draft else "NOT a draft, as GitHub said then"
+        found = (
+            ""
+            if push.pull_opened
+            else ", found there with a text or a state that is not what VANTHOR opens: "
+            "opened or changed by someone else"
+        )
+        when = "" if push.finished_at is None else f" {push.finished_at:%Y-%m-%d %H:%M} UTC"
+        return [
+            f"  push:         pushed{when}: commit {push.commit} on branch {push.branch} of "
+            f"{push.remote}",
+            f"  pull request: #{push.pull_number} ({draft}{found}) "
+            f"{_pull_url(push.remote, push.pull_number)}",
+            "                A person reviews and merges it on GitHub. VANTHOR can't.",
+        ]
+    why = f", last failure: {push.last_failure}" if push.last_failure else ""
+    return [
+        f"  push:         STARTED {push.started_at:%Y-%m-%d %H:%M} UTC and not recorded as "
+        f"done ({push.attempts} attempt(s){why}): to branch {push.branch} of {push.remote}",
+        "                Something of it may be on GitHub. `vanthor forge push "
+        f"{push.assignment_id}` goes on from where it stopped.",
+    ]
+
+
+def _push_json(push: Push | _NoPush | None) -> dict[str, object] | None:
+    if push is None:
+        return None
+    if isinstance(push, _NoPush):
+        return {"valid": False}
+    done = push.status == "pushed"
+    return {
+        "valid": True,
+        "status": push.status,
+        "github": push.remote,
+        "branch": push.branch,
+        "base_commit": push.base_commit,
+        "base_branch": push.base_branch,
+        "patch_sha256": push.patch_sha256,
+        "sent_sha256": push.sent_sha256,
+        "files": push.files,
+        "verdict_shown": push.verdict_shown,
+        "attempts": push.attempts,
+        "last_failure": push.last_failure or None,
+        "commit": push.commit or None,
+        "pull_number": push.pull_number or None,
+        "pull_draft": push.pull_draft if done else None,
+        "pull_opened_by_vanthor": push.pull_opened if done else None,
+        "pull_url": _pull_url(push.remote, push.pull_number) if done else None,
+        "started_at": push.started_at.isoformat(),
+        "finished_at": None if push.finished_at is None else push.finished_at.isoformat(),
+    }
+
+
+def _github_transport() -> github.Transport:
+    """How GitHub is reached: HTTPS to ``api.github.com`` and nothing
+    else. A function of its own so that a test can put a fake GitHub in
+    its place: no test touches the network."""
+    return github.HttpsTransport()
+
+
+# What a person is told when GitHub refused the pull request itself: the
+# commit and the branch are there, and a plan without draft pull requests
+# for private repositories is the likely cause.
+_NO_DRAFT = (
+    "  The branch is on GitHub, and the pull request is not. If GitHub's plan for that "
+    "repository has no draft pull requests for private repositories, VANTHOR can't open "
+    "one: it never opens a pull request that is not a draft. You can open it yourself on "
+    "GitHub from that branch, and run this command again: it finds the pull request and "
+    "records it."
+)
+
+
+def _push(
+    args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
+) -> int:
+    """Gate 3 (ADR-0022, sections 7, 10 and 20): one assignment's change
+    set becomes one commit on ``vanthor/<assignment>`` and one draft pull
+    request, after a person was shown it and said yes.
+
+    The order is the rule:
+
+    1. **Checks, with nothing sent.** The assignment is ``ready``. The
+       change set is what is in the checkout, changes something and is
+       within its bounds. Its repository is the registration that was
+       approved, is marked as the sandbox (decision 101) and is linked to
+       a GitHub repository. A token can be read, and is a fine-grained
+       one. No file that would be sent holds a secret this machine knows.
+    2. **What will be sent is shown**: where to, the branch, the commit
+       message, the pull request's title and body, the reviewer's verdict
+       as a word, the patch's hash and the diff. Then the question.
+       ``--yes`` needs ``--sha256``, the hash ``forge show`` printed.
+    3. **The intent is recorded** (``forge.push.started``), by the store,
+       under its write lock, with everything compared again.
+    4. **Only then is GitHub called**, by :func:`vanthor.forge.github.push`.
+    5. **The outcome is recorded**: ``forge.pushed`` and
+       ``forge.pr.opened`` with the assignment moved to ``pushed``, or
+       ``forge.push.failed`` with one word. A push that did not finish is
+       gone on with by running the command again.
+
+    The token is read here (:func:`_token_source`), held in this
+    function's frame and in the client for the length of the calls, and
+    is in nothing that is printed, stored or raised: every line this
+    function prints goes through a redaction that knows it.
+    """
+    path, scope = settings.database_path(), settings.scope()
+    assignment, _rows_of, view = _change_set(settings, args.assignment)
+    approval = assignment.approval
+    before = _push_of(settings, assignment.id)
+    if isinstance(before, _NoPush):
+        raise StorageError(
+            f"the stored push of assignment {assignment.id} can't be read: nothing was sent"
+        )
+    if before is not None and before.status == "pushed":
+        for line in (
+            f"Nothing to do: assignment {assignment.id} was pushed already.",
+            *_push_lines(before),
+        ):
+            print(terminal_safe(line), file=out)
+        return EXIT_OK
+    if assignment.status != "ready" or approval is None:
+        raise StorageError(
+            f"assignment {assignment.id} is {assignment.status}, not ready: only a change "
+            "set whose work and review are over is pushed. Nothing was sent"
+        )
+    typed = (args.sha256 or "").strip().lower()
+    if args.yes and not typed:
+        raise _UsageError(
+            f"--yes needs --sha256 HASH: the patch hash `vanthor forge show {assignment.id}` "
+            "prints, all 64 characters. What is pushed is the change set with that hash"
+        )
+    if view.problems:
+        for problem in view.problems:
+            print(terminal_safe(f"error: {problem}"), file=err)
+        raise StorageError(
+            f"nothing was sent: the change set of assignment {assignment.id} is not what is "
+            f"in the checkout. `vanthor forge show {assignment.id}` says what differs"
+        )
+    files = tuple(
+        github.FileToPush(
+            path=name,
+            data=now.encode("utf-8"),
+            before=None if was is None else was.encode("utf-8"),
+        )
+        for name, was, now in view.texts
+        if was != now
+    )
+    if not view.patch or not files:
+        raise StorageError(
+            f"nothing was sent: the change set of assignment {assignment.id} changes nothing"
+        )
+    if args.sha256 is not None and (_HASH.fullmatch(typed) is None or typed != view.sha256):
+        raise _UsageError(
+            f"--sha256 is not the patch hash of assignment {assignment.id} (all 64 "
+            "characters, as `forge show` prints them): nothing was sent"
+        )
+    reader = read_store(path)
+    repo = None if reader is None else reader.get_repo(scope, assignment.repo)
+    if repo is None or repo.status != "registered" or repo.revision != approval.repo_revision:
+        raise StorageError(
+            f"repository {assignment.repo} is not registered as it was when assignment "
+            f"{assignment.id} was approved: nothing was sent"
+        )
+    if not repo.config.sandbox:
+        raise StorageError(
+            f"repository {repo.name} is not marked as the sandbox: nothing was sent. "
+            f"{_NOT_PUSHED_HERE} (`vanthor forge repo sandbox {repo.name}` marks it)"
+        )
+    remote = _remote(settings, repo)
+    if remote is None or not remote.linked_to(repo):
+        raise StorageError(
+            f"repository {repo.name} is not linked to a GitHub repository: nothing was sent. "
+            f"`vanthor forge repo github {repo.name} --repo OWNER/REPO --token-env VARIABLE` "
+            "links one"
+        )
+    if not approval.base_branch or _GIT_SHA.fullmatch(approval.base_commit) is None:
+        raise StorageError(
+            f"assignment {assignment.id} was approved at a commit that was checked out "
+            "directly, not on a branch (or not at a commit GitHub can hold): a pull request "
+            "needs a branch to be opened against. Nothing was sent. `vanthor forge export` "
+            "still writes the patch"
+        )
+    if approval.base_branch.startswith(PUSH_BRANCH_PREFIX):
+        raise StorageError(
+            f"the checkout was on {approval.base_branch}, one of VANTHOR's own branches: "
+            "nothing is pushed against it"
+        )
+    # The token, read now and at no other moment. Before the question, so
+    # that a person is not asked about a push that can't be made.
+    token, where = _token_source(remote.token_env, approval.checkout)
+    known = stored_text_secrets(settings, None)()
+    clean = redactor([token, *known])
+
+    def tell(line: str, to: TextIO = err) -> None:
+        print(terminal_safe(clean(line)), file=to)
+
+    if any(clean(text) != text for _name, was, now in view.texts for text in (was or "", now)):
+        raise StorageError(
+            "nothing was sent: a file of the change set holds a secret this machine knows "
+            "(a token or an API key from its environment). Take it out of the file first"
+        )
+    review = _review(settings, assignment.id)
+    verdict = _shown_word(review, view.sha256) if isinstance(review, Review) else NO_VERDICT
+    branch = push_branch(assignment.id)
+    message, title, body = github.texts(
+        assignment_id=assignment.id,
+        # A person's two texts, cleaned of this machine's secrets like
+        # everything else that is sent or printed.
+        title=clean(assignment.title),
+        requirement=clean(assignment.requirement),
+        base_commit=approval.base_commit,
+        base_branch=approval.base_branch,
+        files=len(files),
+        patch_sha256=view.sha256,
+        verdict=verdict,
+    )
+    plan = github.PushPlan(
+        branch=branch,
+        base_commit=approval.base_commit,
+        base_branch=approval.base_branch,
+        files=files,
+        message=message,
+        title=title,
+        body=body,
+    )
+    sent = plan.digest()
+    if before is not None and (before.remote, before.patch_sha256, before.sent_sha256) != (
+        remote.slug,
+        view.sha256,
+        sent,
+    ):
+        raise StorageError(
+            f"a push of assignment {assignment.id} was started before, to {before.remote}, "
+            "and what would be sent now is not what was started then: nothing was sent. A "
+            "push goes on only as it was begun"
+        )
+    for line in (
+        f"Push of assignment {assignment.id}: {_clipped(terminal_safe(assignment.title))}",
+        f"  to:           github.com/{remote.slug} (it must be private)",
+        f"  branch:       {branch} (new: VANTHOR creates it, and no other)",
+        f"  pull request: one, a draft, against branch {approval.base_branch}",
+        f"  base commit:  {approval.base_commit}",
+        f"  token:        read from {remote.token_env} in {where}. Never shown or stored",
+        f"  files:        {len(files)}, {sum(len(file.data) for file in files)} bytes",
+        f"  patch hash:   {view.sha256}",
+        *_review_lines(review, view.sha256),
+    ):
+        tell(line)
+    if before is not None:
+        for line in _push_lines(before):
+            tell(line)
+    _print_data("COMMIT MESSAGE", "what is sent", message.split("\n")[:-1], err)
+    _print_data("PULL REQUEST", "what is sent", [title, "", *body.split("\n")[:-1]], err)
+    _print_data("CHANGE SET", "a diff of files a model wrote", view.patch.split("\n")[:-1], err)
+    tell(
+        "  A model wrote these files. After a yes they are on GitHub, in a repository other "
+        "people may be able to read, and its CI will run them. VANTHOR never merges: a "
+        "person does, on GitHub."
+    )
+    method = _confirmed(
+        f"Push the change set of assignment {assignment.id} to branch {branch} of "
+        f"github.com/{remote.slug} and open one draft pull request?",
+        args,
+        stdin,
+        err,
+    )
+    if method is None:
+        return EXIT_FAILED
+    actor = security.actor()
+    writer = open_store(path)
+    # The intent, before the first request. The store compares everything
+    # again under its write lock, and refuses with a record of its own.
+    writer.start_push(
+        scope,
+        assignment.id,
+        shown=remote,
+        patch_sha256=view.sha256,
+        sent_sha256=sent,
+        files=len(files),
+        verdict_shown=verdict,
+        actor=actor,
+        confirmation=method,
+    )
+    again = f"`vanthor forge push {assignment.id} --sha256 {view.sha256}`"
+    try:
+        client = github.GitHubClient(
+            _github_transport(), token=token, owner=remote.owner, repo=remote.name
+        )
+        done = github.push(client, plan, say=tell)
+    except github.GitHubError as exc:
+        with contextlib.suppress(StorageError):
+            writer.fail_push(
+                scope,
+                assignment.id,
+                reason=exc.reason,
+                step=exc.step,
+                http_status=exc.status,
+                actor=actor,
+            )
+        tell(f"error: the push did not finish ({exc.reason}, at {exc.step}): {exc.message}")
+        if exc.said:
+            # GitHub's words: text from outside, on one line, cut short.
+            tell(f"  GitHub said (untrusted text): {exc.said}")
+        if exc.step == "pull_request" and exc.reason == "unprocessable":
+            tell(_NO_DRAFT)
+        tell(
+            f"  Assignment {assignment.id} is still ready and is not recorded as pushed. "
+            f"{again} goes on from where this stopped: what is on GitHub already is used, "
+            "and nothing there is moved or deleted."
+        )
+        return EXIT_FAILED
+    except Exception as exc:
+        # Whatever else went wrong in between (an answer no check foresaw,
+        # a fault of this code): the intent is recorded, so the failure is
+        # too. Only the kind of the error is said: its words may hold
+        # anything.
+        with contextlib.suppress(StorageError):
+            writer.fail_push(
+                scope, assignment.id, reason="invalid_response", step="unexpected", actor=actor
+            )
+        tell(
+            f"error: the push stopped on something VANTHOR did not expect "
+            f"({type(exc).__name__}, recorded as invalid_response). Assignment "
+            f"{assignment.id} is still ready and is not recorded as pushed. Something of it "
+            f"may be on GitHub. {again} goes on from where this stopped."
+        )
+        return EXIT_FAILED
+    try:
+        stored = writer.finish_push(
+            scope,
+            assignment.id,
+            commit=done.commit,
+            pull_number=done.pull_number,
+            pull_draft=done.pull_draft,
+            # VANTHOR's own: opened now, or found as the draft an earlier
+            # attempt opened (decision 119).
+            pull_opened=done.pull_ours,
+            actor=actor,
+        )
+    except StorageError as exc:
+        with contextlib.suppress(StorageError):
+            writer.fail_push(
+                scope, assignment.id, reason="not_recorded", step="record", actor=actor
+            )
+        tell(
+            f"error: the push was made on GitHub (commit {done.commit}, pull request "
+            f"#{done.pull_number}) and could not be recorded here: {exc.message}. {again} "
+            "finds the branch and the pull request and records them."
+        )
+        return EXIT_FAILED
+
+    def say(line: str) -> None:
+        tell(line, out)
+
+    say(
+        f"Pushed assignment {assignment.id}: commit {stored.commit} on branch {stored.branch} "
+        f"of {stored.remote}"
+        + (" (the branch was there already, at this change set)" if done.branch_found else "")
+    )
+    for line in _push_lines(stored)[1:]:
+        say(line)
+    if done.base_head != approval.base_commit:
+        say(
+            f"  note:         branch {approval.base_branch} has moved on GitHub since the "
+            f"approval (it is at {done.base_head}). The commit's parent is still the approved "
+            "commit. If that commit is still in the branch's history, the pull request shows "
+            "the diff you were shown, and GitHub says whether it still merges. VANTHOR did "
+            "not check that: if the branch was rewritten so that it no longer holds the "
+            "approved commit, the pull request shows more than you were shown. Look at its "
+            "diff on GitHub before anything else."
+        )
+    say(
+        "  tests:        not run by VANTHOR. The repository's CI runs on the branch, and "
+        "VANTHOR does not read its result yet (ADR-0022, slice 6)."
+    )
     return EXIT_OK

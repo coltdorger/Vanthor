@@ -32,6 +32,8 @@ Examples::
     vanthor forge plan approve ID
     vanthor forge show ID
     vanthor forge export ID --to change.patch --sha256 HASH
+    vanthor forge repo github sandbox --repo OWNER/REPO --token-env VANTHOR_SANDBOX_TOKEN
+    vanthor forge push ID
 
 Progress lines go to stderr and the final answer goes to stdout, so
 ``vanthor run ... > answer.txt`` captures only the answer. The exit code is 0

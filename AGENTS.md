@@ -107,7 +107,9 @@ src/vanthor/
                   of one assignment (called only by cli/forge_run.py, and only where
                   VANTHOR_FORGE_RUNS is set: off by default), the code that opens a
                   file of a checkout without following a link, the diff, and the
-                  change set as a person is shown it.
+                  change set as a person is shown it. `github.py` (slice 5): the
+                  only module that speaks to GitHub, through a literal list of
+                  calls, imported only by cli/forge.py for `vanthor forge push`.
                   The types and the store are in memory/, the commands in cli/forge.py,
                   what the worker does for an assignment's task in cli/forge_run.py
   runtime/        execution record, state machine, the agent loop (Core)
@@ -129,7 +131,8 @@ Only `cli` stores a workspace policy (`cli/security.py`), and only from the `plu
 `policy` commands. No tool may read or change policy, plugins or the audit log.
 Only `cli/budget.py` changes a budget, only `cli/secrets.py` maps a secret, and only `cli/stop.py`
 touches the stop file. The runtime may reserve and settle spending and nothing else. `os.environ`
-is read in `config/` and `cli/` only: a tool or plugin gets a secret from `ToolContext.secrets`,
+is read in `config/` and `cli/` only (in `cli/forge.py` in one function, `_token_source`, for
+the token of a push: below): a tool or plugin gets a secret from `ToolContext.secrets`,
 and the plugin host is handed the environment by `cli` and passes on an allowlist of names.
 `memory` imports only `core`, and `gateway` and `memory` never import each other: what one needs
 from the other (an embedder) is a protocol in `memory`, implemented in `gateway`, wired in `cli`.
@@ -437,6 +440,44 @@ cleaned diff still has a line that cleaning took out of its whole text is not sh
 (`_secret_survives`), and cleaned text is never diffed; `MAX_REVIEW_DIFF_CHARS` bounds
 the diff as it is sent (`change_frame_chars`); the gutter follows every line break
 `str.splitlines` knows.
+
+Forge, slice 5 (ADR-0022, section 20): **VANTHOR writes to GitHub only when a person
+typed `vanthor forge push` and said yes.** `forge/github.py` is the only module that
+speaks to GitHub and is imported only by `cli/forge.py`; the worker, `cli/forge_run.py`,
+the runtime, every tool and every agent name nothing of it, and no model can cause a
+request. It uses `http.client` over verified TLS to the constant `api.github.com`,
+follows no redirect and uses no proxy (not `urllib`, which does both by default), and it
+can make the calls of the literal list `CALLS` and no other: **never add a call, a
+PATCH, PUT or DELETE, a merge, a force, a ref outside `refs/heads/vanthor/`, or a pull
+request that is not a draft, without changing the list, its test
+(`tests/security/test_forge_push_gate.py`) and the ADR together.** Everything GitHub
+answers is untrusted: check a field's shape before using it, build a URL you print or
+store from stored names, and store a word from `PUSH_FAILURES`, never GitHub's text.
+**The token**: a person names an environment variable (`forge repo github --token-env`,
+shaped `VANTHOR_..._TOKEN`), and only the name is stored. Its value is read in one
+function (`_token_source` in `cli/forge.py`), called once, by `forge push`: from the
+process environment, else from the one line of `.env` in the working directory that
+`config/envfile.read_variable` reads by hand (never a loader, never expanded, never from
+inside a checkout; `cli/forge.py` is its only caller). Never put the token, or anything
+derived from it, into a row, an audit record, an event, a log, an exception or anything
+printed; every line `_push` prints goes through a redaction that knows it, and a new
+line must too. The order in `_push` is the rule: the checks, the question, the store's
+`start_push` (the intent record, `forge.push.started`), and only then the first request,
+reads included. Only the repository marked as the sandbox is pushed from (decision 101,
+until the founder answers decision 4). A push that stopped is gone on with by the same
+command, and what is on GitHub is used only if it is exactly this change set: never
+move, delete or overwrite anything there to make it so. No model's text goes into a
+commit message or a pull request. Review fixes of slice 5 (ADR-0022, section 20.12),
+which are rules now: **one request has one deadline**, and every read of the socket is
+given only what is left of it (`_DeadlineReader`; read the body with `read1`, never
+`read(n)`); **whatever is raised between `start_push` and the outcome is recorded with
+`fail_push`**, and an unknown error's words are never printed, only its class; a branch
+found at a resume is this push's only with the same parent, tree **and message**, and a
+pull request found there is VANTHOR's only as a draft with the same title and body;
+the client checks the token's shape itself; and **the worker never reads `.env` or
+`forge_remotes`** (decision 123). Migration 19 added `forge_remotes` and `forge_pushes`
+(no column for a token), and a version 18 database is read as it is by a store that only
+looks: whoever adds migration 20 decides again.
 
 Don't create empty packages for future subsystems (scheduler, …). Create them when
 the first real code for them lands.

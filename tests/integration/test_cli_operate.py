@@ -333,7 +333,7 @@ def test_a_prune_that_finds_nothing_writes_and_migrates_nothing(db, later, monke
         cli(*argv)
         assert raw(db, "PRAGMA user_version") == [(9,)], argv
     assert raw(db, "SELECT COUNT(*) FROM audit_log") == records
-    assert LATEST_VERSION == 18
+    assert LATEST_VERSION == 19
 
 
 def test_a_database_from_before_run_logs_is_named_and_left_alone(db, later, monkeypatch):
