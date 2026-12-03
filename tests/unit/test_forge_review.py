@@ -222,7 +222,7 @@ def test_the_states_of_slice_4_and_the_moves_between_them():
 
 
 def test_migration_18_adds_one_table_and_one_column_of_the_ledger():
-    assert LATEST_VERSION == 18 and REVIEWS_VERSION == 18 and 18 in READABLE_VERSIONS
+    assert LATEST_VERSION == 19 and REVIEWS_VERSION == 18 and 18 in READABLE_VERSIONS
     migration = MIGRATIONS[17]
     statements = [" ".join(s.split()) for s in migration.statements]
     assert migration.version == 18 and statements[-1] == "PRAGMA user_version = 18"
@@ -1097,7 +1097,7 @@ def test_a_look_at_a_version_17_database_finds_no_review_and_changes_nothing(
     assert raw(db, "PRAGMA user_version") == [(17,)]
     assert raw(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name") == schema
     SQLiteForgeStore(db)
-    assert raw(db, "PRAGMA user_version") == [(18,)]
+    assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)]
     names = {row[1] for row in raw(db, "SELECT type, name, sql FROM sqlite_master")}
     assert {"forge_reviews", "usage_runs_by_assignment"} <= names
     # The stage that was open is still open, and is settled as before.
