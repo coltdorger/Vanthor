@@ -522,10 +522,15 @@ def test_a_failure_holds_only_words_of_the_fixed_sets(db, checkout):  # noqa: F8
     store, assignment_id = ready(db, checkout)
     start(store, assignment_id)
     before = kinds(db)
-    for reason, step in (
-        ("GitHub said: Bearer github_pat_x", "blob"),
-        ("server_error", "a step with spaces"),
-        ("server_error", "X" * 40),
+    # A word or a step that is not one of the harness's own is never
+    # written as it was handed in. The failure is still recorded, under
+    # the words for "this was not what was expected" (review of slice 6,
+    # L4: slice 5 dropped the record, and a failure that leaves no trace
+    # is the worse of the two. `fail_sync` does the same).
+    for reason, step, kept in (
+        ("GitHub said: Bearer github_pat_x", "blob", ("invalid_response", "blob")),
+        ("server_error", "a step with spaces", ("server_error", "unknown")),
+        ("server_error", "X" * 40, ("server_error", "unknown")),
     ):
         store.fail_push(
             FORGE_SCOPE,
@@ -534,7 +539,14 @@ def test_a_failure_holds_only_words_of_the_fixed_sets(db, checkout):  # noqa: F8
             step=step,
             actor=FORGE_ACTOR,
         )
-    assert kinds(db) == before
+        kind, data = records(db)[-1]
+        assert (kind, data["reason"], data["step"]) == (FORGE_PUSH_FAILED, *kept)
+        assert (
+            "github_pat" not in str(data) and "spaces" not in str(data) and "XXX" not in str(data)
+        )
+    assert kinds(db) == [*before, FORGE_PUSH_FAILED, FORGE_PUSH_FAILED, FORGE_PUSH_FAILED]
+    failed = store.get_push(FORGE_SCOPE, assignment_id)
+    assert failed is not None and failed.last_failure in PUSH_FAILURES
     assert "unauthorized" in PUSH_FAILURES and "not_recorded" in PUSH_FAILURES
     # No status outside 100 to 599 is kept, and none is needed.
     store.fail_push(

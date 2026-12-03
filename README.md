@@ -616,8 +616,11 @@ vanthor forge show ID                      # what it wrote, as a diff
   and never starts or re-runs anything. `--logs` fetches the log from GitHub's log
   storage, which is another host: the token is not sent there. **What CI reports is
   text from outside your machine**, written by a workflow and by code a model wrote.
-  VANTHOR strips it to plain characters, removes what looks like a credential, keeps
-  at most 8,000 characters, and prints it only as data. A fix round gives the coder no
+  VANTHOR strips it to plain characters, removes this machine's secrets and what looks
+  like a credential, only then cuts it to at most 8,000 characters, and prints it only
+  as data. A fix round's commit goes only into a pull request that is still open and
+  still a draft: if you mark it "ready for review" or switch auto-merge on, `forge
+  push` refuses (`pull_not_draft`) until it is a draft again. A fix round gives the coder no
   new tool and no new path. "PASSED" means the tests passed: the same model wrote
   them, so read the pull request before you merge it. The step-by-step is in ADR-0022,
   section 21.11, and the limits in 21.10.

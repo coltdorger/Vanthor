@@ -286,6 +286,32 @@ def test_a_fix_round_follows_a_failure_that_was_read_and_shown(db, checkout):  #
     assert len(store.list_rounds(FORGE_SCOPE, assignment_id)) == 1
 
 
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"pull_state": "merged"},
+        {"pull_state": "closed"},
+        {"pull_state": "unknown"},
+        {"branch_state": "moved"},
+        {"branch_state": "gone"},
+    ],
+)
+def test_no_round_is_started_for_a_pull_request_or_a_branch_that_changed(db, checkout, changes):  # noqa: F811
+    """Review of slice 6, M2: a round whose commit could never be pushed.
+    The store refuses it under its lock, whatever the command checked."""
+    store, assignment_id = pushed(db, checkout)
+    read(store, assignment_id, **changes)
+    assert status(store, assignment_id) == "checks_failed"
+    assert refused_fix(store, assignment_id) == "pull_changed"
+    assert store.list_rounds(FORGE_SCOPE, assignment_id) == ()
+    assert FORGE_FIX_QUEUED not in kinds(db)
+    refused = [data for kind, data in records(db) if kind == FORGE_REFUSED]
+    assert (refused[-1]["what"], refused[-1]["reason"]) == ("fix", "pull_changed")
+    # Read again as it should be: the round starts.
+    read(store, assignment_id)
+    assert fix(store, assignment_id)[1].round == 1
+
+
 def test_the_statements_of_slice_6_delete_nothing_and_name_the_scope():
     statements = {
         name: " ".join(str(value).split())

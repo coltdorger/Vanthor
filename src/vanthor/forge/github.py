@@ -521,7 +521,9 @@ class GitHubClient:
         message = parsed.get("message") if isinstance(parsed, dict) else None
         if not isinstance(message, str):
             return ""
-        return " ".join(self._clean(message).split())[:MAX_SAID_CHARS]
+        # On one line first, then the token out, then the cut: nothing
+        # changes the text after the clean but the cut.
+        return self._clean(" ".join(message.split()))[:MAX_SAID_CHARS]
 
     # ---- reading
     def repository(self, step: str) -> dict[str, Any]:
@@ -845,14 +847,20 @@ def _number(value: object, step: str) -> int:
     return value
 
 
-def plain_name(value: object, limit: int = MAX_NAME_CHARS) -> str:
-    """A name GitHub answered (a workflow's, a job's, a step's) as it is
-    kept: **untrusted text**, so plain ASCII on one line, cut short.
-    Whoever wrote the workflow file chose it."""
+def plain_name(value: object) -> str:
+    """A name GitHub answered (a workflow's, a job's, a step's), made
+    plain: ASCII, on one line. **Untrusted text**: whoever wrote the
+    workflow file chose it. **Whole, not cut**: this module does not know
+    this machine's secrets, and a name that is cut before they are taken
+    out can keep the first characters of one (review of slice 6, L1).
+    :func:`vanthor.forge.ci.failure_text` cleans it and cuts it to
+    :data:`MAX_NAME_CHARS`. It is as long as GitHub's answer at most,
+    which is bounded (:data:`MAX_RESPONSE_BYTES`). Never print it as a
+    line of the harness's own."""
     if not isinstance(value, str):
         return "(no name)"
     kept = "".join(ch if " " <= ch <= "~" else "?" for ch in " ".join(value.split()))
-    return kept[:limit] or "(no name)"
+    return kept or "(no name)"
 
 
 def _pushable(branch: str, step: str) -> None:
@@ -940,6 +948,12 @@ class Pushed:
     # The commit the base branch is at on GitHub now. Not the base commit
     # if somebody pushed to it since the assignment was approved.
     base_head: str
+    # A fix round only: why the pull request, read after the commit was
+    # on the branch, is no longer one a round would be added to
+    # (``pull_mismatch``: closed, merged or elsewhere; ``pull_not_draft``:
+    # marked ready, or auto-merge set), or ``""``. The push is done either
+    # way: this is for the command to say.
+    pull_changed: str = ""
 
 
 def texts(
@@ -1045,7 +1059,11 @@ def push(
                 or not _same_text(there[2], plan.message)
             ):
                 raise _branch_moved(plan)
-        _open_pull(client, plan, {plan.parent, ahead or plan.parent})
+        if ahead == plan.parent:
+            _open_pull(client, plan, {plan.parent})
+        # (A branch that is at this round's commit already is past the
+        # question: the commit is there, and all that is left is to read
+        # the pull request and record what is so. See `_push_round`.)
 
     # ---- writing
     say(f"Sending {len(plan.files)} file(s) ...")
@@ -1235,27 +1253,61 @@ def _recorded(
     )
 
 
-def _open_pull(client: GitHubClient, plan: PushPlan, heads: set[str]) -> dict[str, Any]:
-    """The pull request a fix round's commit is for: the one the first
-    push was recorded with, by its number, still open, from this branch
-    against the base branch, and at one of ``heads``. Otherwise
-    ``pull_mismatch``, and the caller writes nothing (more)."""
+def _round_pull(client: GitHubClient, plan: PushPlan) -> dict[str, Any]:
+    """The pull request the first push was recorded with, by its number,
+    as GitHub answers it now, or ``{}`` if it is not listed for the
+    branch. A read."""
     found = [
         pull
         for pull in client.pulls_of("pull_request", plan.branch)
         if pull.get("number") == plan.pull_number
     ]
-    pull = found[0] if found else {}
+    return found[0] if len(found) == 1 else {}
+
+
+def _why_not_pull(pull: dict[str, Any], plan: PushPlan, heads: set[str]) -> str:
+    """Why ``pull`` is not a pull request a fix round's commit may be
+    added to, as one of the failure words, or ``""``.
+
+    It must be the one that was recorded: open, from this branch against
+    the base branch, at one of ``heads`` (``pull_mismatch``). And it must
+    **still be a draft, with no auto-merge set** (``pull_not_draft``,
+    review of slice 6, M3). A person who marked it ready for review, or
+    switched auto-merge on, has taken it over: a commit pushed into it
+    then could be merged by GitHub as soon as CI passes, with nobody
+    having read it. ``auto_merge`` is ``null`` in GitHub's answer when it
+    is off; an answer without the field is read as off."""
     head, against = pull.get("head"), pull.get("base")
     if (
-        len(found) != 1
-        or pull.get("state") != "open"
+        pull.get("state") != "open"
         or not isinstance(head, dict)
         or not isinstance(against, dict)
         or head.get("ref") != plan.branch
         or head.get("sha") not in heads
         or against.get("ref") != plan.base_branch
     ):
+        return "pull_mismatch"
+    if pull.get("draft") is not True or pull.get("auto_merge") is not None:
+        return "pull_not_draft"
+    return ""
+
+
+def _open_pull(client: GitHubClient, plan: PushPlan, heads: set[str]) -> dict[str, Any]:
+    """The pull request a fix round's commit is for, as it must be
+    **before anything is written** (:func:`_why_not_pull`). Otherwise the
+    word it gives is raised, and the caller writes nothing."""
+    pull = _round_pull(client, plan)
+    word = _why_not_pull(pull, plan, heads)
+    if word == "pull_not_draft":
+        raise GitHubError(
+            "pull_not_draft",
+            "pull_request",
+            f"pull request #{plan.pull_number} of branch {plan.branch} is not a draft any "
+            "more, or has auto-merge set (a person did that, on GitHub): a fix round adds "
+            "nothing to a pull request that could be merged without anyone reading the new "
+            "commit. Look at it on GitHub",
+        )
+    if word:
         raise GitHubError(
             "pull_mismatch",
             "pull_request",
@@ -1297,6 +1349,12 @@ def _push_round(
     found = existing != plan.parent
     if not found:
         commit = client.create_commit("commit", message=plan.message, tree=tree, parent=plan.parent)
+        # Asked once more, as late as it can be: sending the files took
+        # time, and nothing that can be seen from outside was written yet
+        # (a blob, a tree and a commit no branch points at). What can
+        # still change between this answer and the next request can't be
+        # closed from here: `_round_pushed` records it.
+        _open_pull(client, plan, {plan.parent})
         say(f"Moving branch {plan.branch} forward to the new commit (never forced) ...")
         client.move_branch("branch", plan.branch, commit)
     else:
@@ -1309,9 +1367,28 @@ def _push_round(
             raise moved
         commit = existing
         say(f"Branch {plan.branch} is at this fix round's commit already.")
+    return _round_pushed(client, plan, commit, found, base_head)
+
+
+def _round_pushed(
+    client: GitHubClient, plan: PushPlan, commit: str, found: bool, base_head: str
+) -> Pushed:
+    """What came of a fix round's push whose commit **is on the branch**:
+    the pull request is read once more, and whatever it is now, the push
+    is done and is reported so.
+
+    Between the question before the first write and the move of the
+    branch, a person can close or merge the pull request, or mark it
+    ready (review of slice 6, L6). Nothing here can take the commit back
+    (VANTHOR never forces), so refusing now would leave a push that is
+    ``started`` for ever: every later attempt would find the pull request
+    changed and stop before it could record anything. The truth is
+    recorded instead, with :attr:`Pushed.pull_changed` set, and the
+    command says it loudly."""
+    pull = _round_pull(client, plan)
     # GitHub moves the pull request's head after the branch: either is
     # this pull request.
-    pull = _open_pull(client, plan, {commit, plan.parent})
+    changed = _why_not_pull(pull, plan, {commit, plan.parent})
     return Pushed(
         commit=commit,
         pull_number=plan.pull_number,
@@ -1320,6 +1397,7 @@ def _push_round(
         pull_ours=False,
         branch_found=found,
         base_head=base_head,
+        pull_changed=changed,
     )
 
 
@@ -1365,16 +1443,9 @@ def find_pushed(
     if held != expected:
         raise unfinished
     if plan.parent:
-        pull = _open_pull(client, plan, {head, plan.parent})
-        return Pushed(
-            commit=head,
-            pull_number=plan.pull_number,
-            pull_draft=pull.get("draft") is True,
-            pull_opened=False,
-            pull_ours=False,
-            branch_found=True,
-            base_head=base_head,
-        )
+        # A fix round's commit is on the branch: that is the push, done,
+        # whatever became of the pull request since (`_round_pushed`).
+        return _round_pushed(client, plan, head, True, base_head)
     pulls = client.pulls_of("pull_request", plan.branch)
     if not pulls:
         raise GitHubError(
@@ -1389,9 +1460,11 @@ def find_pushed(
 # ---------------------------------------------------------------- reading CI (slice 6)
 @dataclass(frozen=True)
 class FailedJob:
-    """One job of a workflow run that did not pass. The three names are
-    **untrusted text** GitHub answered, made plain and cut
-    (:func:`plain_name`). ``conclusion`` is a word of a fixed set."""
+    """One job of a workflow run that did not pass. The names (the
+    workflow's, the job's, each step's) are **untrusted text** GitHub
+    answered, made plain and **not yet cleaned of secrets or cut**
+    (:func:`plain_name`): only :func:`vanthor.forge.ci.failure_text`
+    reads them. ``conclusion`` is a word of a fixed set."""
 
     job_id: int
     workflow: str
@@ -1532,7 +1605,7 @@ def read_logs(
     *,
     say: Callable[[str], None] = lambda _line: None,
 ) -> tuple[dict[int, bytes], str]:
-    """The end of the log of each of the first :data:`MAX_LOGS` failed
+    """The log of each of the first :data:`MAX_LOGS` failed
     jobs, by the job's ID, and one word for how it went: ``read``, or why
     the first one that failed did.
 
@@ -1540,13 +1613,16 @@ def read_logs(
     on :data:`HOST`) and hands the address to ``fetch``, which is given
     **no token and no client**: it is the caller's
     (:mod:`vanthor.forge.github_logs`), connects to GitHub's log storage
-    and returns the last bytes. What it returns is the output of code
+    and returns the log's bytes, whole. What it returns is the output of code
     that ran on a CI runner: untrusted, and not yet cleaned of anything.
     A log that can't be had stops nothing: the names are still there."""
     logs: dict[int, bytes] = {}
     word = ""
-    for job in jobs[:MAX_LOGS]:
-        say(f"Reading the end of the log of failed job {job.name} ...")
+    wanted = jobs[:MAX_LOGS]
+    for index, job in enumerate(wanted, start=1):
+        # The job's number, never its name: a name is text from outside,
+        # and this line is the harness's own (review of slice 6, L2).
+        say(f"Reading the log of failed job {index} of {len(wanted)} (job ID {job.job_id}) ...")
         try:
             logs[job.job_id] = fetch(client.log_address("log", job.job_id))
         except GitHubError as exc:

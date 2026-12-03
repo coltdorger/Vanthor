@@ -140,7 +140,7 @@ def test_the_module_has_no_word_for_a_merge_a_force_or_a_delete():
     tree = tree_of("forge/github.py")
     words = strings(tree)
     for word in words:
-        assert word not in {"PUT", "DELETE", "merge_method", "auto_merge"}, word
+        assert word not in {"PUT", "DELETE", "merge_method"}, word
         for part in ("/merge", "/merges", "/reviews", "/requested_reviewers", "/labels"):
             assert part not in word, word
         for part in ("/assignees", "/comments", "/dispatches", "/hooks", "/keys"):
@@ -150,6 +150,16 @@ def test_the_module_has_no_word_for_a_merge_a_force_or_a_delete():
         # Of GitHub Actions: the three reads of the list, as they are there.
         if "/actions" in word:
             assert ("GET", word) in github.CALLS, word
+    # `auto_merge` is said once, and read: the field of a pull request's
+    # answer that a fix round's push refuses on (review of slice 6, M3).
+    # Nothing is sent with that name.
+    assert words.count("auto_merge") == 1
+    reader = function(tree, "_why_not_pull")
+    assert "pull.get('auto_merge') is not None" in ast.unparse(reader)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            keys = {key.value for key in node.keys if isinstance(key, ast.Constant)}
+            assert "auto_merge" not in keys
     # Slice 6, the one PATCH: in the one function that moves a branch, and
     # `force` is said once in the whole module, as the constant False.
     assert words.count("PATCH") == 2  # the list, and the call
@@ -241,7 +251,14 @@ def test_only_the_forge_command_reaches_github():
     assert users == ["cli/forge.py", "forge/ci.py"]
     assert imported(tree_of("forge/ci.py")) & {
         "vanthor.forge.github." + name for name in dir(github)
-    } == {"vanthor.forge.github.FailedJob"}
+    } == {
+        # A type, two numbers and the function that makes a name plain:
+        # nothing that holds the client or the token, or reaches anything.
+        "vanthor.forge.github.FailedJob",
+        "vanthor.forge.github.MAX_FAILED_STEPS",
+        "vanthor.forge.github.MAX_NAME_CHARS",
+        "vanthor.forge.github.plain_name",
+    }
     for name, tree in modules().items():
         if name.startswith("forge/") and name not in speaking:
             assert not {"http", "http.client", "ssl", "socket", "urllib.request"} & imported(tree)
@@ -448,7 +465,8 @@ def test_a_push_asks_then_records_the_intent_then_calls_github():
                     isinstance(call, ast.Attribute)
                     and isinstance(call.value, ast.Name)
                     and call.value.id == "github"
-                    and call.attr not in {"Transport", "GitHubError", "FileToPush", "PushPlan"}
+                    and call.attr
+                    not in {"Transport", "GitHubError", "FileToPush", "PushPlan", "Pushed"}
                 ):
                     uses.setdefault(node.name, set()).add(call.attr)
     assert uses == {
@@ -480,7 +498,7 @@ def test_a_sync_only_reads_and_never_asks_and_records_what_it_read():
         if isinstance(node, ast.FunctionDef)
     }
     assert {name for name, sent in methods.items() if sent - {"GET"}} == writes
-    reading = ("read_checks", "read_logs", "find_pushed", "_read_base", "_open_pull")
+    reading = ("read_checks", "read_logs", "find_pushed", "_read_base", "_round_pull")
     for name in reading:
         asked = {
             node.attr

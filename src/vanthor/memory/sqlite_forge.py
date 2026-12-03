@@ -1507,12 +1507,16 @@ class SQLiteForgeStore:
         that is text from outside. The push stays ``started`` and the
         assignment ``ready``: ``forge push`` goes on from there. Changes
         nothing for a push that is not started."""
-        if (
-            reason not in PUSH_FAILURES
-            or _STEP.fullmatch(step) is None
-            or _ASSIGNMENT_ID.fullmatch(assignment_id) is None
-        ):
+        if _ASSIGNMENT_ID.fullmatch(assignment_id) is None:
             return
+        # A word or a step that is not one of the harness's own is not
+        # written as it was handed in, and the failure is still recorded
+        # (review of slice 6, L4: as `fail_sync` does. A failure that
+        # leaves no record is the worse of the two).
+        if reason not in PUSH_FAILURES:
+            reason = "invalid_response"
+        if _STEP.fullmatch(step) is None:
+            step = "unknown"
         key = (scope.user_id, scope.workspace_id, assignment_id)
         with self._database.transaction(write=True) as connection:
             now = self._clock()
@@ -1999,6 +2003,13 @@ class SQLiteForgeStore:
                 "no_failure",
                 f"{what} is {assignment.status}: a fix round follows a `forge sync` that "
                 f"read a failed CI result for the commit that is pushed. {nothing}",
+            )
+        if checks.pull_state != "open" or checks.branch_state != "same":
+            raise ForgeRefused(
+                "pull_changed",
+                f"when the CI of {what} was read, its pull request was not open or its "
+                f"branch was not at the pushed commit: {nothing}. A fix round's commit "
+                "could not be added there",
             )
         if (
             _HASH.fullmatch(expected_failure_sha256) is None

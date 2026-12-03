@@ -123,7 +123,6 @@ from vanthor.memory.forge import (
     GIT_SHA_PATTERN,
     MAX_ASSIGNMENT_BYTES,
     MAX_CHECKOUT_PATH_CHARS,
-    MAX_CI_FAILURE_CHARS,
     MAX_FILE_BYTES,
     MAX_FILES,
     MAX_FIX_ROUNDS,
@@ -2622,7 +2621,13 @@ def _push_lines(push: Push | _NoPush | None) -> list[str]:
     if isinstance(push, _NoPush):
         return ["  push:         its stored row can't be read"]
     if push.status == "pushed":
-        draft = "a draft" if push.pull_draft else "NOT a draft, as GitHub said then"
+        # What GitHub answered when the push was recorded. Not what it is
+        # now: a person can mark it ready on GitHub at any time.
+        draft = (
+            "a draft when VANTHOR last read it, at the push"
+            if push.pull_draft
+            else "NOT a draft, as GitHub said at the push"
+        )
         found = (
             ""
             if push.pull_opened
@@ -2790,6 +2795,8 @@ def _checks_lines(
         log = {
             "read": "the end of the failed jobs' logs was read",
             "not_asked": f"no log was read ({sync} --logs reads the end of them)",
+            "log_left_out": "a log was read and is not all in the text (it was empty once "
+            "cleaned, or its job is not among the listed ones)",
             "": "no log was read",
         }.get(checks.log_word, f"a log could not be read ({checks.log_word})")
         used = 0 if rounds is None else len(rounds)
@@ -2912,6 +2919,27 @@ def _push_plan(
         parent="" if fix is None else fix.parent_commit,
         pull_number=0 if fix is None else fix.pull_number,
     )
+
+
+def _pull_changed_lines(done: github.Pushed, stored: Push) -> list[str]:
+    """What is said after a fix round's commit reached the branch and the
+    pull request, read once more, was not as it was asked to be a moment
+    before (ADR-0022, decision 143). The commit can't be taken back."""
+    if not done.pull_changed:
+        return []
+    how = (
+        "is NOT A DRAFT any more, or has auto-merge set"
+        if done.pull_changed == "pull_not_draft"
+        else "was CLOSED or MERGED, or is at another commit"
+    )
+    return [
+        f"  WARNING:      pull request #{stored.pull_number} {how}. A person did that on "
+        "GitHub between VANTHOR's question and its push, which could not be stopped any "
+        f"more. The commit {stored.commit[:12]} is on the branch, and VANTHOR never forces, "
+        "so it can't take it back. LOOK AT THE PULL REQUEST NOW: "
+        f"{_pull_url(stored.remote, stored.pull_number)}. If it was merged, or can merge "
+        "by itself, code no person has read may be on its way into the base branch.",
+    ]
 
 
 def _log_fetcher() -> Callable[[str], bytes]:
@@ -3118,7 +3146,10 @@ def _push(
                 f"  fix round:    {fix.round}, after CI failed on commit {fix.parent_commit}",
                 f"  branch:       {branch}: one more commit on it, whose parent is that "
                 "commit. Moved forward only, never forced",
-                f"  pull request: #{fix.pull_number}, the one that is open. No new one",
+                f"  pull request: #{fix.pull_number}. No new one. Whether it is still open "
+                "and still a draft is asked of GitHub after your yes, before anything is "
+                "written: a pull request that was merged, closed, marked ready or given "
+                "auto-merge gets nothing",
             )
         ),
         f"  base commit:  {approval.base_commit}",
@@ -3249,6 +3280,8 @@ def _push(
     )
     for line in _push_lines(stored)[1:]:
         say(line)
+    for line in _pull_changed_lines(done, stored):
+        say(line)
     if done.base_head != approval.base_commit:
         say(
             f"  note:         branch {approval.base_branch} has moved on GitHub since the "
@@ -3291,16 +3324,18 @@ def _sync(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
        nothing to GitHub.
     3. **The result is read**: the branch, the pull request, the workflow
        runs of the commit, and the jobs of the runs that failed.
-       ``--logs`` also fetches the end of up to three failed jobs' logs,
+       ``--logs`` also fetches up to three failed jobs' logs,
        from GitHub's log storage, without the token.
     4. **It is recorded** (``forge.checks.read``), with the assignment
        moved to ``checks_failed``, ``checks_passed`` or left ``pushed``.
        A sync that could read nothing leaves ``forge.sync.failed``.
 
-    **Everything GitHub answered is untrusted.** Names and log lines are
-    cleaned of this machine's secrets and of what looks like a
-    credential, made plain ASCII, cut, stored as one text, and printed
-    only as data, behind the gutter. The token is in nothing that is
+    **Everything GitHub answered is untrusted.** Names and logs are
+    made plain ASCII, then cleaned of this machine's secrets, then of
+    what looks like a credential, and only then cut
+    (:func:`vanthor.forge.ci.failure_text`, the one place, in that
+    order), stored as one text, and printed only as data, behind the
+    gutter. No name from GitHub is in a line of this command's own. The token is in nothing that is
     printed, stored or raised.
     """
     path, scope = settings.database_path(), settings.scope()
@@ -3377,12 +3412,9 @@ def _sync(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
                 "host than api.github.com, and the token is not sent there."
             )
             raw, log_word = github.read_logs(client, reading.failed, _log_fetcher(), say=tell)
-            for job_id, data in raw.items():
-                # This machine's secrets first, while the bytes are as
-                # they came. Then plain, cut to what can be kept at all,
-                # and then what only looks like a credential.
-                text = ci.log_text(clean(data.decode("utf-8", errors="replace")))
-                logs[job_id] = ci.scrub(text[-2 * MAX_CI_FAILURE_CHARS :])
+            # Decoded and nothing more: `ci.failure_text` makes each log
+            # plain, takes the secrets out and only then cuts it.
+            logs = {job_id: data.decode("utf-8", errors="replace") for job_id, data in raw.items()}
     except github.GitHubError as exc:
         with contextlib.suppress(StorageError):
             writer.fail_sync(
@@ -3408,6 +3440,15 @@ def _sync(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
             )
         tell(f"  Assignment {assignment.id} is as it was.")
         return EXIT_FAILED
+    except StorageError as exc:
+        # The store's own word (a refusal it recorded itself, a row it
+        # can't read, a checkout that is not what the push was started
+        # with) is said as it is: never as "something VANTHOR did not
+        # expect" (review of slice 6, L5). Through the same redaction as
+        # every line of this command.
+        tell(f"error: {exc.message}")
+        tell(f"  Assignment {assignment.id} is as it was.")
+        return EXIT_FAILED
     except Exception as exc:
         # Whatever else went wrong while GitHub was being read: it is
         # recorded, and only the kind of the error is said.
@@ -3422,10 +3463,24 @@ def _sync(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
         )
         return EXIT_FAILED
     failure = ""
+    built: ci.Failure | None = None
     if reading.outcome == "failed":
-        # Names from GitHub may hold a secret too: cleaned again, whole.
-        failure = clean(ci.failure_text(reading.failed, reading.failed_jobs, logs))
-        failure = ci.scrub(ci.log_text(failure))[:MAX_CI_FAILURE_CHARS].rstrip("\n")
+        # The one place CI's text is cleaned, in the one order (decision
+        # 139): every name and every log whole, made plain, then this
+        # machine's secrets (as they are and as making plain leaves
+        # them), then the shapes, and only then the cuts. Nothing here
+        # changes what comes back.
+        built = ci.failure_text(
+            reading.failed,
+            reading.failed_jobs,
+            logs,
+            redactor(ci.known_secrets([token, *known])),
+        )
+        failure = built.text
+        if log_word == "read" and built.logs_listed < len(logs):
+            # Read, and not in the text (empty once cleaned, or its job
+            # is not listed): the row does not say "read" for it.
+            log_word = "log_left_out"
     stored = writer.record_checks(
         scope,
         assignment.id,
@@ -3459,6 +3514,12 @@ def _sync(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
         *_checks_lines(after, *view),
     ):
         tell(line, out)
+    if built is not None:
+        tell(
+            f"  in the text:  {built.jobs_listed} of {max(reading.failed_jobs, built.jobs_listed)} "
+            f"failed job(s) named, {built.logs_listed} of {len(logs)} log(s) that were read",
+            out,
+        )
     if stored.failure:
         _print_data(
             "CI FAILURE",
@@ -3490,7 +3551,9 @@ def _settle(
     there: the commit with exactly this change set on the branch, and its
     pull request. Reads only. Raises
     :class:`~vanthor.forge.github.GitHubError` (``push_unfinished``) when
-    it is not, and records nothing then."""
+    it is not, and records nothing then. A checkout that is not what the
+    push was started with is found before any request, and is a
+    :class:`~vanthor.core.errors.StorageError`."""
     _assignment, _rows_of, view = _change_set(settings, assignment.id)
     files = tuple(
         github.FileToPush(
@@ -3510,13 +3573,15 @@ def _settle(
     )
     if plan is None or (view.sha256, plan.digest()) != (push.patch_sha256, push.sent_sha256):
         # The checkout is not what the push was started with: whether what
-        # is on GitHub is that push can't be told from here.
-        raise github.GitHubError(
-            "push_unfinished",
-            "plan",
+        # is on GitHub is that push can't be told from here. Found on this
+        # machine, before any request: an error of the store's kind, and
+        # not a `forge.sync.failed`, which is for a sync that contacted
+        # GitHub (review of slice 6, L4).
+        raise StorageError(
             f"a push of assignment {assignment.id} was started and is not recorded as done, "
-            "and the change set in the checkout is not the one it was started with: "
-            "nothing was recorded",
+            "and the change set in the checkout is not the one it was started with. GitHub "
+            f"was not contacted and nothing was recorded. `vanthor forge push {assignment.id}` "
+            "shows what it would send now"
         )
     tell(
         f"A push of assignment {assignment.id} was started and not recorded as done: "
@@ -3536,6 +3601,8 @@ def _settle(
         f"Found it: commit {stored.commit} on branch {stored.branch}, pull request "
         f"#{stored.pull_number}. Recorded as pushed."
     )
+    for line in _pull_changed_lines(done, stored):
+        tell(line)
     return stored
 
 
@@ -3583,6 +3650,21 @@ def _fix(
         raise StorageError(
             f"assignment {assignment.id} has had its {len(rounds)} fix round(s), of at most "
             f"{bound}. {nothing}: a person takes the pull request from here, on GitHub"
+        )
+    if checks.pull_state != "open" or checks.branch_state != "same":
+        # Review of slice 6, M2: a round for a pull request a person
+        # merged or closed, or for a branch someone pushed to, is work
+        # that can never be pushed. Said here, before a model is paid.
+        raise StorageError(
+            f"assignment {assignment.id}: when its CI was read, "
+            + (
+                f"pull request #{push.pull_number} was {_PULL_WORDS[checks.pull_state]}"
+                if checks.pull_state != "open"
+                else f"branch {push.branch} was "
+                + ("gone from GitHub" if checks.branch_state == "gone" else "at another commit")
+            )
+            + f". A fix round's commit could not be added to it. {nothing}. If that has "
+            f"changed, `vanthor forge sync {assignment.id}` reads it again"
         )
     typed = (args.sha256 or "").strip().lower()
     if args.yes and not typed:
@@ -3642,6 +3724,9 @@ def _fix(
         f"{_clipped(terminal_safe(assignment.title))}",
         f"  CI failed on: commit {push.commit}, pull request #{push.pull_number} of {push.remote}",
         *_checks_lines(assignment, push, checks, rounds)[:2],
+        f"  pull request: #{push.pull_number}, open when CI was read. VANTHOR has not looked "
+        "since: this command speaks to nobody",
+        f"  branch:       {push.branch}, at the pushed commit when CI was read",
         f"  checkout:     {approval.checkout}",
         "  writable:     " + (", ".join(approval.writable) or "(nothing)"),
         f"  sandbox:      {_SANDBOX_YES if hosted_allowed(repo, approval) else _SANDBOX_NO}",

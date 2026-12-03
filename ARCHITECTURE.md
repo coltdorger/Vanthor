@@ -1064,9 +1064,11 @@ vanthor forge push ID       12.3, with one more commit: parent = the commit push
 - **The token and the log never meet.** The client holds the token and speaks to
   `api.github.com`. The log fetcher holds a signed address and speaks to GitHub's log
   storage. Neither module can do the other's job.
-- **Untrusted text has one path**: bytes, the known-secret redaction, `ci.log_text`,
-  `ci.scrub`, the cut, the store's own check, and then either `_print_data` (a person)
-  or `fix_objective` (the coder). Counts and words of fixed sets go everywhere else.
+- **Untrusted text has one path, in one order**: whole names and whole logs into
+  `ci.failure_text`, which makes them plain (`ci.log_text`), takes out the known
+  secrets, then the credential shapes (`ci.scrub`), and only then cuts. Nothing is cut
+  before the clean and nothing changed after it. Then the store's own check, and then
+  either `_print_data` (a person) or `fix_objective` (the coder). Counts and words of fixed sets go everywhere else.
 - **A fix round is the same machinery walked again**: the coder's stage, the review,
   the push. Their rows are written again, not added (ADR-0022, decision 134), which
   is why migration 20 only adds `forge_checks` and `forge_rounds`.

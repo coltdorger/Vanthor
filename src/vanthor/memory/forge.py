@@ -363,6 +363,9 @@ RefusalReason = Literal[
     "too_many_rounds",
     # A push after a fix round would send the patch that is pushed already.
     "nothing_new",
+    # When CI was read, the pull request was not open or the branch was
+    # not at the pushed commit: no fix round is started for it.
+    "pull_changed",
 ]
 ROLES: Final[tuple[str, ...]] = ("planner", "coder", "reviewer")
 # Why a file tool, or the store behind the write tool, refused. Each is a
@@ -1547,6 +1550,9 @@ PushFailure = Literal[
     "blob_mismatch",
     "commit_mismatch",
     "pull_mismatch",
+    # Slice 6 (review, M3). A fix round's pull request is not a draft any
+    # more, or has auto-merge set: nothing is added to it.
+    "pull_not_draft",
     # The token could not be read, or is not a fine-grained one.
     "no_token",
     # The outcome could not be recorded here.
@@ -1641,6 +1647,8 @@ LOG_WORDS: Final[frozenset[str]] = frozenset(
         "log_host",
         "log_unavailable",
         "log_too_large",
+        # Read, and not (all) in the stored text.
+        "log_left_out",
         "timeout",
         "network",
         "tls",

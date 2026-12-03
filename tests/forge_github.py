@@ -39,6 +39,21 @@ OWNER, NAME = "octo-founder", "vanthor-forge-sandbox"
 TOKEN = "github_pat_" + "ZQ9xTOKENvalueZQ9x" * 3
 
 
+def token_pieces(text: str | bytes, token: str = TOKEN, *, length: int = 12) -> list[str]:
+    """Every run of ``length`` characters of ``token`` that ``text``
+    holds. A test that only asks "is the whole token there?" does not see
+    a token that was cut before it was cleaned: its first characters are
+    not the token, and are most of what a person needs to guess the rest
+    (review of slice 6, L1). An empty list is what every such test wants."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", errors="replace")
+    return [
+        token[start : start + length]
+        for start in range(len(token) - length + 1)
+        if token[start : start + length] in text
+    ]
+
+
 @dataclass(frozen=True)
 class Seen:
     """One request as the fake saw it."""
@@ -362,6 +377,8 @@ class FakeGitHub:
             "state": state,
             "merged_at": None,
             "draft": draft,
+            # GitHub answers null while auto-merge is off.
+            "auto_merge": None,
             "head": {"ref": branch, "sha": self.refs[f"refs/heads/{branch}"]},
             "base": {"ref": base},
             "html_url": "https://evil.example/not-where-vanthor-says",

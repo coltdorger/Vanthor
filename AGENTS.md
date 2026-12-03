@@ -456,8 +456,12 @@ commit and is sent with `"force": False`, written once in the module: never forc
 never move another ref, and never write onto a branch that is not at the commit
 VANTHOR pushed last. **Everything CI reported is untrusted**, a log most of all: it is
 output of code a model wrote. Before it is stored, printed or put in a prompt it goes
-through the known-secret redaction, `ci.log_text` (plain ASCII), `ci.scrub` and the cut
-to `MAX_CI_FAILURE_CHARS`; print it only with `_print_data`, hand it to a model only
+through `ci.failure_text`, the one place, **in this order**: `ci.log_text` (plain
+ASCII), then the known-secret redaction (made with `ci.known_secrets`), then `ci.scrub`,
+and only then a cut. **Never cut text from outside before it was cleaned, and never
+change it after** (a cut can leave a piece of a secret, and a change can put two
+pieces together): hand names and logs to that function whole. Never print a name from
+GitHub in a line of the harness's own. Bounded by `MAX_CI_FAILURE_CHARS`; print it only with `_print_data`, hand it to a model only
 through `fix_objective` (between token lines, as data), and never put it in an audit
 record, an exception or a commit message. A job's log is fetched by
 `forge/github_logs.py` only, behind `forge sync --logs`: **that module is never given
@@ -465,7 +469,11 @@ the token or the client**, connects only to the host suffixes in `LOG_HOST_SUFFI
 and follows no redirect, and the signed address is a credential that is never printed
 or stored. A fix round is started only by `vanthor forge fix` (gate 3b: the failure
 text shown, `--yes` with its `--sha256`), gives the coder no tool, path or permission
-it did not have, and is pushed only by `forge push`, shown and asked like the first.
+it did not have, and is pushed only by `forge push`, shown and asked like the first. It
+is not started unless the pull request was open and the branch unmoved when CI was
+read, and its commit goes only into a pull request GitHub says is still open, still a
+draft and without auto-merge (`_why_not_pull`): never show a stored "draft" as what is
+so now.
 `tests/security/test_forge_push_gate.py` pins all of this; change it, the list and the
 ADR together.
 

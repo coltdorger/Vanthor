@@ -17,16 +17,18 @@ All notable changes to VANTHOR are documented here. The format follows
   model or schedule can cause it. CI is read through GitHub's Actions API, which the
   sandbox's fine-grained token can use with the `Actions: read` it already has: **no
   new token permission** (the check runs API can't be read by a fine-grained token at
-  all). `--logs` also fetches the end of up to three failed jobs' logs, from GitHub's
+  all). `--logs` also fetches up to three failed jobs' logs, from GitHub's
   log storage: a second host, on a short allowlist, contacted by a module that never
-  holds the token. **What CI reported is untrusted text**: it is cleaned of this
-  machine's secrets, made plain ASCII, scrubbed of credential shapes, cut to 8,000
-  characters and printed only as data. `forge fix` (gate 3b) shows that text and asks
+  holds the token. **What CI reported is untrusted text**: it is made plain ASCII,
+  then cleaned of this machine's secrets, then scrubbed of credential shapes, and only
+  then cut, to 8,000 characters, and printed only as data. `forge fix` (gate 3b) shows that text and asks
   (`--yes` needs its `--sha256`), then queues one more task for the coder, with the
   text as delimited data and the same file tools and gates as before. After the
   review, `forge push` adds **one more commit to the same branch and pull request**,
   whose only parent is the commit pushed before, with one new call (`PATCH` on
-  `refs/heads/vanthor/...`, always `force: false`). At most three fix rounds. A push
+  `refs/heads/vanthor/...`, always `force: false`), and only into a pull request that
+  is still open, still a draft and without auto-merge. At most three fix rounds, and
+  none for a pull request that was not open when CI was read. A push
   that was started and never recorded is settled by `forge sync`, by reading only.
   New states `checks_failed` and `checks_passed`, shown by `forge show` and `forge
   assign show`. Migration 20 (`forge_checks`, `forge_rounds`) adds two tables and
@@ -88,6 +90,13 @@ All notable changes to VANTHOR are documented here. The format follows
   show | list` and both approval sheets print it (`sandbox` in `--json`).
 
 ### Changed
+
+- **`fail_push` records a failure it is handed with an unknown word** as
+  `invalid_response` (and an unknown step as `unknown`) instead of dropping it
+  (ADR-0022, decision 145, from the review of slice 6). Nothing in VANTHOR hands it
+  such a word today.
+- `forge show` says of a pushed assignment's pull request "a draft when VANTHOR last
+  read it, at the push", not "a draft": it is what GitHub answered then.
 
 - **Founder decision 5 (ADR-0022): repository text may be sent to a hosted model
   provider for the sandbox repository only** (2026-12-01: "yes, sandbox repo only").

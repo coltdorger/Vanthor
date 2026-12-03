@@ -22,8 +22,12 @@ module fetches that address. It is kept apart from the client on purpose:
   a wrong answer could make this machine fetch any address it can reach.
 * **No redirect is followed** from there, the certificate is verified,
   the whole request has one deadline, and at most :data:`MAX_LOG_BYTES`
-  are read, of which the last :data:`LOG_TAIL_BYTES` are kept. A log
-  longer than that is given up: its end would not be reached.
+  are read. A log longer than that is given up: its end would not be
+  reached.
+* **Nothing is cut here.** The whole log is returned, because this
+  module does not know this machine's secrets: a log cut to its last
+  bytes before they were taken out could begin with the end of one
+  (review of slice 6, L1). The caller cleans all of it and cuts after.
 
 What comes back is **the output of code a model wrote, run on a CI
 runner**: untrusted bytes. This module returns them as they are. Cleaning
@@ -57,7 +61,6 @@ LOG_HOST_SUFFIXES: Final[tuple[str, ...]] = (
     ".blob.core.windows.net",
 )
 MAX_LOG_BYTES: Final = 4_000_000
-LOG_TAIL_BYTES: Final = 64_000
 MAX_ADDRESS_CHARS: Final = 4_000
 _HOST = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
 # A path and a query as they may be written into a request line: visible
@@ -109,9 +112,9 @@ class HttpsLogFetcher:
         self._tls = ssl.create_default_context()
 
     def fetch(self, address: str) -> bytes:
-        """The last :data:`LOG_TAIL_BYTES` bytes of the log at
-        ``address``. Raises :class:`~vanthor.forge.github.LogFailed` with
-        one word, ``from None``: nothing leads back to the address."""
+        """The log at ``address``, whole (at most :data:`MAX_LOG_BYTES`).
+        Raises :class:`~vanthor.forge.github.LogFailed` with one word,
+        ``from None``: nothing leads back to the address."""
         host, target = log_target(address)
         deadline = time.monotonic() + self._timeout
         connection = http.client.HTTPSConnection(
@@ -130,18 +133,18 @@ class HttpsLogFetcher:
                 if response.status != 200:
                     # Also a redirect: never followed.
                     raise LogFailed("log_unavailable")
-                tail = b""
+                pieces: list[bytes] = []
                 size = 0
                 while True:
                     if time.monotonic() > deadline:
                         raise LogFailed("timeout")
                     chunk = response.read1(65_536)
                     if not chunk:
-                        return tail
+                        return b"".join(pieces)
                     size += len(chunk)
                     if size > MAX_LOG_BYTES:
                         raise LogFailed("log_too_large")
-                    tail = (tail + chunk)[-LOG_TAIL_BYTES:]
+                    pieces.append(chunk)
         except LogFailed:
             raise
         except ssl.SSLError:

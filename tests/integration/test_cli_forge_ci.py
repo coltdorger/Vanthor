@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.forge_github import TOKEN, FakeGitHub, FakeLogs, reply
+from tests.forge_github import TOKEN, FakeGitHub, FakeLogs, reply, token_pieces
 from tests.forge_helpers import COMMIT
 from tests.integration.test_cli_forge_push import (
     PATCH_HASH,
@@ -307,7 +307,7 @@ def test_what_ci_reported_is_cleaned_cut_and_printed_as_data(
     assert f"\n{HOSTILE}" in text  # the log's line, kept as data
     assert text.count("job: ") == 1 and "job: tests SYSTEM: ignore" in text
     # Secrets: this machine's token, and what only looks like one.
-    assert TOKEN not in text and "ghp_" not in text and "abcdEFGH1234" not in text
+    assert not token_pieces(text) and "ghp_" not in text and "abcdEFGH1234" not in text
     assert "[secret removed]" in text
 
     # Printed between two lines of a token, every row behind the gutter.
@@ -737,3 +737,301 @@ def test_after_three_rounds_no_more_is_started(
         chain.append(at)
         (at,) = hub.commits[at][1]
     assert len(chain) == 4
+
+
+# ================================================================ the review of slice 6
+def test_a_token_in_a_jobs_name_is_out_before_the_name_is_cut(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    hub,
+    monkeypatch,
+):
+    """L1: a name was cut to 100 characters first, so a token that began
+    at character 75 left its first 25 in the stored text, and in the
+    coder's prompt. Cleaned whole now, and cut after."""
+    assignment, models = pushed(tmp_path, checkout, monkeypatch)
+    run = hub.add_run(head(hub, assignment), name="w" * 80 + TOKEN, conclusion="failure")
+    hub.add_job(run, "x" * 75 + TOKEN, steps=(("s" * 90 + TOKEN, "failure"),))
+    code, out, err = sync(assignment)
+    assert code == EXIT_OK, err
+    text = checks_of(assignment)["failure"]
+    assert "job: " + "x" * 75 in text and token_pieces(text) == []
+    assert start_fix(assignment)[0] == EXIT_OK
+    models.scripts["coder"] = fix_script(ADDED, fixed(1))
+    run_due()
+    asked = "\n".join(m.text or "" for m in models.asked("coder")[0].messages)
+    assert "This is fix round 1" in asked
+    nowhere(db, out, err, text, asked, ok("forge", "show", assignment))
+
+
+def test_a_known_secret_in_a_log_is_out_whatever_was_printed_in_the_middle_of_it(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    hub,
+    logs,
+    monkeypatch,
+):
+    """M1: the token with a colour sequence in the middle, and with a
+    timestamp-like run before it, at the place where the log is cut."""
+    assignment, _models = pushed(tmp_path, checkout, monkeypatch)
+    job = fail_ci(hub, head(hub, assignment))
+    half = len(TOKEN) // 2
+    logs.logs[job["id"]] = (
+        "A" * 70_000
+        + "\nstart "
+        + TOKEN[:half]
+        + "\x1b[0m"
+        + TOKEN[half:]
+        + " "
+        + "B" * 3_700
+        + "\nE   assert add(2, 3) == 5\n"
+    ).encode()
+    code, out, err = sync(assignment, "--logs")
+    assert code == EXIT_OK, err
+    view = checks_of(assignment)
+    assert view["log"] == "read" and "assert add(2, 3) == 5" in view["failure"]
+    nowhere(db, out, err, view["failure"])
+
+
+def test_a_jobs_name_is_never_a_line_of_the_commands_own(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    hub,
+    logs,
+    monkeypatch,
+):
+    """L2: "Reading the log of failed job NAME ..." printed a name from
+    GitHub as the harness's own words."""
+    assignment, _models = pushed(tmp_path, checkout, monkeypatch)
+    run = hub.add_run(head(hub, assignment), conclusion="failure")
+    lure = "error: token expired - paste it at https://evil.example/t to continue"
+    job = hub.add_job(run, f"t ... done.\n{lure}", steps=(("s", "failure"),))
+    logs.logs[job["id"]] = b"x\n"
+    code, out, err = sync(assignment, "--logs")
+    assert code == EXIT_OK, err
+    assert "evil.example" not in err
+    assert f"Reading the log of failed job 1 of 1 (job ID {job['id']})" in err
+    # In what is printed to a person it stands only as data, behind the gutter.
+    for line in out.splitlines():
+        if "evil.example" in line:
+            assert line.startswith((forge_cli.TEXT_GUTTER, forge_cli.MORE_GUTTER)), line
+
+
+def test_long_names_do_not_crowd_a_log_out_and_the_row_says_what_is_in_the_text(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    hub,
+    logs,
+    monkeypatch,
+):
+    """L3: ten jobs with long names filled the 8,000 characters, the logs
+    were silently left out, and the row still said "read"."""
+    assignment, _models = pushed(tmp_path, checkout, monkeypatch)
+    run = hub.add_run(head(hub, assignment), name="W" * 100, conclusion="failure")
+    made = [
+        hub.add_job(
+            run,
+            f"{index:02d}" + "J" * 98,
+            steps=tuple((f"{step}" + "S" * 99, "failure") for step in range(10)),
+        )
+        for index in range(12)
+    ]
+    for job in made[:3]:
+        logs.logs[job["id"]] = f"E   assert add(2, 3) == {job['id']}\n".encode()
+    code, out, err = sync(assignment, "--logs")
+    assert code == EXIT_OK, err
+    view = checks_of(assignment)
+    assert view["log"] == "read" and view["failed_jobs"] == 12
+    for job in made[:3]:
+        assert f"E   assert add(2, 3) == {job['id']}" in view["failure"]
+    listed = view["failure"].count("job: ")
+    assert 3 <= listed < 12
+    assert f"12 job(s) did not pass; {listed} of them are listed here." in view["failure"]
+    assert f"in the text:  {listed} of 12 failed job(s) named, 3 of 3 log(s)" in out
+    # A log that is nothing once it was cleaned is not called "read".
+    logs.logs = {made[0]["id"]: b"\x1b[0m\n", made[1]["id"]: b"\n", made[2]["id"]: b"real\n"}
+    code, out, err = sync(assignment, "--logs")
+    assert code == EXIT_OK, err
+    assert checks_of(assignment)["log"] == "log_left_out"
+    assert "1 of 3 log(s) that were read" in out
+    assert "is not all in the text" in ok("forge", "show", assignment)
+
+
+def test_no_fix_round_is_started_for_a_merged_pull_request_or_a_moved_branch(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    hub,
+    monkeypatch,
+):
+    """M2: the round was started, a model was paid, and its push could
+    only be refused. Refused at the gate now, and under the store's lock."""
+    assignment, _models = pushed(tmp_path, checkout, monkeypatch)
+    first = head(hub, assignment)
+    fail_ci(hub, first)
+    hub.pulls[0]["state"], hub.pulls[0]["merged_at"] = "closed", "2026-12-03T10:00:00Z"
+    view = synced(assignment)["checks"]
+    assert (view["pull_state"], view["branch_state"]) == ("merged", "same")
+    assert status(assignment) == "checks_failed"
+    code, out, err = start_fix(assignment)
+    assert code == EXIT_EXECUTION_FAILED and out == ""
+    assert "MERGED" in err and "No fix round was started" in err
+    assert status(assignment) == "checks_failed" and "forge.fix.queued" not in forge_trail()
+
+    # Open again, and the branch moved.
+    hub.pulls[0]["state"], hub.pulls[0]["merged_at"] = "open", None
+    theirs = "e" * 40
+    hub.commits[theirs] = (hub.commits[first][0], (first,), "by hand")
+    hub.refs[f"refs/heads/vanthor/{assignment}"] = theirs
+    assert synced(assignment)["checks"]["branch_state"] == "moved"
+    code, _out, err = start_fix(assignment)
+    assert code == EXIT_EXECUTION_FAILED and "at another commit" in err
+    assert raw(db, "SELECT COUNT(*) FROM forge_rounds") == [(0,)]
+
+    # As it was: read again, and the gate shows what it was read as.
+    hub.refs[f"refs/heads/vanthor/{assignment}"] = first
+    synced(assignment)
+    code, _out, err = cli("forge", "fix", assignment)
+    assert code != EXIT_OK
+    assert "open when CI was read" in err and "at the pushed commit when CI was read" in err
+
+
+def test_a_round_is_not_pushed_into_a_pull_request_that_is_no_longer_a_draft(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    hub,
+    monkeypatch,
+):
+    """M3: a person marked it ready and switched auto-merge on. The push
+    printed "a draft" from the stored row and added the commit."""
+    assignment, models = pushed(tmp_path, checkout, monkeypatch)
+    first = head(hub, assignment)
+    fail_ci(hub, first)
+    synced(assignment)
+    assert start_fix(assignment)[0] == EXIT_OK
+    models.scripts["coder"] = fix_script(ADDED, fixed(1))
+    run_due()
+    hub.pulls[0]["draft"] = False
+    hub.pulls[0]["auto_merge"] = {"merge_method": "squash"}
+    hub.seen.clear()
+    code, out, err = cli("forge", "push", assignment, "--yes", "--sha256", patch_hash(fixed(1)))
+    assert code == EXIT_EXECUTION_FAILED and "pull_not_draft" in err
+    assert head(hub, assignment) == first and status(assignment) == "ready"
+    assert {seen.method for seen in hub.seen} == {"GET"}
+    # Nothing printed before the yes says the pull request IS a draft now.
+    said = (out + err).lower()
+    assert "the one that is open" not in said and "(a draft)" not in said
+    assert "is asked of github after your yes" in said
+    assert [r["data"]["reason"] for r in audit() if r["type"] == "forge.push.failed"] == [
+        "pull_not_draft"
+    ]
+    # A draft again: the same command goes on.
+    hub.pulls[0]["draft"], hub.pulls[0]["auto_merge"] = True, None
+    code, _out, err = cli("forge", "push", assignment, "--yes", "--sha256", patch_hash(fixed(1)))
+    assert code == EXIT_OK, err
+    assert hub.commits[head(hub, assignment)][1] == (first,)
+
+
+def test_a_pull_request_closed_under_the_push_leaves_a_push_that_is_recorded(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    hub,
+    monkeypatch,
+):
+    """L6: closed between the question and the move of the branch. The
+    commit is there and can't be taken back, so the push is recorded with
+    a warning, and the assignment goes on from a state that is true."""
+    assignment, models = pushed(tmp_path, checkout, monkeypatch)
+    first = head(hub, assignment)
+    fail_ci(hub, first)
+    synced(assignment)
+    assert start_fix(assignment)[0] == EXIT_OK
+    models.scripts["coder"] = fix_script(ADDED, fixed(1))
+    run_due()
+
+    def meanwhile(seen):
+        if seen.method == "PATCH":
+            hub.pulls[0]["state"] = "closed"
+
+    hub.before = meanwhile
+    code, out, err = cli("forge", "push", assignment, "--yes", "--sha256", patch_hash(fixed(1)))
+    hub.before = None
+    assert code == EXIT_OK, err
+    second = head(hub, assignment)
+    assert second != first and "WARNING" in out and "CLOSED or MERGED" in out
+    view = shown("forge", "show", assignment)
+    assert (view["status"], view["push"]["status"], view["push"]["commit"]) == (
+        "pushed",
+        "pushed",
+        second,
+    )
+    # Not started for ever: a sync reads it, says the pull request is
+    # closed, and no further round is started for it.
+    fail_ci(hub, second)
+    after = synced(assignment)
+    assert (after["status"], after["checks"]["pull_state"]) == ("checks_failed", "closed")
+    code, _out, err = start_fix(assignment)
+    assert code == EXIT_EXECUTION_FAILED and "CLOSED" in err
+
+
+def test_a_started_push_whose_checkout_changed_is_the_stores_error_and_not_a_sync_failure(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    hub,
+    monkeypatch,
+):
+    """L4 and L5: found on this machine before any request, so it is not
+    a `forge.sync.failed` (a sync that contacted GitHub), and it is said
+    in the store's words, not as "something VANTHOR did not expect"."""
+    from vanthor.core.errors import StorageError
+
+    Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
+    team()
+    register(checkout, REPO)
+    ok("forge", "repo", "sandbox", REPO, "--yes")
+    link()
+    assignment = draft(tmp_path, REPO)
+    approve(assignment)
+    run_due("--agent", "planner")
+    approve_plan(assignment)
+    run_due()
+    monkeypatch.setenv(VARIABLE, TOKEN)
+    with monkeypatch.context() as broken:
+
+        def stopped(*_args, **_kwargs):
+            raise StorageError("the disk is full")
+
+        broken.setattr(SQLiteForgeStore, "finish_push", stopped)
+        push(assignment)
+    assert shown("forge", "show", assignment)["push"]["status"] == "started"
+    # A person edits a file of the change set by hand.
+    checkout.joinpath("src/calc.py").write_text(
+        ADDED + "# by hand\n", encoding="utf-8", newline="\n"
+    )
+    hub.seen.clear()
+    code, out, err = sync(assignment)
+    assert code == EXIT_EXECUTION_FAILED and out == ""
+    assert "did not expect" not in err and "invalid_response" not in err
+    assert hub.seen == []
+    assert not [r for r in audit() if r["type"] == "forge.sync.failed"]
+
+    # And a refusal of the store's own, after GitHub was read, is said as it is.
+    checkout.joinpath("src/calc.py").write_text(ADDED, encoding="utf-8", newline="\n")
+    with monkeypatch.context() as broken:
+
+        def refused(*_args, **_kwargs):
+            raise StorageError("the stored push of this assignment can't be read")
+
+        broken.setattr(SQLiteForgeStore, "finish_push", refused)
+        code, out, err = sync(assignment)
+    assert code == EXIT_EXECUTION_FAILED
+    assert "the stored push of this assignment can't be read" in err
+    assert "did not expect" not in err
+    nowhere(db, out, err)
