@@ -381,7 +381,9 @@ def before_review(schema):
     new column. A test that says "nothing existing changed" compares this.
 
     And before migration 19 (slice 5, section 20.9), which only adds: without
-    the tables of linked GitHub repositories and of pushes."""
+    the tables of linked GitHub repositories and of pushes. And before
+    migration 20 (slice 6, section 21), which only adds too: without the
+    tables of CI outcomes and of fix rounds."""
     column = " assignment_id TEXT NOT NULL DEFAULT '',"
     return [
         (kind, name, sql.replace(column, "") if name == "usage_runs" and sql else sql)
@@ -389,5 +391,7 @@ def before_review(schema):
         if "forge_reviews" not in name
         and name != "usage_runs_by_assignment"
         and "forge_remotes" not in name
+        and "forge_checks" not in name
+        and "forge_rounds" not in name
         and "forge_pushes" not in name
     ]

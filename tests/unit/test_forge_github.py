@@ -20,7 +20,7 @@ import time
 
 import pytest
 
-from tests.forge_github import NAME, OWNER, TOKEN, FakeGitHub, reply
+from tests.forge_github import NAME, OWNER, TOKEN, FakeGitHub, reply, token_pieces
 from vanthor.forge import github
 from vanthor.forge.github import (
     CALLS,
@@ -149,10 +149,10 @@ def test_the_token_is_in_one_header_and_nowhere_else():
     push(made, plan())
     for one in fake.seen:
         assert one.headers["Authorization"] == f"Bearer {TOKEN}"
-        assert TOKEN not in one.path and TOKEN.encode() not in one.body
+        assert not token_pieces(one.path) and TOKEN.encode() not in one.body
         assert one.headers["User-Agent"] == "vanthor-forge"
         assert one.headers["X-GitHub-Api-Version"] == github.API_VERSION
-    assert TOKEN not in repr(made) and TOKEN not in str(vars(plan()))
+    assert not token_pieces(repr(made)) and not token_pieces(str(vars(plan())))
 
 
 # ================================================================ nothing is written unless
@@ -172,7 +172,7 @@ def test_what_github_holds_is_checked_before_anything_is_written(change, reason)
     change(fake)
     error = refused(fake)
     assert error.reason == reason
-    assert fake.writes() == [] and TOKEN not in error.message
+    assert fake.writes() == [] and not token_pieces(error.message)
 
 
 @pytest.mark.parametrize(
@@ -418,7 +418,7 @@ def test_every_kind_of_answer_becomes_one_word_and_nothing_goes_on(answer, reaso
     # One request was made, and none after it: a redirect is not followed,
     # an error is not retried.
     assert len(fake.seen) == 1
-    assert TOKEN not in error.message and TOKEN not in error.said
+    assert not token_pieces(error.message) and not token_pieces(error.said)
     # Nothing leads back from the error to the request that was made.
     assert error.__cause__ is None
     assert error.__context__ is None or error.__suppress_context__ is True
@@ -439,10 +439,14 @@ def test_an_answer_that_echoes_the_request_does_not_carry_the_token_out():
     fake.fail_next("POST", r"/git/blobs$", reply(400, {"message": echoed}))
     error = refused(fake)
     assert error.reason == "http_error" and error.step == "blob"
-    assert TOKEN not in error.said and basic.rstrip("=") not in error.said
+    assert not token_pieces(error.said) and basic.rstrip("=") not in error.said
     assert "[token removed]" in error.said and "\n" not in error.said
     assert len(error.said) <= github.MAX_SAID_CHARS
-    assert TOKEN not in str(error) and TOKEN not in repr(error) and TOKEN not in error.message
+    assert (
+        not token_pieces(str(error))
+        and not token_pieces(repr(error))
+        and not token_pieces(error.message)
+    )
 
 
 @pytest.mark.parametrize(

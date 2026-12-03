@@ -138,10 +138,19 @@ def kinds(db) -> list[str]:  # noqa: F811
 
 # ================================================================ the types
 def test_the_state_of_slice_5_and_the_one_move_into_it():
-    assert may_move("ready", "pushed") and TRANSITIONS["pushed"] == frozenset({"cancelled"})
+    assert may_move("ready", "pushed")
+    # Slice 6: what follows a push is what a person's `forge sync` read
+    # about the pushed commit, or a cancel.
+    assert TRANSITIONS["pushed"] == frozenset({"checks_failed", "checks_passed", "cancelled"})
     # Only out of `ready`: a change set that was not reviewed, or failed,
-    # or is still being written, is never pushed.
-    assert [state for state, to in TRANSITIONS.items() if "pushed" in to] == ["ready"]
+    # or is still being written, is never pushed. (The two states of a CI
+    # result lead back to `pushed` when a later look finds CI running
+    # again: the same commit, already pushed, and nothing is sent.)
+    assert [state for state, to in TRANSITIONS.items() if "pushed" in to] == [
+        "ready",
+        "checks_failed",
+        "checks_passed",
+    ]
     # A pushed assignment keeps its checkout (what follows is slice 6).
     assert "pushed" not in FREE_OF_CHECKOUT
     assert push_branch("fa_0123456789ab") == "vanthor/fa_0123456789ab"
@@ -212,7 +221,7 @@ def test_the_broker_removes_every_variable_of_that_shape_and_hands_it_to_no_plug
 
 # ================================================================ migration 19
 def test_migration_19_adds_two_tables_and_has_no_place_for_a_token():
-    assert LATEST_VERSION == 19 and PUSH_VERSION == 19 and {18, 19} <= READABLE_VERSIONS
+    assert LATEST_VERSION == 20 and PUSH_VERSION == 19 and {18, 19} <= READABLE_VERSIONS
     migration = MIGRATIONS[18]
     statements = [" ".join(s.split()) for s in migration.statements]
     assert migration.version == 19 and statements[-1] == "PRAGMA user_version = 19"
@@ -252,7 +261,7 @@ def test_a_look_at_a_version_18_database_finds_no_link_and_no_push(db, checkout,
     assert raw(db, "PRAGMA user_version") == [(18,)]
     assert raw(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name") == schema
     SQLiteForgeStore(db)
-    assert raw(db, "PRAGMA user_version") == [(19,)]
+    assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)]
     after = raw(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name")
     # Nothing that was there changed.
     assert [row for row in after if "forge_remotes" not in row[1] and "forge_pushes" not in row[1]]
@@ -513,10 +522,15 @@ def test_a_failure_holds_only_words_of_the_fixed_sets(db, checkout):  # noqa: F8
     store, assignment_id = ready(db, checkout)
     start(store, assignment_id)
     before = kinds(db)
-    for reason, step in (
-        ("GitHub said: Bearer github_pat_x", "blob"),
-        ("server_error", "a step with spaces"),
-        ("server_error", "X" * 40),
+    # A word or a step that is not one of the harness's own is never
+    # written as it was handed in. The failure is still recorded, under
+    # the words for "this was not what was expected" (review of slice 6,
+    # L4: slice 5 dropped the record, and a failure that leaves no trace
+    # is the worse of the two. `fail_sync` does the same).
+    for reason, step, kept in (
+        ("GitHub said: Bearer github_pat_x", "blob", ("invalid_response", "blob")),
+        ("server_error", "a step with spaces", ("server_error", "unknown")),
+        ("server_error", "X" * 40, ("server_error", "unknown")),
     ):
         store.fail_push(
             FORGE_SCOPE,
@@ -525,7 +539,14 @@ def test_a_failure_holds_only_words_of_the_fixed_sets(db, checkout):  # noqa: F8
             step=step,
             actor=FORGE_ACTOR,
         )
-    assert kinds(db) == before
+        kind, data = records(db)[-1]
+        assert (kind, data["reason"], data["step"]) == (FORGE_PUSH_FAILED, *kept)
+        assert (
+            "github_pat" not in str(data) and "spaces" not in str(data) and "XXX" not in str(data)
+        )
+    assert kinds(db) == [*before, FORGE_PUSH_FAILED, FORGE_PUSH_FAILED, FORGE_PUSH_FAILED]
+    failed = store.get_push(FORGE_SCOPE, assignment_id)
+    assert failed is not None and failed.last_failure in PUSH_FAILURES
     assert "unauthorized" in PUSH_FAILURES and "not_recorded" in PUSH_FAILURES
     # No status outside 100 to 599 is kept, and none is needed.
     store.fail_push(

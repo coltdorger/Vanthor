@@ -458,8 +458,11 @@ def test_a_new_database_is_at_the_latest_version(store, db):
     # ADR-0022, slice 2), and the stages of an assignment (migration 17,
     # ADR-0022, slice 3), and the review of an assignment (migration 18,
     # ADR-0022, slice 4), and a linked GitHub repository with the push of a
-    # change set (migration 19, ADR-0022, slice 5).
+    # change set (migration 19, ADR-0022, slice 5), and what CI said about
+    # a pushed commit with the fix rounds (migration 20, ADR-0022, slice 6).
     assert tables == {
+        "forge_checks",
+        "forge_rounds",
         "forge_pushes",
         "forge_remotes",
         "forge_reviews",

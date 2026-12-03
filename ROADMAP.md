@@ -240,11 +240,13 @@ review fixes (section 16). Slice 3 is on `feat/v06-verify`, merged with its revi
 
 ## v0.7 Forge: plan
 
-Planned in [ADR-0022](docs/decisions/0022-v07-plan-forge.md). **Slices 1 to 5 are built: the
+Planned in [ADR-0022](docs/decisions/0022-v07-plan-forge.md). **Slices 1 to 6 are built: the
 requirement gate, the change set and the file tools, the dry run (planner, plan gate,
-coder), the review, and the push as a draft pull request (`vanthor forge push`, for the
-repository marked as the sandbox only, tried against a fake GitHub only).** Everything slice 3 added is off unless `VANTHOR_FORGE_RUNS`
-is set, and it is not by default: there an approval is stored and nothing runs from it. The release gate needs slices 6 and 7, a first real push, and the founder's decisions. A person
+coder), the review, the push as a draft pull request (`vanthor forge push`, for the
+repository marked as the sandbox only), and reading CI results with fix rounds
+(`vanthor forge sync`, `vanthor forge fix`). Slices 5 and 6 are tried against a fake
+GitHub only.** Everything slice 3 added is off unless `VANTHOR_FORGE_RUNS`
+is set, and it is not by default: there an approval is stored and nothing runs from it. The release gate needs slice 7, a first real push and sync, and the founder's decisions. A person
 approves a requirement, VANTHOR agents plan, write code and have it reviewed, a person
 pushes it as a draft pull request, CI tests it, and a person reviews and merges. Agents
 never merge: VANTHOR has no code that can.
@@ -256,7 +258,7 @@ never merge: VANTHOR has no code that can.
 | 3. The dry run | Planner, coder and the plan gate through the worker, with the mock provider, on a fixture repository | ✅ built on `feat/v07-dryrun` (ADR-0022, section 17), **switched off by default** (`VANTHOR_FORGE_RUNS`): founder decision 7 is open, and decision 48 asks whether the switch itself may exist before it. Decision 5 is open too, so a stage runs only with the mock provider or a local Ollama model (decision 64). *(Decision 5 was decided on 2026-12-01: a hosted provider for the sandbox repository only, ADR-0022 section 19.)* Migration 17. Reviewed, findings fixed (17.11). Not merged |
 | 4. Review as verification | The reviewer is a v0.6 verifier that is shown the requirement and the diff, built by the harness. The verdict is stored with the assignment and printed by `forge show`. The assignment's cost limit is enforced in every stage | ✅ built on `feat/v07-review` (ADR-0022, section 18), **behind the same switch** (`VANTHOR_FORGE_RUNS`, off by default), the same policy rule and the same local-provider rule as slice 3. Migration 18. Not merged, not reviewed |
 | 5. Branch and draft pull request | A commit on `vanthor/<assignment>` and a draft pull request through GitHub's API, with a pinned list of calls and no merge | ✅ built on `feat/v07-push` (ADR-0022, section 20): `vanthor forge repo github` and `vanthor forge push`, migration 19. Decisions 2 and 3 were decided on 2026-12-01. **Only the repository marked as the sandbox is pushed from** (decision 101; decision 4 is open). Tested against a fake GitHub only: the first real push is still to come |
-| 6. Tested: CI results and fix rounds | Reads the checks of the pushed commit, at most 3 fix rounds | ⬜ not built. Slice 5 is, and decision 1 is decided (tests run on GitHub CI only) |
+| 6. Tested: CI results and fix rounds | Reads the CI result of the pushed commit, at most 3 fix rounds | ✅ built on `feat/v07-ci` (ADR-0022, section 21): `vanthor forge sync` (reads only, through GitHub's Actions API, **no new token permission**), `vanthor forge fix` (gate 3b) and a fix round's `forge push` (one more commit on the same branch, never forced), migration 20. VANTHOR runs no test (decision 1). Tested against a fake GitHub only. Not merged, not reviewed |
 | 7. The real-model trial | The open v0.6 questions and one real assignment | ⛔ blocked: decisions 5 and 6 |
 
 **Decided by the founder:** **1. how tests are run**: on GitHub CI only (2026-11-26).
@@ -267,7 +269,12 @@ second exception.
 (2026-12-01): yes, on the new private repository `vanthor-forge-sandbox`, with a
 fine-grained token for that one repository.
 
-**Waiting on the founder** (ADR-0022, "Decisions for the founder"). From slice 5:
+**Waiting on the founder** (ADR-0022, "Decisions for the founder"). From slice 6:
+**125** (reading a failed job's log needs a second host, GitHub's log storage, contacted
+without the token and only with `forge sync --logs`: acceptable, or names only?), and to
+confirm **124** (CI is read through the Actions API, so checks from other services are
+not seen) and **126** (the one PATCH that moves VANTHOR's own branch forward, never
+forced). From slice 5:
 **101** (only the sandbox is pushed from until decision 4 is answered: to confirm) and
 **114** (whether the account's plan has draft pull requests on a private repository: to
 check). Still blocking, marked "FOUNDER DECISION REQUIRED": **4. whose identity, and a

@@ -25,7 +25,7 @@ from pathlib import Path
 import pytest
 
 from tests.forge_github import NAME as GH_NAME
-from tests.forge_github import OWNER, TOKEN, FakeGitHub, reply
+from tests.forge_github import OWNER, TOKEN, FakeGitHub, reply, token_pieces
 from tests.forge_helpers import COMMIT, OTHER_COMMIT
 from tests.integration.test_cli_forge_run import (
     ADDED,
@@ -139,10 +139,12 @@ def everything_stored(db: Path) -> bytes:  # noqa: F811
 
 def nowhere(db: Path, *printed: str) -> None:  # noqa: F811
     """The token is in nothing printed, nothing stored and no record."""
+    # Not the token, and not twelve characters in a row of it: a text that
+    # was cut before it was cleaned keeps a piece (review of slice 6, L1).
     for text in printed:
-        assert TOKEN not in text
-    assert TOKEN.encode() not in everything_stored(db)
-    assert TOKEN not in json.dumps(audit())
+        assert token_pieces(text) == []
+    assert token_pieces(everything_stored(db)) == []
+    assert token_pieces(json.dumps(audit())) == []
 
 
 def push_records() -> list[dict]:
@@ -300,7 +302,12 @@ def test_a_ready_change_set_becomes_one_commit_and_one_draft_pull_request(
         True,
     )
     assert view["patch_sha256"] == PATCH_HASH and view["files"] == 2 and view["attempts"] == 1
-    assert f"pull request: #{pull['number']} (a draft)" in ok("forge", "show", assignment)
+    # What GitHub said then, and said as that: a person can mark it ready
+    # at any time, and `forge show` speaks to nobody.
+    assert (
+        f"pull request: #{pull['number']} (a draft when VANTHOR last read it, at the push)"
+        in ok("forge", "show", assignment)
+    )
 
     # The trail: the intent, then the outcome.
     assert [r["type"] for r in push_records()] == [
@@ -552,7 +559,7 @@ def test_dot_env_is_never_read_from_inside_the_checkout(
     monkeypatch.chdir(checkout / "src")
     code, _out, err = push(assignment)
     assert code == EXIT_EXECUTION_FAILED
-    assert hub.seen == [] and TOKEN not in err
+    assert hub.seen == [] and not token_pieces(err)
 
 
 def test_a_change_set_that_holds_the_token_is_not_sent(
@@ -831,7 +838,11 @@ def test_a_pull_request_whose_answer_was_lost_is_recorded_as_vanthors_own(
     assert len(hub.pulls) == 1 and status(assignment) == "ready"
     code, out, err = push(assignment)
     assert code == EXIT_OK, err
-    assert len(hub.pulls) == 1 and "(a draft)" in out and "someone else" not in out
+    assert (
+        len(hub.pulls) == 1
+        and "(a draft when VANTHOR last read it" in out
+        and "someone else" not in out
+    )
     view = shown("forge", "assign", "show", assignment)["push"]
     assert (view["pull_draft"], view["pull_opened_by_vanthor"]) == (True, True)
     assert push_records()[-1]["data"]["opened"] is True
@@ -961,5 +972,5 @@ def test_the_worker_makes_no_request_and_holds_no_token(
     assert hub.seen == []
     for agent in ("planner", "coder", "reviewer"):
         for request in models.asked(agent):
-            assert TOKEN not in request.model_dump_json()
+            assert not token_pieces(request.model_dump_json())
     nowhere(db)
