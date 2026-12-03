@@ -8,6 +8,42 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Added
 
+- **`vanthor forge push ID`: a ready assignment's change set becomes one commit and one
+  draft pull request on GitHub** (v0.7 slice 5, ADR-0022, section 20, with decisions 101
+  to 116). Founder decisions 2 and 3 (2026-12-01): yes, on the private repository
+  `vanthor-forge-sandbox`, with a fine-grained token for it alone. The command checks
+  first with nothing sent, shows the destination, the branch, the commit message, the
+  pull request's text and the diff, and asks (`--yes` needs the patch's `--sha256`). It
+  records the intent (`forge.push.started`) and only then makes its first request. The
+  commit's parent is the approved base commit, the branch is `vanthor/ID`, the pull
+  request is a draft against the branch the checkout was on. **VANTHOR can't merge,
+  force, delete or move anything on GitHub**: `forge/github.py` can make ten pinned
+  calls (no PATCH, PUT or DELETE), over verified TLS to `api.github.com`, following no
+  redirect. A push that stopped is gone on with by the same command. New state `pushed`
+  (keeps the checkout until cancelled), new records `forge.push.started`,
+  `forge.push.failed`, `forge.pushed`, `forge.pr.opened`. `forge show` and `forge assign
+  show` print the push (`push` in `--json`). **Only the repository marked as the sandbox
+  is pushed from** (decision 101; founder decision 4 is open), and the GitHub repository
+  must be private. No worker, tool or model can cause a request. **Tested against an
+  in-process fake GitHub only: nothing has spoken to the real API yet.**
+- **`vanthor forge repo github NAME --repo OWNER/REPO --token-env VARIABLE [--clear]`**
+  links a registered repository to a GitHub repository (it says what that means and
+  asks; `forge.repo.github`). What is stored is the *name* of the environment variable
+  that holds the token (`VANTHOR_..._TOKEN`), never the token. `forge repo show | list`
+  print the link (`github`, `token_env` in `--json`).
+- **The token of a push is read from the environment, or from one line of `.env`.**
+  `forge push` reads the named variable from the process environment and, if it is not
+  set there, from the file `.env` of the directory the command is run in, for that one
+  name (`config/envfile.py`, by hand: nothing is expanded, executed or loaded into the
+  environment, anything a shell would have to interpret is refused, and a `.env` inside
+  the assignment's checkout is never read). Only a fine-grained token (`github_pat_...`)
+  is used. The token is in no row, audit record, event, log, exception or output, and a
+  change set that contains it is not pushed. VANTHOR's settings still come from the
+  environment only.
+- **The value of every `VANTHOR_..._TOKEN` environment variable is removed from what a
+  background run stores**, like a provider's API key.
+- **Migration 19**: `forge_remotes` and `forge_pushes`. A version 18 database is read as
+  it is, and migrated at the first write.
 - **`vanthor forge repo sandbox NAME [--clear]`: one repository of a workspace can be
   marked as the sandbox** (ADR-0022, section 19, with decisions 94 to 97). The command
   says what the mark means and asks before it sets it; `--clear` asks nothing. Stored in

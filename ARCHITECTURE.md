@@ -60,7 +60,7 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 
 *(planned)* `events/` bus and
 `scheduler/` packages (v0.5: the first agent code lives in `memory/` and `cli/`, see section
-10 and ADR-0020 for why. `agents/` exists since v0.6 and holds only the delegation tool. `forge/` exists since v0.7 slice 1, with the reader of a checkout's `.git`, and since slice 2 the file tools, the diff and the change set: ADR-0022, sections 15 to 17), `api/` (v0.2). These get created when their first real
+10 and ADR-0020 for why. `agents/` exists since v0.6 and holds only the delegation tool. `forge/` exists since v0.7 slice 1, with the reader of a checkout's `.git`, since slice 2 the file tools, the diff and the change set, and since slice 5 `github.py`, the one module that speaks to GitHub: ADR-0022, sections 15 to 20), `api/` (v0.2). These get created when their first real
 code lands, not before.
 
 ## 3. One execution, step by step
@@ -989,8 +989,48 @@ vanthor forge show ID | export ID --to FILE --sha256 HASH      as in 12.1
   enough, and a person stores each rule with `vanthor policy allow`.
 - **A stage's run has the file tools and nothing else**, and the working stage is one task
   for the coder: no lead and no delegation yet.
-- **Final states.** `ready` and `failed` only take a cancel. A failed assignment keeps its
+- **Final states.** `failed` only takes a cancel. `ready` takes a cancel or, since slice
+  5, a push (12.3), and `pushed` only a cancel. A failed assignment keeps its
   checkout until a person cancels it.
+
+### 12.3 The push: one command, ten calls (slice 5)
+
+```
+vanthor forge repo github NAME --repo OWNER/REPO --token-env VARIABLE   a person, once
+        forge_remotes (the variable's NAME)   + forge.repo.github
+vanthor forge push ID                                                   a person    GATE 3
+        cli/forge.py   checks, sending nothing: ready, the change set is what is in the
+                       checkout, the repository is registered as approved, marked as the
+                       sandbox and linked
+                       reads the token: environment, else one line of ./.env
+                                                            (config/envfile.py)
+                       prints where to, the branch, the texts, the diff     -> asks
+        memory/sqlite_forge.py   start_push: compares again under the write lock
+                       forge_pushes (started)   + forge.push.started
+        forge/github.py   push(): GET repository, base branch, base commit, base tree
+                          compare with the change set: nothing is written if they differ
+                          POST blobs, tree, commit (parent = approved base), ref vanthor/ID
+                          POST pulls (draft: true)
+        memory/sqlite_forge.py   finish_push: status = pushed
+                       + forge.pushed + forge.pr.opened
+                       or fail_push: + forge.push.failed (one word); the same command goes on
+```
+
+- **One module, one caller.** `forge/github.py` is the only code that opens a connection
+  to GitHub, and `cli/forge.py` the only module that imports it. The worker, the runtime,
+  the tools and the agents name nothing of it: no model can cause a request.
+- **A list instead of a client library.** `CALLS` is a literal tuple of ten method and
+  path templates, and `_call` refuses anything else. There is no PATCH, PUT or DELETE on
+  it, so "can VANTHOR merge or force-push?" is answered by reading ten lines.
+- **`http.client`, not `urllib`**: one host constant, verified TLS, no redirect followed,
+  no proxy read from the environment. The transport is a protocol (`send`), and the tests
+  put an in-process fake GitHub in its place: no test opens a socket.
+- **The intent is recorded before the first request**, and the outcome after the last.
+  A push is several requests and not a transaction, so the design is "safe to run
+  again": blobs and trees are named by content, a branch that exists is used only if it
+  is exactly this commit, and a pull request that exists is recorded, never duplicated.
+- **The token crosses one layer.** `cli/forge.py` reads it and hands it to the client it
+  builds; the store's methods have no parameter for it and the tables no column.
 
 ## 13. Deliberately not built yet
 
@@ -1015,7 +1055,8 @@ knowledge, proposing the answer of the task a person queued, retention of decide
 proposals, a comparison of answers by meaning, the harness or a model resolving a conflict,
 agent templates, agent-to-agent messages, and delegation from `vanthor run`. From the v0.7 plan
 (ADR-0022): the reviewer's run, a lead that delegates coding steps, a second plan, a retry
-of a failed assignment, the assignment's cost limit being enforced, the push and the
-draft pull request, reading CI results, and `forge repo update`. (The planner's and the
-coder's runs and the plan gate are built and off by default: 12.2.) Each has a home in the
+of a failed assignment, reading CI results and fix rounds (`forge sync`, slice 6), a push
+to any repository but the sandbox, a push from behind a proxy, and `forge repo update`.
+(The planner's and the coder's runs, the plan gate and the review are built and off by
+default: 12.2. The push and the draft pull request are built: 12.3.) Each has a home in the
 roadmap, and none of them requires changing the loop's contract.

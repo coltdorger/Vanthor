@@ -68,6 +68,7 @@ demonstrated too:
 | `vanthor agents update lead --propose-knowledge`, a delegated task, then `vanthor knowledge proposals list \| show ID \| accept ID` | A delegated answer waits as a proposal that no run is shown. It becomes project knowledge only when you accept it, one at a time |
 | `vanthor forge repo add sandbox --path ../forge-checkout --writable 'src/**'`, `vanthor forge assign create sandbox --title "..." --requirement-file req.md`, then `vanthor forge assign approve ID` | An engineering assignment is stored and approved by you, with the commit it starts from. **By default nothing runs from it** (v0.7: see below) |
 | `vanthor forge show ID`, then `vanthor forge export ID --to FILE --sha256 HASH` | The files written for an assignment, as a diff VANTHOR built, and that diff as a patch file for `git apply`. **By default nothing writes for an assignment** (v0.7: the planner and coder runs of slice 3 are off unless `VANTHOR_FORGE_RUNS` is set) |
+| `vanthor forge repo github sandbox --repo YOU/vanthor-forge-sandbox --token-env VANTHOR_SANDBOX_TOKEN`, then `vanthor forge push ID` | A ready assignment's change set becomes one commit on a new branch `vanthor/ID` and one **draft** pull request on that private GitHub repository, after you were shown all of it and said yes. Only for the repository you marked as the sandbox. VANTHOR can't merge. **Not yet tried against the real GitHub** (v0.7, slice 5) |
 | `vanthor audit list` and `vanthor audit verify` | Every policy decision, approval and policy change of this workspace, in a hash-chained log |
 
 ## Quick start
@@ -486,13 +487,14 @@ tried yet with a real model or a real scheduler. The reasoning and the plan for 
 (per-agent budgets and memory, retention) are in
 [ADR-0020](docs/decisions/0020-v05-plan-persistent-autonomous-agents.md).
 
-### Engineering assignments (v0.7 "Forge", slices 1 to 3)
+### Engineering assignments (v0.7 "Forge", slices 1 to 5)
 
 The first pieces of v0.7: you register a checkout, store a requirement, and approve it,
 and you can look at what was written for an assignment and export it as a patch.
 **By default nothing is written for one.** An approval is stored with the commit it is
 for, and nothing acts on it: no task is queued and no agent runs, and `forge show` says
-"nothing was written". The pull request, the review and the tests come in later slices
+"nothing was written". The review is slice 4 and the pull request slice 5 (both below);
+reading the tests' result from CI comes in slice 6
 ([ADR-0022](docs/decisions/0022-v07-plan-forge.md)).
 
 Slice 3 built the step behind the approval, a planner that writes a plan, a second gate
@@ -569,6 +571,34 @@ vanthor forge show ID                      # what it wrote, as a diff
   is an emergency stop: every assignment that was approved as the sandbox's is stopped,
   a run that is going on gets nothing more read or written, and what was already sent
   can't be taken back (ADR-0022, decision 5 and section 19).
+- **Pushing to GitHub is a command you type** (slice 5, ADR-0022, section 20). Link the
+  sandbox to its GitHub repository once, then push an assignment that is `ready`:
+
+  ```bash
+  vanthor forge repo github sandbox --repo YOU/vanthor-forge-sandbox --token-env VANTHOR_SANDBOX_TOKEN
+  vanthor forge push ID        # shows the branch, the texts and the diff, then asks
+  vanthor forge show ID        # afterwards: the commit and the pull request's address
+  ```
+
+  `forge push` makes one commit on a new branch `vanthor/ID`, whose parent is the commit
+  you approved, and opens one **draft** pull request against the branch the checkout was
+  on. It can't merge, force, delete or touch any other branch: its code has ten calls,
+  and none of them does. Nothing is sent before your yes (`--yes` needs `--sha256`, the
+  patch hash `forge show` prints), and the worker and the agents never see the token.
+  **Only the repository you marked as the sandbox is pushed from**, and the GitHub
+  repository must be private.
+  **The token** is a fine-grained GitHub token for that one repository (Contents and
+  Pull requests: read and write; Actions and Metadata: read). You give VANTHOR the *name*
+  of an environment variable, and it reads the value only when you push: from the
+  environment, or else from a line `VANTHOR_SANDBOX_TOKEN=github_pat_...` in the `.env`
+  of the directory you run the command in (that one line is all VANTHOR ever reads of a
+  `.env`). It is stored and printed nowhere. If a push stops half-way, run the same
+  command again: it uses what is already on GitHub and moves nothing.
+  Clone the sandbox with `git clone -c core.autocrlf=false ...` on Windows, or every push
+  is refused because the files' line endings differ from GitHub's. The step-by-step for
+  a Windows laptop is in ADR-0022, section 20.11, and the limits (no proxy, draft pull
+  requests on a private repository may need a paid plan, nothing tried against the real
+  GitHub yet) in 20.10.
 - **The first `policy allow` stores this workspace's policy.** From then on only what
   that policy names is allowed here, so check `vanthor policy show` if you use other
   tools.

@@ -378,10 +378,16 @@ def before_review(schema):
     """The rows of ``sqlite_master`` as they were before migration 18
     (ADR-0022, slice 4): without the table of reviews, without the ledger's
     index by assignment, and with the ledger's table as it was before its one
-    new column. A test that says "nothing existing changed" compares this."""
+    new column. A test that says "nothing existing changed" compares this.
+
+    And before migration 19 (slice 5, section 20.9), which only adds: without
+    the tables of linked GitHub repositories and of pushes."""
     column = " assignment_id TEXT NOT NULL DEFAULT '',"
     return [
         (kind, name, sql.replace(column, "") if name == "usage_runs" and sql else sql)
         for kind, name, sql in schema
-        if "forge_reviews" not in name and name != "usage_runs_by_assignment"
+        if "forge_reviews" not in name
+        and name != "usage_runs_by_assignment"
+        and "forge_remotes" not in name
+        and "forge_pushes" not in name
     ]

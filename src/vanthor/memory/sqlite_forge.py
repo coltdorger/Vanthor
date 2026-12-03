@@ -1,5 +1,5 @@
-"""The SQLite side of Forge (ADR-0022, slices 1 to 4): migrations 15 to
-18 in :mod:`vanthor.memory.sqlite`, in the file the agents and the audit
+"""The SQLite side of Forge (ADR-0022, slices 1 to 5): migrations 15 to
+19 in :mod:`vanthor.memory.sqlite`, in the file the agents and the audit
 log are in.
 
 Everything here is reached through a person's command (``cli/forge.py``)
@@ -67,6 +67,17 @@ assignment (slice 2), which this store implements.
   left), inserts, and only then lets the file be written. A write that is
   refused, or a file that could not be written, undoes the step and leaves
   ``forge.refused``. No statement updates or deletes a row.
+* **A push is recorded before it is made** (slice 5, section 20).
+  :meth:`SQLiteForgeStore.start_push` is the intent: under the write lock
+  it reads the assignment (``ready``), the registration (the one that was
+  approved, and marked as the sandbox), the linked GitHub repository (the
+  one the person was shown) and a push that was started before, and
+  writes the row with ``forge.push.started``. Only after it returns is
+  anything sent. :meth:`SQLiteForgeStore.finish_push` records the outcome
+  and moves the assignment to ``pushed`` in one write, and
+  :meth:`SQLiteForgeStore.fail_push` an attempt that did not finish. **No
+  column and no record holds a token**: the store is handed the name of a
+  variable, and never a value.
 * **One bad row stops nothing.** A list names a row that can't be read as
   not valid and goes on, and ``remove`` and ``cancel`` work by the name
   alone. That includes a cell whose bytes are not text: every column of
@@ -97,7 +108,12 @@ from vanthor.memory.audit import (
     FORGE_PATCH_EXPORTED,
     FORGE_PLAN_APPROVED,
     FORGE_PLAN_READY,
+    FORGE_PR_OPENED,
+    FORGE_PUSH_FAILED,
+    FORGE_PUSH_STARTED,
+    FORGE_PUSHED,
     FORGE_REFUSED,
+    FORGE_REPO_GITHUB,
     FORGE_REPO_REGISTERED,
     FORGE_REPO_REMOVED,
     FORGE_REPO_SANDBOX,
@@ -114,9 +130,14 @@ from vanthor.memory.audit import (
 )
 from vanthor.memory.forge import (
     FILE_TOOLS,
+    GIT_SHA_PATTERN,
     MAX_DRAFT_ASSIGNMENTS,
     MAX_FILE_BYTES,
+    MAX_PUSH_ATTEMPTS,
     MAX_WRITES,
+    NO_VERDICT,
+    NOT_FULLY_SHOWN,
+    PUSH_FAILURES,
     REVIEW_OBJECTIVE,
     REVIEW_SKIPS,
     SANDBOX_CLEARED,
@@ -134,7 +155,10 @@ from vanthor.memory.forge import (
     ForgeRepo,
     InvalidRow,
     PendingWrite,
+    Push,
+    PushFailure,
     RefusalReason,
+    Remote,
     RepoConfig,
     Review,
     ReviewSkip,
@@ -147,12 +171,15 @@ from vanthor.memory.forge import (
     paths_overlap,
     plan_hash,
     planning_objective,
+    push_branch,
     requirement_hash,
     requirement_text,
     sandbox_withdrawn,
+    why_not_github,
     why_not_plan,
     why_not_requirement,
     why_not_title,
+    why_not_token_variable,
     working_objective,
     write_refusal,
 )
@@ -160,6 +187,7 @@ from vanthor.memory.sqlite import DEFAULT_BUSY_TIMEOUT_SECONDS, Connection, SQLi
 from vanthor.memory.sqlite_agents import (
     CHANGES_VERSION,
     FORGE_VERSION,
+    PUSH_VERSION,
     REVIEWS_VERSION,
     STAGES_VERSION,
     _get_agent,
@@ -444,7 +472,10 @@ _SQL_REVIEW_NONE = (
 _OBJECTIVE_TOKEN_BYTES = 8
 # The states a record of a cancellation may name as the one that was left.
 _STATES = frozenset(
-    {"draft", "approved", "planning", "plan_ready", "working", "reviewing", "ready", "failed"}
+    {
+        *("draft", "approved", "planning", "plan_ready", "working", "reviewing", "ready"),
+        *("pushed", "failed"),
+    }
 )
 # The error code of a task whose run the ledger refused for its
 # assignment's cost limit, and the prefix of every code of a stage's task
@@ -490,7 +521,80 @@ _SQL_INSERT_CHANGE = (
 FORGE_ACTOR = "forge"
 # What a ``forge.refused`` record may say was refused, beside a file
 # tool's name: an approval of a requirement, of a plan, a run, an export.
-_REFUSED_WHAT = frozenset({"approve", "plan", "run", "export"})
+_REFUSED_WHAT = frozenset({"approve", "plan", "run", "export", "push"})
+
+# ---------------------------------------------------------------- the push (slice 5)
+_SQL_REMOTE_COLUMNS = (
+    "CAST(repo_revision AS BLOB), CAST(owner AS BLOB), CAST(name AS BLOB), "
+    "CAST(token_env AS BLOB), CAST(status AS BLOB), CAST(created_at AS BLOB), "
+    "CAST(updated_at AS BLOB)"
+)
+_SQL_GET_REMOTE = (
+    f"SELECT {_SQL_REMOTE_COLUMNS} FROM forge_remotes "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND repo = ?"
+)
+# A link is always written as ``linked``. **No statement here has a column
+# for a token**: ``token_env`` is the name of a variable.
+_SQL_INSERT_REMOTE = (
+    "INSERT INTO forge_remotes "
+    "(user_id, workspace_id, repo, repo_revision, owner, name, token_env, status, created_at, "
+    "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'linked', ?, ?)"
+)
+_SQL_LINK_AGAIN = (
+    "UPDATE forge_remotes SET repo_revision = ?, owner = ?, name = ?, token_env = ?, "
+    "status = 'linked', updated_at = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND repo = ?"
+)
+_SQL_UNLINK = (
+    "UPDATE forge_remotes SET status = 'unlinked', updated_at = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND repo = ? AND status = 'linked'"
+)
+_SQL_PUSH_COLUMNS = (
+    "CAST(status AS BLOB), CAST(remote AS BLOB), CAST(branch AS BLOB), "
+    "CAST(base_commit AS BLOB), CAST(base_branch AS BLOB), CAST(patch_sha256 AS BLOB), "
+    "CAST(files AS BLOB), CAST(verdict_shown AS BLOB), CAST(sent_sha256 AS BLOB), "
+    "CAST(attempts AS BLOB), CAST(last_failure AS BLOB), CAST(commit_sha AS BLOB), "
+    "CAST(pull_number AS BLOB), CAST(pull_draft AS BLOB), CAST(pull_opened AS BLOB), "
+    "CAST(started_at AS BLOB), CAST(finished_at AS BLOB)"
+)
+_SQL_GET_PUSH = (
+    f"SELECT {_SQL_PUSH_COLUMNS} FROM forge_pushes "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ?"
+)
+# The intent: always ``started``, with nothing of an outcome.
+_SQL_INSERT_PUSH = (
+    "INSERT INTO forge_pushes "
+    "(user_id, workspace_id, assignment_id, status, remote, branch, base_commit, base_branch, "
+    "patch_sha256, files, verdict_shown, sent_sha256, attempts, started_at) "
+    "VALUES (?, ?, ?, 'started', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)"
+)
+# A push that was started is started again: one more attempt, of the same
+# thing. It changes no column that says what is pushed.
+_SQL_PUSH_AGAIN = (
+    "UPDATE forge_pushes SET attempts = attempts + 1, last_failure = '' "
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? AND status = 'started'"
+)
+_SQL_PUSH_FAILED = (
+    "UPDATE forge_pushes SET last_failure = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? AND status = 'started'"
+)
+# The outcome, written once: it names ``started`` itself.
+_SQL_PUSH_DONE = (
+    "UPDATE forge_pushes SET status = 'pushed', commit_sha = ?, pull_number = ?, "
+    "pull_draft = ?, pull_opened = ?, last_failure = '', finished_at = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? AND status = 'started'"
+)
+# The one statement that says an assignment was pushed. It names the state
+# it sets and the state it leaves, like every move.
+_SQL_PUSHED = (
+    "UPDATE forge_assignments SET status = 'pushed' "
+    "WHERE user_id = ? AND workspace_id = ? AND id = ? AND status = 'ready'"
+)
+# The words a push's row may say were shown as the verdict (section 10,
+# gate 3): the three of a check, and the two that are no verdict.
+_VERDICT_WORDS = frozenset({"accepted", "rejected", "unsure", NO_VERDICT, NOT_FULLY_SHOWN})
+_GIT_SHA = re.compile(GIT_SHA_PATTERN[1:-1])
+_STEP = re.compile(r"[a-z_]{1,32}")
 
 
 class ForgeRefused(StorageError):
@@ -842,6 +946,498 @@ class SQLiteForgeStore:
                 now,
             )
             return True
+
+    # ================================================================ the linked repository
+    def get_remote(self, scope: Scope, name: str) -> Remote | None:
+        """The GitHub repository linked to the repository ``name``, linked
+        or not any more, or None. A database from before migration 19 has
+        none. Raises :class:`StorageError` for a row that can't be read."""
+        with self._database.transaction(write=False) as connection:
+            if readable_version(self._database, connection) < PUSH_VERSION:
+                return None
+            return _get_remote(connection, scope, name)
+
+    def link_github(
+        self,
+        scope: Scope,
+        name: str,
+        *,
+        owner: str,
+        github_name: str,
+        token_env: str,
+        expected_revision: str,
+        actor: str,
+        confirmation: str,
+    ) -> Remote:
+        """Link a GitHub repository to a registered repository, by a
+        person's decision and with its record (``forge.repo.github``).
+        ``cli/forge.py`` is the one caller.
+
+        * **What is stored is a variable's name.** ``token_env`` is the
+          name of the environment variable the token is read from, at the
+          moment of a call, by the command a person types. This method is
+          never handed a value, and no column could hold one.
+        * **Consent to the registration that was shown**, like the sandbox
+          mark (decision 99): ``expected_revision`` is compared under the
+          write lock, and the link is of that revision. A name removed and
+          registered again has no link.
+        * **A link that stands is not rewritten.** Changing where a
+          repository is pushed to is two visible steps: take the link away,
+          then link again.
+
+        Raises :class:`StorageError`.
+        """
+        problem = why_not_github(owner, github_name) or why_not_token_variable(token_env)
+        if problem is not None:
+            raise StorageError(f"nothing was linked: {problem}")
+        key = (scope.user_id, scope.workspace_id)
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            repo = _get_repo(connection, scope, name)
+            if repo is None or repo.status != "registered":
+                raise StorageError(
+                    f"repository {name} is not registered (any more): only a registered "
+                    "repository is linked to GitHub"
+                )
+            if repo.revision != expected_revision:
+                raise StorageError(
+                    f"the registration of repository {name} is not the one that was shown: "
+                    "nothing was linked. Look at it again"
+                )
+            existing = _get_remote(connection, scope, name)
+            if existing is not None and existing.linked_to(repo):
+                raise StorageError(
+                    f"repository {name} is linked to {existing.slug} already: `vanthor forge "
+                    f"repo github {name} --clear` takes the link away first"
+                )
+            stamp = _stamp(now)
+            if existing is None:
+                connection.execute(
+                    _SQL_INSERT_REMOTE,
+                    (*key, name, repo.revision, owner, github_name, token_env, stamp, stamp),
+                )
+            else:
+                connection.execute(
+                    _SQL_LINK_AGAIN,
+                    (repo.revision, owner, github_name, token_env, stamp, *key, name),
+                )
+            stored = _get_remote(connection, scope, name)
+            if stored is None or not stored.linked_to(repo):  # pragma: no cover
+                raise StorageError(f"the link of repository {name} could not be stored")
+            append_record(
+                connection,
+                scope,
+                AuditEntry(
+                    type=FORGE_REPO_GITHUB,
+                    actor=actor,
+                    data={
+                        "repo": name,
+                        "linked": True,
+                        "github": stored.slug,
+                        # A variable's name. Never a value.
+                        "token_env": token_env,
+                        "revision": repo.revision,
+                        "confirmation": confirmation,
+                    },
+                ),
+                now,
+            )
+            return stored
+
+    def unlink_github(self, scope: Scope, name: str, *, actor: str) -> bool:
+        """Take the link of ``name`` to a GitHub repository away, with its
+        record. False when there is nothing to change. It only narrows, so
+        it asks for no revision and no confirmation: nothing of this
+        repository is pushed until a person links it again. By the name
+        alone. Raises :class:`StorageError`."""
+        key = (scope.user_id, scope.workspace_id, name)
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            if connection.execute(_SQL_UNLINK, (_stamp(now), *key)).rowcount != 1:
+                return False
+            append_record(
+                connection,
+                scope,
+                AuditEntry(
+                    type=FORGE_REPO_GITHUB,
+                    actor=actor,
+                    data={
+                        "repo": name if _NAME.fullmatch(name) else "(not a name)",
+                        "linked": False,
+                        "confirmation": "not_asked",
+                    },
+                ),
+                now,
+            )
+            return True
+
+    # ================================================================ the push
+    def get_push(self, scope: Scope, assignment_id: str) -> Push | None:
+        """The push of an assignment, started or done, or None. A database
+        from before migration 19 has none. Raises :class:`StorageError`
+        for a row that can't be read."""
+        with self._database.transaction(write=False) as connection:
+            if readable_version(self._database, connection) < PUSH_VERSION:
+                return None
+            return _get_push(connection, scope, assignment_id)
+
+    def start_push(
+        self,
+        scope: Scope,
+        assignment_id: str,
+        *,
+        shown: Remote,
+        patch_sha256: str,
+        sent_sha256: str,
+        files: int,
+        verdict_shown: str,
+        actor: str,
+        confirmation: str,
+    ) -> Push:
+        """Record that a person said yes to pushing an assignment's change
+        set: the intent (``forge.push.started``), **before anything is
+        sent to GitHub** (section 7, step 3). ``cli/forge.py`` is the one
+        caller, after its question.
+
+        Everything is read again under the write lock, and compared with
+        what the person was shown:
+
+        * the assignment is ``ready``, and was approved on a branch (a
+          pull request needs one to be opened against);
+        * its repository is registered, is the registration that was
+          approved, and **is marked as the sandbox now** (decision 101:
+          until decision 4 is answered, nothing else is pushed);
+        * the GitHub repository linked to that registration is ``shown``:
+          the same owner, name and variable;
+        * a push that was started before is this push: the same
+          repository, branch, base, patch and digest of what is sent. Then
+          this is one more attempt of it, and the row says so.
+
+        ``patch_sha256`` is the hash of the patch the command printed (or
+        was held to with ``--sha256``), worked out from the bytes it is
+        about to send; ``sent_sha256`` a digest of exactly that. The row
+        keeps both.
+
+        Raises :class:`ForgeRefused`: what the step wrote is undone and a
+        ``forge.refused`` record names the reason. Raises
+        :class:`StorageError` for an assignment that does not exist.
+        """
+        refusal: ForgeRefused | None = None
+        started: Push | None = None
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            state = connection.execute(
+                _SQL_ASSIGNMENT_STATE, (scope.user_id, scope.workspace_id, assignment_id)
+            ).fetchone()
+            if state is None or _ASSIGNMENT_ID.fullmatch(assignment_id) is None:
+                raise StorageError(f"there is no assignment {assignment_id} for {scope}")
+            try:
+                with self._database.step(connection):
+                    started = self._start_push(
+                        connection,
+                        scope,
+                        assignment_id,
+                        shown=shown,
+                        patch_sha256=patch_sha256,
+                        sent_sha256=sent_sha256,
+                        files=files,
+                        verdict_shown=verdict_shown,
+                        actor=actor,
+                        confirmation=confirmation,
+                        now=now,
+                    )
+            except ForgeRefused as exc:
+                refusal = exc
+            except StorageError as exc:
+                refusal = ForgeRefused("failed", exc.message)
+            if refusal is not None:
+                _record_refusal(
+                    self._database,
+                    connection,
+                    scope,
+                    assignment_id,
+                    refusal.reason,
+                    actor,
+                    now,
+                    what="push",
+                )
+        if refusal is not None or started is None:
+            raise refusal or StorageError(f"the push of {assignment_id} was not started")
+        return started
+
+    def _start_push(
+        self,
+        connection: Connection,
+        scope: Scope,
+        assignment_id: str,
+        *,
+        shown: Remote,
+        patch_sha256: str,
+        sent_sha256: str,
+        files: int,
+        verdict_shown: str,
+        actor: str,
+        confirmation: str,
+        now: datetime,
+    ) -> Push:
+        what = f"assignment {assignment_id}"
+        key = (scope.user_id, scope.workspace_id, assignment_id)
+        try:
+            assignment = _existing(connection, scope, assignment_id)
+            repo = _get_repo(connection, scope, assignment.repo)
+            remote = _get_remote(connection, scope, assignment.repo)
+            before = _get_push(connection, scope, assignment_id)
+        except StorageError as exc:
+            raise ForgeRefused("invalid", exc.message) from exc
+        approval = assignment.approval
+        if assignment.status == "pushed" or (before is not None and before.status == "pushed"):
+            raise ForgeRefused("already_pushed", f"{what} was pushed already: nothing was sent")
+        if assignment.status != "ready" or not may_move(assignment.status, "pushed"):
+            raise ForgeRefused(
+                "not_ready",
+                f"{what} is {assignment.status}, not ready: only a change set whose work and "
+                "review are over is pushed",
+            )
+        if (
+            approval is None
+            or _GIT_SHA.fullmatch(approval.base_commit) is None
+            or not approval.base_branch
+            or _HASH.fullmatch(patch_sha256) is None
+            or _HASH.fullmatch(sent_sha256) is None
+            or verdict_shown not in _VERDICT_WORDS
+            or files < 1
+        ):
+            raise ForgeRefused("invalid", f"{what} can't be pushed as it is stored")
+        if repo is None or repo.status != "registered":
+            raise ForgeRefused(
+                "repo_removed", f"repository {assignment.repo} is not registered (any more)"
+            )
+        if repo.revision != approval.repo_revision:
+            raise ForgeRefused(
+                "registration_changed",
+                f"repository {assignment.repo} was registered again since {what} was "
+                "approved: it is another registration, and nothing of this one is pushed",
+            )
+        if not repo.config.sandbox:
+            raise ForgeRefused(
+                "not_sandbox",
+                f"repository {assignment.repo} is not marked as the sandbox: until the "
+                "founder decides whose identity pushes and which rule protects the base "
+                "branch (ADR-0022, decision 4), only the sandbox repository is pushed",
+            )
+        if remote is None or not remote.linked_to(repo):
+            raise ForgeRefused(
+                "not_linked", f"no GitHub repository is linked to repository {assignment.repo}"
+            )
+        if (remote.owner, remote.name, remote.token_env) != (
+            shown.owner,
+            shown.name,
+            shown.token_env,
+        ):
+            raise ForgeRefused(
+                "link_changed",
+                f"the GitHub repository linked to {assignment.repo} is not the one that was "
+                "shown: nothing was sent. Look at it again",
+            )
+        branch = push_branch(assignment_id)
+        if before is None:
+            connection.execute(
+                _SQL_INSERT_PUSH,
+                (
+                    *key,
+                    remote.slug,
+                    branch,
+                    approval.base_commit,
+                    approval.base_branch,
+                    patch_sha256,
+                    files,
+                    verdict_shown,
+                    sent_sha256,
+                    _stamp(now),
+                ),
+            )
+        else:
+            same = (
+                before.remote,
+                before.branch,
+                before.base_commit,
+                before.base_branch,
+                before.patch_sha256,
+                before.sent_sha256,
+            ) == (
+                remote.slug,
+                branch,
+                approval.base_commit,
+                approval.base_branch,
+                patch_sha256,
+                sent_sha256,
+            )
+            if not same:
+                raise ForgeRefused(
+                    "patch_changed",
+                    f"a push of {what} was started before, to {before.remote}, and what "
+                    "would be sent now is not what was started then: nothing was sent. A "
+                    "push goes on only as it was begun",
+                )
+            if before.attempts >= MAX_PUSH_ATTEMPTS:
+                raise ForgeRefused(
+                    "too_many_attempts",
+                    f"the push of {what} was started {before.attempts} times: nothing was "
+                    "sent. `vanthor forge assign cancel` ends the assignment",
+                )
+            connection.execute(_SQL_PUSH_AGAIN, key)
+        started = _get_push(connection, scope, assignment_id)
+        if started is None or started.status != "started":  # pragma: no cover
+            raise ForgeRefused("failed", f"the push of {what} could not be recorded")
+        append_record(
+            connection,
+            scope,
+            AuditEntry(
+                type=FORGE_PUSH_STARTED,
+                actor=actor,
+                data={
+                    "assignment": assignment_id,
+                    "repo": assignment.repo,
+                    "github": remote.slug,
+                    "branch": branch,
+                    "base_commit": approval.base_commit,
+                    "base_branch": approval.base_branch,
+                    "files": started.files,
+                    "patch_sha256": started.patch_sha256,
+                    "sent_sha256": started.sent_sha256,
+                    "verdict_shown": started.verdict_shown,
+                    "attempt": started.attempts,
+                    "confirmation": confirmation,
+                },
+            ),
+            now,
+        )
+        return started
+
+    def fail_push(
+        self,
+        scope: Scope,
+        assignment_id: str,
+        *,
+        reason: PushFailure,
+        step: str,
+        http_status: int = 0,
+        actor: str,
+    ) -> None:
+        """Record that an attempt of a push that was started did not
+        finish (``forge.push.failed``): one word for why, which step, and
+        the HTTP status if there was one. **Never what GitHub answered**:
+        that is text from outside. The push stays ``started`` and the
+        assignment ``ready``: ``forge push`` goes on from there. Changes
+        nothing for a push that is not started."""
+        if (
+            reason not in PUSH_FAILURES
+            or _STEP.fullmatch(step) is None
+            or _ASSIGNMENT_ID.fullmatch(assignment_id) is None
+        ):
+            return
+        key = (scope.user_id, scope.workspace_id, assignment_id)
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            if connection.execute(_SQL_PUSH_FAILED, (reason, *key)).rowcount != 1:
+                return
+            append_record(
+                connection,
+                scope,
+                AuditEntry(
+                    type=FORGE_PUSH_FAILED,
+                    actor=actor,
+                    data={
+                        "assignment": assignment_id,
+                        "reason": reason,
+                        "step": step,
+                        **({"http_status": http_status} if 100 <= http_status <= 599 else {}),
+                    },
+                ),
+                now,
+            )
+
+    def finish_push(
+        self,
+        scope: Scope,
+        assignment_id: str,
+        *,
+        commit: str,
+        pull_number: int,
+        pull_draft: bool,
+        pull_opened: bool,
+        actor: str,
+    ) -> Push:
+        """Record the outcome of a push that was started, and move the
+        assignment from ``ready`` to ``pushed``, in one write with
+        ``forge.pushed`` and ``forge.pr.opened``. ``cli/forge.py`` is the
+        one caller, after GitHub answered. Raises :class:`StorageError`
+        when there is no started push of an assignment that is ready:
+        nothing is recorded as pushed that was not started."""
+        if _GIT_SHA.fullmatch(commit) is None or not 0 < pull_number < 2**31:
+            raise StorageError("a push is recorded with a commit and a pull request's number")
+        key = (scope.user_id, scope.workspace_id, assignment_id)
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            before = _get_push(connection, scope, assignment_id)
+            if before is None or before.status != "started":
+                raise StorageError(f"no push of assignment {assignment_id} was started")
+            done = connection.execute(
+                _SQL_PUSH_DONE,
+                (commit, pull_number, int(pull_draft), int(pull_opened), _stamp(now), *key),
+            ).rowcount
+            moved = connection.execute(_SQL_PUSHED, key).rowcount
+            if done != 1 or moved != 1:
+                # Raising undoes both: a push is not recorded as done for
+                # an assignment that is not ready any more (cancelled
+                # while the calls were under way).
+                raise StorageError(
+                    f"assignment {assignment_id} is not ready any more: its push was not "
+                    "recorded as done"
+                )
+            stored = _get_push(connection, scope, assignment_id)
+            if stored is None:  # pragma: no cover - written under this lock
+                raise StorageError(f"the push of assignment {assignment_id} disappeared")
+            append_record(
+                connection,
+                scope,
+                AuditEntry(
+                    type=FORGE_PUSHED,
+                    actor=actor,
+                    data={
+                        "assignment": assignment_id,
+                        "github": stored.remote,
+                        "branch": stored.branch,
+                        "commit": commit,
+                        "base_commit": stored.base_commit,
+                        "files": stored.files,
+                        "patch_sha256": stored.patch_sha256,
+                        "sent_sha256": stored.sent_sha256,
+                        "verdict_shown": stored.verdict_shown,
+                        "attempts": stored.attempts,
+                    },
+                ),
+                now,
+            )
+            append_record(
+                connection,
+                scope,
+                AuditEntry(
+                    type=FORGE_PR_OPENED,
+                    actor=actor,
+                    data={
+                        "assignment": assignment_id,
+                        "github": stored.remote,
+                        "number": pull_number,
+                        "draft": pull_draft,
+                        # False: found there already, not opened by this
+                        # attempt (an earlier one's, or a person's).
+                        "opened": pull_opened,
+                    },
+                ),
+                now,
+            )
+            return stored
 
     # ================================================================ assignments
     def get_assignment(self, scope: Scope, assignment_id: str) -> Assignment | None:
@@ -3019,6 +3615,60 @@ def _get_review(connection: Connection, scope: Scope, assignment_id: str) -> Rev
             shown_sha256=cells[14] or "",
             created_at=_moment(cells[15], what),
             settled_at=_optional_moment(cells[16], what),
+        )
+    except ValueError as exc:
+        raise StorageError(f"{what} is not valid and can't be used") from exc
+
+
+def _get_remote(connection: Connection, scope: Scope, name: str) -> Remote | None:
+    row = connection.execute(_SQL_GET_REMOTE, (scope.user_id, scope.workspace_id, name)).fetchone()
+    if row is None:
+        return None
+    what = f"the stored GitHub link of repository {name}"
+    try:
+        cells = _cells(tuple(row))
+        return Remote(
+            repo=name,
+            repo_revision=cells[0],  # type: ignore[arg-type]  # validated by the model
+            owner=cells[1],  # type: ignore[arg-type]
+            name=cells[2],  # type: ignore[arg-type]
+            token_env=cells[3],  # type: ignore[arg-type]
+            status=cells[4],  # type: ignore[arg-type]
+            created_at=_moment(cells[5], what),
+            updated_at=_moment(cells[6], what),
+        )
+    except ValueError as exc:
+        raise StorageError(f"{what} is not valid and can't be used") from exc
+
+
+def _get_push(connection: Connection, scope: Scope, assignment_id: str) -> Push | None:
+    row = connection.execute(
+        _SQL_GET_PUSH, (scope.user_id, scope.workspace_id, assignment_id)
+    ).fetchone()
+    if row is None:
+        return None
+    what = f"the stored push of assignment {assignment_id}"
+    try:
+        cells = _cells(tuple(row))
+        return Push(
+            assignment_id=assignment_id,
+            status=cells[0],  # type: ignore[arg-type]  # validated by the model
+            remote=cells[1],  # type: ignore[arg-type]
+            branch=cells[2],  # type: ignore[arg-type]
+            base_commit=cells[3],  # type: ignore[arg-type]
+            base_branch=cells[4],  # type: ignore[arg-type]
+            patch_sha256=cells[5],  # type: ignore[arg-type]
+            files=int(cells[6] or ""),
+            verdict_shown=cells[7] or "",
+            sent_sha256=cells[8],  # type: ignore[arg-type]
+            attempts=int(cells[9] or ""),
+            last_failure=cells[10] or "",
+            commit=cells[11] or "",
+            pull_number=int(cells[12] or "0"),
+            pull_draft=int(cells[13] or "0") == 1,
+            pull_opened=int(cells[14] or "0") == 1,
+            started_at=_moment(cells[15], what),
+            finished_at=_optional_moment(cells[16], what),
         )
     except ValueError as exc:
         raise StorageError(f"{what} is not valid and can't be used") from exc

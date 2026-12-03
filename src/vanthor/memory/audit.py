@@ -184,6 +184,25 @@ FORGE_REVIEW_QUEUED = "forge.review.queued"
 FORGE_REVIEW_SKIPPED = "forge.review.skipped"
 FORGE_REVIEW_SHOWN = "forge.review.shown"
 FORGE_REVIEW_VERDICT = "forge.review.verdict"
+# v0.7 slice 5: the push (ADR-0022, sections 7, 11 and 20). GitHub is the
+# first external system VANTHOR writes to, and a push the first audited
+# action whose effect is outside the database. A person linked a GitHub
+# repository to a registration, or took the link away
+# (``forge.repo.github``: the names, and the NAME of the variable the token
+# is read from, never a value). ``forge.push.started`` is the intent,
+# written after a person's yes and **before the first request**: the
+# assignment, the branch, the base commit, the number of files, the
+# SHA-256 of the change set, the verdict word that was shown, a digest of
+# what is sent. ``forge.pushed`` and ``forge.pr.opened`` are the outcome,
+# in one write: the commit, and the pull request's number.
+# ``forge.push.failed`` is an attempt that did not finish: one word for
+# why and the step, never what GitHub answered. "Started and never
+# recorded as pushed" is a state a person can see.
+FORGE_REPO_GITHUB = "forge.repo.github"
+FORGE_PUSH_STARTED = "forge.push.started"
+FORGE_PUSH_FAILED = "forge.push.failed"
+FORGE_PUSHED = "forge.pushed"
+FORGE_PR_OPENED = "forge.pr.opened"
 
 
 class _Frozen(BaseModel):
