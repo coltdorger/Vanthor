@@ -1006,6 +1006,72 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 19",
         ),
     ),
+    # v0.7 slice 6 (ADR-0022, section 21): what CI on GitHub came to for a
+    # pushed commit, and the fix rounds of an assignment. Founder decision
+    # 1 (2026-11-26): tests run on GitHub's CI only, and VANTHOR reads the
+    # result.
+    #
+    # * ``forge_checks``: one row per assignment and round (0: the first
+    #   push), written by ``forge sync``: the commit, one word for how its
+    #   workflow runs had ended, counts, how the pull request and the
+    #   branch were found, and ``failure``: what CI reported, **text from
+    #   outside**, cleaned of secrets, plain ASCII, at most 8,000
+    #   characters. A later sync of the same commit rewrites the row.
+    # * ``forge_rounds``: one row per fix round a person started: the
+    #   commit CI failed on (the parent of the round's commit), the
+    #   coder's task, and the commit the round's push made, once it has.
+    #
+    # **Two tables, and no column of an existing one changes**: the stage,
+    # the review and the push of a fix round are written into the rows the
+    # first round made (``forge_stages``, ``forge_reviews``,
+    # ``forge_pushes``), by statements that name what they replace. A
+    # version 19 database is read as it is, and has no CI result and no
+    # fix round, which is true of it (sqlite_agents.READABLE_VERSIONS).
+    Migration(
+        version=20,
+        name="forge: CI results of a pushed commit, and fix rounds",
+        statements=(
+            """
+            CREATE TABLE forge_checks (
+                user_id        TEXT NOT NULL,
+                workspace_id   TEXT NOT NULL,
+                assignment_id  TEXT NOT NULL,
+                round          INTEGER NOT NULL CHECK (round >= 0),
+                commit_sha     TEXT NOT NULL,
+                outcome        TEXT NOT NULL,
+                runs           INTEGER NOT NULL DEFAULT 0,
+                failed_runs    INTEGER NOT NULL DEFAULT 0,
+                pending_runs   INTEGER NOT NULL DEFAULT 0,
+                failed_jobs    INTEGER NOT NULL DEFAULT 0,
+                pull_state     TEXT NOT NULL DEFAULT '',
+                branch_state   TEXT NOT NULL DEFAULT '',
+                failure        TEXT NOT NULL DEFAULT '',
+                failure_sha256 TEXT NOT NULL DEFAULT '',
+                log_word       TEXT NOT NULL DEFAULT '',
+                reads          INTEGER NOT NULL DEFAULT 1,
+                read_at        TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, assignment_id, round)
+            )
+            """,
+            """
+            CREATE TABLE forge_rounds (
+                user_id        TEXT NOT NULL,
+                workspace_id   TEXT NOT NULL,
+                assignment_id  TEXT NOT NULL,
+                round          INTEGER NOT NULL CHECK (round >= 1),
+                parent_commit  TEXT NOT NULL,
+                pull_number    INTEGER NOT NULL,
+                failure_sha256 TEXT NOT NULL,
+                task_id        TEXT NOT NULL,
+                pushed_commit  TEXT NOT NULL DEFAULT '',
+                created_at     TEXT NOT NULL,
+                created_by     TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (user_id, workspace_id, assignment_id, round)
+            )
+            """,
+            "PRAGMA user_version = 20",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

@@ -8,6 +8,31 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Added
 
+- **`vanthor forge sync ID` and `vanthor forge fix ID`: CI results are read from GitHub,
+  and a failure can start a fix round** (v0.7 slice 6, ADR-0022, section 21, with
+  decisions 124 to 138). **VANTHOR runs no test**: the repository's CI does, on GitHub,
+  and `forge sync`, typed by a person, reads how the workflow runs of the pushed commit
+  ended (passed, failed, not finished, none found) and records it
+  (`forge.checks.read`). It makes GET calls only, asks no question, and no worker,
+  model or schedule can cause it. CI is read through GitHub's Actions API, which the
+  sandbox's fine-grained token can use with the `Actions: read` it already has: **no
+  new token permission** (the check runs API can't be read by a fine-grained token at
+  all). `--logs` also fetches the end of up to three failed jobs' logs, from GitHub's
+  log storage: a second host, on a short allowlist, contacted by a module that never
+  holds the token. **What CI reported is untrusted text**: it is cleaned of this
+  machine's secrets, made plain ASCII, scrubbed of credential shapes, cut to 8,000
+  characters and printed only as data. `forge fix` (gate 3b) shows that text and asks
+  (`--yes` needs its `--sha256`), then queues one more task for the coder, with the
+  text as delimited data and the same file tools and gates as before. After the
+  review, `forge push` adds **one more commit to the same branch and pull request**,
+  whose only parent is the commit pushed before, with one new call (`PATCH` on
+  `refs/heads/vanthor/...`, always `force: false`). At most three fix rounds. A push
+  that was started and never recorded is settled by `forge sync`, by reading only.
+  New states `checks_failed` and `checks_passed`, shown by `forge show` and `forge
+  assign show`. Migration 20 (`forge_checks`, `forge_rounds`) adds two tables and
+  changes none: a version 19 database is still read by every command that only looks.
+  `VANTHOR_FORGE_RUNS` is still off by default, and `forge fix` needs it on. Tested
+  against a fake GitHub only.
 - **`vanthor forge push ID`: a ready assignment's change set becomes one commit and one
   draft pull request on GitHub** (v0.7 slice 5, ADR-0022, section 20, with decisions 101
   to 116). Founder decisions 2 and 3 (2026-12-01): yes, on the private repository

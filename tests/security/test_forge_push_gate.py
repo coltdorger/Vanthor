@@ -103,8 +103,10 @@ def calls_of(tree: ast.AST, name: str) -> list[ast.Call]:
 # ================================================================ what can be called
 def test_the_calls_forge_can_make_are_this_list_and_no_other():
     """Adding a call fails here until the list, this test and the ADR
-    (section 20.4) agree. There is no PATCH, PUT or DELETE on it: nothing
-    on GitHub can be changed in place, merged or deleted."""
+    (sections 20.4 and 21.2) agree. There is no PUT or DELETE on it:
+    nothing on GitHub can be merged or deleted. Slice 6 added three reads
+    of GitHub Actions and the one PATCH: a branch under ``vanthor/`` moved
+    forward to a fix round's commit, never forced (the test after this)."""
     assert github.CALLS == (
         ("GET", "/repos/{owner}/{repo}"),
         ("GET", "/repos/{owner}/{repo}/git/ref/heads/{branch}"),
@@ -116,19 +118,54 @@ def test_the_calls_forge_can_make_are_this_list_and_no_other():
         ("POST", "/repos/{owner}/{repo}/git/refs"),
         ("GET", "/repos/{owner}/{repo}/pulls?head={owner}:{branch}&state=all&per_page=10"),
         ("POST", "/repos/{owner}/{repo}/pulls"),
+        ("GET", "/repos/{owner}/{repo}/actions/runs?head_sha={sha}&per_page=30"),
+        ("GET", "/repos/{owner}/{repo}/actions/runs/{run}/jobs?filter=latest&per_page=50"),
+        ("GET", "/repos/{owner}/{repo}/actions/jobs/{job}/logs"),
+        ("PATCH", "/repos/{owner}/{repo}/git/refs/heads/{branch}"),
     )
-    assert {method for method, _path in github.CALLS} == {"GET", "POST"}
+    assert {method for method, _path in github.CALLS} == {"GET", "POST", "PATCH"}
+    # Everything of GitHub Actions is read: no run is started, cancelled or
+    # run again, and no workflow is dispatched.
+    assert [method for method, path in github.CALLS if "/actions" in path] == ["GET"] * 3
+    assert [path for method, path in github.CALLS if method == "PATCH"] == [
+        "/repos/{owner}/{repo}/git/refs/heads/{branch}"
+    ]
+    # No call of the check runs API: a fine-grained personal access token
+    # can't read it (decision 124), and the token has `Actions: read`.
+    assert not [path for _method, path in github.CALLS if "check" in path or "status" in path]
     assert github.HOST == "api.github.com" and github.PORT == 443
 
 
 def test_the_module_has_no_word_for_a_merge_a_force_or_a_delete():
-    words = strings(tree_of("forge/github.py"))
+    tree = tree_of("forge/github.py")
+    words = strings(tree)
     for word in words:
-        assert word not in {"PATCH", "PUT", "DELETE", "force", "merge_method", "auto_merge"}, word
+        assert word not in {"PUT", "DELETE", "merge_method", "auto_merge"}, word
         for part in ("/merge", "/merges", "/reviews", "/requested_reviewers", "/labels"):
             assert part not in word, word
-        for part in ("/assignees", "/comments", "/dispatches", "/actions", "/hooks", "/keys"):
+        for part in ("/assignees", "/comments", "/dispatches", "/hooks", "/keys"):
             assert part not in word, word
+        for part in ("/rerun", "/cancel", "/approve", "/check-runs", "/check-suites", "/statuses"):
+            assert part not in word, word
+        # Of GitHub Actions: the three reads of the list, as they are there.
+        if "/actions" in word:
+            assert ("GET", word) in github.CALLS, word
+    # Slice 6, the one PATCH: in the one function that moves a branch, and
+    # `force` is said once in the whole module, as the constant False.
+    assert words.count("PATCH") == 2  # the list, and the call
+    mover = function(tree, "move_branch")
+    assert "PATCH" in strings(mover) and calls_of(mover, "_pushable")
+    forced = [
+        value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Dict)
+        for key, value in zip(node.keys, node.values, strict=True)
+        if isinstance(key, ast.Constant) and key.value == "force"
+    ]
+    assert words.count("force") == 1 and len(forced) == 1
+    assert isinstance(forced[0], ast.Constant) and forced[0].value is False
+    assert any(node is forced[0] for node in ast.walk(mover))
+    assert len(calls_of(tree, "move_branch")) == 1
     # Every path the code builds starts with the repository it was made for.
     paths = [word for word in words if word.startswith("/") and word != "/"]
     assert paths and all(word.startswith("/repos/") for word in paths), paths
@@ -189,19 +226,36 @@ def test_the_branch_of_a_push_is_made_from_the_assignments_id_and_nothing_else()
 def test_only_the_forge_command_reaches_github():
     """The worker, the runtime, the tools and the agents don't import the
     module that speaks to GitHub, and nothing in ``forge/`` but that
-    module opens a connection."""
+    module (and, slice 6, the one that reads a log from GitHub's log
+    storage) opens a connection."""
+    speaking = {"forge/github.py", "forge/github_logs.py"}
     users = sorted(
         name
         for name, tree in modules().items()
-        if name != "forge/github.py"
-        and {"vanthor.forge.github", "vanthor.forge.github.push"} & imported(tree)
+        if name not in speaking
+        and {"vanthor.forge.github", "vanthor.forge.github_logs", "vanthor.forge.github.push"}
+        & (imported(tree) | {"vanthor.forge." + n for n in imported(tree) if "." not in n})
     )
-    assert users == ["cli/forge.py"]
+    # `forge/ci.py` takes a type of the client (a failed job) and makes
+    # text of it: it has no client and opens nothing.
+    assert users == ["cli/forge.py", "forge/ci.py"]
+    assert imported(tree_of("forge/ci.py")) & {
+        "vanthor.forge.github." + name for name in dir(github)
+    } == {"vanthor.forge.github.FailedJob"}
     for name, tree in modules().items():
-        if name.startswith("forge/") and name != "forge/github.py":
+        if name.startswith("forge/") and name not in speaking:
             assert not {"http", "http.client", "ssl", "socket", "urllib.request"} & imported(tree)
-    # And the store's steps of a push are called by that command only.
-    for step in ("start_push", "finish_push", "fail_push", "link_github"):
+    # And the store's steps of a push, of a look at CI and of a fix round
+    # are called by that command only.
+    for step in (
+        "start_push",
+        "finish_push",
+        "fail_push",
+        "link_github",
+        "record_checks",
+        "fail_sync",
+        "start_fix",
+    ):
         callers = sorted(
             name
             for name, tree in modules().items()
@@ -210,16 +264,21 @@ def test_only_the_forge_command_reaches_github():
         assert callers == ["cli/forge.py"], step
 
 
-def test_the_transport_is_built_in_one_place_and_only_a_push_asks_for_it():
+def test_the_transport_is_built_in_one_place_and_only_a_push_or_a_sync_asks_for_it():
     cli = tree_of("cli/forge.py")
     assert len(calls_of(cli, "HttpsTransport")) == 1
     assert calls_of(function(cli, "_github_transport"), "HttpsTransport")
-    assert len(calls_of(cli, "_github_transport")) == 1
-    assert calls_of(function(cli, "_push"), "_github_transport")
-    assert len(calls_of(cli, "GitHubClient")) == 1
+    # Two commands a person types: `forge push` and (slice 6) `forge sync`.
+    assert len(calls_of(cli, "_github_transport")) == 2
+    assert len(calls_of(cli, "GitHubClient")) == 2
+    for command in ("_push", "_sync"):
+        assert len(calls_of(function(cli, command), "_github_transport")) == 1, command
+        assert len(calls_of(function(cli, command), "GitHubClient")) == 1, command
     for name, tree in modules().items():
         if name not in {"cli/forge.py", "forge/github.py"}:
             assert not calls_of(tree, "HttpsTransport") and not calls_of(tree, "GitHubClient")
+        if name not in {"cli/forge.py", "forge/github_logs.py"}:
+            assert not calls_of(tree, "HttpsLogFetcher"), name
 
 
 def test_the_transport_verifies_tls_and_goes_nowhere_but_the_one_host():
@@ -234,7 +293,11 @@ def test_the_transport_verifies_tls_and_goes_nowhere_but_the_one_host():
     # The host is the constant: not an argument, not a setting, and never
     # a Location header.
     assert isinstance(made.args[0], ast.Name) and made.args[0].id == "HOST"
-    assert "location" not in [word.lower() for word in strings(tree)]
+    # Slice 6 reads one Location header, the address of a job's log, in
+    # one function, which returns it as text: this module never connects
+    # to it, and no redirect is followed (the one connection above).
+    assert [word.lower() for word in strings(tree)].count("location") == 1
+    assert "location" in strings(function(tree, "log_address"))
 
 
 def test_every_read_of_an_answer_is_held_to_the_requests_deadline():
@@ -301,8 +364,11 @@ def test_the_token_is_read_in_one_function_called_once_at_a_push():
     inside = function(cli, "_token_source")
     assert any(node is reads[0] for node in ast.walk(inside))
     assert len(calls_of(inside, "read_variable")) == len(calls_of(cli, "read_variable")) == 1
-    assert len(calls_of(cli, "_token_source")) == 1
-    assert calls_of(function(cli, "_push"), "_token_source")
+    # Once at a push and (slice 6) once at a sync: the two commands that
+    # speak to GitHub. `forge fix`, `forge show` and the worker never.
+    assert len(calls_of(cli, "_token_source")) == 2
+    for command in ("_push", "_sync"):
+        assert len(calls_of(function(cli, command), "_token_source")) == 1, command
     assert "getenv" not in (SRC / "cli" / "forge.py").read_text(encoding="utf-8")
 
 
@@ -369,19 +435,148 @@ def test_a_push_asks_then_records_the_intent_then_calls_github():
     assert order == sorted(order)
     for once in ("_confirmed(", "writer.start_push(", "github.push(", "writer.finish_push("):
         assert body.count(once) == 1, once
-    # Nothing is asked of GitHub by any other function of the command.
+    # Nothing is asked of GitHub by any other function of the command but
+    # (slice 6) `forge sync` and the helper it settles a started push
+    # with, which only read. A helper that builds what a push would send
+    # names the client's types and asks nothing.
     cli = tree_of("cli/forge.py")
+    uses: dict[str, set[str]] = {}
     for node in ast.walk(cli):
-        if isinstance(node, ast.FunctionDef) and node.name not in {"_push", "_github_transport"}:
+        if isinstance(node, ast.FunctionDef):
             for call in ast.walk(node):
-                if isinstance(call, ast.Attribute) and isinstance(call.value, ast.Name):
-                    assert call.value.id != "github" or call.attr in {"Transport"}, node.name
+                if (
+                    isinstance(call, ast.Attribute)
+                    and isinstance(call.value, ast.Name)
+                    and call.value.id == "github"
+                    and call.attr not in {"Transport", "GitHubError", "FileToPush", "PushPlan"}
+                ):
+                    uses.setdefault(node.name, set()).add(call.attr)
+    assert uses == {
+        "_github_transport": {"HttpsTransport"},
+        "_push_plan": {"texts"},
+        "_push": {"GitHubClient", "push"},
+        "_sync": {"GitHubClient", "read_checks", "read_logs"},
+        "_settle": {"GitHubClient", "find_pushed"},
+    }
+    # `_settle` names the client as the type of an argument and makes none.
+    assert not calls_of(function(cli, "_settle"), "GitHubClient")
 
 
-def test_a_pushed_assignment_goes_nowhere_but_cancelled():
-    assert TRANSITIONS["pushed"] == {"cancelled"}
+def test_a_sync_only_reads_and_never_asks_and_records_what_it_read():
+    """Slice 6 (section 21): `forge sync` is typed by a person, reads, and
+    writes one audit record after. Nothing it calls of the client can
+    change anything on GitHub."""
+    tree = tree_of("forge/github.py")
+    writes = {"create_blob", "create_tree", "create_commit", "create_branch", "open_draft"}
+    writes.add("move_branch")
+    methods = {
+        node.name: {
+            constant.value
+            for call in calls_of(node, "_call") + calls_of(node, "_send")
+            for constant in ast.walk(call)
+            if isinstance(constant, ast.Constant) and constant.value in {"GET", "POST", "PATCH"}
+        }
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+    }
+    assert {name for name, sent in methods.items() if sent - {"GET"}} == writes
+    reading = ("read_checks", "read_logs", "find_pushed", "_read_base", "_open_pull")
+    for name in reading:
+        asked = {
+            node.attr
+            for node in ast.walk(function(tree, name))
+            if isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "client"
+        }
+        assert asked and not asked & writes, name
+        assert not calls_of(function(tree, name), "push"), name
+    source = inspect.getsource(forge_cli._sync)
+    body = source[source.index('"""', source.index('"""') + 3) :]
+    # No question: typing the command is the consent, and it changes
+    # nothing on GitHub.
+    assert "_confirmed(" not in body and "github.push(" not in body
+    assert body.index("_token_source(") < body.index("github.GitHubClient(")
+    assert body.index("github.read_checks(") < body.index("writer.record_checks(")
+    # The log's host is asked only behind the flag a person typed.
+    assert body.count("_log_fetcher(") == 1
+    guarded = [
+        node
+        for node in ast.walk(function(tree_of("cli/forge.py"), "_sync"))
+        if isinstance(node, ast.If) and calls_of(node, "_log_fetcher")
+    ]
+    assert guarded and all("args.logs" in ast.unparse(node.test) for node in guarded[-1:])
+    assert any(ast.unparse(node.test).startswith("args.logs and") for node in guarded)
+
+
+def test_a_log_is_fetched_without_the_token_from_githubs_log_storage_only():
+    from vanthor.forge import github_logs
+
+    tree = tree_of("forge/github_logs.py")
+    words = [word.lower() for word in strings(tree)]
+    for word in words:
+        for part in ("authorization", "bearer", "token", "cookie", "api.github.com"):
+            assert part not in word, word
+    # The hosts are these two suffixes, each with its leading dot: a host
+    # that only ends in the same letters is not one of them.
+    assert github_logs.LOG_HOST_SUFFIXES == (
+        ".actions.githubusercontent.com",
+        ".blob.core.windows.net",
+    )
+    source = inspect.getsource(github_logs.HttpsLogFetcher)
+    assert "ssl.create_default_context()" in source
+    for word in ("_create_unverified_context", "CERT_NONE", "check_hostname", "set_tunnel"):
+        assert word not in source, word
+    (made,) = calls_of(tree, "HTTPSConnection")
+    assert "HTTPConnection(" not in source and "443" in ast.unparse(made)
+    # One request, a GET, and no redirect is followed from there.
+    requests = calls_of(tree, "request")
+    assert len(requests) == 1 and ast.unparse(requests[0].args[0]) == "'GET'"
+    assert "location" not in words
+    names = [p for p in inspect.signature(github_logs.HttpsLogFetcher.fetch).parameters]
+    assert names == ["self", "address"]
+    # The client's token is not something this module can import.
+    assert imported(tree) & {"vanthor.forge.github.GitHubClient", "vanthor.forge.github"} == {
+        "vanthor.forge.github"
+    }
+    for name in ("GitHubClient", "HttpsTransport", "push", "find_pushed"):
+        assert f"vanthor.forge.github.{name}" not in imported(tree), name
+
+
+def test_a_fix_round_is_started_by_a_person_and_speaks_to_nobody():
+    """Slice 6: `forge fix` reads what `forge sync` stored. It holds no
+    token and makes no request, and it asks before it queues a task."""
+    cli = tree_of("cli/forge.py")
+    fix = function(cli, "_fix")
+    for name in ("_token_source", "_github_transport", "_log_fetcher", "GitHubClient"):
+        assert not calls_of(fix, name), name
+    source = inspect.getsource(forge_cli._fix)
+    body = source[source.index('"""', source.index('"""') + 3) :]
+    assert "settings.forge_runs" in body
+    order = [body.index("_print_data("), body.index("_confirmed("), body.index(".start_fix(")]
+    assert order == sorted(order) and body.count(".start_fix(") == 1
+    # The worker never starts one: a round follows a person's command.
+    for name in ("cli/worker.py", "cli/forge_run.py", "runtime/loop.py"):
+        path = SRC / name
+        if path.exists():
+            text = path.read_text(encoding="utf-8")
+            assert "start_fix" not in text and "record_checks" not in text, name
+
+
+def test_a_pushed_assignment_goes_on_only_by_what_a_person_read_or_started():
+    # Slice 6: after a push, the states of what `forge sync` read. Back to
+    # work only from a failed CI result (`forge fix`), and to `pushed`
+    # again only by a push or a later look.
+    assert TRANSITIONS["pushed"] == {"checks_failed", "checks_passed", "cancelled"}
+    assert TRANSITIONS["checks_failed"] == {"working", "checks_passed", "pushed", "cancelled"}
+    assert TRANSITIONS["checks_passed"] == {"checks_failed", "pushed", "cancelled"}
     assert "pushed" in TRANSITIONS["ready"]
-    assert [state for state, after in TRANSITIONS.items() if "pushed" in after] == ["ready"]
+    assert [state for state, after in TRANSITIONS.items() if "working" in after] == [
+        "plan_ready",
+        "checks_failed",
+    ]
+    # Nothing leads to `merged`: VANTHOR has no such state and no such call.
+    assert "merged" not in TRANSITIONS and not any("merged" in to for to in TRANSITIONS.values())
 
 
 def test_no_model_is_given_a_tool_that_pushes():

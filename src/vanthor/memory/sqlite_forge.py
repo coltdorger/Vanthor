@@ -104,7 +104,9 @@ from vanthor.memory.audit import (
     FORGE_ASSIGNMENT_CANCELLED,
     FORGE_ASSIGNMENT_CREATED,
     FORGE_BASE_CHECKED,
+    FORGE_CHECKS_READ,
     FORGE_FILE_WRITTEN,
+    FORGE_FIX_QUEUED,
     FORGE_PATCH_EXPORTED,
     FORGE_PLAN_APPROVED,
     FORGE_PLAN_READY,
@@ -123,16 +125,20 @@ from vanthor.memory.audit import (
     FORGE_REVIEW_VERDICT,
     FORGE_STAGE_COMPLETED,
     FORGE_STAGE_FAILED,
+    FORGE_SYNC_FAILED,
     NO_EXECUTION,
     AuditEntry,
     arguments_digest,
     canonical_json,
 )
 from vanthor.memory.forge import (
+    CHECK_OUTCOMES,
     FILE_TOOLS,
     GIT_SHA_PATTERN,
+    LOG_WORDS,
     MAX_DRAFT_ASSIGNMENTS,
     MAX_FILE_BYTES,
+    MAX_FIX_ROUNDS,
     MAX_PUSH_ATTEMPTS,
     MAX_WRITES,
     NO_VERDICT,
@@ -151,7 +157,9 @@ from vanthor.memory.forge import (
     AssignmentConfig,
     AssignmentStatus,
     Change,
+    Checks,
     FileRefused,
+    FixRound,
     ForgeRepo,
     InvalidRow,
     PendingWrite,
@@ -167,6 +175,7 @@ from vanthor.memory.forge import (
     StageName,
     ToolRefusal,
     WriteAnswer,
+    fix_objective,
     may_move,
     paths_overlap,
     plan_hash,
@@ -175,6 +184,7 @@ from vanthor.memory.forge import (
     requirement_hash,
     requirement_text,
     sandbox_withdrawn,
+    why_not_failure,
     why_not_github,
     why_not_plan,
     why_not_requirement,
@@ -183,9 +193,11 @@ from vanthor.memory.forge import (
     working_objective,
     write_refusal,
 )
+from vanthor.memory.knowledge import content_hash
 from vanthor.memory.sqlite import DEFAULT_BUSY_TIMEOUT_SECONDS, Connection, SQLiteDatabase
 from vanthor.memory.sqlite_agents import (
     CHANGES_VERSION,
+    CHECKS_VERSION,
     FORGE_VERSION,
     PUSH_VERSION,
     REVIEWS_VERSION,
@@ -474,7 +486,7 @@ _OBJECTIVE_TOKEN_BYTES = 8
 _STATES = frozenset(
     {
         *("draft", "approved", "planning", "plan_ready", "working", "reviewing", "ready"),
-        *("pushed", "failed"),
+        *("pushed", "checks_failed", "checks_passed", "failed"),
     }
 )
 # The error code of a task whose run the ledger refused for its
@@ -521,7 +533,7 @@ _SQL_INSERT_CHANGE = (
 FORGE_ACTOR = "forge"
 # What a ``forge.refused`` record may say was refused, beside a file
 # tool's name: an approval of a requirement, of a plan, a run, an export.
-_REFUSED_WHAT = frozenset({"approve", "plan", "run", "export", "push"})
+_REFUSED_WHAT = frozenset({"approve", "plan", "run", "export", "push", "sync", "fix"})
 
 # ---------------------------------------------------------------- the push (slice 5)
 _SQL_REMOTE_COLUMNS = (
@@ -593,6 +605,114 @@ _SQL_PUSHED = (
 # The words a push's row may say were shown as the verdict (section 10,
 # gate 3): the three of a check, and the two that are no verdict.
 _VERDICT_WORDS = frozenset({"accepted", "rejected", "unsure", NO_VERDICT, NOT_FULLY_SHOWN})
+
+# ---------------------------------------------------------------- CI and fix rounds (slice 6)
+_SQL_CHECKS_COLUMNS = (
+    "CAST(round AS BLOB), CAST(commit_sha AS BLOB), CAST(outcome AS BLOB), "
+    "CAST(runs AS BLOB), CAST(failed_runs AS BLOB), CAST(pending_runs AS BLOB), "
+    "CAST(failed_jobs AS BLOB), CAST(pull_state AS BLOB), CAST(branch_state AS BLOB), "
+    "CAST(failure AS BLOB), CAST(failure_sha256 AS BLOB), CAST(log_word AS BLOB), "
+    "CAST(reads AS BLOB), CAST(read_at AS BLOB)"
+)
+# What was last read about the commit pushed last: the newest round's row.
+_SQL_GET_CHECKS = (
+    f"SELECT {_SQL_CHECKS_COLUMNS} FROM forge_checks "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? ORDER BY round DESC LIMIT 1"
+)
+# One row per assignment and round. A later sync of the same round's
+# commit rewrites what was read and counts the read.
+_SQL_INSERT_CHECKS = (
+    "INSERT INTO forge_checks "
+    "(user_id, workspace_id, assignment_id, round, commit_sha, outcome, runs, failed_runs, "
+    "pending_runs, failed_jobs, pull_state, branch_state, failure, failure_sha256, log_word, "
+    "reads, read_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?) "
+    "ON CONFLICT (user_id, workspace_id, assignment_id, round) DO UPDATE SET "
+    "commit_sha = excluded.commit_sha, outcome = excluded.outcome, runs = excluded.runs, "
+    "failed_runs = excluded.failed_runs, pending_runs = excluded.pending_runs, "
+    "failed_jobs = excluded.failed_jobs, pull_state = excluded.pull_state, "
+    "branch_state = excluded.branch_state, failure = excluded.failure, "
+    "failure_sha256 = excluded.failure_sha256, log_word = excluded.log_word, "
+    "reads = forge_checks.reads + 1, read_at = excluded.read_at"
+)
+# What was read becomes the assignment's state. Each statement names the
+# state it sets and the states it leaves: only the three a sync moves
+# between, so an assignment that was cancelled or is in a fix round
+# meanwhile is not touched.
+_SQL_CHECKS_FAILED = (
+    "UPDATE forge_assignments SET status = 'checks_failed' "
+    "WHERE user_id = ? AND workspace_id = ? AND id = ? AND status IN ('pushed', 'checks_passed')"
+)
+_SQL_CHECKS_PASSED = (
+    "UPDATE forge_assignments SET status = 'checks_passed' "
+    "WHERE user_id = ? AND workspace_id = ? AND id = ? AND status IN ('pushed', 'checks_failed')"
+)
+_SQL_CHECKS_OPEN = (
+    "UPDATE forge_assignments SET status = 'pushed' "
+    "WHERE user_id = ? AND workspace_id = ? AND id = ? "
+    "AND status IN ('checks_failed', 'checks_passed')"
+)
+_SQL_ROUND_COLUMNS = (
+    "CAST(round AS BLOB), CAST(parent_commit AS BLOB), CAST(pull_number AS BLOB), "
+    "CAST(failure_sha256 AS BLOB), CAST(task_id AS BLOB), CAST(pushed_commit AS BLOB), "
+    "CAST(created_at AS BLOB), CAST(created_by AS BLOB)"
+)
+_SQL_LIST_ROUNDS = (
+    f"SELECT {_SQL_ROUND_COLUMNS} FROM forge_rounds "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? ORDER BY round LIMIT ?"
+)
+# The one statement that makes a fix round: with the coder's task.
+_SQL_INSERT_ROUND = (
+    "INSERT INTO forge_rounds "
+    "(user_id, workspace_id, assignment_id, round, parent_commit, pull_number, failure_sha256, "
+    "task_id, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+# The commit a round's push made, written once.
+_SQL_ROUND_PUSHED = (
+    "UPDATE forge_rounds SET pushed_commit = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? AND round = ? "
+    "AND pushed_commit = ''"
+)
+# The one move a fix round begins with. It names the state it leaves.
+_SQL_FIX_WORKING = (
+    "UPDATE forge_assignments SET status = 'working' "
+    "WHERE user_id = ? AND workspace_id = ? AND id = ? AND status = 'checks_failed'"
+)
+# A fix round's stage is written into the row the first round made, with
+# the new task and with nothing of the old run's look at the checkout:
+# the new task's first run reads it again. Never the planning stage: a
+# plan is written once.
+_SQL_STAGE_AGAIN = (
+    "UPDATE forge_stages SET task_id = ?, checked_at = NULL, checked_run = 0, created_at = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? AND stage = ? "
+    "AND stage IN ('working', 'reviewing')"
+)
+# And its review into the review's row, every column: nothing of the
+# earlier verdict stays. Not for the work task the row is already about.
+_SQL_REVIEW_AGAIN = (
+    "UPDATE forge_reviews SET reviewer = ?, task_id = ?, work_task_id = ?, verdict_token = ?, "
+    "outcome = ?, why_none = ?, created_at = ?, settled_at = ?, shown_run = 0, "
+    "shown_files = 0, total_files = 0, shown_chars = 0, shown_sha256 = '', verdict = '', "
+    "parsed = 0, fully_shown = 0, reason = '', detail = '' "
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? AND work_task_id != ?"
+)
+# The intent of a fix round's push: the row of the push before it, which
+# names that push's commit, becomes ``started`` with what is sent now.
+# The pull request's columns stay: it is the same pull request.
+_SQL_PUSH_ROUND = (
+    "UPDATE forge_pushes SET status = 'started', patch_sha256 = ?, files = ?, "
+    "verdict_shown = ?, sent_sha256 = ?, attempts = 1, last_failure = '', commit_sha = '', "
+    "started_at = ?, finished_at = NULL "
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? AND status = 'pushed' "
+    "AND commit_sha = ?"
+)
+# How many rows of the change set one task wrote.
+_SQL_TASK_WROTE = (
+    "SELECT COUNT(*) FROM forge_changes "
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? AND task_id = ?"
+)
+_CHECK_STATES = frozenset({"pushed", "checks_failed", "checks_passed"})
+_PULL_STATES = frozenset({"open", "closed", "merged", "unknown"})
+_BRANCH_STATES = frozenset({"same", "moved", "gone"})
 _GIT_SHA = re.compile(GIT_SHA_PATTERN[1:-1])
 _STEP = re.compile(r"[a-z_]{1,32}")
 
@@ -611,6 +731,13 @@ def plan_hmac(key: bytes, text: str) -> str:
     A plan is a model's text and never in the log, and its plain hash is
     the value that approves it."""
     return arguments_digest(key, {"forge_plan": text})
+
+
+def failure_hmac(key: bytes, text: str) -> str:
+    """What an audit record holds of what CI reported: an HMAC under the
+    audit key. The text is output of code that ran elsewhere, and never
+    in the log."""
+    return arguments_digest(key, {"forge_ci_failure": text})
 
 
 def requirement_hmac(key: bytes, text: str) -> str:
@@ -1190,7 +1317,15 @@ class SQLiteForgeStore:
         except StorageError as exc:
             raise ForgeRefused("invalid", exc.message) from exc
         approval = assignment.approval
-        if assignment.status == "pushed" or (before is not None and before.status == "pushed"):
+        # Slice 6: a fix round that has not been pushed yet. Its push goes
+        # on from the push before it, as one more commit on the branch.
+        try:
+            fix = _open_round(_rounds(connection, scope, assignment_id))
+        except StorageError as exc:
+            raise ForgeRefused("invalid", exc.message) from exc
+        if assignment.status in _CHECK_STATES or (
+            before is not None and before.status == "pushed" and fix is None
+        ):
             raise ForgeRefused("already_pushed", f"{what} was pushed already: nothing was sent")
         if assignment.status != "ready" or not may_move(assignment.status, "pushed"):
             raise ForgeRefused(
@@ -1240,7 +1375,44 @@ class SQLiteForgeStore:
                 "shown: nothing was sent. Look at it again",
             )
         branch = push_branch(assignment_id)
-        if before is None:
+        if fix is not None and (
+            before is None
+            or (before.status == "pushed" and before.commit != fix.parent_commit)
+            or before.pull_number != fix.pull_number
+        ):
+            raise ForgeRefused(
+                "invalid",
+                f"fix round {fix.round} of {what} does not follow the push that is stored: "
+                "nothing was sent",
+            )
+        if before is not None and before.status == "pushed":
+            # The first attempt of a fix round's push. To the same
+            # repository, branch and base as the push before it, with
+            # another patch: a commit that changes nothing is not made.
+            if (before.remote, before.branch, before.base_commit, before.base_branch) != (
+                remote.slug,
+                branch,
+                approval.base_commit,
+                approval.base_branch,
+            ):
+                raise ForgeRefused(
+                    "link_changed",
+                    f"{what} was pushed to {before.remote}, and that is not where it would "
+                    "be pushed now: nothing was sent",
+                )
+            if patch_sha256 == before.patch_sha256:
+                raise ForgeRefused(
+                    "nothing_new",
+                    f"the change set of {what} is the one that is pushed already: its fix "
+                    "round changed nothing, and nothing was sent",
+                )
+            moved = connection.execute(
+                _SQL_PUSH_ROUND,
+                (patch_sha256, files, verdict_shown, sent_sha256, _stamp(now), *key, before.commit),
+            ).rowcount
+            if moved != 1:  # pragma: no cover - read under this lock
+                raise ForgeRefused("failed", f"the push of {what} could not be recorded")
+        elif before is None:
             connection.execute(
                 _SQL_INSERT_PUSH,
                 (
@@ -1308,6 +1480,11 @@ class SQLiteForgeStore:
                     "verdict_shown": started.verdict_shown,
                     "attempt": started.attempts,
                     "confirmation": confirmation,
+                    **(
+                        {}
+                        if fix is None
+                        else {"round": fix.round, "parent_commit": fix.parent_commit}
+                    ),
                 },
             ),
             now,
@@ -1382,6 +1559,18 @@ class SQLiteForgeStore:
             before = _get_push(connection, scope, assignment_id)
             if before is None or before.status != "started":
                 raise StorageError(f"no push of assignment {assignment_id} was started")
+            fix = _open_round(_rounds(connection, scope, assignment_id))
+            if fix is not None and (
+                pull_number != fix.pull_number
+                or commit == fix.parent_commit
+                or connection.execute(_SQL_ROUND_PUSHED, (commit, *key, fix.round)).rowcount != 1
+            ):
+                # A fix round's commit is on the pull request the first
+                # push opened, and is not the commit it follows.
+                raise StorageError(
+                    f"what was pushed is not fix round {fix.round} of assignment "
+                    f"{assignment_id}: its push was not recorded as done"
+                )
             done = connection.execute(
                 _SQL_PUSH_DONE,
                 (commit, pull_number, int(pull_draft), int(pull_opened), _stamp(now), *key),
@@ -1415,10 +1604,19 @@ class SQLiteForgeStore:
                         "sent_sha256": stored.sent_sha256,
                         "verdict_shown": stored.verdict_shown,
                         "attempts": stored.attempts,
+                        **(
+                            {}
+                            if fix is None
+                            else {"round": fix.round, "parent_commit": fix.parent_commit}
+                        ),
                     },
                 ),
                 now,
             )
+            if fix is not None:
+                # No pull request was opened: the commit is on the one
+                # the first push opened.
+                return stored
             append_record(
                 connection,
                 scope,
@@ -1439,6 +1637,491 @@ class SQLiteForgeStore:
                 now,
             )
             return stored
+
+    # ================================================================ CI results and fix rounds
+    def get_checks(self, scope: Scope, assignment_id: str) -> Checks | None:
+        """What ``forge sync`` last read about the newest round of an
+        assignment that has such a row, or None. A database from before
+        migration 20 has none. Raises :class:`StorageError` for a row
+        that can't be read. **Whether it is about the commit that is
+        pushed now is the caller's to compare** (``commit``): after a fix
+        round's push and before the next sync it is not."""
+        with self._database.transaction(write=False) as connection:
+            if readable_version(self._database, connection) < CHECKS_VERSION:
+                return None
+            return _get_checks(connection, scope, assignment_id)
+
+    def list_rounds(self, scope: Scope, assignment_id: str) -> tuple[FixRound, ...]:
+        """The fix rounds of an assignment, oldest first. Raises
+        :class:`StorageError` for a row that can't be read."""
+        with self._database.transaction(write=False) as connection:
+            if readable_version(self._database, connection) < CHECKS_VERSION:
+                return ()
+            return _rounds(connection, scope, assignment_id)
+
+    def record_checks(
+        self,
+        scope: Scope,
+        assignment_id: str,
+        *,
+        commit: str,
+        outcome: str,
+        runs: int,
+        failed_runs: int,
+        pending_runs: int,
+        failed_jobs: int,
+        pull_state: str,
+        branch_state: str,
+        failure: str = "",
+        log_word: str = "",
+        actor: str,
+        digest_key: bytes | None = None,
+    ) -> Checks:
+        """Record what a person's ``forge sync`` read about the pushed
+        commit of an assignment (``forge.checks.read``), and move the
+        assignment to the state that says it: ``checks_failed``,
+        ``checks_passed``, or ``pushed`` for results that are not all in
+        or not there. One write. ``cli/forge.py`` is the one caller,
+        after GitHub answered.
+
+        Every argument but ``failure`` is a number or a word of a fixed
+        set, and is refused otherwise. ``failure`` is **text from
+        outside**, cleaned and cut by the caller; the store holds it to
+        plain ASCII of at most 8,000 characters and stores it only with
+        ``failed``. The audit record has its length and a keyed digest,
+        never the text.
+
+        Under the write lock the assignment must be in one of the three
+        states a sync moves between, with a push that is recorded as done
+        **for this commit**: a result is never stored for a commit that
+        is not the one pushed last. Raises :class:`ForgeRefused` (with a
+        ``forge.refused`` record), or :class:`StorageError` for an
+        assignment that does not exist or an argument that is not valid.
+        """
+        if (
+            _GIT_SHA.fullmatch(commit) is None
+            or outcome not in CHECK_OUTCOMES
+            or pull_state not in _PULL_STATES
+            or branch_state not in _BRANCH_STATES
+            or log_word not in LOG_WORDS
+            or any(type(n) is not int for n in (runs, failed_runs, pending_runs, failed_jobs))
+            or min(runs, failed_runs, pending_runs, failed_jobs) < 0
+            or max(runs, failed_runs, pending_runs, failed_jobs) >= 2**31
+        ):
+            raise StorageError("a CI result is recorded with a commit, words and counts")
+        if outcome != "failed":
+            failure = ""
+        elif not failure:
+            # A failure a person can't be shown can't be approved for a
+            # fix round: the caller always has at least the names.
+            raise StorageError("a failed CI result is recorded with what CI reported")
+        problem = why_not_failure(failure)
+        if problem is not None:
+            raise StorageError(f"what CI reported {problem}: it was not stored")
+        key = (scope.user_id, scope.workspace_id, assignment_id)
+        refusal: ForgeRefused | None = None
+        stored: Checks | None = None
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            state = connection.execute(_SQL_ASSIGNMENT_STATE, key).fetchone()
+            if state is None or _ASSIGNMENT_ID.fullmatch(assignment_id) is None:
+                raise StorageError(f"there is no assignment {assignment_id} for {scope}")
+            what = f"assignment {assignment_id}"
+            try:
+                with self._database.step(connection):
+                    try:
+                        status = _shown(state[0])
+                        push = _get_push(connection, scope, assignment_id)
+                        rounds = _rounds(connection, scope, assignment_id)
+                    except StorageError as exc:
+                        raise ForgeRefused("invalid", exc.message) from exc
+                    if (
+                        status not in _CHECK_STATES
+                        or push is None
+                        or push.status != "pushed"
+                        or _open_round(rounds) is not None
+                    ):
+                        raise ForgeRefused(
+                            "not_pushed",
+                            f"{what} is {status}: there is no pushed commit of it whose CI "
+                            "result could be recorded",
+                        )
+                    if push.commit != commit:
+                        raise ForgeRefused(
+                            "commit_changed",
+                            f"what was read is about commit {commit[:12]}, and that is not "
+                            f"the commit of {what} that is pushed now: nothing was recorded",
+                        )
+                    digest = content_hash(failure) if failure else ""
+                    connection.execute(
+                        _SQL_INSERT_CHECKS,
+                        (
+                            *key,
+                            len(rounds),
+                            commit,
+                            outcome,
+                            runs,
+                            failed_runs,
+                            pending_runs,
+                            failed_jobs,
+                            pull_state,
+                            branch_state,
+                            failure,
+                            digest,
+                            log_word,
+                            _stamp(now),
+                        ),
+                    )
+                    if outcome == "failed":
+                        connection.execute(_SQL_CHECKS_FAILED, key)
+                    elif outcome == "passed":
+                        connection.execute(_SQL_CHECKS_PASSED, key)
+                    else:
+                        connection.execute(_SQL_CHECKS_OPEN, key)
+                    stored = _get_checks(connection, scope, assignment_id)
+                    if stored is None or stored.commit != commit:  # pragma: no cover
+                        raise ForgeRefused("failed", f"the CI result of {what} was not stored")
+                    append_record(
+                        connection,
+                        scope,
+                        AuditEntry(
+                            type=FORGE_CHECKS_READ,
+                            actor=actor,
+                            data={
+                                "assignment": assignment_id,
+                                "github": push.remote,
+                                "commit": commit,
+                                "round": stored.round,
+                                "outcome": outcome,
+                                "runs": runs,
+                                "failed_runs": failed_runs,
+                                "pending_runs": pending_runs,
+                                "failed_jobs": failed_jobs,
+                                "pull_request": push.pull_number,
+                                "pull_state": pull_state,
+                                "branch_state": branch_state,
+                                "log": log_word or "not_asked",
+                                "failure_chars": len(failure),
+                                **(
+                                    {}
+                                    if digest_key is None or not failure
+                                    else {"failure_hmac_sha256": failure_hmac(digest_key, failure)}
+                                ),
+                            },
+                        ),
+                        now,
+                    )
+            except ForgeRefused as exc:
+                refusal = exc
+            except StorageError as exc:
+                refusal = ForgeRefused("failed", exc.message)
+            if refusal is not None:
+                _record_refusal(
+                    self._database,
+                    connection,
+                    scope,
+                    assignment_id,
+                    refusal.reason,
+                    actor,
+                    now,
+                    what="sync",
+                )
+        if refusal is not None or stored is None:
+            raise refusal or StorageError(f"the CI result of {assignment_id} was not stored")
+        return stored
+
+    def fail_sync(
+        self,
+        scope: Scope,
+        assignment_id: str,
+        *,
+        reason: str,
+        step: str,
+        http_status: int = 0,
+        actor: str,
+    ) -> None:
+        """Record that a ``forge sync`` contacted GitHub and read nothing
+        it could record (``forge.sync.failed``): one word for why, which
+        step, and the HTTP status if there was one. **Never what GitHub
+        answered.** Changes no row: the assignment and what was read
+        before stay as they are."""
+        if _ASSIGNMENT_ID.fullmatch(assignment_id) is None:
+            return
+        # A word or a step that is not one of the harness's own is not
+        # written as it was handed in, and the failure is still recorded.
+        if reason not in PUSH_FAILURES:
+            reason = "invalid_response"
+        if _STEP.fullmatch(step) is None:
+            step = "unknown"
+        key = (scope.user_id, scope.workspace_id, assignment_id)
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            if connection.execute(_SQL_ASSIGNMENT_STATE, key).fetchone() is None:
+                return
+            append_record(
+                connection,
+                scope,
+                AuditEntry(
+                    type=FORGE_SYNC_FAILED,
+                    actor=actor,
+                    data={
+                        "assignment": assignment_id,
+                        "reason": reason,
+                        "step": step,
+                        **({"http_status": http_status} if 100 <= http_status <= 599 else {}),
+                    },
+                ),
+                now,
+            )
+
+    def start_fix(
+        self,
+        scope: Scope,
+        assignment_id: str,
+        *,
+        expected_failure_sha256: str,
+        expected_coder_revision: str,
+        base_commit: str,
+        actor: str,
+        confirmation: str,
+        digest_key: bytes | None = None,
+    ) -> tuple[Assignment, FixRound]:
+        """Start a fix round of an assignment whose CI failed, by a
+        person's decision (gate 3b, ADR-0022 section 21): queue one more
+        task for the coder, with what CI reported as data.
+
+        ``expected_failure_sha256`` is the SHA-256 of the failure text the
+        person was shown, ``expected_coder_revision`` the coder as it was
+        printed, ``base_commit`` what the command read from the checkout
+        after the answer. Under the write lock:
+
+        * the assignment is ``checks_failed``, and the stored CI result
+          is ``failed``, has a text, and is about **the commit that is
+          pushed now**;
+        * that text has its stored hash and the hash that was shown (a
+          later sync replaces it, and a yes to an older text starts
+          nothing);
+        * fewer fix rounds were started than the approval's bound, which
+          is at most :data:`~vanthor.memory.forge.MAX_FIX_ROUNDS`;
+        * the registration is the one that was approved and is still
+          marked as the sandbox, the coder exists, is enabled and is as
+          it was shown, the checkout is at the approved commit, and the
+          cost limit is not reached.
+
+        Then the round's row, the coder's task, the working stage's row
+        (written over with the new task), the state ``working`` and
+        ``forge.fix.queued`` are one step. Raises :class:`ForgeRefused`
+        when a check fails: the step is undone and a ``forge.refused``
+        record says why. Raises :class:`StorageError` for an assignment
+        that does not exist.
+        """
+        refusal: ForgeRefused | None = None
+        started: tuple[Assignment, FixRound] | None = None
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            state = connection.execute(
+                _SQL_ASSIGNMENT_STATE, (scope.user_id, scope.workspace_id, assignment_id)
+            ).fetchone()
+            if state is None or _ASSIGNMENT_ID.fullmatch(assignment_id) is None:
+                raise StorageError(f"there is no assignment {assignment_id} for {scope}")
+            try:
+                with self._database.step(connection):
+                    started = self._start_fix(
+                        connection,
+                        scope,
+                        assignment_id,
+                        expected_failure_sha256=expected_failure_sha256,
+                        expected_coder_revision=expected_coder_revision,
+                        base_commit=base_commit,
+                        actor=actor,
+                        confirmation=confirmation,
+                        digest_key=digest_key,
+                        now=now,
+                    )
+            except ForgeRefused as exc:
+                refusal = exc
+            except StorageError as exc:
+                refusal = ForgeRefused("failed", exc.message)
+            if refusal is not None:
+                _record_refusal(
+                    self._database,
+                    connection,
+                    scope,
+                    assignment_id,
+                    refusal.reason,
+                    actor,
+                    now,
+                    what="fix",
+                )
+        if refusal is not None or started is None:
+            raise refusal or StorageError(f"no fix round of {assignment_id} was started")
+        return started
+
+    def _start_fix(
+        self,
+        connection: Connection,
+        scope: Scope,
+        assignment_id: str,
+        *,
+        expected_failure_sha256: str,
+        expected_coder_revision: str,
+        base_commit: str,
+        actor: str,
+        confirmation: str,
+        digest_key: bytes | None,
+        now: datetime,
+    ) -> tuple[Assignment, FixRound]:
+        what = f"assignment {assignment_id}"
+        nothing = "no fix round was started and nothing is written"
+        try:
+            assignment = _existing(connection, scope, assignment_id)
+            push = _get_push(connection, scope, assignment_id)
+            checks = _get_checks(connection, scope, assignment_id)
+            rounds = _rounds(connection, scope, assignment_id)
+            repo = _get_repo(connection, scope, assignment.repo)
+        except StorageError as exc:
+            raise ForgeRefused("invalid", exc.message) from exc
+        approval = assignment.approval
+        if (
+            assignment.status != "checks_failed"
+            or not may_move(assignment.status, "working")
+            or approval is None
+            or push is None
+            or push.status != "pushed"
+            or checks is None
+            or checks.outcome != "failed"
+            or not checks.failure
+            or checks.commit != push.commit
+            or checks.round != len(rounds)
+            or _open_round(rounds) is not None
+        ):
+            raise ForgeRefused(
+                "no_failure",
+                f"{what} is {assignment.status}: a fix round follows a `forge sync` that "
+                f"read a failed CI result for the commit that is pushed. {nothing}",
+            )
+        if (
+            _HASH.fullmatch(expected_failure_sha256) is None
+            or expected_failure_sha256 != checks.failure_sha256
+        ):
+            raise ForgeRefused(
+                "failure_changed",
+                f"what CI reported for {what} is not the text that was shown (another "
+                f"sha256): {nothing}. Look at it again",
+            )
+        number = len(rounds) + 1
+        if number > min(approval.narrowed().max_fix_rounds, MAX_FIX_ROUNDS):
+            raise ForgeRefused(
+                "too_many_rounds",
+                f"{what} has had its {len(rounds)} fix round(s): {nothing}. A person takes "
+                "the pull request from here, on GitHub",
+            )
+        if repo is None or repo.status != "registered":
+            raise ForgeRefused(
+                "repo_removed",
+                f"repository {assignment.repo} is not registered (any more): {nothing}",
+            )
+        if repo.revision != approval.repo_revision or repo.path != approval.checkout:
+            raise ForgeRefused(
+                "registration_changed",
+                f"the registration of repository {repo.name} is not the one {what} was "
+                f"approved with: {nothing}",
+            )
+        if not repo.config.sandbox:
+            # Decision 101: what a fix round writes is for a push, and only
+            # the sandbox is pushed from. The failure text came from there.
+            raise ForgeRefused(
+                "not_sandbox",
+                f"repository {assignment.repo} is not marked as the sandbox: {nothing}",
+            )
+        coder_name = assignment.config.roles.coder
+        try:
+            coder = _get_agent(connection, scope, coder_name)
+        except StorageError as exc:
+            raise ForgeRefused("invalid", exc.message) from exc
+        if coder is None or coder.status != "enabled":
+            raise ForgeRefused(
+                "agent_unavailable",
+                f"agent {coder_name} (the coder of {what}) "
+                + ("does not exist" if coder is None else "is disabled")
+                + f": {nothing}",
+            )
+        if coder.revision != expected_coder_revision:
+            raise ForgeRefused(
+                "agents_changed",
+                f"agent {coder_name} (the coder of {what}) was changed since it was shown: "
+                f"{nothing}. Look at it again",
+            )
+        if base_commit != approval.base_commit:
+            raise ForgeRefused(
+                "checkout_moved",
+                f"the checkout of repository {repo.name} is not at commit "
+                f"{approval.base_commit[:12]}, which {what} was approved at: {nothing}",
+            )
+        if _limit_reached(connection, scope, assignment_id):
+            raise ForgeRefused(
+                "cost_limit",
+                f"the cost limit of {what} is reached by what its runs have cost so far: {nothing}",
+            )
+        key = (scope.user_id, scope.workspace_id, assignment_id)
+        if connection.execute(_SQL_FIX_WORKING, key).rowcount != 1:  # pragma: no cover
+            raise ForgeRefused("no_failure", f"{what} is not waiting for a fix round")
+        working = _existing(connection, scope, assignment_id)
+        task_id = _queue_stage(
+            connection,
+            scope,
+            working,
+            "working",
+            coder,
+            fix_objective(
+                working, checks.failure, number, secrets.token_hex(_OBJECTIVE_TOKEN_BYTES)
+            ),
+            actor,
+            now,
+            again=True,
+        )
+        connection.execute(
+            _SQL_INSERT_ROUND,
+            (
+                *key,
+                number,
+                push.commit,
+                push.pull_number,
+                checks.failure_sha256,
+                task_id,
+                _stamp(now),
+                actor,
+            ),
+        )
+        found = _rounds(connection, scope, assignment_id)
+        if len(found) != number:  # pragma: no cover - written under this lock
+            raise ForgeRefused("failed", f"the fix round of {what} could not be recorded")
+        append_record(
+            connection,
+            scope,
+            AuditEntry(
+                type=FORGE_FIX_QUEUED,
+                actor=actor,
+                data={
+                    "assignment": assignment_id,
+                    "repo": assignment.repo,
+                    "round": number,
+                    "commit": push.commit,
+                    "pull_request": push.pull_number,
+                    "task": task_id,
+                    "coder": coder.id,
+                    "failure_chars": len(checks.failure),
+                    "confirmation": confirmation,
+                    **(
+                        {}
+                        if digest_key is None
+                        else {"failure_hmac_sha256": failure_hmac(digest_key, checks.failure)}
+                    ),
+                },
+            ),
+            now,
+        )
+        return working, found[-1]
 
     # ================================================================ assignments
     def get_assignment(self, scope: Scope, assignment_id: str) -> Assignment | None:
@@ -2052,6 +2735,10 @@ class SQLiteForgeStore:
                     # The coder answered and wrote nothing (every call may
                     # have been denied): not something to call ready.
                     failure = "no_changes"
+                elif _fix_wrote_nothing(connection, scope, assignment_id, stage.task_id):
+                    # The same for a fix round (slice 6): its coder wrote
+                    # no file, so there is nothing new to review or push.
+                    failure = "no_changes"
             if failure is None and _limit_reached(connection, scope, assignment_id):
                 # The stage did what it was for, and its runs took the
                 # last of what the assignment may cost (the one model call
@@ -2135,6 +2822,13 @@ class SQLiteForgeStore:
         stamp = _stamp(now)
         why: ReviewSkip = "failed"
         name = ""
+        # A fix round's work (slice 6): its review is written into the
+        # rows the first round's review left, which then say nothing of
+        # the earlier verdict.
+        try:
+            again = any(one.task_id == work.id for one in _rounds(connection, scope, assignment_id))
+        except StorageError:
+            again = False
         try:
             with self._database.step(connection):
                 why, name, reviewer = _who_reviews(connection, scope, assignment_id, work)
@@ -2154,20 +2848,14 @@ class SQLiteForgeStore:
                         # task the harness queues for another (ADR-0021,
                         # decision 18): one count, not a new one.
                         reviews=work,
+                        again=again
+                        and _get_stage(connection, scope, assignment_id, "reviewing") is not None,
                     )
-                    connection.execute(
-                        _SQL_INSERT_REVIEW,
-                        (
-                            *key,
-                            reviewer.id,
-                            task_id,
-                            work.id,
-                            new_verdict_token(),
-                            "",
-                            "",
-                            stamp,
-                            None,
-                        ),
+                    _write_review(
+                        connection,
+                        key,
+                        (reviewer.id, task_id, work.id, new_verdict_token(), "", "", stamp, None),
+                        again=again,
                     )
                     append_record(connection, scope, completed, now)
                     append_record(
@@ -2201,10 +2889,10 @@ class SQLiteForgeStore:
         try:
             with self._database.step(connection):
                 connection.execute(_SQL_WORK_READY, key)
-                connection.execute(
-                    _SQL_INSERT_REVIEW,
+                _write_review(
+                    connection,
+                    key,
                     (
-                        *key,
                         name if _NAME.fullmatch(name) else "",
                         "",
                         work.id,
@@ -2214,6 +2902,7 @@ class SQLiteForgeStore:
                         stamp,
                         stamp,
                     ),
+                    again=again,
                 )
                 append_record(connection, scope, completed, now)
                 append_record(connection, scope, skipped, now)
@@ -3686,9 +4375,12 @@ def _queue_stage(
     now: datetime,
     *,
     reviews: TaskRecord | None = None,
+    again: bool = False,
 ) -> str:
     """Queue the one task of a stage and store the stage's row, inside the
-    caller's step. The task is a row like every other (``insert_task``,
+    caller's step. ``again`` (slice 6, a fix round): the stage's row is
+    there from the round before, and is written over with the new task.
+    The task is a row like every other (``insert_task``,
     with ``task.enqueued``), for the agent the assignment names for the
     stage: queued by the person whose command approves, or (``reviews``,
     slice 4) by the harness in the chain of the task under review. The one
@@ -3720,11 +4412,123 @@ def _queue_stage(
             delegated_by=reviews,
             delegation={"reviews_assignment": assignment_id, "reviews_task": reviews.id},
         )
-    connection.execute(
-        _SQL_INSERT_STAGE,
-        (scope.user_id, scope.workspace_id, assignment_id, stage, task_id, _stamp(now)),
-    )
+    where = (scope.user_id, scope.workspace_id, assignment_id, stage)
+    if again:
+        if connection.execute(_SQL_STAGE_AGAIN, (task_id, _stamp(now), *where)).rowcount != 1:
+            raise ForgeRefused(
+                "invalid", f"assignment {assignment_id} has no {stage} stage to go on from"
+            )
+        return task_id
+    connection.execute(_SQL_INSERT_STAGE, (*where, task_id, _stamp(now)))
     return task_id
+
+
+def _write_review(
+    connection: Connection, key: tuple[str, str, str], values: tuple[object, ...], *, again: bool
+) -> None:
+    """Write a review's row: the reviewer, its task, the work's task, the
+    token, the outcome, why there is none, and the two moments. Inserted,
+    or (``again``: a fix round) written over the row of the review before
+    it, if there is one."""
+    reviewer, task_id, work_task, token, outcome, why, created, settled = values
+    if again and connection.execute(_SQL_GET_REVIEW, key).fetchone() is not None:
+        written = connection.execute(
+            _SQL_REVIEW_AGAIN,
+            (reviewer, task_id, work_task, token, outcome, why, created, settled, *key, work_task),
+        ).rowcount
+        if written != 1:
+            raise StorageError(f"the review of assignment {key[2]} could not be written again")
+        return
+    connection.execute(
+        _SQL_INSERT_REVIEW,
+        (*key, reviewer, task_id, work_task, token, outcome, why, created, settled),
+    )
+
+
+def _rounds(connection: Connection, scope: Scope, assignment_id: str) -> tuple[FixRound, ...]:
+    """The fix rounds of an assignment, oldest first. None in a database
+    from before migration 20. Raises :class:`StorageError` for a row that
+    can't be read."""
+    if connection.execute(_SQL_TABLE_EXISTS, ("forge_rounds",)).fetchone() is None:
+        return ()
+    rows = connection.execute(
+        _SQL_LIST_ROUNDS, (scope.user_id, scope.workspace_id, assignment_id, MAX_FIX_ROUNDS + 1)
+    ).fetchall()
+    what = f"a stored fix round of assignment {assignment_id}"
+    found = []
+    try:
+        for row in rows:
+            cells = _cells(tuple(row))
+            found.append(
+                FixRound(
+                    assignment_id=assignment_id,
+                    round=int(cells[0] or ""),
+                    parent_commit=cells[1],  # type: ignore[arg-type]  # validated by the model
+                    pull_number=int(cells[2] or ""),
+                    failure_sha256=cells[3],  # type: ignore[arg-type]
+                    task_id=cells[4],  # type: ignore[arg-type]
+                    pushed_commit=cells[5] or "",
+                    created_at=_moment(cells[6], what),
+                    created_by=cells[7] or "",
+                )
+            )
+    except ValueError as exc:
+        raise StorageError(f"{what} is not valid and can't be used") from exc
+    if [one.round for one in found] != list(range(1, len(found) + 1)):
+        raise StorageError(f"the stored fix rounds of assignment {assignment_id} are not valid")
+    return tuple(found)
+
+
+def _open_round(rounds: tuple[FixRound, ...]) -> FixRound | None:
+    """The fix round that was started and not pushed yet, or None."""
+    return rounds[-1] if rounds and not rounds[-1].pushed_commit else None
+
+
+def _fix_wrote_nothing(
+    connection: Connection, scope: Scope, assignment_id: str, task_id: str
+) -> bool:
+    """Whether ``task_id`` is the coder's task of a fix round and wrote no
+    row of the change set. A row that can't be read is "it wrote": what
+    follows (the review, the push's own comparison) still decides."""
+    try:
+        if not any(one.task_id == task_id for one in _rounds(connection, scope, assignment_id)):
+            return False
+    except StorageError:
+        return False
+    row = connection.execute(
+        _SQL_TASK_WROTE, (scope.user_id, scope.workspace_id, assignment_id, task_id)
+    ).fetchone()
+    return row is not None and int(row[0]) == 0
+
+
+def _get_checks(connection: Connection, scope: Scope, assignment_id: str) -> Checks | None:
+    row = connection.execute(
+        _SQL_GET_CHECKS, (scope.user_id, scope.workspace_id, assignment_id)
+    ).fetchone()
+    if row is None:
+        return None
+    what = f"the stored CI result of assignment {assignment_id}"
+    try:
+        cells = _cells(tuple(row))
+        return Checks(
+            assignment_id=assignment_id,
+            round=int(cells[0] or ""),
+            commit=cells[1],  # type: ignore[arg-type]  # validated by the model
+            outcome=cells[2],  # type: ignore[arg-type]
+            runs=int(cells[3] or "0"),
+            failed_runs=int(cells[4] or "0"),
+            pending_runs=int(cells[5] or "0"),
+            failed_jobs=int(cells[6] or "0"),
+            pull_state=cells[7] or "unknown",  # type: ignore[arg-type]
+            branch_state=cells[8] or "same",  # type: ignore[arg-type]
+            failure=cells[9] or "",
+            failure_sha256=cells[10] or "",
+            log_word=cells[11] or "",
+            reads=int(cells[12] or ""),
+            read_at=_moment(cells[13], what),
+        )
+    except ValueError as exc:
+        raise StorageError(f"{what} is not valid and can't be used") from exc
 
 
 def _get_stage(

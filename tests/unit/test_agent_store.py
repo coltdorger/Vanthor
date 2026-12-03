@@ -1034,6 +1034,10 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
         # and the push of a change set.
         "forge_remotes",
         "forge_pushes",
+        # And migration 20 (ADR-0022, slice 6): what CI said about a pushed
+        # commit, and the fix rounds of an assignment.
+        "forge_checks",
+        "forge_rounds",
     ):
         connection.execute(f"DROP TABLE {table}")
     # And migration 10's column on the ledger, so that this is a version 6

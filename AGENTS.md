@@ -109,7 +109,10 @@ src/vanthor/
                   file of a checkout without following a link, the diff, and the
                   change set as a person is shown it. `github.py` (slice 5): the
                   only module that speaks to GitHub, through a literal list of
-                  calls, imported only by cli/forge.py for `vanthor forge push`.
+                  calls, imported only by cli/forge.py for `vanthor forge push`
+                  and (slice 6) `vanthor forge sync`. `github_logs.py`: fetches
+                  the end of a failed CI job's log from GitHub's log storage,
+                  without the token. `ci.py`: makes that text plain and cuts it.
                   The types and the store are in memory/, the commands in cli/forge.py,
                   what the worker does for an assignment's task in cli/forge_run.py
   runtime/        execution record, state machine, the agent loop (Core)
@@ -441,6 +444,31 @@ cleaned diff still has a line that cleaning took out of its whole text is not sh
 the diff as it is sent (`change_frame_chars`); the gutter follows every line break
 `str.splitlines` knows.
 
+Forge, slice 6 (ADR-0022, section 21): **VANTHOR runs no test. It reads what GitHub's CI
+reported, when a person typed `vanthor forge sync`.** A sync makes GET calls only and
+asks nothing of GitHub but to read: never add a call that starts, re-runs, cancels or
+approves a workflow run, and never let the worker, a tool, a model or a schedule cause a
+sync, a fix round or a push. CI is read through the Actions API (`/actions/runs`, a
+run's jobs, a job's log), because a fine-grained token can't read check runs: don't add
+a call that needs a permission the sandbox token does not have without the founder.
+**The one PATCH** moves a branch under `refs/heads/vanthor/` forward to a fix round's
+commit and is sent with `"force": False`, written once in the module: never force,
+never move another ref, and never write onto a branch that is not at the commit
+VANTHOR pushed last. **Everything CI reported is untrusted**, a log most of all: it is
+output of code a model wrote. Before it is stored, printed or put in a prompt it goes
+through the known-secret redaction, `ci.log_text` (plain ASCII), `ci.scrub` and the cut
+to `MAX_CI_FAILURE_CHARS`; print it only with `_print_data`, hand it to a model only
+through `fix_objective` (between token lines, as data), and never put it in an audit
+record, an exception or a commit message. A job's log is fetched by
+`forge/github_logs.py` only, behind `forge sync --logs`: **that module is never given
+the token or the client**, connects only to the host suffixes in `LOG_HOST_SUFFIXES`,
+and follows no redirect, and the signed address is a credential that is never printed
+or stored. A fix round is started only by `vanthor forge fix` (gate 3b: the failure
+text shown, `--yes` with its `--sha256`), gives the coder no tool, path or permission
+it did not have, and is pushed only by `forge push`, shown and asked like the first.
+`tests/security/test_forge_push_gate.py` pins all of this; change it, the list and the
+ADR together.
+
 Forge, slice 5 (ADR-0022, section 20): **VANTHOR writes to GitHub only when a person
 typed `vanthor forge push` and said yes.** `forge/github.py` is the only module that
 speaks to GitHub and is imported only by `cli/forge.py`; the worker, `cli/forge_run.py`,
@@ -448,14 +476,15 @@ the runtime, every tool and every agent name nothing of it, and no model can cau
 request. It uses `http.client` over verified TLS to the constant `api.github.com`,
 follows no redirect and uses no proxy (not `urllib`, which does both by default), and it
 can make the calls of the literal list `CALLS` and no other: **never add a call, a
-PATCH, PUT or DELETE, a merge, a force, a ref outside `refs/heads/vanthor/`, or a pull
+second PATCH, a PUT or DELETE, a merge, a force, a ref outside `refs/heads/vanthor/`, or a pull
 request that is not a draft, without changing the list, its test
 (`tests/security/test_forge_push_gate.py`) and the ADR together.** Everything GitHub
 answers is untrusted: check a field's shape before using it, build a URL you print or
 store from stored names, and store a word from `PUSH_FAILURES`, never GitHub's text.
 **The token**: a person names an environment variable (`forge repo github --token-env`,
 shaped `VANTHOR_..._TOKEN`), and only the name is stored. Its value is read in one
-function (`_token_source` in `cli/forge.py`), called once, by `forge push`: from the
+function (`_token_source` in `cli/forge.py`), called once by `forge push` and once by
+`forge sync`, and by nothing else: from the
 process environment, else from the one line of `.env` in the working directory that
 `config/envfile.read_variable` reads by hand (never a loader, never expanded, never from
 inside a checkout; `cli/forge.py` is its only caller). Never put the token, or anything

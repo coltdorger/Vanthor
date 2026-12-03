@@ -990,7 +990,8 @@ vanthor forge show ID | export ID --to FILE --sha256 HASH      as in 12.1
 - **A stage's run has the file tools and nothing else**, and the working stage is one task
   for the coder: no lead and no delegation yet.
 - **Final states.** `failed` only takes a cancel. `ready` takes a cancel or, since slice
-  5, a push (12.3), and `pushed` only a cancel. A failed assignment keeps its
+  5, a push (12.3). After `pushed` come the states of what a person's `forge sync`
+  read (12.4). A failed assignment keeps its
   checkout until a person cancels it.
 
 ### 12.3 The push: one command, ten calls (slice 5)
@@ -1019,9 +1020,10 @@ vanthor forge push ID                                                   a person
 - **One module, one caller.** `forge/github.py` is the only code that opens a connection
   to GitHub, and `cli/forge.py` the only module that imports it. The worker, the runtime,
   the tools and the agents name nothing of it: no model can cause a request.
-- **A list instead of a client library.** `CALLS` is a literal tuple of ten method and
-  path templates, and `_call` refuses anything else. There is no PATCH, PUT or DELETE on
-  it, so "can VANTHOR merge or force-push?" is answered by reading ten lines.
+- **A list instead of a client library.** `CALLS` is a literal tuple of method and
+  path templates, and `_call` refuses anything else. There is no PUT or DELETE on
+  it, and since slice 6 one PATCH that is always sent with `force: false` (12.4), so
+  "can VANTHOR merge or force-push?" is answered by reading fourteen lines.
 - **`http.client`, not `urllib`**: one host constant, verified TLS, no redirect followed,
   no proxy read from the environment. The transport is a protocol (`send`), and the tests
   put an in-process fake GitHub in its place: no test opens a socket.
@@ -1031,6 +1033,43 @@ vanthor forge push ID                                                   a person
   is exactly this commit, and a pull request that exists is recorded, never duplicated.
 - **The token crosses one layer.** `cli/forge.py` reads it and hands it to the client it
   builds; the store's methods have no parameter for it and the tables no column.
+
+### 12.4 CI results and fix rounds: read, never run (slice 6)
+
+```
+vanthor forge sync ID [--logs]                              a person, each time
+        cli/forge.py   checks, nothing contacted: pushed, the sandbox, linked, a token
+        forge/github.py   find_pushed(): a push that was started, found by reading only
+                          read_checks(): GET branch, pull request, workflow runs, failed jobs
+        forge/github_logs.py   only with --logs: GET the signed address, WITHOUT the token
+        forge/ci.py   plain ASCII, credential shapes removed, cut to 8,000 characters
+        memory/sqlite_forge.py   record_checks: forge_checks + the state
+                       + forge.checks.read   (or fail_sync: + forge.sync.failed, one word)
+
+vanthor forge fix ID                                        a person: gate 3b
+        cli/forge.py   shows the stored failure text, asks (--yes needs its --sha256)
+        memory/sqlite_forge.py   start_fix: checks_failed -> working, forge_rounds,
+                       the coder's task (fix_objective)   + forge.fix.queued
+vanthor agents run-due      the coder, then the reviewer: 12.2, unchanged
+vanthor forge push ID       12.3, with one more commit: parent = the commit pushed before,
+                            PATCH the ref with force: false, no new pull request
+```
+
+- **The dependency direction did not change.** `forge/ci.py` and `forge/github_logs.py`
+  sit beside `forge/github.py` and are called by `cli/forge.py` only. The worker and the
+  runtime learn of a fix round as they learn of any stage: a task in the queue.
+- **Reading and writing are apart.** A sync calls functions that only make GET calls,
+  and a test checks that by walking them. The one new write is in `push`, behind the
+  same question as before.
+- **The token and the log never meet.** The client holds the token and speaks to
+  `api.github.com`. The log fetcher holds a signed address and speaks to GitHub's log
+  storage. Neither module can do the other's job.
+- **Untrusted text has one path**: bytes, the known-secret redaction, `ci.log_text`,
+  `ci.scrub`, the cut, the store's own check, and then either `_print_data` (a person)
+  or `fix_objective` (the coder). Counts and words of fixed sets go everywhere else.
+- **A fix round is the same machinery walked again**: the coder's stage, the review,
+  the push. Their rows are written again, not added (ADR-0022, decision 134), which
+  is why migration 20 only adds `forge_checks` and `forge_rounds`.
 
 ## 13. Deliberately not built yet
 
@@ -1055,8 +1094,9 @@ knowledge, proposing the answer of the task a person queued, retention of decide
 proposals, a comparison of answers by meaning, the harness or a model resolving a conflict,
 agent templates, agent-to-agent messages, and delegation from `vanthor run`. From the v0.7 plan
 (ADR-0022): the reviewer's run, a lead that delegates coding steps, a second plan, a retry
-of a failed assignment, reading CI results and fix rounds (`forge sync`, slice 6), a push
+of a failed assignment, reading checks that are not GitHub Actions workflows, a push
 to any repository but the sandbox, a push from behind a proxy, and `forge repo update`.
 (The planner's and the coder's runs, the plan gate and the review are built and off by
-default: 12.2. The push and the draft pull request are built: 12.3.) Each has a home in the
+default: 12.2. The push and the draft pull request are built: 12.3. Reading CI results
+and fix rounds are built: 12.4.) Each has a home in the
 roadmap, and none of them requires changing the loop's contract.

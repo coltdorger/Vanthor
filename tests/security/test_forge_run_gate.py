@@ -867,7 +867,7 @@ def test_the_switch_is_asked_before_anything_of_an_assignment_is_built():
     assert inspect.getsource(forge_run).count("file_tools(") == 1
 
 
-def test_the_switch_is_read_in_the_four_places_and_set_in_none():
+def test_the_switch_is_read_in_these_places_and_set_in_none():
     readers = {}
     for path in sorted(SRC.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -878,7 +878,9 @@ def test_the_switch_is_read_in_the_four_places_and_set_in_none():
                 readers[relative] = readers.get(relative, 0) + 1
     # Naming a tool (policy), queueing the planner and approving a plan
     # (the command line), running a stage's task (the worker's helper).
-    assert readers == {"cli/policy.py": 1, "cli/forge.py": 2, "cli/forge_run.py": 1}
+    # And (slice 6) starting a fix round, the command line's third: with
+    # the switch off no coder's task is queued by any command.
+    assert readers == {"cli/policy.py": 1, "cli/forge.py": 3, "cli/forge_run.py": 1}
     # Nothing in the source sets the variable or defaults it to on.
     for path in sorted(SRC.rglob("*.py")):
         text = path.read_text(encoding="utf-8")

@@ -138,10 +138,19 @@ def kinds(db) -> list[str]:  # noqa: F811
 
 # ================================================================ the types
 def test_the_state_of_slice_5_and_the_one_move_into_it():
-    assert may_move("ready", "pushed") and TRANSITIONS["pushed"] == frozenset({"cancelled"})
+    assert may_move("ready", "pushed")
+    # Slice 6: what follows a push is what a person's `forge sync` read
+    # about the pushed commit, or a cancel.
+    assert TRANSITIONS["pushed"] == frozenset({"checks_failed", "checks_passed", "cancelled"})
     # Only out of `ready`: a change set that was not reviewed, or failed,
-    # or is still being written, is never pushed.
-    assert [state for state, to in TRANSITIONS.items() if "pushed" in to] == ["ready"]
+    # or is still being written, is never pushed. (The two states of a CI
+    # result lead back to `pushed` when a later look finds CI running
+    # again: the same commit, already pushed, and nothing is sent.)
+    assert [state for state, to in TRANSITIONS.items() if "pushed" in to] == [
+        "ready",
+        "checks_failed",
+        "checks_passed",
+    ]
     # A pushed assignment keeps its checkout (what follows is slice 6).
     assert "pushed" not in FREE_OF_CHECKOUT
     assert push_branch("fa_0123456789ab") == "vanthor/fa_0123456789ab"
@@ -212,7 +221,7 @@ def test_the_broker_removes_every_variable_of_that_shape_and_hands_it_to_no_plug
 
 # ================================================================ migration 19
 def test_migration_19_adds_two_tables_and_has_no_place_for_a_token():
-    assert LATEST_VERSION == 19 and PUSH_VERSION == 19 and {18, 19} <= READABLE_VERSIONS
+    assert LATEST_VERSION == 20 and PUSH_VERSION == 19 and {18, 19} <= READABLE_VERSIONS
     migration = MIGRATIONS[18]
     statements = [" ".join(s.split()) for s in migration.statements]
     assert migration.version == 19 and statements[-1] == "PRAGMA user_version = 19"
@@ -252,7 +261,7 @@ def test_a_look_at_a_version_18_database_finds_no_link_and_no_push(db, checkout,
     assert raw(db, "PRAGMA user_version") == [(18,)]
     assert raw(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name") == schema
     SQLiteForgeStore(db)
-    assert raw(db, "PRAGMA user_version") == [(19,)]
+    assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)]
     after = raw(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name")
     # Nothing that was there changed.
     assert [row for row in after if "forge_remotes" not in row[1] and "forge_pushes" not in row[1]]

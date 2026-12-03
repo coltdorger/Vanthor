@@ -260,7 +260,12 @@ OLDEST_READABLE_VERSION = 7
 # changed no column. A look at a version 18 database finds no linked GitHub
 # repository and no push, which is true of it: nothing could push before
 # the tables existed.
-READABLE_VERSIONS: frozenset[int] = frozenset({7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19})
+# Version 19 is read as it is too (ADR-0022, slice 6, section 21.8).
+# Migration 20 added two tables, ``forge_checks`` and ``forge_rounds``, and
+# changed no column. A look at a version 19 database finds no CI result and
+# no fix round, which is true of it: nothing read one before the tables
+# existed.
+READABLE_VERSIONS: frozenset[int] = frozenset({7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20})
 # The schema version from which a task can have been delegated.
 DELEGATION_VERSION = 11
 # The schema version from which a delegation can carry a deadline for
@@ -285,6 +290,9 @@ REVIEWS_VERSION = 18
 # The schema version from which a GitHub repository can be linked to a
 # registration and an assignment's change set pushed (ADR-0022, slice 5).
 PUSH_VERSION = 19
+# The schema version from which CI results of a pushed commit can be
+# stored and a fix round started (ADR-0022, slice 6).
+CHECKS_VERSION = 20
 _TASK_COLUMNS_BEFORE_8 = (
     "id, agent_id, objective, status, attempts, max_attempts, runs, available_at, created_at, "
     "updated_at, started_at, finished_at, lease_owner, lease_expires_at, execution_id, result, "

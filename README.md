@@ -69,6 +69,7 @@ demonstrated too:
 | `vanthor forge repo add sandbox --path ../forge-checkout --writable 'src/**'`, `vanthor forge assign create sandbox --title "..." --requirement-file req.md`, then `vanthor forge assign approve ID` | An engineering assignment is stored and approved by you, with the commit it starts from. **By default nothing runs from it** (v0.7: see below) |
 | `vanthor forge show ID`, then `vanthor forge export ID --to FILE --sha256 HASH` | The files written for an assignment, as a diff VANTHOR built, and that diff as a patch file for `git apply`. **By default nothing writes for an assignment** (v0.7: the planner and coder runs of slice 3 are off unless `VANTHOR_FORGE_RUNS` is set) |
 | `vanthor forge repo github sandbox --repo YOU/vanthor-forge-sandbox --token-env VANTHOR_SANDBOX_TOKEN`, then `vanthor forge push ID` | A ready assignment's change set becomes one commit on a new branch `vanthor/ID` and one **draft** pull request on that private GitHub repository, after you were shown all of it and said yes. Only for the repository you marked as the sandbox. VANTHOR can't merge. **Not yet tried against the real GitHub** (v0.7, slice 5) |
+| `vanthor forge sync ID`, and after a failure `vanthor forge fix ID` | Reads from GitHub how CI ended for the commit you pushed: passed, failed, not finished, or none. **VANTHOR runs no test itself.** If CI failed, `forge fix` shows you what it reported, asks, and gives the coder one more task with that text as data. `forge push ID` then adds one commit to the same pull request, never forced. At most three fix rounds (v0.7, slice 6) |
 | `vanthor audit list` and `vanthor audit verify` | Every policy decision, approval and policy change of this workspace, in a hash-chained log |
 
 ## Quick start
@@ -582,8 +583,8 @@ vanthor forge show ID                      # what it wrote, as a diff
 
   `forge push` makes one commit on a new branch `vanthor/ID`, whose parent is the commit
   you approved, and opens one **draft** pull request against the branch the checkout was
-  on. It can't merge, force, delete or touch any other branch: its code has ten calls,
-  and none of them does. Nothing is sent before your yes (`--yes` needs `--sha256`, the
+  on. It can't merge, force, delete or touch any other branch: its code has a short
+  pinned list of calls, and none of them does. Nothing is sent before your yes (`--yes` needs `--sha256`, the
   patch hash `forge show` prints), and the worker and the agents never see the token.
   **Only the repository you marked as the sandbox is pushed from**, and the GitHub
   repository must be private.
@@ -599,6 +600,27 @@ vanthor forge show ID                      # what it wrote, as a diff
   a Windows laptop is in ADR-0022, section 20.11, and the limits (no proxy, draft pull
   requests on a private repository may need a paid plan, nothing tried against the real
   GitHub yet) in 20.10.
+- **Tests run on GitHub, and VANTHOR reads the result** (slice 6, ADR-0022, section 21).
+  The sandbox repository needs a workflow that runs on `pull_request`, with no secret
+  in it. After a push:
+
+  ```bash
+  vanthor forge sync ID          # reads the CI result of the pushed commit, changes nothing
+  vanthor forge sync ID --logs   # also the end of the failed jobs' logs
+  vanthor forge fix ID           # after a failure: shows it, asks, queues the coder
+  vanthor agents run-due         # the coder, then the reviewer
+  vanthor forge push ID          # one more commit on the same branch and pull request
+  ```
+
+  `forge sync` only reads (the token's "Actions: read" is enough), asks no question,
+  and never starts or re-runs anything. `--logs` fetches the log from GitHub's log
+  storage, which is another host: the token is not sent there. **What CI reports is
+  text from outside your machine**, written by a workflow and by code a model wrote.
+  VANTHOR strips it to plain characters, removes what looks like a credential, keeps
+  at most 8,000 characters, and prints it only as data. A fix round gives the coder no
+  new tool and no new path. "PASSED" means the tests passed: the same model wrote
+  them, so read the pull request before you merge it. The step-by-step is in ADR-0022,
+  section 21.11, and the limits in 21.10.
 - **The first `policy allow` stores this workspace's policy.** From then on only what
   that policy names is allowed here, so check `vanthor policy show` if you use other
   tools.
