@@ -765,7 +765,14 @@ def test_a_row_of_the_change_set_is_inserted_and_never_changed():
         if name.startswith("_SQL_") and not name.endswith("_COLUMNS")
     }
     about = {name: sql for name, sql in statements.items() if "forge_changes" in sql}
-    assert sorted(about) == ["_SQL_CHANGE_SIZES", "_SQL_INSERT_CHANGE", "_SQL_LIST_CHANGES"]
+    # (`_SQL_TASK_WROTE`, slice 6, counts the rows one task wrote: a read.)
+    assert sorted(about) == [
+        "_SQL_CHANGE_SIZES",
+        "_SQL_INSERT_CHANGE",
+        "_SQL_LIST_CHANGES",
+        "_SQL_TASK_WROTE",
+    ]
+    assert about["_SQL_TASK_WROTE"].startswith("SELECT COUNT(*) FROM forge_changes ")
     assert about["_SQL_INSERT_CHANGE"].startswith(
         "INSERT INTO forge_changes (user_id, workspace_id, assignment_id, seq, "
     )

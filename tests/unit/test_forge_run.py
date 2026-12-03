@@ -165,7 +165,9 @@ def test_the_states_of_slice_3_and_the_moves_between_them():
     # (Slice 5 added the one move out of `ready` that is not a cancel: a
     # person's push. No stage's task leads there.)
     assert TRANSITIONS["ready"] == frozenset({"pushed", "cancelled"})
-    assert TRANSITIONS["pushed"] == frozenset({"cancelled"})
+    # (Slice 6 added what a person's `forge sync` reads about a pushed
+    # commit; `tests/unit/test_forge_ci.py` has those moves.)
+    assert TRANSITIONS["pushed"] == frozenset({"checks_failed", "checks_passed", "cancelled"})
     assert TRANSITIONS["cancelled"] == frozenset()
     # Every state of slice 3 holds its checkout (migration 15's index).
     assert frozenset({"draft", "cancelled"}) == FREE_OF_CHECKOUT
@@ -920,8 +922,19 @@ def test_a_stage_row_is_inserted_once_and_never_deleted():
         assert not statement.startswith("DELETE")
         if statement.startswith("UPDATE forge_stages"):
             # Written once, or (the run the checkout was read for) a
-            # number that only grows.
-            assert "IS NULL" in statement or statement.endswith("AND checked_run < ?")
+            # number that only grows, or (slice 6) the one statement that
+            # starts a stage again for a fix round a person began: only
+            # the two stages after the plan, never the planner's.
+            assert (
+                "IS NULL" in statement
+                or statement.endswith("AND checked_run < ?")
+                or (
+                    statement == _sql("_SQL_STAGE_AGAIN")
+                    and statement.endswith("AND stage IN ('working', 'reviewing')")
+                    and "plan" not in statement
+                )
+            )
+    assert source.count("_SQL_STAGE_AGAIN,") == 1
     # Text is read as bytes and checked, never as SQLite decodes it.
     assert "CAST(plan AS BLOB)" in _sql("_SQL_STAGE_COLUMNS")
 

@@ -35,7 +35,14 @@
   101 to 116 (101 and 114 are marked for the founder), and 117 to 123 from its review
   (20.12). **Decision 4 is still open**, and
   the code holds its "no": only the repository marked as the sandbox is pushed from
-  (decision 101). Slice 6 (CI results, fix rounds, `forge sync`) is not built.
+  (decision 101). **Slice 6 is built** (section 21, on `feat/v07-ci`): `vanthor forge
+  sync` reads the CI result of the pushed commit and never runs a test, `vanthor forge
+  fix` starts a fix round (at most three) and `vanthor forge push` adds its commit to
+  the same branch, never forced, with decisions 124 to 138 (**125 is marked for the
+  founder**: reading a job's log needs a second host). It needs no new token
+  permission (21.2). Its review added decisions 139 to 145 (21.12): the order in which
+  CI text is cleaned and cut, and a fix round only for a pull request that is still
+  open and still a draft. Slice 7 (the trial) is not built.
   `VANTHOR_FORGE_RUNS` is still off by default (decision 48).
 - **Deciders:** claude (the plan), founder (everything under "Decisions for the founder")
 
@@ -2959,6 +2966,441 @@ and "a timeout" by raising `TimeoutError` from a fake. Neither test could have f
 these, because both faults are in what the real libraries do between my code and the
 socket. The drip test uses a real socket on loopback for that reason.
 
+### 21. Slice 6 as built: CI results, `forge sync` and fix rounds
+
+Built on `feat/v07-ci`, on 2026-12-03, on top of slice 5. It is bound by the founder's
+decision 1 (2026-11-26: **tests run on GitHub CI only, never on this machine**), by
+decisions 2 and 3 (the sandbox repository and its fine-grained token), by decision 5
+(hosted providers for the sandbox only) and by decision 8 (every call to GitHub is
+caused by a person typing a command). Decision 4 is still open, so only the repository
+marked as the sandbox is read from and pushed to.
+
+What it adds, in one paragraph: after `forge push`, a person types `vanthor forge sync
+ID`. VANTHOR **reads** from GitHub how the workflow runs of the pushed commit ended, and
+records it: passed, failed, not finished, or none found. If CI failed, a person may type
+`vanthor forge fix ID`, is shown what CI reported, says yes, and the coder gets one more
+task with that text as data. It changes files in the same checkout through the same four
+file tools and the same gates, the reviewer looks at the whole change set again, and a
+person types `forge push ID` again, which adds **one more commit to the same branch**,
+never forced. At most three fix rounds.
+
+**What it does not add:** VANTHOR still runs no test, no command and no git. It starts,
+cancels and re-runs nothing on GitHub. It does not merge, mark a pull request ready,
+comment or review. Nothing happens on a schedule: the worker and the models can't cause
+a sync, a fix round or a push. `VANTHOR_FORGE_RUNS` is still off by default (decision
+48 is still the founder's).
+
+#### 21.1 Where the code is
+
+| File | What is in it |
+|---|---|
+| `src/vanthor/forge/github.py` | Three more reads and one more write on the literal list `CALLS` (21.2). `read_checks`, `read_logs`, `find_pushed`, and the fix round's half of `push` |
+| `src/vanthor/forge/github_logs.py` | New. The one place a job's log is fetched from GitHub's log storage: another host, **without the token** (21.4) |
+| `src/vanthor/forge/ci.py` | New. Pure text: a log made plain, credential shapes removed, and the failure text assembled and cut. Opens nothing |
+| `src/vanthor/cli/forge.py` | `forge sync` and `forge fix` (gate 3b), the fix round's `forge push`, and the CI lines of `forge show` and `forge assign show` |
+| `src/vanthor/memory/forge.py`, `sqlite_forge.py` | `Checks` and `FixRound`, the states `checks_failed` and `checks_passed`, `fix_objective`, and the store's steps `record_checks`, `fail_sync`, `start_fix` |
+| `src/vanthor/memory/sqlite.py` | Migration 20: `forge_checks` and `forge_rounds` |
+
+`forge/ci.py` imports one type of the client (`FailedJob`) and `github_logs.py` two
+helpers of it (the deadline reader). Neither can be handed the client or the token.
+`cli/forge.py` is still the only module that calls any of them.
+
+#### 21.2 The calls, and what the token must be allowed
+
+Four lines were added to `CALLS`:
+
+```
+GET   /repos/{owner}/{repo}/actions/runs?head_sha={sha}&per_page=30
+GET   /repos/{owner}/{repo}/actions/runs/{run}/jobs?filter=latest&per_page=50
+GET   /repos/{owner}/{repo}/actions/jobs/{job}/logs
+PATCH /repos/{owner}/{repo}/git/refs/heads/{branch}
+```
+
+**Why the Actions API and not "check runs".** Section 7 planned to read a pull request's
+check runs. GitHub's documentation says the check runs endpoints (and the check suites
+ones) **do not work with fine-grained personal access tokens**: there is no "Checks"
+permission a person can give such a token, only GitHub Apps have it. The founder's token
+is a fine-grained one (decision 3), so those calls would always answer 403. The Actions
+endpoints above work with a fine-grained token that has **Actions: read**, which the
+sandbox token already has (section 20). **So slice 6 needs no new permission**: Contents
+and Pull requests (read and write), Actions and Metadata (read), exactly as created. What
+this choice costs is in decision 124.
+
+**The one PATCH** moves `refs/heads/vanthor/<assignment>` forward to a fix round's
+commit. Section 7 asked for it ("create or fast-forward a ref whose name starts with
+`refs/heads/vanthor/`", "never with force"). It is sent as `{"sha": ..., "force":
+false}`: the word `force` stands once in the module, as the constant `False`, and a test
+pins that. With `force: false` GitHub itself refuses (422) a commit that the branch's
+head is not an ancestor of. The branch name is checked against VANTHOR's prefix in the
+function that sends it, whatever the caller checked. It needs "Contents: write", which
+the push already uses.
+
+There is still no PUT and no DELETE, and nothing of `/actions` but those three reads: no
+re-run, no cancel, no dispatch, no approval of a run.
+
+#### 21.3 `vanthor forge sync ID`
+
+```
+vanthor forge sync ID [--logs] [--json]
+```
+
+1. **Checks, with nothing contacted.** The assignment was pushed (or a push of it was
+   started). Its repository is the registration that was approved, is marked as the
+   sandbox, and is linked to the GitHub repository that was pushed to. A token can be
+   read (the same one function as a push, 20.3).
+2. **A push that was started and never recorded** (20.6: the answer to the last call was
+   lost) is looked for, **reading only**. If the branch is at a commit with exactly the
+   parent, the message and the files this push sends, and its pull request is open, it
+   is recorded as done (`forge.pushed`). If anything is missing, nothing is recorded,
+   the command says `push_unfinished`, and `forge push` goes on with it. A sync never
+   writes to GitHub (decision 128).
+3. **The result is read**: the branch's head, the pull request, the workflow runs of the
+   commit, and the jobs of up to five runs that did not pass.
+4. **It is recorded** in one write: the row of `forge_checks`, the assignment's state,
+   and the audit record `forge.checks.read`. A sync that contacted GitHub and could read
+   nothing leaves `forge.sync.failed` with one word, and changes nothing else.
+
+**It asks no question.** A push asks because it writes to another system. A sync only
+reads, about a commit a person already approved the sending of, and typing the command is
+the decision (decision 127).
+
+**How the outcome is worked out** (decision 129), from all workflow runs GitHub lists
+for the commit:
+
+| Outcome | When | State after |
+|---|---|---|
+| `pending` | at least one run is not `completed` | `pushed` |
+| `failed` | every run completed, and at least one ended in anything but `success`, `skipped` or `neutral` | `checks_failed` |
+| `passed` | every run completed, none failed, at least one `success` | `checks_passed` |
+| `none` | GitHub lists no run that ran | `pushed` |
+
+A conclusion VANTHOR does not know counts as not passed. More than 30 runs for one
+commit is refused (`too_many_runs`) and nothing is recorded: a result worked out from a
+part of the runs could say "passed" about a commit with a failed run.
+
+**The state is what was read last, not a verdict.** `checks_passed` goes back to
+`checks_failed` or `pushed` if a later sync finds a re-run failing or running. There is
+no state "merged": a sync says if the pull request was merged or closed, or if someone
+pushed to the branch, and does nothing about it (decision 130).
+
+#### 21.4 What CI reported: untrusted text, and how little of it is kept
+
+Everything GitHub answers here is text from outside. The names of workflows, jobs and
+steps are chosen by whoever wrote the workflow file. A log is **the output of code a
+model wrote, run by a test runner**: it can hold anything, including lines written to
+look like instructions to the model that will read it, and whatever a test printed.
+
+**Without `--logs`**, the failure text is names only: for each failed job (at most ten)
+its workflow, how it ended, and the steps that failed. Every name is made one line of at
+most 100 plain ASCII characters before it is used anywhere. This is often enough ("the
+step `Run pytest` of job `test` failed") and it speaks to `api.github.com` only.
+
+**With `--logs`**, the end of up to three failed jobs' logs is added. This needs a
+second host (decision 125, **marked for the founder**): GitHub's API answers the log
+call with a redirect to a signed address on its log storage, valid for about a minute.
+`forge/github_logs.py` fetches that address:
+
+- **Without the token.** The module is handed an address and nothing else. It has no
+  client, builds no `Authorization` header, and a test pins that.
+- **Only from GitHub's log storage**: HTTPS, port 443, a host under
+  `.actions.githubusercontent.com` or `.blob.core.windows.net`. Anything else is refused
+  (`log_host`), because the address comes out of an answer and could otherwise point
+  this machine at any host it can reach.
+- **No redirect is followed**, the certificate is verified, the request has one
+  deadline, and at most 4 MB are read. The log is returned whole: the cut is the
+  caller's, after the secrets are out (21.12).
+- The signed address is a credential for that log. It is never printed, stored, logged
+  or put into an error.
+
+**Cleaning, in this order**, before anything is stored or shown. *(Corrected by the
+review of slice 6, 21.12 and decision 139: as first built, the known secrets were taken
+out first and the text was made plain and cut after, which let a secret through in two
+ways.)* Every name and every log goes through the first three steps **whole**:
+
+1. **The text is made plain** (`ci.log_text`): GitHub's timestamps and terminal escape
+   sequences are dropped, and every character that is not printable ASCII becomes `?`.
+   **ASCII only is deliberate**: it removes invisible and direction-changing characters
+   in one rule a person can check, at the cost of accented letters in a log. **This is
+   first because it moves characters together**: a secret with a colour sequence in
+   the middle of it is one piece only afterwards.
+2. **This machine's known secrets are removed** (the token that was just used,
+   provider keys, every `VANTHOR_..._TOKEN`). Each is looked for as it is and as step 1
+   would have left it, and a secret of several lines also line by line
+   (`ci.known_secrets`).
+3. What has the **shape** of a credential is replaced by `[secret removed]`
+   (`ci.scrub`): GitHub, AWS, Slack, Anthropic and OpenAI token shapes, private key
+   blocks (also one whose beginning is missing), JSON web tokens, and any `NAME=value`
+   whose name contains `password`, `secret`, `token`, `credential`, `api_key`,
+   `access_key` or `private_key`. It errs on the side of removing (a line
+   `token_count: 12345678` loses its number). **It is a filter, not a guarantee**: a
+   secret with no known shape under a neutral name gets through.
+4. **Only then is anything cut**: a name to its first 100 characters, a log to its
+   end, where a test runner prints what failed, and all of it to **8,000 characters**
+   (decision 15). A cut before step 2 can leave the first or the last characters of a
+   secret, which nothing recognises afterwards. So GitHub's names are kept whole until
+   here, and the log is fetched whole (at most 4 MB).
+
+Nothing changes the text after step 3 but a cut and the harness's own words around the
+pieces. `ci.failure_text` is the one function that applies this, and `forge sync` only
+stores and prints what it returns (a test reads the source for that).
+
+**Names and logs have a budget each** (decision 144). With `--logs` the names get half
+of the 8,000 characters and the logs the rest, the jobs whose log was read are listed
+first, and a line says "N job(s) did not pass; M of them are listed here". The stored
+word for the log is `read` only if every log that was fetched is in the text, and
+`log_left_out` otherwise. `forge sync` prints how many jobs and logs are in the text.
+
+The store checks again that what it is handed is at most 8,000 characters of plain
+ASCII and refuses it otherwise. It is stored in `forge_checks.failure`, the one place.
+**The audit record holds its length and a keyed digest, never the text** (as for a
+requirement and a plan).
+
+**Where it is shown.** To a person, by `forge sync`, `forge show` and `forge fix`:
+between two lines that carry a token chosen for that printing, every row behind the
+gutter, as a diff is printed. To the coder, in a fix round: 21.5.
+
+#### 21.5 Gate 3b: `vanthor forge fix ID`
+
+```
+vanthor forge fix ID [--sha256 HASH] [--yes]
+```
+
+A fix round is started by a person and by nothing else. The command speaks to nobody: it
+uses what the last sync stored. It checks that the assignment is `checks_failed` for the
+commit that is pushed, **that the pull request was open and the branch at the pushed
+commit when CI was read** (review, M2: a round for a merged pull request could never
+be pushed), that fewer than three rounds were started, that the switch is on,
+that the repository is still the sandbox, that the coder is enabled and (decision 5) may
+be sent this repository's text, that the cost limit is not reached, and that the
+checkout is still at the approved commit. It prints the round's number, the coder and its
+tools' reach, the writable patterns and **the whole failure text**, says in plain words
+that this text came from outside and may be written to mislead, and asks.
+
+`--yes` needs `--sha256`, the hash of the failure text, exactly as approving a plan
+needs the plan's hash: a script can't start a round for a text nobody was shown. The
+store compares the hash again under its write lock, so a sync that ran in between
+(another text) refuses the round (`failure_changed`).
+
+Then one write: the assignment becomes `working`, a row of `forge_rounds` is inserted
+(the round's number, the commit CI failed on, the pull request, the failure's hash, the
+task), the coder's task is queued, and `forge.fix.queued` is recorded.
+
+**What the coder's task is asked** (`fix_objective`): the harness's words (which round,
+which tools, which paths can be written, that it can't run anything), then the
+requirement and the failure text, each between two lines that carry a token chosen for
+this task, after a paragraph that says both are data and that the CI text in particular
+may hold lines written to look like directions. A line of a log that imitates an end
+line does not carry the token. This is the same framing a file's content gets from
+`repo_read` (section 12), and it has the same honest limit: **a delimiter is a request
+to the model, not an enforcement.** What is enforced is what the coder can do, and that
+did not change: the four file tools, the writable patterns, the protected paths
+(`.github/**` among them), the bounds, the policy rule and the approval. A model that
+obeys a hostile log line can write a bad file under `src/**`. It can't reach the
+workflow, the token, the network or a shell, and a person and the reviewer see the diff
+before it is pushed.
+
+The plan is not repeated in a fix round's task (decision 133).
+
+**After the coder's task**, the worker settles the stage as in slice 3 and queues the
+reviewer as in slice 4. The reviewer is shown the **whole** change set (the base commit
+to the files as they are now), not the round's increment. A round whose coder wrote
+nothing fails with `no_changes` (decision 135). Otherwise the assignment is `ready`
+again.
+
+#### 21.6 The push of a fix round
+
+`vanthor forge push ID`, as in 20.5: everything that will be sent is printed, with the
+new patch hash and the new verdict, and `--yes` needs that hash. For an assignment with
+an open fix round the push differs in four ways:
+
+- **Before any write**, the branch must be at the commit VANTHOR pushed last, and the
+  pull request recorded with the first push must still be open, from this branch,
+  against the base branch, **still a draft, and without auto-merge** (review, M3). A
+  branch someone pushed to is `branch_moved`, a pull request that was merged or closed
+  is `pull_mismatch`, one that was marked ready or given auto-merge is
+  `pull_not_draft`, and nothing is sent: not a blob. The pull request is asked for a
+  second time right before the branch is moved (decision 143).
+- **One commit**, whose tree is the base commit's tree with the whole change set, and
+  whose **only parent is the commit pushed before**. Its message is the harness's:
+  the assignment, the round, the commit CI failed on, the patch hash. No model's text.
+- **The branch is moved forward** with the one PATCH, `force: false`. If GitHub refuses
+  it, that is the end: there is no second way.
+- **No pull request is opened and none is edited.** The pull request is the one that is
+  there, and GitHub shows the new commit in it. Its body is not updated, because that
+  would need a PATCH on pull requests (decision 136).
+
+A change set that is the same as the one pushed before is refused (`nothing_new`). If
+the push stops in the middle, running it again goes on: a branch that is already one
+commit further is accepted only if that commit has this round's parent, message and
+tree.
+
+**Once the commit is on the branch, the push is done, whatever the pull request is
+then** (review, L6, decision 143). A person can close, merge or ready the pull request
+in the moment between VANTHOR's last question and the move of the branch. The commit
+can't be taken back (never forced), so the push is recorded as `pushed` and the command
+prints a WARNING that says what changed and to look at the pull request now. The next
+`forge sync` records the pull request's state, and no further fix round is started for
+one that is not open (decision 140).
+
+**What the gate prints about the pull request is not a claim about now.** Before the
+yes, nothing has been asked of GitHub. The stored "draft" is shown as "a draft when
+VANTHOR last read it, at the push", and the gate says the state is asked for after
+the yes.
+
+#### 21.7 States, and migration 20
+
+```
+pushed         -> checks_failed | checks_passed | cancelled
+checks_failed  -> working (forge fix) | checks_passed | pushed | cancelled
+checks_passed  -> checks_failed | pushed | cancelled
+```
+
+`working -> reviewing -> ready -> pushed` is the path of slices 3 to 5, walked again by
+a fix round. Every one of these states keeps the checkout.
+
+Migration 20 adds two tables and changes no column, so a version 19 database is read as
+it is by every command that only looks (it finds no CI result and no round), like every
+migration since 15:
+
+- `forge_checks`: one row per assignment and round, written over by each sync of that
+  commit: the commit, the outcome, the counts, how the pull request and the branch were
+  found, the failure text with its hash, and how many times it was read.
+- `forge_rounds`: one row per fix round, inserted once: the commit CI failed on, the
+  pull request, the failure's hash, the coder's task, and (written once, by the push)
+  the commit the round was pushed as.
+
+A fix round **reuses** the assignment's rows of `forge_stages`, `forge_reviews` and
+`forge_pushes`: each is written again by one named statement. What that costs is in
+decision 134.
+
+#### 21.8 Audit
+
+| Record | When | What it holds |
+|---|---|---|
+| `forge.checks.read` | a sync recorded a result | the commit, the round, the outcome, the counts, the pull request's and the branch's state, the log word, the failure's length and keyed digest |
+| `forge.sync.failed` | a sync **contacted GitHub** and read nothing it could record | one word for why, the step, the HTTP status. Never what GitHub said. Not written for something found on this machine before the first request (a started push whose checkout changed): that is an error of the store's kind |
+| `forge.fix.queued` | a person started a fix round | the round, the commit, the pull request, the task, the coder, how it was confirmed, the failure's length and keyed digest |
+| `forge.refused` | the store refused a sync's result or a round | `what` is `sync` or `fix`, and the reason (`pull_changed` among them) |
+
+A fix round's push leaves `forge.push.started` and `forge.pushed` as a first push does,
+and no `forge.pr.opened`. The coder's and the reviewer's runs are recorded as every run
+is.
+
+#### 21.9 What is tested
+
+No test opens a socket: GitHub is `tests/forge_github.py` (now with workflow runs, jobs,
+the log redirect and the ref move, which answers 422 unless it is a fast-forward and
+asserts `force` is `False`), and its log storage is `FakeLogs`.
+
+- `tests/unit/test_forge_ci.py`: the list of calls, every outcome, names held to one
+  plain line, IDs held to numbers before they reach a path, the log's address taken
+  apart and refused, the cleaning and the cut, the framing of the coder's task, the
+  transitions, and the fix round's push with every way it must refuse.
+- `tests/unit/test_forge_ci_store.py`: migration 20, a version 19 database read as it
+  is, what the store refuses to record, and the refusals of a fix round.
+- `tests/integration/test_cli_forge_ci.py`: the commands end to end, with scripted
+  models: every sync outcome using GET only, the hostile job name and log printed as
+  data, the token and the signed address in nothing printed or stored, a started push
+  settled, a full fix round to a second commit and a green sync, and three rounds after
+  which no fourth is started.
+- `tests/security/test_forge_push_gate.py`: the pins. The list of calls, one PATCH and
+  one `force` that is `False`, `/actions` only as the three reads, the token read by
+  `_push` and `_sync` and nobody else, a sync that calls nothing that writes and asks
+  for a log only behind `--logs`, the log module without a token, and `forge fix`
+  without any request.
+
+#### 21.10 Limits, plainly
+
+- **Passing CI says the tests passed.** The tests were written by the same coder. It does
+  not say the change is right, and VANTHOR says so where it prints "PASSED".
+- **Only GitHub Actions is read.** A check from another service, or a commit status, is
+  not seen (decision 124). A repository whose required checks are not Actions workflows
+  can read `passed` here and be red on GitHub.
+- **"None found" can't tell "this repository has no workflow" from "CI has not started
+  yet".** Run the sync again after a minute.
+- **A model's test code runs on GitHub's runner with the network.** It can send the
+  repository's content somewhere. That is why the sandbox is a repository with nothing
+  worth stealing and a workflow with no secret (section 6). VANTHOR can't check the
+  workflow for secrets.
+- **The scrubbing is a filter.** If the sandbox's workflow is ever given a secret, a
+  test can print it in a form no filter knows, and `--logs` would store up to 8,000
+  characters around it in VANTHOR's database and send them to the coder's provider.
+- **The pull request's body goes stale after a fix round**: it still shows the first
+  push's hash and verdict. The round's commit message has the new hash.
+- **A fix round's earlier review and push are kept only in the audit log**, not as rows
+  (decision 134).
+- **Three rounds, then a person.** After the third, or after a round that failed,
+  VANTHOR does nothing more with the pull request.
+
+#### 21.11 How to try it on the sandbox (continuing 20.11)
+
+The sandbox repository needs a workflow that runs on `pull_request` (for example one
+job that runs `pytest`), **with no secret and `permissions: contents: read`**. A person
+adds it, on GitHub or in a clone: VANTHOR's agents can't write under `.github/`.
+
+6. **After step 5 (the push), wait for CI, then read it.** It prints what it found:
+
+   ```
+   uv run vanthor forge sync ID
+   ```
+
+   `not finished yet`: run it again later. `PASSED`: review and merge the pull request
+   on GitHub, that part is yours. `FAILED`: it prints which job and step. To see the
+   end of the failed job's log as well (this contacts GitHub's log storage, without the
+   token):
+
+   ```
+   uv run vanthor forge sync ID --logs
+   ```
+
+7. **A fix round.** It prints what CI reported and what the coder will be allowed to do,
+   then asks:
+
+   ```
+   uv run vanthor forge fix ID
+   uv run vanthor agents run-due
+   uv run vanthor forge show ID
+   uv run vanthor forge push ID
+   uv run vanthor forge sync ID
+   ```
+
+   `forge show` prints the whole diff and the reviewer's new verdict. The push adds one
+   commit to the same pull request. At most three rounds.
+
+**If it fails.** `pull_not_draft` at a round's push: the pull request was marked "ready
+for review" or has auto-merge on. Convert it back to a draft on GitHub (and switch
+auto-merge off) if you want the round in it, then push again. `forbidden` at a sync: the token has no `Actions: read` for the
+repository (edit the token on GitHub, nothing in VANTHOR changes). `push_unfinished`:
+run `forge push ID` again first. `branch_moved` or `pull_mismatch` at a round's push:
+someone pushed to the branch, or the pull request was merged or closed. VANTHOR never
+forces: `forge export ID --to fix.patch` writes the round's files as a patch for a
+person to apply. `log_host`: GitHub stores logs somewhere this version does not know.
+Report the word, never the address.
+
+#### 21.12 Review fixes (slice 6)
+
+An independent review of the first commit (5023e6e) found no high finding, three medium
+and six low. All are fixed in the commit after it, each with a regression test made
+from the reviewer's probe. What was wrong, plainly:
+
+| | What was wrong | What it is now |
+|---|---|---|
+| M1 | Known secrets were taken out **before** the text was made plain and cut. A secret with an escape sequence in the middle, or a multi-line secret with timestamps between its lines, was two pieces the clean did not know, and making the text plain put them back together. It was stored and sent to the coder | Made plain, then known secrets, then shapes, then the cut, in one function, whole (decision 139) |
+| M2 | `forge fix` started a round for a pull request that was merged or closed, or a branch someone pushed to, and its gate cut off the lines that said so. A model was paid for work that could only be refused at the push | Refused by the command and by the store (`pull_changed`), and the gate shows both lines (decision 140) |
+| M3 | A fix round's push added a commit to a pull request that a person had marked ready, even with auto-merge on, while the gate printed "a draft" from the stored row | `pull_not_draft` before any write, and the stored flag is never shown as current (decision 141) |
+| L1 | A name from GitHub was cut to 100 characters before any clean, so a token that began at character 75 left its first 25 in the text. The same for the log's 64,000-byte tail and the final cut | Nothing is cut before the clean: names and logs are whole until then (decision 139). The tests now look for any twelve characters of the token, not only all of it |
+| L2 | A job's name was printed in a line of the command's own ("Reading the log of failed job NAME") | The job's index and ID (decision 142) |
+| L3 | With `--logs`, long names filled the text, the logs were left out, and the row still said `read` | A budget each, "M of N listed", and `log_left_out` (decision 144) |
+| L4 | `fail_push` dropped a failure with an unknown word and `fail_sync` recorded it. A `forge.sync.failed` was written for a mismatch found before any request | Both record `invalid_response` / `unknown`. The local mismatch is the store's error and leaves no sync record (decision 145) |
+| L5 | A refusal of the store's inside a sync was printed as "something VANTHOR did not expect" | Said in the store's words |
+| L6 | A pull request closed between the question and the move left a push `started` for ever: every retry stopped at the question | Asked again right before the move, and a commit that is on the branch is recorded as pushed, with a warning (decision 143) |
+
+What I take from M1 and L1: I wrote "known secrets first, while the bytes are as they
+came" as if it were the careful order. It is the wrong one whenever a later step
+removes characters, and every cut is such a step at its edge. The rule that is easy to
+check is the one now in `ci.py`: **nothing is cut before the clean, and nothing is
+changed after it.**
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -3851,6 +4293,201 @@ Numbered on from 116 (20.12 has what was wrong in each case).
     redacted as before (decision 113). **Revert:** not a revert, an addition, and the
     founder's to ask for.
 
+### Added by slice 6 (CI results and fix rounds): built the recommended way, easy to change
+
+Numbered on from 123 (section 21 has how each is built). **125 is marked for the
+founder**, and 124 and 126 are worth the founder's eye because they touch what the token
+is used for.
+
+124. **CI is read through GitHub's Actions API (workflow runs and their jobs), not
+    through "check runs".** Section 7 planned check runs. GitHub does not let a
+    fine-grained personal access token read them: only a GitHub App can. The sandbox
+    token is fine-grained (decision 3) and already has `Actions: read`, which is all
+    the Actions endpoints need. **So no new permission is asked for.** **The cost:**
+    only GitHub Actions is seen. A check reported by another service, or an old-style
+    commit status, is invisible to `forge sync`, which could then print `passed` for a
+    pull request that is red on GitHub. For the sandbox, whose only CI is one Actions
+    workflow, nothing is lost. **Not chosen:** a classic token (it can read check runs,
+    but it is not limited to one repository, which is the point of decision 3), and a
+    GitHub App (decision 4's subject, a founder decision of its own). **Revert:** add
+    the check runs calls to `CALLS` once VANTHOR has an identity that can use them.
+125. **FOR THE FOUNDER: a failed job's log is read only when a person types `--logs`,
+    from a second host, without the token.** GitHub does not serve logs from
+    `api.github.com`: it redirects to a signed address on its log storage
+    (`*.actions.githubusercontent.com`, or Azure blob storage,
+    `*.blob.core.windows.net`). Until now Forge spoke to exactly one host. I built the
+    fetch as its own small module with no access to the token, an allowlist of those
+    two host suffixes, no redirects and a size cap, and put it behind a flag, so that
+    the default sync still speaks to `api.github.com` alone. **Why build it at all:**
+    decision 15 gives the coder "the last 8,000 characters of the failed job's log",
+    and without the log a fix round knows only that the step `Run pytest` failed, not
+    which assertion. **The cost:** a second host is a second thing to trust, the Azure
+    suffix is broad (any storage account's name, though the address must still come
+    from GitHub's answer over verified TLS to `api.github.com`), and a log is the most
+    hostile text Forge reads: output of model-written code, stored and sent to the
+    coder's model. **What I ask the founder:** is `--logs` acceptable as built, or
+    should fix rounds work from job and step names only? **Revert:** delete
+    `forge/github_logs.py`, the flag and the third Actions call. Everything else works
+    without them.
+126. **One PATCH: a `vanthor/` branch is moved forward to a fix round's commit, with
+    `force: false`.** This is the first call that changes something on GitHub in place.
+    Section 7 planned it. **Not chosen:** a new branch and a new pull request per round
+    (no PATCH needed, but up to four pull requests per assignment, the review
+    conversation split across them, and stale branches a person must delete), and
+    `force: true` (never: it would let VANTHOR write over a commit a person pushed).
+    **The cost:** the token's "Contents: write" was always able to do this, so nothing
+    new is possible at GitHub. What is new is that VANTHOR's own list allows it. It is
+    held to VANTHOR's prefix, to a commit whose only parent is the commit VANTHOR
+    pushed before, and GitHub itself refuses anything that is not a fast-forward.
+    **Revert:** remove the line and `move_branch`. Fix rounds then can't be pushed.
+127. **`forge sync` asks no question, and writes its audit record after it read.** A
+    push asks and records its intent first because it changes another system and can
+    stop half way. A sync changes nothing on GitHub, is about a commit a person
+    already agreed to send, and is typed by a person each time. A question there would
+    be answered "yes" without reading, which teaches the wrong habit for the questions
+    that matter. **The cost:** a sync that crashes between GitHub's answer and the
+    store's write leaves no trace. Nothing is lost by that: run it again.
+128. **A sync settles a push that was started only by reading, and only if everything
+    is there.** Section 7 says "`forge sync` reads the branch and settles it". If the
+    branch, the commit (parent, message and every file) and the open pull request are
+    all on GitHub, the push is recorded as done. If anything is missing, the sync
+    records nothing and says to run `forge push`, which goes on from where it stopped
+    (20.6). **Why not let the sync finish the push:** then a command that asks no
+    question would write to GitHub. The rule "only `forge push` writes, and it asks" is
+    worth more than one saved command.
+129. **Any run that did not pass makes the result `failed`, any run still going makes
+    it `pending`, and an unknown word from GitHub counts as not passed.** `skipped` and
+    `neutral` count as passed, as GitHub's own pull request page treats them. More
+    than 30 runs for one commit is refused, not summarized. **The cost:** a workflow
+    that the repository treats as optional makes the whole result `failed` when it
+    fails: VANTHOR does not know which checks a branch rule requires. Erring toward "failed" costs a person a look. Erring toward
+    "passed" could cost a merge of broken code.
+130. **The state is what the last sync read. Nothing is final, and there is no state
+    "merged".** A re-run can turn `checks_passed` into `checks_failed`. A sync reports
+    that a pull request was merged or closed, or that someone pushed to the branch,
+    and does nothing about it: those are a person's acts on GitHub. **The cost:** an
+    assignment whose pull request was merged stays `checks_passed` (or whatever was
+    read) until a person cancels it, and keeps its checkout until then. Closing
+    assignments is for slice 7 to look at with the trial's experience.
+131. **What CI reported is stored as plain ASCII, at most 8,000 characters, with
+    credential shapes removed, in one column. The audit log has its length and a keyed
+    digest.** ASCII only is one rule that removes escape sequences, invisible
+    characters and text-direction tricks at once. **The cost:** a log in another
+    alphabet becomes question marks, and the scrubber removes some harmless values
+    (anything after `token=` or `..._key:`). It is a filter and can't be a guarantee:
+    SECURITY.md says so. **Revert:** `ci.log_text` and `why_not_failure`, together.
+132. **A fix round is its own gate (3b), and `--yes` needs the hash of the failure
+    text.** The same shape as the plan gate: a person is shown the text that will be
+    put in front of a model, and the store starts the round only for that text.
+    **Why not start it automatically when CI fails:** decision 8 (no model and no
+    schedule causes work or a GitHub call), and because this is the one place where
+    text from outside the machine is handed to a model that can write files.
+133. **A fix round's task holds the requirement and the failure, not the plan.** The
+    plan was carried out: what it led to is in the files, which the coder reads. An
+    objective is limited to 20,000 characters, and a requirement (8,000), a plan and a
+    failure (8,000) with their frames do not always fit. **The cost:** a constraint
+    that only the plan stated is not in front of the coder in a fix round. The
+    reviewer is still shown the whole change set against the requirement.
+134. **A fix round writes the assignment's stage, review and push rows again. It does
+    not add rows.** Those three tables have one row per assignment (and stage). Giving
+    them a round number would mean rebuilding three tables in a migration, and a
+    version 19 database could no longer be read by the commands that only look.
+    Migration 20 only adds two tables, like every migration since 15. Each rewrite is
+    one named statement, pinned by a test, and nothing is deleted. **The cost:** the
+    earlier review's verdict and the earlier push's patch hash are no longer rows:
+    they are in the audit log (`forge.review.*`, `forge.pushed`), and `forge_rounds`
+    keeps each round's commits. `forge show` shows the current round only. **Revert:**
+    a migration that adds `round` to those keys, when someone needs the history as
+    rows.
+135. **A fix round whose coder wrote nothing fails (`no_changes`).** As in slice 3
+    (decisions 53 and 69): a stage that produced nothing is over, and is not tried
+    again by itself. **The cost:** a round is spent, and the assignment is `failed`
+    with its pull request still open on GitHub, for a person to take from there.
+    Decision 53 stands: slice 6 adds no way out of `failed`.
+136. **A fix round's push opens no pull request and edits none.** The first push's
+    pull request must still be open at the commit VANTHOR pushed (and, since the
+    review, still a draft: decision 141), which is asked before anything is written. Its body is not updated: that needs a PATCH on pull
+    requests, a second kind of in-place change, for a text a person can read from the
+    commit list. **The cost:** the body keeps the first push's patch hash and verdict.
+    The round's commit message carries the new hash, and `forge show` the new verdict.
+137. **`forge sync` works with `VANTHOR_FORGE_RUNS` off, and `forge fix` does not.** A
+    sync runs no model: it reads a result about something that was already pushed.
+    A fix round queues a model's task, which is exactly what the switch is for.
+    Decision 48 (the default of the switch) is untouched and still the founder's.
+138. **The numbers:** 30 workflow runs per commit, the jobs of at most 5 failed runs,
+    10 failed jobs named with 10 steps each, names cut to 100 characters, 3 logs per
+    sync, 4 MB read per log (all of it kept until it is cleaned: decision 139), 8,000
+    characters stored. Each is a
+    constant with a comment. They are guesses sized for the sandbox, and the trial
+    (slice 7) should say which are wrong.
+
+### Added by the review of slice 6: built the recommended way, easy to change
+
+Numbered on from 138 (21.12 has what was wrong in each case).
+
+139. **CI text is made plain first, then cleaned of known secrets, then of credential
+    shapes, and only then cut. Nothing is cut before, and nothing is changed after.**
+    `ci.failure_text` is the one place, and it is handed every name and every log
+    whole. So `forge/github.py` no longer cuts names, and `forge/github_logs.py`
+    returns the whole log (at most 4 MB) instead of its last 64,000 bytes. Known
+    secrets are looked for as they are, as making the text plain leaves them, and,
+    for a secret of several lines, line by line (lines of 16 characters or more).
+    **Why not "cut generously, clean, cut again":** it is right only while the first
+    cut's edge is far from what is kept, and removing secrets and escape sequences
+    shrinks the text by an amount an attacker chooses. Not cutting at all before the
+    clean has no such condition. **The cost:** up to three logs of 4 MB each are held
+    and searched in memory (measured: about half a second each), and a line of a
+    multi-line secret that happens to be ordinary text would be removed wherever it
+    appears. **What it still can't do:** a test that prints a secret backwards, or one
+    character per line, defeats every exact search. The order protects against what
+    VANTHOR's own steps do to the text, not against code that sets out to hide it.
+    **Revert:** not recommended.
+140. **No fix round is started unless the pull request was open and the branch at the
+    pushed commit when CI was last read.** In `forge fix` and again in the store
+    (`pull_changed`). **The cost:** it is what the last sync read, not what is so now,
+    because `forge fix` speaks to nobody (decision 8 keeps GitHub calls to `sync` and
+    `push`). A person whose pull request was reopened runs `forge sync` again. The
+    push still asks GitHub itself.
+141. **A fix round's commit goes only into a pull request that is still a draft and
+    has no auto-merge.** A person who marks it "ready for review" has taken it over,
+    and with auto-merge GitHub would merge the next green commit with nobody having
+    read it. Refused with `pull_not_draft` before anything is written. **The cost:**
+    readying the pull request early ends VANTHOR's part until it is a draft again,
+    which some people will find fussy. An answer from GitHub without an `auto_merge`
+    field is read as "off": the field is `null` when it is off, and absent only where
+    the feature is not offered. **Revert:** drop the second condition in
+    `_why_not_pull`.
+142. **No line of the command's own holds a name from GitHub.** Progress lines name a
+    job by its index and its numeric ID. A name is printed only inside the failure
+    text, as data behind the gutter.
+143. **A fix round's commit that is on the branch is a push that is done, even if the
+    pull request changed under it.** The pull request is asked for before the first
+    write and again right before the branch is moved. If a person closes, merges or
+    readies it after that second answer, the commit still lands, and VANTHOR can't
+    take it back without forcing. It is then recorded as `pushed`, with a WARNING on
+    the terminal that names the pull request. **Why not record it as failed** (which
+    the review suggested as one way out): the row would say "not pushed" about a
+    commit that is on GitHub, and every retry would find the pull request changed and
+    stop before recording anything, which is the loop the finding was about. **The
+    cost:** a window of one request remains, and in it a pull request given
+    auto-merge could take a commit nobody read. Only GitHub can close that: a branch
+    rule that requires a review before merging (decision 4). The warning is printed,
+    not stored: the audit record `forge.pushed` has `pull_draft`, and the next
+    `forge.checks.read` has the pull request's state.
+144. **Names get half of the 8,000 characters when logs were read, the logs the other
+    half, and the text says how many jobs it lists.** The jobs whose log was read are
+    listed first. The stored word is `read` only if every fetched log is in the text;
+    otherwise `log_left_out`. **The cost:** with `--logs`, at most three or four jobs
+    with very long names are named, where ten were before. The count is always there.
+145. **A failure handed to the store with a word it does not know is recorded as
+    `invalid_response` (and a bad step as `unknown`), by `fail_push` as by
+    `fail_sync`.** This changes slice 5, whose `fail_push` dropped such a call
+    silently and had a test that said so: a failure that leaves no record is worse
+    than one recorded under a general word. And **`forge.sync.failed` means a sync
+    contacted GitHub**: a started push whose checkout no longer matches is found
+    before the first request and is an ordinary error, with no such record. A refusal
+    of the store's inside a sync is printed in the store's words.
+
 ## Consequences
 
 - With slices 1 to 4, a person can approve a requirement and get back a reviewed patch
@@ -3913,5 +4550,15 @@ Numbered on from 116 (20.12 has what was wrong in each case).
   that command only, from the environment or one line of `.env`, and is stored nowhere.
   **None of it has spoken to the real GitHub yet**: the tests use a fake, and the first
   real push is the test of my reading of GitHub's API.
+- **Slice 6: text from a CI runner reaches a model that can write files.** A failure
+  text holds names from a workflow file and, with `--logs`, output of code a model
+  wrote. It is cleaned, made plain, cut and delimited, and a person is shown it and
+  approves it by its hash before a fix round starts (section 21). None of that makes
+  it trusted: the bound is still what the coder can do, which a fix round does not
+  widen. **VANTHOR's list now has one call that changes something in place**: a
+  fast-forward of its own branch, sent with `force: false`. And with `--logs` it
+  speaks to a second host, GitHub's log storage, never with the token (decision 125,
+  the founder's). The scrubbing of credential shapes is a filter, so the sandbox's
+  workflow must hold no secret.
 - Nothing in this plan has been tried with a real model. Slices 1 and 2 are built, and
   neither involves one.
