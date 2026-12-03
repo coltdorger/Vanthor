@@ -44,6 +44,7 @@ from vanthor.security.secrets import (
     RESERVED_VARIABLES,
     SECRETS_CAPABILITY,
     EnvironmentSecretBroker,
+    harness_tokens,
     reserved_variable,
     too_short,
 )
@@ -81,6 +82,10 @@ def stored_text_secrets(
     def values() -> frozenset[str]:
         found = set(broker.known_values()) if broker is not None else set()
         found |= {os.environ.get(name, "") for name in RESERVED_VARIABLES}
+        # The token Forge pushes with (ADR-0022, section 8), if it is in
+        # this process's environment: no run is handed it, and nothing a
+        # run stores may hold it.
+        found |= harness_tokens(os.environ)
         if settings.anthropic_api_key is not None:
             found.add(settings.anthropic_api_key.get_secret_value())
         return frozenset(value for value in found if len(value) >= MIN_SECRET_CHARS)

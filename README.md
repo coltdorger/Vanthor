@@ -66,6 +66,9 @@ demonstrated too:
 | `vanthor agents create checker --tool calculator`, `vanthor agents trigger add checked reporter completed checker "Calculate 3 plus 4"`, `vanthor agents enqueue reporter "..."`, then `vanthor agents run-due` | When the reporter's task completes, the checker's task is queued and run by the same start |
 | `vanthor agents create lead --tool delegate --tool calculator --delegate-to math`, `vanthor agents enqueue lead "Ask math to calculate 17 times 25"`, `vanthor agents run-due`, then `vanthor agents tree TASK_ID` | One agent asks another, waits in the queue, and answers with what came back. The tree shows which run asked whom (needs `delegate` in `VANTHOR_ALLOWED_TOOLS`, or a rule for it in the workspace's stored policy if it has one, see below) |
 | `vanthor agents update lead --propose-knowledge`, a delegated task, then `vanthor knowledge proposals list \| show ID \| accept ID` | A delegated answer waits as a proposal that no run is shown. It becomes project knowledge only when you accept it, one at a time |
+| `vanthor forge repo add sandbox --path ../forge-checkout --writable 'src/**'`, `vanthor forge assign create sandbox --title "..." --requirement-file req.md`, then `vanthor forge assign approve ID` | An engineering assignment is stored and approved by you, with the commit it starts from. **By default nothing runs from it** (v0.7: see below) |
+| `vanthor forge show ID`, then `vanthor forge export ID --to FILE --sha256 HASH` | The files written for an assignment, as a diff VANTHOR built, and that diff as a patch file for `git apply`. **By default nothing writes for an assignment** (v0.7: the planner and coder runs of slice 3 are off unless `VANTHOR_FORGE_RUNS` is set) |
+| `vanthor forge repo github sandbox --repo YOU/vanthor-forge-sandbox --token-env VANTHOR_SANDBOX_TOKEN`, then `vanthor forge push ID` | A ready assignment's change set becomes one commit on a new branch `vanthor/ID` and one **draft** pull request on that private GitHub repository, after you were shown all of it and said yes. Only for the repository you marked as the sandbox. VANTHOR can't merge. **Not yet tried against the real GitHub** (v0.7, slice 5) |
 | `vanthor audit list` and `vanthor audit verify` | Every policy decision, approval and policy change of this workspace, in a hash-chained log |
 
 ## Quick start
@@ -483,6 +486,191 @@ A crontab line for it could be `*/10 * * * * vanthor agents run-due --quiet`. No
 tried yet with a real model or a real scheduler. The reasoning and the plan for the rest of v0.5
 (per-agent budgets and memory, retention) are in
 [ADR-0020](docs/decisions/0020-v05-plan-persistent-autonomous-agents.md).
+
+### Engineering assignments (v0.7 "Forge", slices 1 to 5)
+
+The first pieces of v0.7: you register a checkout, store a requirement, and approve it,
+and you can look at what was written for an assignment and export it as a patch.
+**By default nothing is written for one.** An approval is stored with the commit it is
+for, and nothing acts on it: no task is queued and no agent runs, and `forge show` says
+"nothing was written". The review is slice 4 and the pull request slice 5 (both below);
+reading the tests' result from CI comes in slice 6
+([ADR-0022](docs/decisions/0022-v07-plan-forge.md)).
+
+Slice 3 built the step behind the approval, a planner that writes a plan, a second gate
+where you approve that plan, and a coder that then writes files in the checkout. **It is
+switched off unless you set `VANTHOR_FORGE_RUNS=1`**, because whether a model gets file
+tools at all is a decision the project's founder has not made yet (ADR-0022, decision 7).
+A second one was decided on 2026-12-01 (decision 5: may repository text be sent to a
+model provider? "Yes, sandbox repo only"), so even switched on it runs **only with the
+mock provider or with Ollama on this machine, unless the repository is the one you marked
+as the sandbox** (`vanthor forge repo sandbox NAME`). It has only ever run with the scripted mock provider: it shows that the gates
+hold, not that a model can code. See "With Forge's runs switched on" below.
+
+```bash
+# once: a checkout only VANTHOR works in. Never the directory you work in yourself
+git worktree add ../forge-checkout main
+
+vanthor agents create planner --yes
+vanthor agents create coder --yes
+vanthor agents create reviewer --yes
+
+# register it (shows what it stores and asks). Only what matches --writable may ever be written
+vanthor forge repo add sandbox --path ../forge-checkout \
+        --writable 'src/**' --writable 'tests/**' \
+        --planner planner --coder coder --reviewer reviewer
+vanthor forge repo list
+vanthor forge repo show sandbox            # its paths, the built-in protected list, the commit it is at
+
+# a requirement, from a file you name: a draft that authorizes nothing
+vanthor forge assign create sandbox --title "Add add()" --requirement-file req.md
+vanthor forge assign list                  # no hash and no text
+vanthor forge assign show ID               # the text, as data, and its sha256
+vanthor forge assign approve ID            # shows everything, asks, stores the approval
+vanthor forge assign cancel ID             # any state. Final
+vanthor forge repo remove sandbox          # no draft on it can be approved
+
+# what was written for an assignment (nothing, unless Forge's runs are switched on: below)
+vanthor forge changes ID                   # each write: which file, when, how many bytes
+vanthor forge show ID                      # the files, the diff as data, and the patch hash
+vanthor forge export ID --to ../add.patch --sha256 HASH   # that diff, for `git apply`
+```
+
+With Forge's runs switched on (`VANTHOR_FORGE_RUNS=1`, off by default):
+
+```bash
+export VANTHOR_FORGE_RUNS=1
+export VANTHOR_ALLOWED_TOOLS=repo_list,repo_read,repo_search,repo_write
+# naming them there allows none of them: each needs a rule you store yourself
+vanthor policy allow repo_list
+vanthor policy allow repo_read
+vanthor policy allow repo_search
+vanthor policy allow repo_write
+# instead of the plain agents above: the agents need the tools, and the coder an
+# approval for the one that writes, because the worker asks nobody
+vanthor agents create planner --tool repo_list --tool repo_read --tool repo_search --yes
+vanthor agents create coder --tool repo_list --tool repo_read --tool repo_search \
+        --tool repo_write --approve repo_write --yes
+
+vanthor forge assign approve ID            # now also queues one task for the planner
+vanthor agents run-due                     # the planner reads the checkout and answers with a plan
+vanthor forge plan show ID                 # the plan, as a model's text, and its sha256
+vanthor forge plan approve ID              # gate 2: from here files of the checkout may change
+vanthor agents run-due                     # the coder reads and writes, inside the writable patterns
+vanthor forge show ID                      # what it wrote, as a diff
+```
+
+- **The model must be on this machine**: `VANTHOR_PROVIDER=mock`, or `ollama` at a
+  loopback address. With any other provider both approvals refuse, and so does the
+  worker. No setting switches this off.
+- **Except for the sandbox.** `vanthor forge repo sandbox NAME` marks one repository of
+  the workspace as the sandbox (it says what that means and asks first). An assignment
+  approved on it afterwards may run with a hosted provider, and every file its agents
+  read there is then sent to that provider. Mark only a throwaway repository with nothing
+  of value in it. `vanthor forge repo sandbox NAME --clear` takes the mark away. That
+  is an emergency stop: every assignment that was approved as the sandbox's is stopped,
+  a run that is going on gets nothing more read or written, and what was already sent
+  can't be taken back (ADR-0022, decision 5 and section 19).
+- **Pushing to GitHub is a command you type** (slice 5, ADR-0022, section 20). Link the
+  sandbox to its GitHub repository once, then push an assignment that is `ready`:
+
+  ```bash
+  vanthor forge repo github sandbox --repo YOU/vanthor-forge-sandbox --token-env VANTHOR_SANDBOX_TOKEN
+  vanthor forge push ID        # shows the branch, the texts and the diff, then asks
+  vanthor forge show ID        # afterwards: the commit and the pull request's address
+  ```
+
+  `forge push` makes one commit on a new branch `vanthor/ID`, whose parent is the commit
+  you approved, and opens one **draft** pull request against the branch the checkout was
+  on. It can't merge, force, delete or touch any other branch: its code has ten calls,
+  and none of them does. Nothing is sent before your yes (`--yes` needs `--sha256`, the
+  patch hash `forge show` prints), and the worker and the agents never see the token.
+  **Only the repository you marked as the sandbox is pushed from**, and the GitHub
+  repository must be private.
+  **The token** is a fine-grained GitHub token for that one repository (Contents and
+  Pull requests: read and write; Actions and Metadata: read). You give VANTHOR the *name*
+  of an environment variable, and it reads the value only when you push: from the
+  environment, or else from a line `VANTHOR_SANDBOX_TOKEN=github_pat_...` in the `.env`
+  of the directory you run the command in (that one line is all VANTHOR ever reads of a
+  `.env`). It is stored and printed nowhere. If a push stops half-way, run the same
+  command again: it uses what is already on GitHub and moves nothing.
+  Clone the sandbox with `git clone -c core.autocrlf=false ...` on Windows, or every push
+  is refused because the files' line endings differ from GitHub's. The step-by-step for
+  a Windows laptop is in ADR-0022, section 20.11, and the limits (no proxy, draft pull
+  requests on a private repository may need a paid plan, nothing tried against the real
+  GitHub yet) in 20.10.
+- **The first `policy allow` stores this workspace's policy.** From then on only what
+  that policy names is allowed here, so check `vanthor policy show` if you use other
+  tools.
+- **Two approvals before a file changes**: the requirement, then the plan. The plan is
+  printed as untrusted text and approved with its hash, like the requirement.
+- **The checkout must still be at the approved commit** when you approve the plan and
+  each time the planner or the coder starts. If it moved, nothing runs, nothing is
+  written, and the assignment has failed (`checkout_moved`). This reads the commit only: it does not notice a file you edited
+  without committing, which is one more reason the checkout must be VANTHOR's alone.
+- **A planner's or coder's run has the file tools and no other tool**, and a task you
+  queue for those agents yourself has no file tool at all.
+- **After the plan is approved nobody is asked again.** `vanthor stop` and
+  `vanthor forge assign cancel ID` are how you stop it. A failed assignment stays failed:
+  cancel it, look at `git status` in the checkout, and create a new one. A coder that
+  wrote nothing has failed too (`no_changes`): look at `vanthor audit list` for what was
+  denied.
+- **If you switch the runs off again**, the agents keep the tools and the policy keeps
+  its rules, and neither does anything: `vanthor policy show` marks them.
+- **The coder's work is reviewed, and the verdict decides nothing.** When the coder is
+  done, the next `vanthor agents run-due` runs the assignment's reviewer: with no tool,
+  shown the requirement and a diff VANTHOR made itself (at most 24,000 characters as it
+  is sent, each file whole or not at all, and no file in whose diff a line of one of your
+  stored secrets would still stand). `vanthor forge show ID` prints `accepted`, `rejected` or
+  `unsure`; `not fully shown` when the reviewer did not see every file of the change set
+  as it is now; or `none` and why, when there was no review. A rejected change set is as
+  ready as an accepted one: it is one model's opinion of another model's work, for you to
+  read beside the diff.
+- **`--cost-limit` is enforced**: every run of the planner, the coder and the reviewer
+  is counted against it, and an assignment whose runs have *spent* it fails
+  (`cost_limit`), in whatever stage. What a run that has not ended holds as its
+  reservation is not spent: the next run waits for it, and `forge assign show` prints
+  the two amounts apart. It needs a price in `VANTHOR_PRICE_TABLE` for every model that may
+  answer (0 is a price), and it can be passed by the cost of one model call. Without
+  `--cost-limit` only the agents' and the workspace's budgets apply.
+
+- **Only you approve.** No tool and no model can create, approve, cancel or change an
+  assignment. Without a terminal, `approve` needs `--yes` and `--sha256` with all 64
+  characters that `show` printed with the text.
+- **What you approve is what you were shown.** The store compares the text's hash, the
+  registration and each agent again under its write lock, and the commit is read once
+  more after your answer. If anything changed, nothing is approved and the audit log says why
+  (`forge.refused`).
+- **What you export is what you were shown.** `forge show` prints the diff with the
+  SHA-256 of the patch, and `forge export --sha256` writes that patch or nothing. The
+  diff is built by VANTHOR from the files, never written by a model, and it is printed
+  as data: a file's text can't pass for a line of the command. `export` writes only a
+  new file, never inside the checkout, and applies nothing: you run `git apply`
+  yourself, after reading it. If a file changed outside VANTHOR since it was written,
+  `show` names it and nothing is exported.
+- **A requirement is written once.** To change it, cancel the assignment and create
+  another. It is at most 8,000 characters and may hold only what a terminal draws: a file
+  with control or invisible characters is refused, not tidied. A title is at most 60
+  characters.
+- **Read it on a terminal at least 80 columns wide.** `show` and `approve` break long
+  lines themselves: a row that starts with `  | ` begins a line of your text, and one
+  that starts with `  : ` continues it. Nothing of the text is ever at the left margin.
+  The first line says how many lines there are.
+- **Never writable, whatever you list:** `.github/**`, `pyproject.toml`, `uv.lock`,
+  `conftest.py`, `tests/conftest.py`, `AGENTS.md`, `CLAUDE.md`, `SECURITY.md`,
+  `tests/security/**`, `.claude/**`, `.gitmodules` and `.gitattributes`, in any case. A
+  pattern can't name `.git` at any depth, and a `*` in a `--writable` pattern never
+  matches a name that starts with a dot: `--writable 'src/**'` does not cover
+  `src/.env`. Name a hidden file in full if you mean it.
+- **One directory is one repository.** A checkout inside another registered one is
+  refused.
+- **VANTHOR never runs git.** It reads which commit the checkout is at from the plain
+  files under `.git`, and writes nothing there.
+- **Never writable, whatever you list:** `.github/**`, `pyproject.toml`, `uv.lock`,
+  `conftest.py`, `AGENTS.md`, `CLAUDE.md`, `SECURITY.md`, `tests/security/**`. You can
+  add to the list with `--protected` and can't take from it.
+- One assignment per checkout at a time. A pattern is relative, with plain characters and
+  `*`: `../x`, an absolute path, anything under `.git` and "everything" (`**`) are refused.
 
 ### Quality checks (the same ones CI runs)
 

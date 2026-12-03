@@ -9,6 +9,13 @@ code reviews: one of the provider adapters against the real Anthropic and Ollama
 and one of the persistent-agent layer. Every claim below either comes with a command that
 was run or is marked as read from the code.
 
+> **Since this review (checked 2026-12-03 against `main` at `f5dae52`):** v0.7 has merged
+> into `main` through slice 5 (#90, #94, #96, #99, #101), so recommendation 2 is overtaken.
+> #92's test fix is on `main`, and the Linux CI limit is now 25 minutes, so recommendation
+> 5 is done. Founder decisions 5 and 7 of ADR-0022 are recorded. **Still true:** issues
+> #35 to #39 are open, bugs 1a to 1c are unchanged on `main`, and the real-model trial
+> (ADR-0022 decision 6) has not happened. The rest of this document describes `c7e13ec`.
+
 ## Summary
 
 The engineering is careful and the security design is strong. The project has outrun its

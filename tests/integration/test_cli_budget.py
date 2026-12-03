@@ -348,7 +348,12 @@ def test_release_names_a_recorded_run_and_asks(db):
 
     # A run that reserved 500 two hours ago and never reported back: killed,
     # as far as anyone can tell. It still counts, until a person says otherwise.
-    long_ago = datetime.now(UTC) - timedelta(hours=2)
+    # Never before the start of this month, though: in the first two hours of a
+    # month, "two hours ago" is last month, and the month's budget would not
+    # count it at all (this failed in CI at 00:39 UTC on 2026-12-01).
+    now = datetime.now(UTC)
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    long_ago = max(now - timedelta(hours=2), month_start)
     SQLiteUsageStore(db, clock=lambda: long_ago).reserve(
         Scope(user_id="local", workspace_id="personal"),
         execution_id="exe_lost",

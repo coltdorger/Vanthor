@@ -22,6 +22,7 @@ from vanthor.cli.approval import confirm
 from vanthor.config.settings import Settings
 from vanthor.core.errors import PluginError, StorageError
 from vanthor.memory.audit import PLUGIN_DISABLED, PLUGIN_ENABLED
+from vanthor.memory.forge import FILE_TOOLS
 from vanthor.observability.events import terminal_safe
 from vanthor.plugins import CAPABILITIES, PluginCandidate, discover, prefix_conflict
 from vanthor.security.workspace import PluginGrant, ToolRule, WorkspacePolicy
@@ -270,6 +271,16 @@ def _enable(
     conflict = prefix_conflict(manifest, others)
     if conflict is not None:
         raise PluginError(f"{conflict}: it can't be enabled while both are known here")
+    # The names of the file tools of an engineering assignment are the
+    # harness's (ADR-0022, decision 47), whether or not Forge's runs are
+    # switched on here: a plugin's tool of that name would stand where a
+    # person expects the tool that is confined to one checkout.
+    reserved = sorted({tool.name for tool in manifest.tools} & set(FILE_TOOLS))
+    if reserved:
+        raise PluginError(
+            f"plugin {manifest.name} declares a tool named {', '.join(reserved)}, which is "
+            "the name of one of VANTHOR's own file tools: it can't be enabled"
+        )
 
     for line in _describe(candidate):
         print(terminal_safe(line), file=err)

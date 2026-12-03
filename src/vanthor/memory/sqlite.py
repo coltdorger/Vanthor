@@ -737,6 +737,275 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 14",
         ),
     ),
+    Migration(
+        # v0.7 slice 1 (ADR-0022): repositories a person registered and the
+        # assignments on them.
+        # * forge_repos: one row per name. ``path`` is the dedicated
+        #   checkout, ``config`` what may be written there and which agents
+        #   work on it. A row is never deleted (assignments name it):
+        #   ``status`` says whether it is registered.
+        # * forge_assignments: one row per assignment. ``requirement`` is a
+        #   person's text and is written once, by the insert: no statement
+        #   changes it. ``approval`` is written once, by the write that
+        #   approves: the base commit and the registration as it was then.
+        #   ``checkout`` is the path the assignment holds from then on.
+        # * ``status`` has no CHECK in either table: the later slices add
+        #   states, and SQLite can't change a CHECK without rebuilding the
+        #   table. The store reads a status it does not know as a row that
+        #   is not valid.
+        # * forge_one_assignment_per_checkout: SQLite itself refuses a
+        #   second assignment that holds the same directory, in whatever
+        #   workspace. It is the one statement here that is not scoped, on
+        #   purpose: two agents writing in one directory overwrite each
+        #   other whoever they belong to.
+        # Nothing existing changes. A store that only looks reads a version
+        # 14 database with the statements of before and finds no repository
+        # and no assignment (sqlite_agents.READABLE_VERSIONS).
+        version=15,
+        name="forge: registered repositories and assignments",
+        statements=(
+            """
+            CREATE TABLE forge_repos (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                name         TEXT NOT NULL,
+                status       TEXT NOT NULL,
+                path         TEXT NOT NULL,
+                config       TEXT NOT NULL,
+                revision     TEXT NOT NULL,
+                created_at   TEXT NOT NULL,
+                updated_at   TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, name)
+            )
+            """,
+            """
+            CREATE TABLE forge_assignments (
+                user_id            TEXT    NOT NULL,
+                workspace_id       TEXT    NOT NULL,
+                id                 TEXT    NOT NULL,
+                repo               TEXT    NOT NULL,
+                title              TEXT    NOT NULL,
+                requirement        TEXT    NOT NULL,
+                requirement_sha256 TEXT    NOT NULL,
+                status             TEXT    NOT NULL,
+                config             TEXT    NOT NULL,
+                approval           TEXT    NOT NULL DEFAULT '',
+                checkout           TEXT    NOT NULL DEFAULT '',
+                created_at         TEXT    NOT NULL,
+                created_by         TEXT    NOT NULL DEFAULT '',
+                approved_at        TEXT,
+                approved_by        TEXT    NOT NULL DEFAULT '',
+                cancelled_at       TEXT,
+                cancelled_by       TEXT    NOT NULL DEFAULT '',
+                seq                INTEGER NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE INDEX forge_assignments_by_status
+                ON forge_assignments (user_id, workspace_id, status, seq)
+            """,
+            """
+            CREATE UNIQUE INDEX forge_one_assignment_per_checkout
+                ON forge_assignments (checkout)
+                WHERE status NOT IN ('draft', 'cancelled')
+            """,
+            "PRAGMA user_version = 15",
+        ),
+    ),
+    Migration(
+        # v0.7 slice 2 (ADR-0022, section 16): the change set of an
+        # assignment. One row per successful write of one file through the
+        # write tool.
+        # * ``seq`` counts the writes of one assignment, from 1.
+        # * ``path`` is relative to the checkout. A model wrote it, and the
+        #   store holds it to the fixed spelling before it is inserted.
+        # * ``before_sha256`` is the SHA-256 of the file before the write,
+        #   or the word ``absent``. ``after_sha256`` is the file after it.
+        # * ``original`` is the file's text before the assignment's first
+        #   write of it: what a diff starts from. NULL on every later row of
+        #   the path and for a file that was not there.
+        # A row is inserted and never changed: no statement updates or
+        # deletes one. Nothing existing changes. A store that only looks
+        # reads a version 15 database with the statements of before and
+        # finds no change set (sqlite_agents.READABLE_VERSIONS).
+        version=16,
+        name="forge: the change set of an assignment",
+        statements=(
+            """
+            CREATE TABLE forge_changes (
+                user_id       TEXT    NOT NULL,
+                workspace_id  TEXT    NOT NULL,
+                assignment_id TEXT    NOT NULL,
+                seq           INTEGER NOT NULL CHECK (seq >= 1),
+                path          TEXT    NOT NULL,
+                before_sha256 TEXT    NOT NULL,
+                after_sha256  TEXT    NOT NULL,
+                after_bytes   INTEGER NOT NULL CHECK (after_bytes >= 0),
+                original      TEXT,
+                task_id       TEXT    NOT NULL DEFAULT '',
+                execution_id  TEXT    NOT NULL DEFAULT '',
+                created_at    TEXT    NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, assignment_id, seq)
+            )
+            """,
+            "PRAGMA user_version = 16",
+        ),
+    ),
+    # v0.7 slice 3 (ADR-0022, section 17): the stages of an assignment. A
+    # row per assignment and stage, inserted by the write that queues the
+    # stage's task: which task it is, for ``planning`` the plan the harness
+    # stored when that task completed, for ``working`` when the checkout
+    # was found at the approved commit. One table, no change to an existing
+    # one: a version 16 database is read as it is, and has no stage, which
+    # is true of it. A task belongs to at most one stage (the unique index):
+    # the worker asks by the task it claimed.
+    Migration(
+        version=17,
+        name="forge: the stages of an assignment",
+        statements=(
+            """
+            CREATE TABLE forge_stages (
+                user_id       TEXT NOT NULL,
+                workspace_id  TEXT NOT NULL,
+                assignment_id TEXT NOT NULL,
+                stage         TEXT NOT NULL,
+                task_id       TEXT NOT NULL,
+                plan          TEXT,
+                plan_sha256   TEXT NOT NULL DEFAULT '',
+                checked_at    TEXT,
+                checked_run   INTEGER NOT NULL DEFAULT 0,
+                created_at    TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, assignment_id, stage)
+            )
+            """,
+            """
+            CREATE UNIQUE INDEX forge_stages_by_task
+                ON forge_stages (user_id, workspace_id, task_id)
+            """,
+            "PRAGMA user_version = 17",
+        ),
+    ),
+    # v0.7 slice 4 (ADR-0022, section 18): the review of an assignment's
+    # change set, and the assignment's cost limit.
+    #
+    # * ``forge_reviews``: one row per assignment, inserted by the write
+    #   that completes the working stage. It holds who reviews, the task
+    #   that was queued for it (``''``: none was), the token its verdict
+    #   line must carry, what the reviewer was shown (counts and the
+    #   patch's hash, written before each run), and how it ended, written
+    #   once: a verdict, or none with one word for why.
+    # * ``usage_runs.assignment_id``: the assignment a ledger row's run was
+    #   a stage of, ``''`` for every other run and for every row written
+    #   before. The limit is compared with the rows that carry the ID.
+    #
+    # Nothing existing changes its meaning: a version 17 database is read
+    # as it is, has no review and no run of an assignment in its ledger,
+    # which is true of it (no cost limit was enforced before).
+    Migration(
+        version=18,
+        name="forge: the review of a change set, and the assignment's cost limit",
+        statements=(
+            """
+            CREATE TABLE forge_reviews (
+                user_id       TEXT NOT NULL,
+                workspace_id  TEXT NOT NULL,
+                assignment_id TEXT NOT NULL,
+                reviewer      TEXT NOT NULL DEFAULT '',
+                task_id       TEXT NOT NULL DEFAULT '',
+                work_task_id  TEXT NOT NULL DEFAULT '',
+                verdict_token TEXT NOT NULL DEFAULT '',
+                shown_run     INTEGER NOT NULL DEFAULT 0,
+                shown_files   INTEGER NOT NULL DEFAULT 0,
+                total_files   INTEGER NOT NULL DEFAULT 0,
+                shown_chars   INTEGER NOT NULL DEFAULT 0,
+                shown_sha256  TEXT NOT NULL DEFAULT '',
+                outcome       TEXT NOT NULL DEFAULT '',
+                verdict       TEXT NOT NULL DEFAULT '',
+                parsed        INTEGER NOT NULL DEFAULT 0,
+                fully_shown   INTEGER NOT NULL DEFAULT 0,
+                reason        TEXT NOT NULL DEFAULT '',
+                why_none      TEXT NOT NULL DEFAULT '',
+                detail        TEXT NOT NULL DEFAULT '',
+                created_at    TEXT NOT NULL,
+                settled_at    TEXT,
+                PRIMARY KEY (user_id, workspace_id, assignment_id)
+            )
+            """,
+            "ALTER TABLE usage_runs ADD COLUMN assignment_id TEXT NOT NULL DEFAULT ''",
+            """
+            CREATE INDEX usage_runs_by_assignment
+                ON usage_runs (user_id, workspace_id, assignment_id)
+                WHERE assignment_id != ''
+            """,
+            "PRAGMA user_version = 18",
+        ),
+    ),
+    # v0.7 slice 5 (ADR-0022, section 20): the push. Founder decisions 2
+    # and 3 (2026-12-01): a branch and a draft pull request on GitHub, for
+    # the sandbox repository, with a token.
+    #
+    # * ``forge_remotes``: the GitHub repository a person linked to one
+    #   registration (``repo_revision``), and the NAME of the environment
+    #   variable its token is read from. **No column holds a token**, and
+    #   none ever may: a value is read at the moment of a call and kept
+    #   nowhere. One row per repository name, rewritten when a person links
+    #   again and marked ``unlinked`` when they take the link away.
+    # * ``forge_pushes``: one row per assignment, inserted by the write
+    #   that records the intent before anything is sent. What the person
+    #   was shown (the patch's hash, the verdict word), a digest of what is
+    #   sent, and the outcome: the commit and the pull request's number.
+    #
+    # Nothing existing changes: a version 18 database is read as it is,
+    # and has no link and no push, which is true of it
+    # (sqlite_agents.READABLE_VERSIONS).
+    Migration(
+        version=19,
+        name="forge: a linked GitHub repository, and the push of a change set",
+        statements=(
+            """
+            CREATE TABLE forge_remotes (
+                user_id       TEXT NOT NULL,
+                workspace_id  TEXT NOT NULL,
+                repo          TEXT NOT NULL,
+                repo_revision TEXT NOT NULL,
+                owner         TEXT NOT NULL,
+                name          TEXT NOT NULL,
+                token_env     TEXT NOT NULL,
+                status        TEXT NOT NULL,
+                created_at    TEXT NOT NULL,
+                updated_at    TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, repo)
+            )
+            """,
+            """
+            CREATE TABLE forge_pushes (
+                user_id       TEXT NOT NULL,
+                workspace_id  TEXT NOT NULL,
+                assignment_id TEXT NOT NULL,
+                status        TEXT NOT NULL,
+                remote        TEXT NOT NULL,
+                branch        TEXT NOT NULL,
+                base_commit   TEXT NOT NULL,
+                base_branch   TEXT NOT NULL,
+                patch_sha256  TEXT NOT NULL,
+                files         INTEGER NOT NULL,
+                verdict_shown TEXT NOT NULL DEFAULT '',
+                sent_sha256   TEXT NOT NULL,
+                attempts      INTEGER NOT NULL DEFAULT 1,
+                last_failure  TEXT NOT NULL DEFAULT '',
+                commit_sha    TEXT NOT NULL DEFAULT '',
+                pull_number   INTEGER NOT NULL DEFAULT 0,
+                pull_draft    INTEGER NOT NULL DEFAULT 0,
+                pull_opened   INTEGER NOT NULL DEFAULT 0,
+                started_at    TEXT NOT NULL,
+                finished_at   TEXT,
+                PRIMARY KEY (user_id, workspace_id, assignment_id)
+            )
+            """,
+            "PRAGMA user_version = 19",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

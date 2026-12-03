@@ -16,7 +16,9 @@ jobs:
   quality:
     name: Lint, types and tests (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # The full suite takes about 9 minutes on a GitHub runner and is still growing:
+    # on 2026-12-01 the Python 3.13 job was stopped at 69% by a 10 minute limit.
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -98,7 +100,7 @@ jobs:
   windows-smoke:
     name: Windows smoke test
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6

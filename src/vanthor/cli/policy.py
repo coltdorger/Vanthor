@@ -19,11 +19,12 @@ from typing import TextIO
 
 from vanthor.cli import security
 from vanthor.cli.approval import confirm
-from vanthor.config.settings import Settings
+from vanthor.config.settings import Settings, env_name
 from vanthor.core.errors import PluginError, StorageError
 from vanthor.memory.agents import BUILTIN_ORIGIN
 from vanthor.memory.audit import POLICY_CHANGED
 from vanthor.memory.delegation import DELEGATE_TOOL
+from vanthor.memory.forge import FILE_TOOLS, WRITE_TOOL
 from vanthor.observability.events import terminal_safe
 from vanthor.plugins import discover
 from vanthor.security.workspace import ToolRule, WorkspacePolicy
@@ -99,10 +100,15 @@ def _show(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
             file=out,
         )
     print("Tools (a tool with no rule is denied):", file=out)
-    builtin = {*builtin_registry().names(), DELEGATE_TOOL}
+    builtin = {*builtin_registry().names(), DELEGATE_TOOL, *FILE_TOOLS}
+    dormant = switched_off_tools(settings)
     for name, rule in sorted(document.tools.items()):
         note = ""
-        if name in builtin and name not in settings.allowed_tools:
+        if name in dormant:
+            # A rule from a time the switch was on. Said, not hidden: the
+            # document is what is stored.
+            note = f"  (no effect here: {env_name('forge_runs')} is not set)"
+        elif name in builtin and name not in settings.allowed_tools:
             note = "  (denied anyway: not in VANTHOR_ALLOWED_TOOLS)"
         print(terminal_safe(f"  {name:<40} {rule.value}{note}"), file=out)
     if not document.tools:
@@ -135,6 +141,14 @@ def known_tools(settings: Settings, document: WorkspacePolicy) -> dict[str, bool
     # of an agent that may delegate. It is a tool like any other to the
     # policy, so a rule can name it, and without one it is denied.
     known[DELEGATE_TOOL] = False
+    if not switched_off_tools(settings):
+        # The file tools of an engineering assignment (ADR-0022, slice 3).
+        # Like `delegate` they are in no registry of `vanthor run`: the
+        # worker builds them for one claimed task of one assignment. A
+        # rule or an agent can name one only where Forge's runs are
+        # switched on (VANTHOR_FORGE_RUNS, off by default: decision 7 is
+        # the founder's). Elsewhere the four names are not tools at all.
+        known.update({name: name == WRITE_TOOL for name in FILE_TOOLS})
     if document.plugins:
         available = discover(settings.plugin_modules).plugins
         for name, grant in document.plugins.items():
@@ -148,11 +162,36 @@ def known_tools(settings: Settings, document: WorkspacePolicy) -> dict[str, bool
     return known
 
 
+def switched_off_tools(settings: Settings) -> frozenset[str]:
+    """The names that are tools only where Forge's runs are switched on,
+    when they are not: the four file tools, or nothing. The one place this
+    module asks the switch.
+
+    An agent or a rule may still *hold* one of these names from a time the
+    switch was on (review L6). That is tolerated and does nothing: the
+    worker builds no file tool here, so the agent's other settings can be
+    changed, and `policy show` says the rule has no effect. What stays
+    refused with the switch off is *giving* one: a new tool for an agent,
+    a new rule that allows."""
+    return frozenset() if settings.forge_runs else frozenset(FILE_TOOLS)
+
+
+SWITCHED_OFF_NOTE = (
+    "is a file tool of an engineering assignment, and those exist only where Forge's runs "
+    f"are switched on ({env_name('forge_runs')}, off by default: ADR-0022, decision 7)"
+)
+
+
 def tool_origins(document: WorkspacePolicy) -> dict[str, str]:
     """Where each tool of the workspace comes from: the name of the plugin
     it was enabled with, or ``BUILTIN_ORIGIN``. From the policy alone, like
     :func:`known_tools`, and in the same order of precedence."""
-    origins = dict.fromkeys([*builtin_registry().names(), DELEGATE_TOOL], BUILTIN_ORIGIN)
+    # The file tools of an assignment are the harness's own, like
+    # `delegate`. Naming where a tool comes from grants nothing: whether an
+    # agent can be given one at all is `known_tools`' answer.
+    origins = dict.fromkeys(
+        [*builtin_registry().names(), DELEGATE_TOOL, *FILE_TOOLS], BUILTIN_ORIGIN
+    )
     for name, grant in document.plugins.items():
         origins.update(dict.fromkeys(grant.tools, name))
     return origins
@@ -171,6 +210,11 @@ def _change(
     current = document.tools.get(tool)
     if target is not None:
         known = known_tools(settings, document)
+        if tool in switched_off_tools(settings):
+            print(
+                terminal_safe(f"error: {tool} {SWITCHED_OFF_NOTE}. Nothing was changed."), file=err
+            )
+            return EXIT_FAILED
         if tool not in known:
             # A rule for a tool that doesn't exist here is a typo today and
             # a surprise on the day a plugin registers that name.

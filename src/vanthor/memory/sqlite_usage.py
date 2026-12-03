@@ -45,7 +45,13 @@ from typing import Literal
 
 from pydantic import ValidationError
 
-from vanthor.core.errors import AgentBudgetExceeded, BudgetExceeded, StorageError
+from vanthor.core.errors import (
+    AgentBudgetExceeded,
+    AssignmentBudgetExceeded,
+    AssignmentBudgetHeld,
+    BudgetExceeded,
+    StorageError,
+)
 from vanthor.memory.audit import AuditEntry, AuditRecord
 from vanthor.memory.sqlite import (
     DEFAULT_BUSY_TIMEOUT_SECONDS,
@@ -61,6 +67,8 @@ from vanthor.memory.usage import (
     CURRENCY_PATTERN,
     RESERVATION_GRACE_SECONDS,
     AgentAllowance,
+    AssignmentAllowance,
+    AssignmentUsage,
     Budget,
     BudgetPeriod,
     BudgetStatus,
@@ -140,8 +148,18 @@ _SQL_AGENT_RUNS_OF_MONTH = (
 _SQL_INSERT_RUN = (
     "INSERT INTO usage_runs (user_id, workspace_id, execution_id, started_at, day, month, "
     "expires_at, status, state, currency, reserved, cost, known_cost, charged, model_calls, "
-    "input_tokens, output_tokens, finished_at, agent_id, also_agent_id) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, 'open', '', ?, ?, NULL, '0', '0', 0, 0, 0, NULL, ?, ?)"
+    "input_tokens, output_tokens, finished_at, agent_id, also_agent_id, assignment_id) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, 'open', '', ?, ?, NULL, '0', '0', 0, 0, 0, NULL, ?, ?, ?)"
+)
+# Every run that was a stage of one engineering assignment (ADR-0022,
+# section 18), whatever day it started: an assignment's cost limit has no
+# period. Only a database at the version that has the column is asked
+# (migration 18). The statement says ``assignment_id != ''`` in words, so
+# that SQLite may use the partial index (see ``_SQL_AGENT_RUNS_OF_MONTH``).
+_SQL_ASSIGNMENT_RUNS = (
+    f"SELECT {_SQL_RUN_COLUMNS} FROM usage_runs "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? AND assignment_id != '' "
+    "ORDER BY started_at, execution_id"
 )
 _SQL_SETTLE_RUN = (
     "UPDATE usage_runs SET status = ?, state = ?, cost = ?, known_cost = ?, charged = ?, "
@@ -170,6 +188,9 @@ _ZERO = Decimal(0)
 _AGENT_COLUMN_VERSION = 10
 # The schema version from which a ledger row can name a second agent.
 _ALSO_COLUMN_VERSION = 12
+# The schema version from which a ledger row names the assignment its run
+# was a stage of.
+_ASSIGNMENT_COLUMN_VERSION = 18
 
 
 def _now() -> datetime:
@@ -211,6 +232,7 @@ class SQLiteUsageStore:
         clock: Callable[[], datetime] = _now,
         allowance: AgentAllowance | None = None,
         also: AgentAllowance | None = None,
+        assignment: AssignmentAllowance | None = None,
     ) -> None:
         self._database = SQLiteDatabase(
             path, busy_timeout_seconds=busy_timeout_seconds, label="usage database"
@@ -227,6 +249,10 @@ class SQLiteUsageStore:
             if allowance is not None and also is not None and also.agent_id != allowance.agent_id
             else None
         )
+        # The engineering assignment these runs are stages of, and what
+        # all its runs may cost together (ADR-0022, section 18). None for
+        # every other run.
+        self._assignment = assignment
         self._database.prepare()
 
     @property
@@ -249,6 +275,20 @@ class SQLiteUsageStore:
             clock=self._clock,
             allowance=allowance,
             also=also,
+        )
+
+    def for_assignment(self, allowance: AssignmentAllowance) -> SQLiteUsageStore:
+        """This ledger, for the runs of one engineering assignment
+        (ADR-0022, section 18). The agents it is bound to stay bound: the
+        assignment's limit is one more check under the same lock, and it
+        can only lower what the others admitted."""
+        return SQLiteUsageStore(
+            self._database.path,
+            busy_timeout_seconds=self._busy_timeout,
+            clock=self._clock,
+            allowance=self._allowance,
+            also=self._also,
+            assignment=allowance,
         )
 
     def agent_periods(
@@ -309,6 +349,21 @@ class SQLiteUsageStore:
                     now,
                     spends_nothing,
                 )
+            assignment = self._assignment
+            if assignment is not None:
+                # Last, under the same lock: what every run of the
+                # assignment has reserved or was charged is compared with
+                # the limit a person stored with it, and this run gets at
+                # most what is left. It can only lower.
+                cap = _admit_assignment(
+                    connection,
+                    scope,
+                    assignment,
+                    currency,
+                    max_cost if cap is None else cap,
+                    spends_nothing,
+                    now,
+                )
             expires = now + timedelta(seconds=timeout_seconds + RESERVATION_GRACE_SECONDS)
             connection.execute(
                 _SQL_INSERT_RUN,
@@ -326,6 +381,7 @@ class SQLiteUsageStore:
                     # today: one it is given tomorrow counts this month's
                     # runs, as it does for the runs under its own name.
                     "" if also is None else also.agent_id,
+                    "" if assignment is None else assignment.assignment_id,
                 ),
             )
         return Reservation(execution_id=execution_id, cap=cap, currency=currency)
@@ -755,6 +811,135 @@ def _admit_agent(
             "priced at 0, and a model that may answer this run has a price above 0 or no "
             "price",
             agent_id=allowance.agent_id,
+        )
+    return admitted
+
+
+def assignment_usage(
+    connection: Connection, scope: Scope, assignment_id: str, now: datetime
+) -> AssignmentUsage:
+    """What the runs of one assignment take out of its cost limit at
+    ``now``: what settled runs were charged, and what runs that are taken
+    to be alive hold as a reservation (:class:`AssignmentUsage`). A
+    reservation past its expiry is counted in neither: it does not hold an
+    assignment's limit for ever (ADR-0022, 18.12, M1). Amounts in two
+    currencies are never added, so there is one sum per currency.
+
+    For a caller that holds a connection to a database that has the column
+    (every store that writes). Raises :class:`StorageError` for a row that
+    can't be read."""
+    rows = connection.execute(
+        _SQL_ASSIGNMENT_RUNS, (scope.user_id, scope.workspace_id, assignment_id)
+    ).fetchall()
+    charged: dict[str, Decimal] = {}
+    held: dict[str, Decimal] = {}
+    for run, _day in _runs(rows):
+        if run.status == "open":
+            if run.reserved and run.expires_at > now:
+                held[run.currency] = held.get(run.currency, _ZERO) + run.reserved
+        elif run.charged:
+            charged[run.currency] = charged.get(run.currency, _ZERO) + run.charged
+    return AssignmentUsage(charged=charged, held=held)
+
+
+def assignment_charged(
+    connection: Connection, scope: Scope, assignment_id: str
+) -> dict[str, Decimal]:
+    """What the settled runs of one assignment were charged, per currency:
+    the sum that can reach its limit. No clock is asked: time changes
+    nothing of it."""
+    rows = connection.execute(
+        _SQL_ASSIGNMENT_RUNS, (scope.user_id, scope.workspace_id, assignment_id)
+    ).fetchall()
+    charged: dict[str, Decimal] = {}
+    for run, _day in _runs(rows):
+        if run.status != "open" and run.charged:
+            charged[run.currency] = charged.get(run.currency, _ZERO) + run.charged
+    return charged
+
+
+def limit_reached(limit: Decimal, charged: dict[str, Decimal]) -> bool:
+    """Whether an assignment whose settled runs were charged ``charged``
+    has nothing left of ``limit``: the line at which the reservation
+    refuses for good. Only settled charges are handed in: a reservation
+    reaches nothing. A limit of exactly 0 is never "reached" by this look:
+    it admits a run that can spend nothing, and the reservation refuses
+    every other."""
+    return limit > 0 and any(amount >= limit for amount in charged.values())
+
+
+def read_assignment_usage(
+    path: Path, scope: Scope, assignment_id: str, now: datetime
+) -> AssignmentUsage:
+    """:func:`assignment_usage` for a command that only looks: it creates
+    no file and runs no migration. A database from before a ledger row
+    named an assignment has counted nothing for any, which is true of it:
+    no limit was enforced then."""
+    if not path.is_file():
+        return AssignmentUsage()
+    database = SQLiteDatabase(path, label="usage database", read_only=True)
+    with database.transaction(write=False) as connection:
+        if (
+            schema_version(connection) < _ASSIGNMENT_COLUMN_VERSION
+            or connection.execute(_SQL_TABLE_EXISTS, ("usage_runs",)).fetchone() is None
+        ):
+            return AssignmentUsage()
+        return assignment_usage(connection, scope, assignment_id, now)
+
+
+def _admit_assignment(
+    connection: Connection,
+    scope: Scope,
+    allowance: AssignmentAllowance,
+    currency: str,
+    cap: Decimal | None,
+    spends_nothing: bool,
+    now: datetime,
+) -> Decimal:
+    """The most a run that is a stage of this assignment may spend, or a
+    refusal. ``cap`` is what the run's own limit, the workspace's budgets
+    and the agents' budgets left it (None: none of them says anything).
+
+    Two refusals, which mean different things:
+
+    * :class:`AssignmentBudgetExceeded`: what settled runs were charged is
+      the limit or more. That does not pass: the assignment fails.
+    * :class:`AssignmentBudgetHeld`: the limit is not reached, and a run
+      that is taken to be alive holds what is left. That passes (it
+      settles, or its reservation expires), so the task waits.
+
+    The rules of :func:`_admit_agent` otherwise, over the runs that carry
+    the assignment's ID, with no period. Called with the write lock held,
+    so two runs of one assignment can't both take the last of it."""
+    what = f"the cost limit of {allowance.limit} {currency} of assignment {allowance.assignment_id}"
+    usage = assignment_usage(connection, scope, allowance.assignment_id, now)
+    others = sorted(name for name in usage.taken() if name != currency)
+    if others:
+        raise AssignmentBudgetExceeded(
+            f"{what} is counted in {currency}, and runs of the assignment were counted in "
+            f"{', '.join(others)}: amounts in two currencies can't be added, so nothing more "
+            "of it is admitted"
+        )
+    charged = usage.charged.get(currency, _ZERO)
+    held = usage.held.get(currency, _ZERO)
+    left = allowance.limit - charged
+    if left < 0 or (left == 0 and allowance.limit > 0):
+        raise AssignmentBudgetExceeded(
+            f"{what} is reached: {_text(charged)} {currency} is spent by its runs. Nothing "
+            "more of it runs"
+        )
+    available = left - held
+    if held > 0 and available <= 0:
+        raise AssignmentBudgetHeld(
+            f"{what} is not reached ({_text(charged)} {currency} is spent), and a run of the "
+            f"assignment that has not ended holds the rest as its reservation ({_text(held)} "
+            f"{currency}): this run waits until that one is settled or its reservation expires"
+        )
+    admitted = available if cap is None else min(cap, available)
+    if admitted == 0 and spends_nothing is not True:
+        raise AssignmentBudgetExceeded(
+            f"{what} admits only a run whose every model is priced at 0, and a model that "
+            "may answer this run has a price above 0 or no price"
         )
     return admitted
 

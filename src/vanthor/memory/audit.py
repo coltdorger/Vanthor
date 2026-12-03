@@ -131,6 +131,78 @@ KNOWLEDGE_PROPOSED = "knowledge.proposed"
 KNOWLEDGE_PROPOSAL_SKIPPED = "knowledge.proposal_skipped"
 KNOWLEDGE_PROPOSAL_ACCEPTED = "knowledge.proposal_accepted"
 KNOWLEDGE_PROPOSAL_REJECTED = "knowledge.proposal_rejected"
+# v0.7: Forge (ADR-0022, slice 1). Registering a repository and every move
+# of an assignment is a person's decision, recorded in the write that makes
+# it: names, IDs, a commit, counts, and keyed digests. Never a requirement's
+# text and never a path. An approval the store refused under its write lock
+# says so with a reason from a fixed set, after what it had written was
+# undone.
+FORGE_REPO_REGISTERED = "forge.repo.registered"
+FORGE_REPO_REMOVED = "forge.repo.removed"
+# A person marked a repository as the sandbox, or took the mark away
+# (ADR-0022, decision 5 as decided on 2026-12-01: only the sandbox
+# repository's text may be sent to a hosted model provider). The name,
+# which of the two, and how it was confirmed.
+FORGE_REPO_SANDBOX = "forge.repo.sandbox"
+FORGE_ASSIGNMENT_CREATED = "forge.assignment.created"
+FORGE_ASSIGNMENT_APPROVED = "forge.assignment.approved"
+FORGE_ASSIGNMENT_CANCELLED = "forge.assignment.cancelled"
+FORGE_REFUSED = "forge.refused"
+# v0.7 slice 2: the change set. Every write of a file through the write
+# tool is a record in the write that inserts its row: the assignment, the
+# row's number, the hashes before and after, a size, and a keyed digest of
+# the path (a path is a model's text). A patch file a person exported is a
+# record too: how many files, and the SHA-256 of the patch. A call a file
+# tool refused is a ``forge.refused`` record that names the tool and the
+# reason, never the path.
+FORGE_FILE_WRITTEN = "forge.file.written"
+FORGE_PATCH_EXPORTED = "forge.patch.exported"
+# v0.7 slice 3: the dry run. A stage's task is queued by the write that
+# approves (the requirement's approval names it, and ``forge.plan.approved``
+# does for the coder's). What the harness then works out from the stored row
+# of a stage's task is a record each: the plan was stored for a person
+# (``forge.plan.ready``, with a keyed digest of the plan and never its text),
+# the coder's task completed (``forge.stage.completed``), a stage ended
+# without what it was for (``forge.stage.failed``, with one word). And the
+# check that lets a run write: the checkout was read again and is at the
+# approved commit (``forge.base.checked``).
+FORGE_PLAN_READY = "forge.plan.ready"
+FORGE_PLAN_APPROVED = "forge.plan.approved"
+FORGE_STAGE_COMPLETED = "forge.stage.completed"
+FORGE_STAGE_FAILED = "forge.stage.failed"
+FORGE_BASE_CHECKED = "forge.base.checked"
+# v0.7 slice 4: the review. The harness queues the reviewer's task in the
+# write that completes the working stage (``forge.review.queued``), or
+# says why it did not (``forge.review.skipped``, with one word). Before a
+# reviewing run the harness records what that run is shown, as counts and
+# never as text or a path (``forge.review.shown``). The verdict the harness
+# read from the reviewer's answer is ``forge.review.verdict``: the word,
+# whether it could be read, whether the whole diff was shown. Never the
+# reviewer's reason, which is a model's text. A review that ended without
+# a verdict is ``forge.review.skipped`` too, and names its task.
+FORGE_REVIEW_QUEUED = "forge.review.queued"
+FORGE_REVIEW_SKIPPED = "forge.review.skipped"
+FORGE_REVIEW_SHOWN = "forge.review.shown"
+FORGE_REVIEW_VERDICT = "forge.review.verdict"
+# v0.7 slice 5: the push (ADR-0022, sections 7, 11 and 20). GitHub is the
+# first external system VANTHOR writes to, and a push the first audited
+# action whose effect is outside the database. A person linked a GitHub
+# repository to a registration, or took the link away
+# (``forge.repo.github``: the names, and the NAME of the variable the token
+# is read from, never a value). ``forge.push.started`` is the intent,
+# written after a person's yes and **before the first request**: the
+# assignment, the branch, the base commit, the number of files, the
+# SHA-256 of the change set, the verdict word that was shown, a digest of
+# what is sent. ``forge.pushed`` and ``forge.pr.opened`` are the outcome,
+# in one write: the commit, and the pull request's number.
+# ``forge.push.failed`` is an attempt that did not finish: one word for
+# why and the step, never what GitHub answered. "Started and never
+# recorded as pushed" is a state a person can see.
+FORGE_REPO_GITHUB = "forge.repo.github"
+FORGE_PUSH_STARTED = "forge.push.started"
+FORGE_PUSH_FAILED = "forge.push.failed"
+FORGE_PUSHED = "forge.pushed"
+FORGE_PR_OPENED = "forge.pr.opened"
 
 
 class _Frozen(BaseModel):

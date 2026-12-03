@@ -41,6 +41,7 @@ from vanthor.memory import (
     read_stored_policy,
 )
 from vanthor.memory.audit import PLUGIN_REFUSED
+from vanthor.memory.forge import FILE_TOOLS
 from vanthor.observability.events import terminal_safe
 from vanthor.plugins import PluginCandidate, discover, load, prefix_conflict
 from vanthor.plugins.host_process import close_all, load_hosted
@@ -109,7 +110,13 @@ def load_policy(settings: Settings) -> LoadedPolicy:
     scope = settings.scope()
     stored = read_stored_policy(settings.database_path(), scope)
     if stored is None:
-        return LoadedPolicy(WorkspacePolicy.default(settings.allowed_tools), None)
+        # The default allows the built-in tools the operator named in
+        # VANTHOR_ALLOWED_TOOLS. Never one of an assignment's file tools
+        # (ADR-0022, section 17.11, M1): those need a rule a person stored
+        # with `vanthor policy allow`, which asks and is audited. Naming
+        # them in an environment variable is necessary and not enough.
+        named = (name for name in settings.allowed_tools if name not in FILE_TOOLS)
+        return LoadedPolicy(WorkspacePolicy.default(named), None)
     try:
         return LoadedPolicy(WorkspacePolicy.from_json(stored.document), stored)
     except ValueError as exc:

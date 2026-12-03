@@ -41,7 +41,7 @@ from pydantic import ValidationError
 from vanthor.cli import budget as budget_cli
 from vanthor.cli import prune, runlog, schedules, security, triggers, worker
 from vanthor.cli.approval import confirm
-from vanthor.cli.policy import known_tools, tool_origins
+from vanthor.cli.policy import SWITCHED_OFF_NOTE, known_tools, switched_off_tools, tool_origins
 from vanthor.cli.worker import OpenRun, indented, open_store, read_schedule_store, read_store
 from vanthor.config.settings import Settings
 from vanthor.core.errors import ConfigurationError, PluginError, StorageError
@@ -1050,7 +1050,16 @@ def _create_or_update(
         )
         return EXIT_OK
     known = known_tools(settings, document)
-    unknown = sorted(set(config.tools) - set(known))
+    # A file tool of an engineering assignment, where Forge's runs are
+    # switched off (ADR-0022, section 17.11, L6). One the agent already
+    # has is kept and does nothing here, so that its other settings can be
+    # changed. One it is being given is refused, with the reason.
+    dormant = switched_off_tools(settings)
+    held = set() if existing is None else set(existing.config.tools) & dormant
+    given = sorted(set(config.tools) & dormant - held)
+    if given:
+        raise _UsageError(f"{', '.join(given)} {SWITCHED_OFF_NOTE}: nothing was changed")
+    unknown = sorted(set(config.tools) - set(known) - held)
     if unknown:
         raise _UsageError(
             f"{', '.join(unknown)} is not a tool of {scope} (see `vanthor tools`): "
