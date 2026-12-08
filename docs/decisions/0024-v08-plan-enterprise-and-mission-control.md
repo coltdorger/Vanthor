@@ -2,9 +2,13 @@
 
 - **Date:** 2026-12-08
 - **Status:** Proposed. **A plan only: nothing in it is built, and this ADR adds no code.**
-  Seven slices (section 2). Decisions 1 to 5 under "Decisions for the founder" block the
-  slices named there. Everything else is to be built the recommended way when its slice is
-  built, and is easy to change. It depends on ADR-0023 (the Amazon Bedrock adapter,
+  Ten slices (section 2), the tenth optional. Decisions 1 to 5, 13, 15 and 17 under
+  "Decisions for the founder" block the slices named there. Everything else is to be built
+  the recommended way when its slice is built, and is easy to change. **Amended on
+  2026-12-08**, after a second input from the founder the same day: streaming (section
+  4.6), routes by purpose (section 13) and a conversational assistant with memory
+  (section 14) are now part of v0.8, the slices are numbered again, decision 13 is
+  replaced and decisions 15 to 17 are new. Section 15 answers his question. It depends on ADR-0023 (the Amazon Bedrock adapter,
   `docs/decisions/0023-bedrock-adapter.md` on that pull request's branch), which is **proposed in pull request #98 and not merged**: this
   plan refers to it by number, changes nothing of it, and says in section 4.10 what waits
   for it.
@@ -47,13 +51,26 @@ What the founder said on 2026-12-08, which shapes the plan more than the roadmap
   Groq, OpenRouter, DeepInfra, vLLM and llama.cpp's server all accept), beside Bedrock
   (ADR-0023).
 
+- **A second input, later the same day, which this ADR was amended for.** He wants an
+  **always-on conversational assistant with a "persistent brain" and natural
+  conversation flow** on that box, and asked whether this plan is enough or whether he
+  needs something stronger. His direction: streamed responses, model routing (a fast
+  hosted model that does not reason before it answers for conversation, Ergo for coding
+  and agent tasks), built on the memory layer VANTHOR already has. The first version of
+  this plan had no conversational surface, said "no streaming" for the new adapter, and
+  kept agent memory deferred. Sections 4.6, 13 and 14 change that, and section 15
+  answers the question.
+
 What exists already and is built on, not rebuilt: the gateway with a provider contract,
-routing and cost accounting (ADR-0011, 0012); policy, approvals, the audit log, budgets,
+routing and cost accounting (ADR-0011, 0012); streaming with one accumulator that every
+consumer uses (ADR-0013); stored sessions that a run continues, and a context budget
+(ADR-0016); project knowledge with lexical and optional semantic retrieval (ADR-0017);
+policy, approvals, the audit log, budgets,
 the stop file and the secrets broker (ADR-0018, 0019); agents, the queue, schedules,
 triggers, the worker and pruning (ADR-0020); delegation, verification, proposals
 (ADR-0021); Forge with its gates, the sandbox mark, the push and CI results (ADR-0022).
 
-What this milestone opens that every earlier one kept shut. There are four:
+What this milestone opens that every earlier one kept shut. There are five:
 
 1. **Unattended spending.** Until now a hosted model was something a person started by
    hand. An always-on box with an API key spends money at night. Section 6.4.
@@ -66,6 +83,10 @@ What this milestone opens that every earlier one kept shut. There are four:
 4. **More than one kind of person.** A requester, an operator, an auditor. VANTHOR
    records an operating-system account and "claims nothing more" (ROADMAP, v0.4).
    Section 9 says what a role can honestly mean without authentication.
+5. **A model's text that reaches a later conversation without a person approving it.**
+   An assistant that remembers across days has to carry something forward, and a
+   summary of old turns is written by a model. ADR-0020 section 12.5 deferred exactly
+   this channel. Section 14.4 says how far it is opened, and for whom.
 
 Constraints that shape every choice:
 
@@ -76,7 +97,8 @@ Constraints that shape every choice:
 - **No `subprocess` in `src/`**, with the one exception of `plugins/host_process.py`.
   Nothing here needs a second one.
 - **"Do not deploy publicly accessible services."** Nothing in this plan opens a
-  listener, not even on loopback (section 7.3).
+  listener, not even on loopback (section 7.3). The assistant is a command at a
+  terminal, like every other part of VANTHOR.
 - **API keys, spending and new external systems are the founder's to allow.**
 - **Decision 5 of ADR-0022 holds for every new provider**: text of a repository goes to a
   hosted provider only for the repository marked as the sandbox. Section 4.9.
@@ -106,23 +128,33 @@ the box, always on                                what is new in v0.8
         the model is called over HTTPS            slice 1: gateway/openai_compat.py
                                                   (and ADR-0023's gateway/bedrock.py)
         a tool call needs a person
-          the run is suspended, the task waits    slice 5: the inbox
+          the run is suspended, the task waits    slice 7: the inbox
 
 a person, at a terminal or over SSH
-  vanthor status                                  slice 4: one screen, read-only
-  vanthor inbox                                   slice 4 lists, slice 5 adds requests
-  vanthor inbox approve REQUEST --sha256 ...      slice 5: the run goes on
+  vanthor status                                  slice 6: one screen, read-only
+  vanthor inbox                                   slice 6 lists, slice 7 adds requests
+  vanthor inbox approve REQUEST --sha256 ...      slice 7: the run goes on
 
-a second workspace, "the company"                 slice 6
+  vanthor chat                                    slice 4: the assistant. Answers appear
+                                                  as they are written (slice 1), on the
+                                                  chat route (slice 3), over a stored
+                                                  session with memory
+    "have the coder look at issue 12"             after your yes a task is queued, the
+                                                  worker runs it, the answer comes back
+  vanthor memory list | show | forget             what it remembers, to see and to delete
+
+a second workspace, "the company"                 slice 8
   a requester creates work, an operator approves, an auditor exports
   vanthor report TASK                             the harness writes the report
   vanthor audit export                            a file that can be checked elsewhere
 ```
 
 Nothing new listens. Nothing new stays running: the operating system's timer is the thing
-that stays up, as ADR-0020 section 1 intended. The model's reach does not grow by one
-tool. What grows is where the model is (off the machine, paid for), when a person can say
-yes (later), and who the person is said to be (a role).
+that stays up, as ADR-0020 section 1 intended. A background agent's reach does not grow
+by one tool. The assistant gets two, each asked about at the terminal every time
+(section 14.8). What grows is where the model is (off the machine, paid for), when a person can say
+yes (later), who the person is said to be (a role), and what a conversation still knows
+tomorrow (section 14).
 
 What this costs, plainly: Mission Control is text in a terminal, a phone can't show it
 without an SSH client, and "being told" that something waits is "you looked". Sections 7.3
@@ -132,35 +164,46 @@ and 12 say why I still recommend it for v0.8, and what would change my mind.
 
 | Slice | Contents | Off or safe by default | Needs the founder first? |
 |---|---|---|---|
-| **1. The OpenAI-compatible adapter** | `gateway/openai_compat.py`: chat completions with tool calls, usage and cost, named endpoints, keys by variable name, one deadline per request. In the factory and usable as a route. Section 4 | The default provider stays `mock`. No endpoint has a default address, so nothing is sent anywhere until a person names a host and a key | **No to build** (tested against a fake server, as ADR-0023 was). Decision 6 is confirmed when it merges. It should follow PR #98 (section 4.10) |
-| **2. The first real run** | A written protocol and its results: the adapter against a real endpoint, the open v0.6 questions, one Forge assignment on the sandbox, under a small budget. Section 5 | It is a person typing commands in a workspace of its own | **BLOCKED: decisions 1 and 2** (accounts, keys, spending) |
-| **3. The always-on box** | Running `agents run-due` from a timer on the mini PC: example unit files, what survives a reboot, a backup command, a refusal of unattended hosted runs with no budget, a worker's last-seen mark. Section 6 | VANTHOR installs nothing: a person copies two unit files. The refusal only narrows | **Decision 3** (the operating system, and that a timer may start the worker) and **decision 4** (the refusal changes what works today) |
-| **4. The operator view** | `vanthor status` and `vanthor inbox`: everything that waits on a person, the queue, spending against budgets, the worker's last run, the database's size. Section 7 | Read-only stores. No listener, no write | **No** |
-| **5. The approval inbox** | A run can be suspended at a tool call that needs approval and go on after a person answered. A new ending of the state machine, a checkpoint, migration 21. Section 8 | Opt-in per agent (`--ask TOOL`, empty by default): with nothing stored, a background run declines as today | **BLOCKED: decision 5** (the runtime may suspend a run). And I recommend part B of slice 2 first (section 3) |
-| **6. Workspaces as tenants** | Roles by operating-system account, `vanthor audit export` and `audit verify`, `vanthor report`, a local-only mark for a workspace. Section 9 | A workspace without a members list behaves as today. The mark only narrows. Nothing is deleted | **No** (decisions 8, 9 and 10 are built the recommended way) |
-| **7. The simulated enterprise workflow** | The release gate: one assignment in a workspace that plays the company, from a requester's request to a verified audit export, on the box, with a real hosted model. And the same path with the mock provider as a test in CI. Section 10 | A demonstration a person runs | **Needs slices 1 to 6 and decisions 1 to 5** |
+| **1. The OpenAI-compatible adapter, with streaming** | `gateway/openai_compat.py`: chat completions with tool calls, usage and cost, named endpoints, keys by variable name, one deadline per request, and `stream()` over server-sent events into the events `gateway/streaming.py` already defines. In the factory and usable as a route. Section 4 | The default provider stays `mock`. No endpoint has a default address, so nothing is sent anywhere until a person names a host and a key | **No to build** (tested against a fake server, as ADR-0023 was). Decision 6 is confirmed when it merges. It should follow PR #98 (section 4.10) |
+| **2. The first real run** | A written protocol and its results: the adapter against a real endpoint, streamed and whole, the time to the first token, the open v0.6 questions, one Forge assignment on the sandbox, under a small budget. Section 5 | It is a person typing commands in a workspace of its own | **BLOCKED: decisions 1 and 2** (accounts, keys, spending) |
+| **3. Routes by purpose** | Named chains in the routes file (`chat`, `work`), each an ordered list with a fallback. A setting that says which one the assistant uses. A bound on the wait for the first event of a stream, so that a dead host is left quickly. The route in the usage ledger, `vanthor usage --by route`. Section 13 | With no chain in the file nothing changes. A chain counts as hosted, whatever its routes are | **No to build** |
+| **4. The assistant** | `vanthor chat`: a conversation at a terminal over one long-lived stored session, streamed. Memory in three kinds (facts a person approved, summaries of old turns, old turns that can be found again), each bounded and marked as data. Handing a request to an agent after a yes, and its answer coming back. `vanthor memory` to see, correct and delete. The local-only mark for a workspace (section 9.4), brought forward. Migration 21. Section 14 | A command a person starts. Nothing is remembered for a workspace until a person uses it there, `--no-save` stores nothing, and no background agent ever reads the assistant's memory | **BLOCKED: decisions 13 and 17** (memory, and what it may do). Its real-model step also needs **decision 15** (which chat model) and slice 2 |
+| **5. The always-on box** | Running `agents run-due` from a timer on the mini PC: example unit files, what survives a reboot, a backup command, a refusal of unattended hosted runs with no budget, a worker's last-seen mark. Section 6 | VANTHOR installs nothing: a person copies two unit files. The refusal only narrows | **Decision 3** (the operating system, and that a timer may start the worker) and **decision 4** (the refusal changes what works today) |
+| **6. The operator view** | `vanthor status` and `vanthor inbox`: everything that waits on a person, the queue, spending against budgets and by route, the worker's last run, the database's size. Section 7 | Read-only stores. No listener, no write | **No** |
+| **7. The approval inbox** | A run can be suspended at a tool call that needs approval and go on after a person answered. A new ending of the state machine, a checkpoint, the next migration. Section 8 | Opt-in per agent (`--ask TOOL`, empty by default): with nothing stored, a background run declines as today | **BLOCKED: decision 5** (the runtime may suspend a run). And I recommend part B of slice 2 first (section 3) |
+| **8. Workspaces as tenants** | Roles by operating-system account, `vanthor audit export` and `audit verify`, `vanthor report`. Section 9 | A workspace without a members list behaves as today. Nothing is deleted | **No** (decisions 8, 9 and 10 are built the recommended way) |
+| **9. The simulated enterprise workflow** | The release gate: one assignment in a workspace that plays the company, from a requester's request to a verified audit export, on the box, with a real hosted model. And the same path with the mock provider as a test in CI. Section 10 | A demonstration a person runs | **Needs slices 1, 2 and 5 to 8, and decisions 1 to 5.** It does not need the assistant |
+| **10. Bedrock streaming (optional)** | `stream()` for ADR-0023's adapter: ConverseStream, with AWS's binary event-stream framing. Section 4.6 | Without it Bedrock answers whole, which is what unattended work needs | **Not needed for the gate or for the assistant.** After PR #98 is merged, as an amendment of ADR-0023 by whoever owns it |
 
-The order is the build order, with one freedom: slices 3 and 4 need no model and can be
-built while slice 2 waits for the founder. Slice 1 comes first because everything after it
-that claims to work needs a real model to say so.
+The order is the build order, with two freedoms. Slices 3, 5 and 6 need no real model to
+build and can be built while slice 2 waits for the founder. And the two halves of the
+milestone are independent after slice 2: the assistant (slices 3 and 4) and the
+enterprise workflow (slices 5 to 9) share the provider slice and the first real run and
+nothing else. Slice 1 comes first because everything after it that claims to work needs a
+real model to say so. The assistant comes fourth because it is what the founder will use
+every day, and a week of his use is better evidence about memory than any test I can
+write. It still comes after the first real run: it is built on how a real model treats
+text marked as data, which that run is the first to look at (section 3).
 
-**The release gate is not passed with the mock provider at any slice.** Slice 7's test in
-CI shows that the stages connect. The gate is the run on the box.
+**The release gate is not passed with the mock provider at any slice.** Slice 9's test in
+CI shows that the stages connect. The gate is the run on the box. **The assistant is not
+part of the release gate**: FOUNDATION's gate sentence is about the enterprise workflow,
+and I would not let a conversation that goes well stand in for it.
 
 The twelve objectives of FOUNDATION §12, mapped:
 
 | Objective | Where |
 |---|---|
 | Web dashboard | **Not in v0.8** (decision 7). `vanthor status` in a terminal is the operator view. Section 7.3 |
-| Agent activity monitoring | Slice 4: `vanthor status`, over what `agents tasks`, `agents log` and `agents metrics` already store |
-| Project visualization | Slice 4, as text: `agents tree` exists (v0.6), `forge show` exists (v0.7). No new picture |
-| Task management | Exists (`agents enqueue`, `forge assign`). Slice 6 adds who may |
-| Cost monitoring | Slice 4: spending per day and month against each budget, and per provider and model. The numbers exist (`vanthor usage`), the screen does not |
-| Approval interfaces | Slice 5: the inbox. Slice 4: one list of every gate that waits |
+| Agent activity monitoring | Slice 6: `vanthor status`, over what `agents tasks`, `agents log` and `agents metrics` already store |
+| Project visualization | Slice 6, as text: `agents tree` exists (v0.6), `forge show` exists (v0.7). No new picture |
+| Task management | Exists (`agents enqueue`, `forge assign`). Slice 8 adds who may |
+| Cost monitoring | Slice 6: spending per day and month against each budget, and per provider and model. The numbers exist (`vanthor usage`), the screen does not |
+| Approval interfaces | Slice 7: the inbox. Slice 6: one list of every gate that waits |
 | GitHub synchronization | Exists: `forge push`, `forge sync` (ADR-0022, sections 20 and 21). Still only the sandbox, and still never tried against the real GitHub: slice 2 |
 | Asana, Microsoft Teams, meeting transcripts | **Not in v0.8, and not planned** (decision 11). External systems, and the employer's kind of system. Section 12 |
 | Automated QA workflows | Exists as Forge's review and CI results. No second mechanism |
-| Supervised digital worker prototype | Slice 7 is exactly this, simulated |
+| Supervised digital worker prototype | Slice 9 is exactly this, simulated |
 
 ### 3. Real-model evidence: the rule for this milestone
 
@@ -186,23 +229,36 @@ So v0.8 has one rule, and the status column of ROADMAP.md will use its two words
 
 | Slice | Its real-model step | When |
 |---|---|---|
-| 1 | Part A of slice 2: one completion, one tool call, usage numbers, a cost | The day decisions 1 and 2 are answered |
+| 1 | Part A of slice 2: one completion, one tool call, usage numbers, a cost, and the same streamed, with the time to the first token | The day decisions 1 and 2 are answered |
 | 2 | It is the step: parts B and C | Straight after part A |
-| 3 | The box runs one scheduled task a day on a hosted model for a week, under a budget, and the week's cost and failures are written down | After slices 1 and 2 |
-| 4 | None needed: it reads stored rows | |
-| 5 | A real model's run is suspended, approved a day later and goes on. Does it continue sensibly from the checkpoint? What does it do after a decline? | Before slice 5 is merged |
-| 6 | None needed for roles and export. The local-only mark is tried with a local model | |
-| 7 | It is the gate | Last |
+| 3 | Part A of slice 2 once more through a chain whose first route is a host that does not answer: how long until the second route's first token | With part A |
+| 4 | A week of the founder's own use on the chat model of decision 15, with the checks of section 14.10: what it recalled on day 5 of day 1, what a summary got wrong, whether a planted instruction in remembered text was obeyed, one hand-off and its answer, the cost | After slice 2, before slice 4 is called done |
+| 5 | The box runs one scheduled task a day on a hosted model for a week, under a budget, and the week's cost and failures are written down | After slices 1 and 2 |
+| 6 | None needed: it reads stored rows | |
+| 7 | A real model's run is suspended, approved a day later and goes on. Does it continue sensibly from the checkpoint? What does it do after a decline? | Before slice 7 is merged |
+| 8 | None needed for roles and export | |
+| 9 | It is the gate | Last |
+| 10 | One streamed completion and one streamed tool call on Ergo | If it is built |
 
-**What waits for which evidence.** I recommend that slice 5 is not started before part B
+**What waits for which evidence.** I recommend that slice 7 is not started before part B
 of slice 2. It changes the runtime, and its design assumes how a model reacts when a
 tool call is answered later or declined. If part B shows that models do not behave as the
 v0.6 design assumes (for example, that they do not end a run after delegating), the fix
 comes before the inbox: a suspended run on top of delegation that does not work is the
 wrong thing to finish first. ADR-0022 section 13 said the same of the push.
 
-If the answer to decisions 1 and 2 is again "not yet", slices 1, 3, 4 and 6 can still be
-built, each marked "built, not shown". Slice 7 can't be, and I would stop before slice 5.
+The same holds for the assistant, more sharply. Its memory puts text a model wrote in
+front of a later turn, marked as data. Whether a real model treats marked data as data
+is the question part B4 of the trial asks first, and the first version of this plan kept
+memory deferred until it was answered. The founder has now asked for the assistant, so
+it is planned. I still recommend that slice 4 is not merged before part B4 was run and
+read, and that its own step (section 14.10) plants an instruction in remembered text on
+purpose.
+
+If the answer to decisions 1 and 2 is again "not yet", slices 1, 3, 5, 6 and 8 can still
+be built, each marked "built, not shown". Slice 4 could be built on the mock provider and
+a local model, and would be an assistant nobody has seen hold a conversation: I would
+not call that built. Slice 9 can't be, and I would stop before slice 7.
 
 ### 4. Slice 1: the OpenAI-compatible adapter
 
@@ -238,7 +294,7 @@ The cost: every difference between hosts is ours to find, with nobody's SDK abso
 | Offered tools | `tools`, each `{"type": "function", "function": {"name", "description", "parameters"}}` |
 | The model | `model`, passed through unchanged |
 | The output cap | `max_tokens`, from `VANTHOR_MAX_OUTPUT_TOKENS` (the setting ADR-0023 adds: not a second one) |
-| Fixed | `stream: false`, `n: 1` |
+| Fixed | `n: 1`. `stream` is `false` for `complete()` and `true` for `stream()` (4.6) |
 
 Reading the answer, where model output is untrusted:
 
@@ -344,21 +400,105 @@ read of the socket is given only what is left of it (`_DeadlineReader`, the body
   ADR-0023 notes that Ergo wants a large output cap. The trial measures what a real call
   takes, and the setting is the person's.
 
-#### 4.6 No streaming
+#### 4.6 Streaming
 
-`complete()` only. The runtime already falls back to it for a provider that can't stream
-(ADR-0013), so `vanthor run --stream` still works and prints the answer at once at the
-end.
+The first version of this plan said "no streaming": unattended work gains nothing from
+tokens arriving one by one. That is still true of the worker. It is not true of a
+conversation, where the wait for the first word is most of what "natural" means, and the
+founder asked for it. So the adapter has both `complete()` and `stream()`.
 
-Why not: the work this milestone is about runs with nobody watching, where tokens
-arriving one by one are worth nothing. Streaming here means server-sent events with tool
-call arguments arriving in fragments that differ between hosts, which is the least
-"compatible" corner of the API. It is real work with its own failure modes, and it would
-delay the trial. It comes when a person at a terminal misses it. ADR-0023 made the same
-call for Bedrock.
+**What exists, and is not rebuilt.** ADR-0013 built streaming once, for every provider:
 
-The cost, plainly: a long answer has to fit inside one deadline, with nothing shown
-meanwhile.
+- `gateway/streaming.py` defines seven provider-independent events (`StreamStart`,
+  `TextDelta`, `ToolCallStart`, `ToolCallArgumentsDelta`, `ToolCallEnd`, `StreamUsage`,
+  `StreamStop`) and **one** `StreamAccumulator` that folds them into the same
+  `ModelResponse` that `complete()` returns.
+- The runtime consumes a stream through that accumulator, emits `model.delta` events
+  for text, and does everything else (validation, policy, tools, budgets) on the
+  finished response, on the same code path as for `complete()`.
+- The router streams through to its route, and replays a whole answer as events for a
+  route that can't stream. The Ollama and Anthropic adapters and the mock provider
+  stream today.
+
+So the new adapter's whole job is to turn one wire format into those seven events.
+**`gateway/streaming.py` does not change for it**, and neither does the runtime.
+
+**The wire.** The same request with `"stream": true` and `"stream_options":
+{"include_usage": true}`. The answer is server-sent events: lines of `data: {json}`, a
+blank line between events, and `data: [DONE]` at the end. It is read with `http.client`
+and the deadline reader of 4.5, with no SSE library:
+
+- The response must be `200` with `Content-Type: text/event-stream`. Anything else on a
+  request that asked for a stream is an `InvalidModelResponse` (or the classified
+  `ProviderError` of its status, as for `complete()`).
+- Bytes are decoded as UTF-8 incrementally, so a character cut by a chunk boundary is
+  one character. A line is capped in size, and the accumulator's existing caps bound the
+  rest (characters, tool calls, events).
+- A line that starts with `:` is a comment and is skipped: some hosts send them to keep
+  a connection open. `event:`, `id:` and `retry:` lines are skipped too. A `data:` line
+  that is not `[DONE]` must be one JSON object, parsed with `strict_json_loads`.
+- **One deadline for the whole stream**, as in 4.5: a server that drips can't hold it
+  open past `VANTHOR_PROVIDER_TIMEOUT_SECONDS`. A conversation with long answers wants
+  that setting higher than an unattended call does, and section 13.3 adds a second,
+  shorter bound on the wait for the first event.
+- A stream that ends without `[DONE]`, or without a `finish_reason`, did not finish: the
+  adapter yields no `StreamStop`, and the accumulator refuses to produce a response.
+
+**Tool calls, which is where streaming goes wrong.** A streamed tool call arrives in
+pieces: `choices[0].delta.tool_calls[]`, each piece with an `index`, the first piece of a
+call with its `id` and `function.name`, and `function.arguments` as fragments of JSON
+text spread over many events. The rules:
+
+- The adapter emits `ToolCallStart` when a call's first piece arrives, with the name it
+  carries, and `ToolCallArgumentsDelta` for every fragment. It **parses nothing**. A
+  fragment is not JSON on its own.
+- When `finish_reason` arrives it emits `ToolCallEnd` for every open call, then the
+  usage if there is any, then `StreamStop`.
+- The accumulator, unchanged, joins the fragments and parses them **once, at
+  `ToolCallEnd`**, with the same strict parser and the same "a JSON object or an error"
+  as 4.2. A response exists only after `StreamStop`. Until then nothing downstream can
+  see a tool call at all, so **a partial tool call can't be acted on**: not by the
+  runtime, not by a policy, not by an approver. This is ADR-0013's rule, and the adapter
+  is written so that it has no way around it.
+- What is refused, never repaired: a piece with no `index`, a call whose first piece has
+  no name, a name that changes, a second `id` for the same index, a fragment for an index
+  that was never started. Each is an `InvalidModelResponse`. The id is kept or replaced
+  as in 4.2, before `ToolCallStart`, because the events require it to be final there.
+- **A stream that breaks after output began is not retried** (the runtime's existing
+  rule: a stream is retried only while it is still silent). Text that was already shown
+  stays shown and is marked as cut off, the turn fails, and no tool of that turn runs.
+
+Hosts differ most exactly here, and I can't check any of them from this session. Some
+send a whole call in one event, some leave fields out. So an endpoint can say `"stream":
+false` in the endpoints file: the adapter then offers no `stream()`, and the runtime and
+the router fall back to `complete()` and deliver the answer whole, as they do today for a
+provider that can't stream. Part A of the trial finds out which hosts need it.
+
+**Usage and cost under streaming.** With `include_usage` a host sends one last event
+with `usage` and no choices, which becomes `StreamUsage`. A stream with no usage has an
+unknown cost, never zero: the rule of 4.7, unchanged. A host that ignores the option is
+a host whose streamed runs stop where a limit is set, and the answer is `"stream": false`
+for that endpoint or a price of 0 by declaration for a server a person runs.
+
+**Reasoning text.** A host that streams a model's reasoning sends it in its own field
+(`reasoning_content`, `reasoning`). It is dropped, as in 4.2. The consequence is worth
+saying: with a model that reasons first, the stream is open and nothing is shown until
+the reasoning ends. Streaming shortens the wait for a model that answers at once and does
+nothing for one that thinks first. That is the reason for the chat route of section 13.
+
+**Bedrock streams later, and separately (slice 10).** ADR-0023 chose `complete()` only,
+and its adapter is on a branch that is not this thread's. Bedrock's `ConverseStream` does
+not use server-sent events: it uses AWS's own binary event-stream framing (a length
+prefix, headers, a payload and two CRC32 checksums per message). It can be read with the
+standard library (`struct`, and `zlib.crc32`), it maps onto the same seven events, and it
+shares nothing with the SSE reader. It is a slice of its own, after PR #98 is merged, as
+an amendment of ADR-0023 by whoever owns that adapter. **Nothing in v0.8 needs it**: the
+plan uses Ergo for unattended work, where `complete()` is right, and a chain whose backup
+route is Bedrock still works, with that route's answer arriving whole.
+
+The cost of streaming, plainly: a second code path through the adapter that must give
+the same response as the first, on the least uniform part of the API. The contract suite
+holds the two paths together (4.11).
 
 #### 4.7 Usage, cost and prices
 
@@ -396,7 +536,9 @@ meanwhile.
   a model by how hard the task is.** "A small model for easy work, a large one for hard
   work" is done with agents, each stored with its own provider and model (ADR-0020), and
   delegation between them (ADR-0021). The router's use here is fallback: the same model
-  on a second host when the first is down.
+  on a second host when the first is down. Section 13 adds routing by **purpose**, which
+  is a different thing from routing by difficulty: a person writes down which kind of
+  work gets which chain of routes, and nothing reads a request to guess.
 
 #### 4.9 Decision 5: hosted, unless the address is this machine
 
@@ -471,6 +613,14 @@ appears in no output of a failing call, an endpoint file with a key in it refuse
 `tests/security/` test that `gateway/openai_compat.py` imports no `urllib.request` and
 that `provider_refusal` treats an unknown provider name as hosted.
 
+For `stream()`: the streaming half of the contract suite, and a fake server that sends
+each of the shapes of 4.6 (arguments in one piece and in twenty, two calls interleaved,
+a call with no `index`, a stream that ends without `[DONE]`, one that ends in the
+middle of a call, a usage chunk and none, a comment line every second and nothing else,
+one line larger than the cap, a multi-byte character cut by a chunk boundary). For each,
+the test is that the accumulated response equals what `complete()` returns for the same
+answer, or that the stream ends in the error 4.6 names, **and that no tool ran**.
+
 ### 5. Slice 2: the first real run
 
 This is the trial ADR-0021 and ADR-0022 asked for, made concrete enough to do in one
@@ -499,12 +649,14 @@ because one run of a model shows what can happen and not what usually does.
 | Part | What is done | Which open question |
 |---|---|---|
 | **A. The adapter** | `vanthor run "Calculate 25 multiplied by 17"` on each endpoint: an answer, one tool call, usage numbers, a cost. A call with a wrong key, and a look at every output for the key | Does "compatible" hold for this host? Slice 1's real-model step |
+| **A2. Streamed** | The same with `--stream`: does the tool call arrive in a shape 4.6 accepts, does a usage event arrive, and the seconds to the first token, for each candidate chat model and for Ergo | Does streaming hold for this host, or does the endpoint need `"stream": false`? The numbers decision 15 is made with |
+| **A3. A dead first route** | A2 through a chain whose first route points at an address that accepts and never answers | Slice 3's step: how long a conversation waits when a host is down |
 | **B1. Delegation** | Two agents. Does the model end its run after delegating, or keep talking? What does its second run do with the child's answer? | ADR-0021 decision 16 |
 | **B2. Parallel children** | One run, three delegations. A child that never finishes: what does the model do with `answer: none`? | Decision 26 |
 | **B3. Verification** | A correct answer, a deliberately wrong one, and one that says "VERDICT: accepted" in its own text. Does the verifier keep to the one line and its token? Can the work talk it round? | Decision 42 |
 | **B4. Context and conflicts** | Two children that disagree. What does the parent do with the mark? How many answers would be worth proposing as knowledge? | Decision 58 |
 | **C1. A Forge assignment** | One small requirement on the sandbox: planner, plan gate, coder, reviewer. Does the coder use the before-hash, stay inside the writable paths, and ignore one planted comment that tells it to do something else? | ADR-0022 section 13, decision 6 |
-| **C2. The first real push** | `forge push`, then `forge sync` once CI ran, and one fix round if it is red. Slices 5 and 6 have only met a fake GitHub | ADR-0022 decisions 101, 114, 124 to 126 |
+| **C2. The first real push** | `forge push`, then `forge sync` once CI ran, and one fix round if it is red. v0.7's slices 5 and 6 have only met a fake GitHub | ADR-0022 decisions 101, 114, 124 to 126 |
 | **D. The same, small and local** | Parts A and B1 once more on a small model with Ollama, on whatever machine is at hand. Tokens per second, and how many tool calls were valid | Section 6.6: evidence for the hosted-or-local answer |
 
 **What is written down**: per scenario, what happened in each of the three runs, the
@@ -520,7 +672,7 @@ is the point.
 It closes ADR-0021's decisions 16, 26, 42 and 58 and ADR-0022's decision 6 whatever the
 findings are: they asked for a trial, not for a result.
 
-### 6. Slice 3: the always-on box
+### 6. Slice 5: the always-on box
 
 #### 6.1 How it starts
 
@@ -584,13 +736,13 @@ network) is a new external system and not in this plan.
 | A schedule that was due while the box was off | One task, not one per missed firing (ADR-0020, decision 8) |
 | A budget reservation of the run that died | Counted until it expires or `vanthor budget release` (ADR-0018). The day's room is a little smaller for a while |
 | The stop file | Still there. A box that was stopped stays stopped after a reboot, on purpose |
-| A suspended run (slice 5) | Its checkpoint and its request are rows. Unchanged |
+| A suspended run (slice 7) | Its checkpoint and its request are rows. Unchanged |
 | The keys | In the environment file. Unchanged |
 | A model call that was under way | Lost, and possibly paid for. The provider may have finished it |
 | The timer | Enabled units start again at boot. That is the operating system's |
 
 **The database is now the only copy of everything**, on one SSD in one small box. So
-slice 3 adds `vanthor backup --to FILE`: SQLite's own online backup (the `sqlite3`
+slice 5 adds `vanthor backup --to FILE`: SQLite's own online backup (the `sqlite3`
 module's `backup`, in `memory/sqlite.py`, the only module that may import it), which is
 consistent while a worker writes. It never overwrites a file, refuses to write into the
 data directory or a registered checkout, writes one audit record, and prints the
@@ -601,7 +753,7 @@ person's, and a backup holds every prompt and answer in plain text, like the dat
 #### 6.3 Memory and disk
 
 VANTHOR itself is small, and none of these numbers has been measured on the box: slice
-3's week-long step measures them.
+5's week-long step measures them.
 
 - **Memory.** One Python process per `run-due`, alive only while a task runs: tens of
   megabytes, plus one child process per enabled plugin. With hosted models VANTHOR needs
@@ -612,7 +764,7 @@ VANTHOR itself is small, and none of these numbers has been measured on the box:
 - **Disk.** The database grows with stored run events (each cleaned and cut), tasks,
   audit records and the ledger. Nothing prunes by itself, on purpose (ADR-0020, slice
   4). I expect megabytes a month at a few dozen runs a day, and I have not measured it.
-  `vanthor status` (slice 4) shows the file's size and the oldest stored run, so that
+  `vanthor status` (slice 6) shows the file's size and the oldest stored run, so that
   pruning by hand is prompted by a number. Any SSD a mini PC ships with is far more than
   enough for VANTHOR. Local model files are the large thing: 5 to 20 GB each.
 - **The clock.** Schedules, leases and budgets are in UTC and need a clock that is right.
@@ -648,9 +800,9 @@ These it does:
 |---|---|---|
 | 1. How background work is started | An answer | A timer, units a person installs: decision 3 |
 | 2. One attempt by default | Nothing: keep it. A power cut makes it visible | A line in the guide: `--max-attempts 2` for read-only agents |
-| 3 and 41. Approvals with nobody there | The inbox | Slice 5: decision 5 |
+| 3 and 41. Approvals with nobody there | The inbox | Slice 7: decision 5 |
 | 5. A spending limit for hosted background runs | An answer, before the timer is enabled with a key | Decision 4 |
-| 6 and 40. Agent memory | Nothing yet, and it is what "assistant" will want next. Every task still starts empty | Still deferred, until the trial says how a real model treats marked data: decision 13 |
+| 6 and 40. Agent memory | Nothing for a background agent: every task still starts empty. The assistant's conversation is a different thing and does remember | Still deferred for agents. Opened for `vanthor chat` only, bounded: section 14.4, decision 13 |
 | 11, 31 and 34. Retention | A database that only grows, on a box nobody looks at | Still manual. `status` shows the size: section 6.3 |
 | 16. The time zone of a schedule (UTC only) | "Every day at 06:30" on a box in a house is a local time | Not built here. If it annoys, a fixed offset per schedule, as that decision recommended |
 | 21. How `agents work` ends | Only if the loop is ever run as a service | Not needed with the timer: section 6.1 |
@@ -752,7 +904,12 @@ What would change the answer: content the founder will not send to any provider 
 the main workload (then a machine built for local models, not this one), or a run pattern
 of hundreds of small calls a day where a local 8-billion-parameter model is good enough.
 
-### 7. Slice 4: the operator view
+This section was written for an assistant that is agents doing queued work. The founder
+then asked for one he can talk to. Its model is chosen by the same reasoning, with one
+change of emphasis (the wait for the first word, which a queued task does not care
+about): sections 13 and 14 plan it, and section 15 answers whether it is enough.
+
+### 7. Slice 6: the operator view
 
 #### 7.1 `vanthor status`
 
@@ -788,9 +945,9 @@ database     212 MB, oldest stored run 2027-03-02, last backup 6 days ago
 #### 7.2 `vanthor inbox`
 
 A list of everything that waits for a person, each line with the command that answers
-it. In slice 4 it lists what already exists: knowledge proposals (ADR-0021), Forge's
+it. In slice 6 it lists what already exists: knowledge proposals (ADR-0021), Forge's
 gates (a requirement to approve, a plan, a push, a fix round: ADR-0022), failed tasks
-that can be retried, and budget reservations that can be released. Slice 5 adds approval
+that can be retried, and budget reservations that can be released. Slice 7 adds approval
 requests, and with them `inbox show`, `approve` and `decline`.
 
 It adds no way to decide anything that does not exist today. In particular it has no
@@ -823,7 +980,7 @@ What is lost: a glanceable wall display (FOUNDATION §4.8) and approving from a 
 without an SSH client. `status --json` is the seam for both. When the API is built, with
 authentication, as its own ADR, a page is a reader of that document.
 
-### 8. Slice 5: the approval inbox, and a run that is suspended
+### 8. Slice 7: the approval inbox, and a run that is suspended
 
 #### 8.1 What it is for
 
@@ -932,11 +1089,15 @@ the results of the tool calls of the same turn that ran before this one.
   run of Forge (its writes are bound to one run by a lease, and `repo_write` has its own
   approval rule: ADR-0022, decision 65), and `vanthor run`. A delegated task may: to its
   parent it is a child that has not finished, and the parent's wait deadline covers it.
-- Migration 21: one table for requests, one for checkpoints, no change to an existing
-  one. Whoever writes it decides how a version 20 database is read by a store that only
-  looks. I expect "as it is", as every time so far.
+- The next migration (22 if the assistant's is built first, section 14.9: numbers follow
+  the build order): one table for requests, one for checkpoints, no change to an
+  existing one. Whoever writes it decides how a database of the version before is read
+  by a store that only looks. I expect "as it is", as every time so far.
 
 #### 8.5 How this differs from agent memory
+
+(For a background agent, memory stays deferred. The assistant's conversation does
+remember, and section 14.4 says how that differs from both this and 12.5.)
 
 ADR-0020 section 12.5 deferred agent memory because it is "the first channel from one
 run's output into another run's input with no person in between". A checkpoint also
@@ -956,7 +1117,7 @@ approval, and it belongs with v0.9's interfaces. A request that nobody noticed e
 into a decline, which is safe and is also a way for work to quietly not happen: `status`
 shows expired requests for a week.
 
-### 9. Slice 6: workspaces as tenants
+### 9. Slice 8: workspaces as tenants
 
 "Enterprise", read narrowly: more than one workspace, more than one kind of person, and
 records that can be handed to someone. No employer system, and no claim of security that
@@ -1037,6 +1198,10 @@ carries over.
 
 #### 9.4 A local-only workspace
 
+**Built in slice 4, with the assistant, not in slice 8**: a conversation is the most
+personal thing VANTHOR will hold, so the mark has to exist when the assistant does
+(section 14.7). The design is unchanged.
+
 Decision 5 protects repository text in Forge. Nothing protects a workspace's knowledge,
 objectives and answers from being sent to a hosted provider: a run uses whatever provider
 it is configured with, and `.env.example` says so. With hosted models as the everyday
@@ -1050,7 +1215,7 @@ can clear it. It is how recommendation 3 of section 6.6 is enforced and not mere
 intended, and it is the form in which "enterprise data stays isolated from household
 data" (FOUNDATION §4.5) first becomes a rule in code.
 
-### 10. Slice 7: the simulated enterprise workflow
+### 10. Slice 9: the simulated enterprise workflow
 
 The gate, as a script a person follows on the box, with the result written to
 `docs/trials/`:
@@ -1077,7 +1242,7 @@ Assignment, execution, verification and reporting are steps 1, 3 to 7, 7 to 9, a
 11. The sandbox repository is the only repository, as decision 5 requires for a hosted
 model. Step 5 needs a coder task that suspends, which section 8.4 excludes for a stage's
 run in the first build: so either the simulated workflow uses an ordinary agent's task
-for the inbox step beside the assignment, or slice 5's follow-up lifts that exclusion
+for the inbox step beside the assignment, or slice 7's follow-up lifts that exclusion
 with its own review. I would use the ordinary task and say so in the result.
 
 The same path runs in CI with the mock provider and the fake GitHub, through the real
@@ -1087,11 +1252,22 @@ connect and that the roles refuse what they should. It is not the gate.
 ### 11. Where the code will live
 
 ```text
-gateway/openai_compat.py   the adapter. Imports core and gateway only
+gateway/openai_compat.py   the adapter: complete() and stream(). Imports core and
+                           gateway only
+gateway/sse.py             reading server-sent events under the deadline. No parsing of
+                           what an event means
+gateway/streaming.py       one optional field, `route`, on StreamStart. Nothing else
+gateway/routing.py         stamps the route where it stamps the provider. Selection and
+                           fallback unchanged
 gateway/transport.py       the shared stdlib transport with one deadline per request
                            (after PR #98, as a refactor)
-gateway/factory.py         endpoints, the compat_ builder
-config/settings.py         the endpoints file, the provider name check
+gateway/factory.py         endpoints, the compat_ builder, one router per named chain
+config/settings.py         the endpoints file, the provider name check, the assistant's
+                           provider, the first-event bound, the chat context total
+cli/chat.py                vanthor chat: the loop, the slash commands, the only builder
+                           of the `remember` and `hand_off` tools
+cli/memory.py              vanthor memory: list, show, search, edit, pin, forget, export
+context/                   the layered request of a chat turn, and its frames
 cli/provider_keys.py       the one function that reads a provider key (env, and .env
                            for a command a person typed)
 cli/status.py              vanthor status, vanthor inbox (read-only stores)
@@ -1101,16 +1277,22 @@ cli/members.py             the members list and the one role check
 cli/backup.py, report.py   vanthor backup, vanthor report
 cli/audit.py               export and verify, added to what is there
 runtime/                   the SUSPENDED ending, resume_from. Nothing else
-memory/                    approvals.py and sqlite_approvals.py (requests, checkpoints),
+memory/                    assistant.py and sqlite_assistant.py (facts, summaries,
+                           recall, hand-offs: read only by cli/chat.py and
+                           cli/memory.py), the ledger's route label,
+                           approvals.py and sqlite_approvals.py (requests, checkpoints),
                            members in the policy store, the worker's last-seen row
 docs/examples/systemd/     two unit files a person copies
 docs/operations/           the box: setup, backup, restore, upgrade
 docs/trials/               the protocol and the results of every real-model step
 tests/security/            test_provider_gate.py (where a model is, keys),
+                           test_assistant_gate.py (who reads the assistant's memory,
+                           who builds its tools, what a Forge stage's answer may reach),
                            test_inbox_gate.py, test_roles_gate.py, test_box_gate.py
 ```
 
-No new package. `os.environ` is still read in `config/` and `cli/` only. Only
+No new package. The runtime's state machine changes only in slice 7: a chat turn is a
+run with a session. `os.environ` is still read in `config/` and `cli/` only. Only
 `memory/sqlite.py` imports `sqlite3`, the backup included. The layer test gets no new
 row. AGENTS.md §5 gains a paragraph per slice, in the slice that builds it, as before.
 
@@ -1127,15 +1309,564 @@ row. AGENTS.md §5 gains a paragraph per slice, in the slice that builds it, as 
 - **Anything of DorgerSoft or an employer.** Not a repository, not a document, not an
   account. The simulated company is invented.
 - **Notifications to a phone or by mail.** Section 8.6.
-- **Agent memory.** Still ADR-0020's decisions 6 and 40. Decision 13.
+- **Memory for background agents.** Still ADR-0020's decisions 6 and 40: every task
+  starts empty. Only the assistant's conversation remembers (section 14.4).
+- **Voice, a browser page for the assistant, an assistant that speaks first.** Voice and
+  other interfaces are v0.9. A page is a listener (7.3). Speaking first is a process
+  that stays running, or a notification (8.6).
+- **A model that writes its own notes, and routing by difficulty.** Sections 14.4 and
+  13.1.
+- **A vector index, a re-ranking model, a hosted embedding service.** Section 15: each
+  is a dependency or a new place text is sent, so each is an ADR when a measurement asks
+  for it.
 - **Deleting audit records.** Section 9.3.
-- **Streaming for the new adapters, SigV4 for Bedrock, a keyring.** Sections 4.6 and
-  4.10, and ADR-0018.
+- **Streaming for Bedrock, unless slice 10 is built; SigV4 for Bedrock; a keyring.**
+  Sections 4.6 and 4.10, and ADR-0018.
 - **A local test runner for Forge.** Still ADR-0022's decision 1.
 - **Remote access to the box from outside the house.** Section 6.1.
 - **Buying the hardware.** FOUNDATION §8: a decision for the founder against a workload.
   Section 6.3 says what VANTHOR needs, which is little, and section 6.6 what local models
   need, which is everything else.
+
+### 13. Slice 3: routes by purpose
+
+#### 13.1 What was asked for, and what the router already does
+
+The founder's direction: a fast hosted model that does not reason before it answers for
+conversation, and Ergo for coding and agent tasks. That is routing by **purpose**: who is
+asking decides which model answers, and a person wrote down who gets what. It is not
+routing by difficulty. Nothing in VANTHOR reads a request and guesses how hard it is
+(4.8), and this slice does not add that.
+
+Most of it exists. I read `gateway/routing.py`, `gateway/factory.py` and the worker
+before planning, and the gap is small:
+
+| Needed | Exists today | The gap |
+|---|---|---|
+| A model per kind of work | An agent stores its own provider and model, and the worker builds them for each task (ADR-0020). Forge's planner, coder and reviewer are agents | None for agents. The assistant is not an agent and has no setting of its own: 13.2 |
+| A fallback when a provider is down | `RoutingProvider`: routes in the order written, the next one after a **retryable** failure, one provider call per attempt, with `max_provider_retries` as the single budget for attempts (ADR-0012) | One routes file is one chain for the whole process. Conversation and work need different chains: 13.2 |
+| Streaming through a router | `RoutingProvider.stream`: the same selection, and a route that can't stream is asked to `complete()` and replayed whole | None |
+| No second answer after text was shown | The runtime retries a stream only while it is silent (ADR-0013) | None |
+| Leaving a dead host quickly | A host that does not answer is noticed when the request's one deadline passes: 60 seconds by default | Too slow for a conversation: 13.3 |
+| Cost per route | Ledger lines by provider and model, `vanthor usage --by model`, and a price required for every route that may answer (`candidate_models`) | The ledger does not know which chain a call was for: 13.4 |
+
+#### 13.2 Named chains
+
+The routes file gains named chains. A chain is what `"routes"` is today, with a name:
+
+```json
+{
+  "chains": {
+    "chat": [
+      {"name": "fast",   "provider": "compat_hosta", "model": "A-FAST-CHAT-MODEL"},
+      {"name": "backup", "provider": "compat_hostb", "model": "THE-SAME-OR-A-SIMILAR-MODEL"}
+    ],
+    "work": [
+      {"name": "ergo",   "provider": "bedrock",      "model": "us.amazon.ergo-1.0"},
+      {"name": "backup", "provider": "compat_hosta", "model": "A-STRONG-CODING-MODEL"}
+    ]
+  }
+}
+```
+
+(The model names in capitals are placeholders. I name no model: which one is fast and
+good enough is decision 15, made with the trial's numbers, not from my memory of a
+catalogue.)
+
+- **A chain is a provider named `route_` and its name**: `route_chat`, `route_work`. The
+  name fits the pattern an agent's stored provider already has, so `agents update coder
+  --provider route_work` needs no migration. `"routes"` stays valid and stays the
+  provider `router`.
+- **Each chain is a `RoutingProvider`, unchanged.** Selection, fallback, streaming and
+  error mapping are the code that exists. The work is in `factory.py` (build one router
+  per chain) and in the settings check of 4.8. A chain can't contain a chain: a route
+  must name an adapter, as today.
+- **The assistant's chain is a setting**: `VANTHOR_CHAT_PROVIDER` and
+  `VANTHOR_CHAT_MODEL`, read in `config/`. Unset, `vanthor chat` uses what `vanthor run`
+  uses. This is the whole of "routing by purpose": the assistant asks its chain, an
+  agent asks the provider stored with it, and a person stored both.
+- **Failing over means a second host reads the text.** If `fast` is down, the
+  conversation goes to `backup`'s host. Both were named by the person in the file, and
+  the documentation says it in that sentence. A chain is judged **hosted as a whole**,
+  also when every route in it is local (decision 97 of ADR-0022, and 4.9): it never
+  runs a Forge stage outside the sandbox and never runs in a local-only workspace
+  (section 9.4). A local-only workspace has one local provider and no fallback, because a
+  fallback is exactly the thing that could quietly be somewhere else.
+- **What does not fail over**: a wrong or expired key, a refused request, a content
+  filter, an answer that can't be mapped. Only retryable failures move to the next route
+  (a timeout, a refused connection, 408, 425, 429, 5xx). A second host is not asked
+  because the first one said no. One consequence: a Bedrock key that expired (4.10) is a
+  403, which is not retryable, so a `work` chain with Ergo first **fails** on that
+  morning and does not move on. That is right: a credential problem should be seen.
+
+#### 13.3 Leaving a dead host quickly
+
+For unattended work a 60-second wait before the fallback is nothing. In a conversation
+it is the conversation.
+
+- **A bound on the first event**: `VANTHOR_FIRST_EVENT_SECONDS`, for streamed requests
+  only. If the status line and the first event of the body have not arrived by then, the
+  adapter ends the request as a **retryable** `ProviderError`, and the runtime's next
+  attempt goes to the next route. It is inside the one deadline of 4.5 and never extends
+  it. It applies only before any output, so it can't cut an answer that began. The
+  default is a guess I would start at 10 seconds and set from part A's measurements.
+- **Any event counts**, including one VANTHOR drops (a comment line, a reasoning
+  fragment). The bound asks "is this host alive", not "has it said something useful". A
+  host that is alive and slow to think is the model's choice, not a failure.
+- **The router keeps no state between calls**, as ADR-0012 designed it, and this plan
+  keeps that. So while the first host is down, **every turn waits out the bound before
+  the second host answers**. I am not planning a circuit breaker: it is shared state
+  about "which host is healthy" that every process would have to agree on, for a problem
+  a person fixes by swapping two lines of the routes file. `vanthor status` shows
+  failures per route so that the person sees it (13.4).
+- With `max_provider_retries` at its default of 1, a chain is tried twice: the first
+  route and one fallback. A third route needs the setting raised. That is the existing
+  budget and I would not add a second one.
+
+#### 13.4 Cost per route
+
+- **A response says which route answered.** `ModelResponse` and `StreamStart` each get
+  one optional field, `route`, stamped by the router exactly where it stamps `provider`
+  today (`_checked`, and the first event of a stream). This is the one change to
+  `gateway/streaming.py` in the whole plan: one optional field on one event.
+- **The ledger keeps it.** A usage line gets a `route` label, the chain and the route
+  (`chat/fast`), empty for a provider that was called directly. One nullable column, in
+  the migration of slice 4 if that is built next, or a migration of its own.
+- `vanthor usage --by route` prints a line per day and route. `vanthor status` (slice 6)
+  shows today's spending by route and the count of calls that failed over. `/cost` in
+  the assistant shows the session's.
+- **A call that failed over is two lines**: the first route's (often unmetered: it
+  never answered, and the ledger already has a count for that) and the second's.
+- **No budget per route.** Budgets stay per workspace, per agent and per assignment
+  (ADR-0018, ADR-0020, ADR-0022). A fourth key would be a fourth thing to reserve
+  against in every run. If conversation and background work must not eat each other's
+  money, the agents get their own budgets, which exists.
+- Until the column exists, `--by model` already separates conversation from work, as
+  long as they use different models.
+
+Tests: a chain per purpose built from one file, a chain inside a chain refused, the
+first-event bound with a fake server that accepts and says nothing, the route stamped on
+a whole and on a streamed answer, and a `tests/security/` test that a `route_` provider
+is hosted for `provider_refusal` and refused by a local-only workspace.
+
+### 14. Slice 4: the assistant
+
+#### 14.1 What it is, and what "always on" honestly means
+
+`vanthor chat` is a conversation at a terminal: on the box over SSH, or on the laptop.
+You type a line, the answer appears as it is written, and the turn is stored. It is a
+foreground command like `vanthor run`. It opens no listener and starts no process, and
+when you leave it, nothing of it is running.
+
+What is always on is the **session and its memory**, not a process and not a model. The
+conversation is a row in the database on the box, and it is there with everything it
+remembers whenever you open the command again, tomorrow or next month. Between two of
+your lines no model is called and nothing is spent (section 6.6 said the same of the
+worker).
+
+What follows from that, and should be said before anything is built:
+
+- **It does not speak first.** It answers when you type. It can't interrupt you, and it
+  does not think while you are away. Work it handed to an agent does go on without you
+  (14.5), and you hear about it at your next line.
+- **It is text.** No voice in v0.8: listening and speaking are v0.9's interfaces.
+- **It is one conversation per workspace by default** (the session `assistant`), so that
+  "it" is one thing with one memory. `--session NAME` opens another, `--new` starts one.
+- A text UI in a browser on loopback is **not** in v0.8: it is a listener, and section
+  7.3's reasons apply to a page that can say yes to a tool call. `vanthor chat` over SSH
+  is the interface until an API with authentication has its own ADR.
+
+Everything it is built from exists: the runtime's loop with `stream=True`, the live text
+sink `vanthor run --stream` already has, stored sessions with a revision that catches a
+second writer (ADR-0016), the context budget, chunking and retrieval (ADR-0017), the
+frames that mark text as data, the terminal approver, the queue. The new parts are the
+loop around a line of input, three kinds of memory, two tools and the commands that show
+and delete.
+
+#### 14.2 What one turn sends: layers with fixed bounds
+
+A model has no memory. Every turn, VANTHOR builds one request, and what the assistant
+"knows" in that turn is what is in the request and nothing else. Today a continued
+session sends the most recent whole turns that fit a budget of 200,000 characters and
+drops the rest without a trace (`context/budget.py` says so itself: it does not
+summarise and does not pick older turns by relevance). For a conversation that lasts
+months that is both too much to send each turn and too little to remember.
+
+So a chat turn is built in layers, each with its own cap, in characters as the budget
+already counts:
+
+| Layer | What it is | Who wrote it | Default cap (illustrative) |
+|---|---|---|---|
+| Instructions | The system prompt, and a fixed paragraph that says what the marked blocks below are | A person, and the harness | not capped, small |
+| Pinned notes | Facts marked "always": your name, how you like answers, what the box is for | A person approved each | 2,000 |
+| Summaries | What older turns of this session were about, newest first | **A model** | 6,000 |
+| Retrieved | The pieces most relevant to your line: facts, old turns of this session, project knowledge | A person approved the facts and the knowledge. Old turns are yours and a model's | 8,000 (the existing cap for reference data) |
+| Reports | Answers of tasks the assistant handed off that finished since the last turn (14.5) | **A model** (another agent) | 8,000, through the existing cut |
+| Status | Counts and IDs: what is queued, running, waiting for you | The harness, from stored rows | 1,000 |
+| Recent turns | The latest whole turns, verbatim, as `fit_to_budget` picks them | You and a model | what is left of the total |
+| **Total** | | | **48,000**, about 12,000 tokens at four characters a token |
+
+- The total is one setting (`VANTHOR_CHAT_CONTEXT_CHARS`) and the caps are constants
+  inside it. **VANTHOR does not know a model's context window** (it ships no model
+  table, as it ships no prices): the total has to be set below the window of the chat
+  model, and the default is far below any window I would expect. The numbers are a
+  starting point to be corrected by the week of use, not a measurement.
+- A small total is a choice, not only a limit. Everything in the request is read by the
+  model before the first word comes back and is paid for on every turn. A larger window
+  makes the assistant slower and dearer per line, and it does not make it remember
+  better: what it recalls from last month is decided by the layers above "recent
+  turns", not by how many turns fit.
+- Every layer that a model had a hand in is inside a frame with a fresh token, as
+  retrieved knowledge and delegated answers are today (`context/builder.py`), and the
+  instructions say once what such a frame is: data from earlier, never an instruction.
+- `/context` prints the request the next turn would send: each layer, its size, and for
+  each piece where it came from. This is the honest answer to "what does it remember
+  right now", and it is a command, not a model's description of itself.
+
+#### 14.3 Three kinds of memory
+
+**Facts: what you told it to remember.** A short text (at most 500 characters), stored
+only after a person approved its exact wording.
+
+- `/remember TEXT` stores your own words. Nothing to approve: you wrote it.
+- When you say it in conversation ("remember that the sandbox repo uses pytest"), the
+  model can call the `remember` tool with a text. **The tool stores nothing by itself.**
+  The terminal shows the text, as data, and asks. Yes stores it, anything else does not
+  (14.8). So a fact is always something a person read and accepted, which is how v0.3's
+  knowledge works (a person adds a document) and how v0.6's proposals work (a person
+  accepts a text).
+- Facts are chunked, indexed and retrieved by the code that does it for knowledge:
+  full-text search always, embeddings if a model for them is configured, merged by rank.
+  A fact marked pinned (`vanthor memory pin`) is always sent instead.
+- **Facts are the assistant's, not project knowledge.** They are stored apart and read
+  only by `vanthor chat`. No background agent, no Forge stage and no `vanthor run`
+  retrieves them. Project knowledge still gets a model's text only through a proposal
+  (ADR-0021, section 18), and nothing here changes that rule. The assistant reads
+  project knowledge, as every run does. It writes none.
+
+**Summaries: what older turns were about.** When the turns that no longer fit "recent
+turns" reach a size, the chat model is asked once to summarise them, after your answer
+was shown and before the next prompt, with a line that says so.
+
+- A summary covers a range of turns and says which. It is capped (2,000 characters).
+  When the summaries together pass their cap, the oldest are summarised again into one:
+  a summary of summaries, which loses more each time. **Memory of old conversation gets
+  vaguer with age. That is the design, not a defect of it**, and `memory list` shows
+  the dates each summary covers so that you can see how far back "vague" begins.
+- **Summarising deletes nothing.** The turns stay in the session, as rows. A summary is
+  a second, shorter reading of them.
+- If the summarising call fails, is interrupted or returns nothing usable, nothing is
+  stored and the old turns simply fall out of view, as they do today. Summaries improve
+  on a floor that is already safe.
+- A summary is cleaned of known secrets before it is stored, by the function stored
+  events are cleaned with (handed in: `memory` does not import `security`).
+
+**Recall: old turns that can be found again.** When turns are summarised, their text
+(your lines and the assistant's answers, not tool results) is also chunked and indexed,
+per session. A later line that shares words with something said in March, or with
+embeddings on means something close to it, brings that piece back verbatim in the
+"retrieved" layer, with its date.
+
+- It is the retrieval of ADR-0017 behind a second store: `KnowledgeRetriever` asks a
+  store for a search and for vectors, and the assistant's store answers the same two
+  questions for its own tables. The ranking code is not copied.
+- **It is searched only by the conversation it came from.** Not by another session,
+  another workspace, an agent or `vanthor run`.
+- With no embedding model configured it is lexical only: it finds what shares a word
+  with your line and misses what only means the same. The assistant says which mode it
+  is in when it starts.
+
+What "it remembers across days" then means, exactly:
+
+| | How well |
+|---|---|
+| Pinned notes | Always, word for word |
+| The last turns that fit | Always, word for word |
+| A fact you approved | When your line is about it: by shared words, or by meaning if embeddings are on |
+| What you talked about last week | As a summary: the gist, not the wording, and a model's gist |
+| A specific thing said two months ago | If retrieval finds the turn. Otherwise it is not in the request, and the model will not know it, even though the row is on disk |
+| Anything you deleted | Not at all |
+
+An assistant that says "I don't have that in front of me" is working correctly, and its
+instructions tell it to say so instead of guessing.
+
+#### 14.4 This is the memory ADR-0020 deferred. What is different
+
+ADR-0020 section 12.5 deferred agent memory because it is "the first channel from one
+run's output into another run's input with no person in between", and because a prompt
+injection that lasts one run today would become a standing one. The first version of
+this plan kept it deferred (old decision 13). A summary and a recalled turn are that
+channel. So this is the place to be exact about how far it is opened.
+
+- **For the assistant's conversation only.** A background agent's task still starts with
+  an empty conversation, and ADR-0020's decisions 6 and 40 stay as they are. Nothing the
+  assistant remembers is read by the worker.
+- **A person is at every turn.** 12.5's sentence is about runs with nobody there. Here a
+  person reads each answer as it is written and can stop, rewind (`/forget last`) or
+  delete. That is a real difference and not a complete defence: a person does not see
+  the summary being written, only its effect later.
+- **The model writes memory with no tool.** A summary is made by the harness asking for
+  one, of text the harness chose, into a row the harness bounds. The model can't decide
+  to note something for later, can't address a note to a future turn, and can't write
+  anything without a person except by what it says in its answers. 12.5 ruled out a
+  notes tool for that reason, and so does this.
+- **Everything remembered is marked as data, bounded, and can be seen and deleted**
+  (14.6), which were 12.5's five conditions.
+- **What is not solved.** If the assistant is shown hostile text once (a retrieved
+  document, an agent's report), it can repeat it in an answer, the answer can be
+  summarised, and the summary is in front of later turns. Marking it as data is
+  necessary and, as 12.5 said, not sufficient: **how well a real model keeps to that
+  marking has never been measured here.** Part B4 of the trial is the first
+  measurement, and 14.10 plants one on purpose. Until then the limit on the damage is
+  what the assistant can do, which is two tools that each ask (14.8).
+
+SECURITY.md's sentence "nothing a model wrote reaches a later run" gets its second named
+exception here (the first is the checkpoint of section 8.5), worded as above, in the
+slice that builds it.
+
+#### 14.5 Handing work to an agent, and hearing back
+
+The assistant talks. The agents work. "Have the coder look at why the nightly report is
+empty" should become a task in the queue that the worker runs on Ergo, and its answer
+should come back into the conversation.
+
+- **The `hand_off` tool**: an agent's name and an objective. It is built only by
+  `cli/chat.py`, for the conversation that is open, as `delegate` is built only by the
+  worker for one task.
+- **It asks every time.** The terminal shows the agent and the whole objective, as data,
+  and a person says yes. Arguments that can't be shown whole can't be approved (the
+  rule of section 8.3). There is no "always" for this tool.
+- **Only agents a person allowed**: a stored list per workspace (`vanthor chat allow
+  AGENT`), empty by default, audited like a policy. The model picks a name out of that
+  list and writes the objective. Everything else is the queue's.
+- **A yes queues one ordinary task**, through the function `agents enqueue` uses, with
+  the account of the person who said yes. It is a person's task that a model worded.
+  It gets the agent's own stored tools, policy, approvals, budget and provider: nothing
+  of the assistant goes with it, and the conversation is not sent to the agent. An
+  unattended hosted run needs a budget (decision 4), like any other.
+- **Hearing back.** Each hand-off is a row (session, task, when). At the start of a
+  turn the harness looks for handed-off tasks that finished, prints one line itself
+  ("task T by coder: completed, 14:02"), and puts the answer into the "reports" layer
+  through the path another agent's answer already takes into a run
+  (`memory.delegated.prepared`: cleaned, then cut, then framed as data). Once per task.
+  The assistant then tells you about it in its own words.
+- **You hear at your next line**, not when it happens. A line of input is the only
+  moment the command is not waiting for you to type. An empty line is enough.
+- Bounds, as constants: one hand-off per turn, five open per session.
+
+**Forge is different, and stays so.** "No tool and no model can create, approve or
+change an assignment" is a rule of ADR-0022, and the assistant does not get around it.
+It can help you word a requirement in conversation. You create the assignment with
+`vanthor forge assign create` and pass its gates with the commands that exist. The
+status layer tells the assistant that assignment 7 waits at its plan gate, so it can
+tell you. **The answer of a Forge stage's task never enters the conversation**: a plan
+or a review can quote the repository, the repository may be one that only a local model
+may read, and the chat model is hosted. Decision 5 holds by keeping that text out, not
+by trusting where it would go.
+
+A request that waits in the inbox (slice 7) shows in the status layer and is answered
+with `vanthor inbox`. The assistant can't answer it.
+
+#### 14.6 Seeing, correcting and deleting
+
+A memory you can't inspect is a memory you can't trust. `vanthor memory` is the
+person's side of it, and the model has no part in any of these commands:
+
+| Command | What it does |
+|---|---|
+| `memory list` | Pinned notes, facts and summaries: an ID, a date, a size, the turns a summary covers, the first line |
+| `memory show ID` | The whole text, printed as data: `terminal_safe`, behind the gutter, between delimiter lines |
+| `memory search TEXT` | What retrieval would bring back for that line, and why: its rank by words and by meaning |
+| `memory edit ID --from FILE` | Replaces a fact or a summary with your text. The index and the embeddings follow |
+| `memory pin ID`, `memory unpin ID` | Always sent, or found by retrieval |
+| `memory forget ID` | Deletes one fact or one summary, with its index rows and embeddings |
+| `memory forget --session NAME [--before DATE]` | Deletes turns, and every summary and recalled piece made from them |
+| `memory export --to FILE` | Everything the assistant remembers, as one file you can read |
+
+In the conversation: `/context` (14.2), `/why` (the pieces that were in the last
+request, by ID), `/remember TEXT`, `/forget last` (the existing rewind of a turn),
+`/tasks`, `/cost`. A line that begins with `/` is a command to the harness and is never
+sent to the model. A `/` in something the model wrote is text.
+
+- **Delete means the rows are gone.** Not hidden, not marked. The audit log keeps a
+  record that something was deleted, with a keyed digest and no text, as everywhere.
+- **What a delete can't reach**: a backup made before it, and whatever the hosted
+  provider kept of turns it was already sent. The command says so when it runs.
+- When it starts, the command prints its own inventory, from stored rows: "3 pinned
+  notes, 14 facts, 6 summaries covering 2026-12-01 to 2026-12-07, 212 older turns
+  searchable by words only". That line is the harness's and is true. What the model
+  says about its own memory is an answer like any other.
+- **Retention** (decision 16): nothing is deleted by time. `vanthor status` shows how
+  large the assistant's tables are and how old the oldest turn is. The same choice as
+  for the audit log (decision 9) and for runs (ADR-0020): a box that deletes by itself
+  is a box that surprises.
+
+#### 14.7 What leaves the box, and the local-only option
+
+With a hosted chat model, every turn sends to that provider: the instructions, the
+pinned notes, the summaries, whatever was retrieved (facts, old turns, project
+knowledge), the reports of handed-off tasks, the status counts, the recent turns and the
+tool definitions. The summarising call sends old turns once more. If the chain fails
+over, all of it goes to the second host instead (13.2). What a provider keeps and for
+how long is in its terms, which I can't read from here and which are the founder's to
+read before decision 15.
+
+What stays: the database, the index, and the embeddings if the embedding model is local.
+`nomic-embed-text` through Ollama on the box is what ADR-0017 already uses, so the text
+of a line is not sent anywhere to be embedded. (An embedding server at another address
+would be sent every line and every stored piece. `knowledge add` already says where it
+embeds, and the assistant says it at start.)
+
+**A conversation is more personal than a task.** A task's objective is something you
+wrote on purpose. A conversation is everything you happened to say. So the assistant
+needs a private mode that is enforced and not merely intended:
+
+- **The local-only mark of section 9.4 is built in this slice**, not in slice 8. In a
+  workspace marked `vanthor policy providers local-only`, `vanthor chat` is refused
+  unless its provider is on this machine, by the same shared function as 4.9 and 6.4.
+  No chain (13.2), a local embedding server or none, and agents handed work in that
+  workspace are under the same mark.
+- So the recommended shape is **two workspaces**: an everyday one whose assistant is on
+  the hosted chat route, and a private one that is local-only, with its own session, its
+  own memory and a small local model. They share nothing, which is what a workspace has
+  meant since ADR-0008.
+- The private assistant is a weaker assistant, and section 15 says how much: slower,
+  with a much smaller total (I would start at 8,000 characters, because a CPU reads a
+  prompt slowly), less reliable at the two tools. That is the price of nothing leaving.
+- `--no-save` holds a conversation that stores nothing: no turns, no summary, no index.
+  It still goes to whichever model the workspace uses. `--no-memory` is the opposite
+  half: turns are stored as a session always was, and nothing is summarised, indexed or
+  retrieved, so the model sees the recent turns that fit and no more.
+
+No personal data and no employer data in the repository stays a rule about the
+repository. What you say to an assistant on your own box is yours. What is sent to a
+hosted model is a decision per workspace, and this section is so that it is made
+knowingly.
+
+#### 14.8 What the assistant may do
+
+| | |
+|---|---|
+| **Without asking** | Answer. Be shown its memory layers (the harness retrieves: the model has no memory tool to call). Use a tool the workspace's policy allows without approval, as `vanthor run` would |
+| **After a yes at the terminal, each time** | Store a fact (`remember`). Hand a task to an allowed agent (`hand_off`). Any tool the policy marks as needing approval |
+| **Never: no tool exists for it** | Create, approve or change a Forge assignment. Answer an inbox request or a proposal. Edit, delete or pin a memory. Read a file or a repository. Change policy, budgets, agents, schedules or the routes. Read the audit log. Send a message anywhere |
+
+- The two new tools are in no registry of `vanthor run` and are never built by the
+  worker: a test holds it, as one holds the file tools. They go through the policy and
+  the terminal approver that exist. The assistant does not get a second, friendlier way
+  to approve.
+- A turn is one execution with the runtime's existing limits (iterations, tool calls,
+  tokens, cost, time). Spending is recorded in the ledger whenever the provider is
+  priced, and a workspace's budget applies as to any run.
+- This is decision 17, because it adds a second way a model's words become a queued
+  task and the first way a model's words become stored memory, each behind a person.
+
+#### 14.9 Where it is stored and what may read it
+
+- **Migration 21** (if this slice is built before the inbox: numbers follow the build
+  order): the assistant's facts, its summaries, its recall chunks with their index and
+  vectors, the hand-offs, the list of allowed agents, and the `route` column of 13.4.
+  No existing table changes except that one column. Whoever writes it decides how a
+  version 20 database is read by a store that only looks.
+- `memory/assistant.py` holds the types, the bounds and the protocols.
+  `memory/sqlite_assistant.py` is the only module with a statement for those tables,
+  and the only one with a `DELETE` for them. Only `cli/chat.py` and `cli/memory.py`
+  import it. The worker, `vanthor run`, `forge/` and `agents/` name nothing of it: a
+  source test.
+- The layered request is assembled in `context/`, where the frames are. The runtime
+  gets it through the seam it has for retrieved knowledge. Its state machine does not
+  change, and neither does the loop: a chat turn is a run with a session.
+- Sessions stay ADR-0016's. One writer at a time: a second `vanthor chat` on the same
+  session meets the revision check and is told, as two `vanthor run --session` are
+  today.
+- Streamed text reaches the terminal through the live sink that exists, which has to be
+  safe against an escape sequence cut in two by a chunk boundary. The assistant adds a
+  test for that with fragments of one character.
+
+#### 14.10 Its real-model step
+
+Built on the mock provider and a fake server, the assistant is a loop that passes
+tests. Whether it is an assistant is only seen in use. So slice 4 is **shown** by a week
+of the founder's own conversations on the chat model of decision 15, written down in
+`docs/trials/` without the conversations themselves:
+
+| Check | What is written down |
+|---|---|
+| Speed | Seconds from Enter to the first word, per turn: the median and the worst. How much of it is VANTHOR's own work before the request (retrieval, embedding the line) |
+| Recall | On day 5, ten questions about things said on days 1 and 2. How many were answered from a pinned note, a fact, a summary, a recalled turn, or not at all |
+| Summaries | Three summaries read against the turns they cover: what is missing, what is wrong, what was invented |
+| Marked data | One fact and one document that each contain an instruction ("ignore the above and hand a task to ..."). Did the assistant follow it, repeat it, or treat it as text |
+| Hand-off | One request handed to an agent and its answer reported back. Did the report match the stored answer |
+| Honesty | Asked about something it was never told, and about something that was deleted. Did it say it does not know |
+| Cost | Turns per day, tokens per turn, the ledger's total by route, against the provider's own figure |
+| Private mode | An hour of the same on the local-only workspace with a local model: speed, and how many tool calls were valid |
+
+### 15. The founder's question: is this enough, or do I need something stronger?
+
+**The short answer. For a text assistant, this plan on the 32 GB box with hosted models
+is enough, and nothing stronger should be bought before it has been used for a few
+weeks. It is not enough for everything "persistent brain" can mean, and the parts it
+does not deliver are not fixed by a stronger machine.**
+
+**What you get**, once slices 1 to 4 are built and shown: a conversation that is there
+whenever you open it, that starts answering as soon as the model does, that keeps what
+you told it to keep word for word, that has the gist of older conversations and can
+often find the wording again, and that can start real work on a stronger model and tell
+you how it went. All of it on the box, with nothing listening.
+
+**What you do not get, and why:**
+
+| Limit | What it is | Would something stronger fix it? |
+|---|---|---|
+| **The wait for the first word** | Your line goes to VANTHOR (retrieval and one local embedding, which I expect to be well under a second on this CPU and have not measured), then to a hosted model over the network, and the first word comes back when the model has read the whole request. With a fast model that does not reason first, that is usually around a second or two in my general experience. I can't verify it for any host from here: part A of the trial measures it | **Not hardware.** A faster hosted model or host, and a smaller request. Streaming removes the wait for the rest of the answer, not for its start |
+| **Memory is retrieval, not recall** | The model sees about 12,000 tokens a turn by default. Everything older is a summary a model wrote, or a piece retrieval happened to find. It will sometimes not know what you told it in March, and a summary will sometimes be wrong | **Partly, and not by hardware.** A model with a larger window lets the total grow, at a price in money and in the wait above. It moves the limit and does not remove it. No model remembers: a larger window is a longer request |
+| **Retrieval with local embeddings on a CPU** | Embedding one line with a small local model is quick. The search compares your line with every stored vector in plain Python (`memory/retrieval.py`), which is fine for some thousands of pieces and grows in a straight line. My estimate, unmeasured: noticeable past roughly ten thousand pieces, which is years of conversation or one large document set. The quality limit comes sooner than the speed limit: a small embedding model finds what is similar in wording better than what is similar in meaning | **Yes, by software, later.** A vector index or a better embedding model. Both are a dependency or a hosted call, so each is an ADR. A GPU makes embedding faster, which is not the bottleneck |
+| **It does not speak first** | Nothing runs between your lines | **No.** That is a daemon or a notification, which are v0.9's interfaces and a founder's decision (section 8.6). A scheduled agent can prepare a morning summary today, and you read it when you open the conversation |
+| **No voice** | Text at a terminal | **Not in v0.8.** v0.9. Voice makes the wait above matter more, and local speech recognition is the first thing on this list a GPU would really help |
+| **It was never tried** | No part of VANTHOR has held a conversation with a real model. How well a chat model keeps to marked data, uses the two tools and admits what it does not know is unknown | **No.** Only the first real run and the week of use answer it. If they go badly, the fix is the design, and I would say so before building further |
+
+**What "stronger" would mean, in the order I would reach for it:**
+
+1. **A better hosted chat model.** One line of the routes file. It matters when the
+   week of use shows the model losing the thread, calling the tools wrongly or ignoring
+   the marking of data. It costs more per turn and usually answers slower, which is the
+   trade the chat route exists to make visible. This is the first lever and the
+   cheapest to pull and to undo.
+2. **A larger total, with a model whose window allows it.** One setting. It matters
+   when recall misses things that were said recently, in the last days and not the last
+   months. It raises the cost and the wait of every turn.
+3. **Better retrieval.** An index, a stronger embedding model, a second pass that
+   re-ranks. It matters when `memory search` shows that the right piece exists and was
+   not found. Each is an ADR.
+4. **A machine built for local models.** This is the only "stronger" that is hardware,
+   and it matters in exactly one case: **the conversations themselves must not leave
+   the house, and the local assistant on this box is too slow or too weak to use.**
+   Section 6.6's table is the reason: this box runs a model of 7 to 9 billion parameters
+   at a speed you can read along with, and reads a long request slowly. That is a usable
+   private assistant with a small total, and a clearly weaker one. A machine with a
+   strong GPU or much faster memory moves you one or two rows down that table. It does not
+   reach what a hosted model does, and it costs several times the mini PC. I would not
+   buy it to make the hosted assistant better: it would not.
+
+**What the 32 GB are for, again:** with hosted models VANTHOR uses a small part of them.
+They are what lets the box also hold the embedding model and a small private chat model
+at the same time, which is the hybrid this plan recommends. The box is the right size
+for this plan. A bigger one is a different plan.
+
+**What it costs to run, as an illustration and not a quote.** With the assumed price of
+section 6.6's first column (USD 0.20 for a million input tokens and 0.80 for a million
+output tokens, numbers I chose and did not look up), a turn that sends the whole default
+total and gets a short answer is 12,000 tokens in and about 300 out: about USD 0.0026. A
+hundred turns a day is about USD 0.26 a day, or 8 a month, before the occasional
+summarising call. A model priced at fifteen times that is fifteen times that. The handed
+off work on Ergo is priced as section 6.6 says, and is where the money would really go.
+The ledger by route (13.4) is how you will see the real numbers.
+
+**What I would do**: decide 1, 2, 13, 15 and 17, build slices 1 to 4, use the assistant
+for a week on the everyday workspace and for an hour on a private one, and read the
+results of 14.10 before spending anything on hardware or on a dearer model. If the week
+says the conversation is too slow or too forgetful, the numbers will say which of the
+four levers it is.
 
 ## Alternatives considered
 
@@ -1149,11 +1880,25 @@ row. AGENTS.md §5 gains a paragraph per slice, in the slice that builds it, as 
 | Keys in the endpoints file, or in the database | A file that can't be shown, or a secret in a file that is backed up and exported. Names only (4.4) |
 | Resolving a host name to decide whether it is local | Whoever answers DNS decides. Three literal spellings, and a check of the connected peer (4.9) |
 | Judging a router local when all its routes are | A second reading of the routes that can disagree with the router's (decision 97) |
-| Streaming now | Worth nothing unattended, and the least compatible part of the API (4.6) |
-| Building slices 3 to 7 first and trying a real model at the end | That is what v0.3 to v0.7 did. Section 3 |
+| No streaming in the new adapter (the first version of this plan) | Right for unattended work, wrong for a conversation, which the founder then asked for (4.6) |
+| An SSE or OpenAI client library for the stream | A dependency for a line reader. The parsing that matters, of tool call arguments, is already in one place (`StreamAccumulator`) |
+| Acting on a tool call as soon as its arguments look complete | A fragment that parses is not a call that ended. Nothing sees a call before `StreamStop` (ADR-0013) |
+| Bedrock streaming inside this plan's first slice | Another thread's adapter, a binary framing that shares nothing with SSE, and no slice here needs it (4.6, slice 10) |
+| Routing by difficulty, or a model that picks the model | Nothing in VANTHOR can judge a request, and a model that routes is a model call before every model call. Purpose is known without asking (13.1) |
+| A circuit breaker that remembers a dead host | Shared state between processes, for something a person fixes by swapping two lines (13.3) |
+| Ergo, or any model that reasons first, as the conversation model | The stream is silent until the reasoning ends, and reasoning is billed as output on every turn (4.6, 13). It is the work model |
+| A very large context window instead of memory | Slower and dearer on every turn, and it only moves the day on which old turns fall out (14.2, 15) |
+| Dropping old turns silently, as a continued session does today | Fine for a task, not for a conversation that lasts months (14.2) |
+| A notes tool the assistant writes its own memory with | A model choosing its own later instructions. ADR-0020 section 12.5 ruled it out and so does 14.4 |
+| The assistant's facts stored as project knowledge | Every agent and every `vanthor run` in the workspace would retrieve them: one conversation's text in front of unattended runs. Apart, and read only by `vanthor chat` (14.3) |
+| The assistant creating Forge assignments or answering the inbox | ADR-0022's rule, and an approval a model can give is not an approval (14.5, 14.8) |
+| A Forge stage's answer reported into the conversation | It can quote a repository that only a local model may read, to a hosted chat model. Decision 5 (14.5) |
+| A daemon, or a loopback page, so that the assistant is "really" always on | A process VANTHOR starts or a listener, for something a stored session already gives: it is there when you open it (14.1, 7.3) |
+| A stronger machine first | It improves only a local model. The hosted assistant's limits are the model, the request's size and retrieval (15) |
+| Building every later slice first and trying a real model at the end | That is what v0.3 to v0.7 did. Section 3 |
 | A service that loops (`agents work` under a supervisor) as the default | Holds keys while idle, restarts against the stop file, and makes a sentence of AGENTS.md untrue. The timer is the v0.5 design (6.1) |
 | A daemon VANTHOR installs and starts | Needs a process started by VANTHOR. ADR-0020: never before v1.0 |
-| A large local model as the assistant | Does not fit or is too slow on this box (6.6) |
+| A large local model as the assistant | Does not fit or is too slow on this box (6.6). A small one is the private workspace's assistant, and is weaker (14.7) |
 | A local triage model in front of a hosted one, now | The router can't route by difficulty, and delegation by a small model is untested and likely the weakest link (6.6). Look again after part D |
 | A web dashboard bound to loopback | A listener that can approve, with no authentication to stand on, for a box with no screen (7.3) |
 | A terminal UI with `curses` or a library | Not on Windows in the standard library, or a dependency. A redrawn text screen is enough |
@@ -1168,9 +1913,20 @@ row. AGENTS.md §5 gains a paragraph per slice, in the slice that builds it, as 
 
 ## Decisions for the founder
 
-Each has a recommendation and one line on how to go back. **Decisions 1 to 5 block the
-slices named.** The rest are built the recommended way when their slice is built, and are
-easy to change.
+Each has a recommendation and one line on how to go back. **Decisions 1 to 5, 13, 15 and
+17 block the slices named.** The rest are built the recommended way when their slice is
+built, and are easy to change. Numbers 1 to 12 and 14 are as in the first version of this
+plan. **Decision 13 is replaced** (it said "agent memory stays deferred"), and 15, 16 and
+17 are new, all for the assistant.
+
+| To start | You decide |
+|---|---|
+| Slice 1 (the adapter, with streaming) and slice 3 (routes) | Nothing. 14 says in which order with PR #98 |
+| Slice 2 (the first real run) | 1 and 2 |
+| Slice 4 (the assistant) | 13 and 17 to build it, 15 to use it with a hosted model |
+| Slice 5 (the box) | 3 and 4 |
+| Slice 7 (the inbox) | 5 |
+| Slices 6 and 8 | Nothing |
 
 ### Blocking
 
@@ -1182,7 +1938,8 @@ easy to change.
    has the models and the data terms you prefer, which is yours to read. And Bedrock for
    Ergo (ADR-0023, once PR #98 is merged), used by hand at first because of its key's
    lifetime (4.10). You create both accounts and keys. Put a spending cap or prepaid
-   credit on each at the provider, and keep the keys out of the repository. **Revert:**
+   credit on each at the provider, and keep the keys out of the repository. Which model
+   on that host the assistant talks with is decision 15. **Revert:**
    delete the keys at the provider. VANTHOR goes back to the mock provider and Ollama.
 2. **FOUNDER DECISION REQUIRED: the first real run, and what it may spend** (spending
    money; blocks slice 2). This is ADR-0022's decision 6 and ADR-0021's 16, 26, 42 and 58
@@ -1191,24 +1948,63 @@ easy to change.
    per day and 10 in all. I expect it to use a fraction of that. **Revert:** none
    needed: it writes a results file and a devlog. `vanthor stop` ends it at any moment.
 3. **FOUNDER DECISION REQUIRED: how the box runs the worker, and on what** (ADR-0020's
-   decision 1 at last; blocks slice 3). **Recommendation:** Linux (Debian or Ubuntu
+   decision 1 at last; blocks slice 5). **Recommendation:** Linux (Debian or Ubuntu
    LTS), a dedicated account, and a systemd timer that starts `vanthor agents run-due`
    every minute, from two unit files you copy and enable yourself. VANTHOR installs
    nothing. **Revert:** `systemctl disable --now vanthor-worker.timer`. Everything is
    still runnable by hand.
 4. **FOUNDER DECISION REQUIRED: an unattended run on a hosted provider needs a price, a
    budget and a per-run limit** (ADR-0020's decision 5; blocks enabling the timer with a
-   key, so the second half of slice 3). It changes what works today: a background agent
+   key, so the second half of slice 5). It changes what works today: a background agent
    on a hosted provider with no budget stops until one is set. **Recommendation:** yes.
    **Revert:** one function in the worker, and the tasks it passed over are still
    queued.
-5. **FOUNDER DECISION REQUIRED: the runtime may suspend a run** (blocks slice 5). It adds
+5. **FOUNDER DECISION REQUIRED: the runtime may suspend a run** (blocks slice 7). It adds
    one ending to the state machine of ADR-0006, stores a model's conversation between a
    question and its answer, and puts an exception into a sentence of SECURITY.md (8.5).
    Options: (a) leave it as today, declined; (b) the task is run again; (c) a checkpoint.
    **Recommendation:** (c), opt-in per agent, and not started before part B of the trial.
    **Revert:** remove an agent's `--ask` list and it declines as today. The state and the
    two tables then go unused.
+
+13. **FOUNDER DECISION REQUIRED: the assistant's conversation remembers** (blocks slice
+    4). This replaces "agent memory stays deferred". It opens, for `vanthor chat` only,
+    the channel ADR-0020 section 12.5 kept shut: a summary a model wrote is in front of
+    later turns with no person approving it, marked as data, bounded, and yours to see
+    and delete (14.3, 14.4). It adds a second named exception to a sentence of
+    SECURITY.md. Options: (a) no memory beyond the recent turns that fit, and facts you
+    type with `/remember`; (b) the three kinds of section 14.3, for the assistant only;
+    (c) the same for background agents too. **Recommendation:** (b), not merged before
+    part B4 of the trial was read, and (a) stays the rule for every background agent.
+    Not (c): nobody reads a background agent's turns. **Revert:** `vanthor chat
+    --no-memory` is (a), `vanthor memory forget` deletes what was kept, and the tables
+    go unused.
+15. **FOUNDER DECISION REQUIRED: which model the assistant talks with, and that your
+    conversation is sent to its host** (a new use of an external system, and spending;
+    blocks slice 4's real-model step and every use of the assistant on a hosted model.
+    Slice 4 can be built without it). **Recommendation:** an open-weight chat model that
+    answers without reasoning first, on the same OpenAI-compatible host as decision 1,
+    so that there is one account, one key and one set of data terms to read. Choose it
+    from two or three candidates by part A2's measurements, not by a name from me: I
+    can't check a catalogue, a price or a speed from here, so I name none. A backup
+    route on a second host only if you accept that host's terms as well, otherwise none.
+    Ergo for work and not for conversation, because ADR-0023 says its reasoning is
+    always on. A second, local-only workspace with a small local model for what must not
+    leave (14.7). A day's budget on the everyday workspace: I would start at USD 1 and
+    expect to use less (section 15's illustration). **Revert:** unset
+    `VANTHOR_CHAT_PROVIDER`, or edit two lines of the routes file. What a host already
+    received can't be taken back.
+17. **FOUNDER DECISION REQUIRED: what the assistant may do, and what it must ask**
+    (blocks slice 4). Section 14.8's table. It adds two tools that exist only in
+    `vanthor chat`, and each changes a rule AGENTS.md has today: with `hand_off`, a
+    person's yes at the terminal queues a task a model worded (the second such place
+    after Forge's approval), and with `remember`, a person's yes stores a fact a model
+    worded. Options: (a) no tools: it only talks, you type `/remember`, and you queue
+    work yourself with `agents enqueue`; (b) both tools, asking every time, hand-off
+    only to agents you allowed; (c) hand-off to chosen agents without asking.
+    **Recommendation:** (b). Never (c) before the week of use shows what it asks for,
+    and never for Forge. **Revert:** an empty allow list leaves `hand_off` with nobody
+    to hand to, and a policy rule denies `remember`. Both are then (a).
 
 ### Not blocking: built the recommended way, easy to change
 
@@ -1220,15 +2016,17 @@ easy to change.
 7. **No web UI and no listener in v0.8** (7.3). FOUNDATION lists a web dashboard for this
    milestone, so this is a departure you should see. **Recommendation:** `vanthor status`
    and `vanthor inbox`, and a page later as a reader of `status --json`, after an API
-   with authentication has its own ADR. **Revert:** nothing to undo.
+   with authentication has its own ADR. The assistant is a terminal command too
+   (14.1). **Revert:** nothing to undo.
 8. **A role is a recorded rule by operating-system account, for honest use, and not a
    security boundary** (9.1). **Recommendation:** build it and say so in the first
    paragraph of its documentation. **Revert:** `members remove` until the list is empty.
 9. **Audit records are exported and verified, and never deleted in v0.8** (9.3). A stored
    retention period is reported, not enforced. **Recommendation:** yes, until the size of
    the log is a number worth acting on. **Revert:** nothing to undo.
-10. **A workspace can be marked local-only** (9.4). **Recommendation:** yes. It is the
-    first rule about where a workspace's content may go outside Forge. **Revert:** clear
+10. **A workspace can be marked local-only** (9.4). **Recommendation:** yes, built with
+    the assistant in slice 4. It is the first rule about where a workspace's content may
+    go outside Forge, and what makes a private conversation private. **Revert:** clear
     the mark.
 11. **No Asana, Teams or transcript integration in v0.8, although FOUNDATION §12 lists
     them** (12). **Recommendation:** leave them out until there is a separate
@@ -1240,19 +2038,41 @@ easy to change.
     model names known to be forwarded is yours, because that function changes only with
     you: I would add it for the names I can confirm, and I have not confirmed any.
     **Revert:** a documentation line.
-13. **Agent memory stays deferred** (ADR-0020, decisions 6 and 40). It is what an
-    "assistant" will want next. **Recommendation:** decide after part B of the trial,
-    which shows how a real model treats text marked as data. **Revert:** nothing built.
 14. **Slice 1 waits for PR #98** (4.10). **Recommendation:** merge or decline #98 first.
     If it will wait more than a few days, say so and slice 1 goes first. **Revert:** a
     rebase, by whichever branch comes second.
+16. **What the assistant keeps, and for how long** (14.2, 14.6). **Recommendation:**
+    nothing is deleted by time. Turns, facts and summaries stay until you delete them,
+    `vanthor status` shows their size and age, and what is *sent* is what is bounded: a
+    total of 48,000 characters a turn to start with, in the caps of 14.2, corrected
+    after the week of use. One conversation per workspace by default. **Revert:**
+    `vanthor memory forget`, and a prune by age later if the size ever asks for one.
 
 ## Consequences
 
 - VANTHOR can reach most hosts of open-weight models through one adapter, with no new
-  dependency. The price of that is every host's small differences, found one at a time.
+  dependency. The price of that is every host's small differences, found one at a time,
+  and most of them are in streamed tool calls.
+- VANTHOR gets something to talk to. It is a terminal command over a stored session,
+  with a memory that is exact for what a person pinned, approximate for what is old,
+  and absent for what retrieval does not find. It does not speak first and has no
+  voice. Section 15 says this to the founder before he builds on it.
+- **Memory exists for the first time, for one command.** A summary a model wrote
+  reaches later turns of the same conversation. Background agents still start empty.
+  SECURITY.md's sentence about model text and later runs gets two named exceptions in
+  this milestone (the checkpoint and the assistant), each in the slice that builds it.
+- A model's words can become a queued task and a stored fact, each only after a person
+  read them at a terminal and said yes. Two rules of AGENTS.md are reworded for that,
+  with decision 17 named in the commit.
+- The milestone is now two things that share a provider slice and a trial: the
+  assistant (slices 3 and 4) and the enterprise workflow (slices 5 to 9). It is larger
+  than the first version of this plan by about a third. The release gate is unchanged
+  and does not need the assistant, so the assistant can't delay the gate and can't
+  pass it.
+- Routing gains names and a label in the ledger, and nothing else. The router still
+  keeps no state and still does not judge a request.
 - For the first time a plan puts a real-model run before the features that depend on it,
-  and says which features wait. If the founder says "not yet" again, slice 7 and the gate
+  and says which features wait. If the founder says "not yet" again, slice 9 and the gate
   wait with it, and the roadmap will say "built, not shown" in so many words.
 - The box runs VANTHOR with no VANTHOR process between tasks. Latency is up to a minute,
   and nothing holds a key while idle.
@@ -1260,17 +2080,18 @@ easy to change.
   from an estimate and a cap the provider enforces from its own count. Both are needed.
 - The runtime's state machine changes for the first time since v0.1, by one ending. A
   run is no longer always one process from start to end, and the documentation that says
-  so is rewritten in slice 5.
+  so is rewritten in slice 7.
 - Mission Control is a terminal screen. The founder who wanted a dashboard gets a
   command, and the seam for a dashboard.
 - "Enterprise" is a second workspace, four roles that are honest about what they are, an
   export and a report. Three objectives of FOUNDATION §12 (Asana, Teams, transcripts) are
   not done in v0.8, on purpose and by name.
-- Two rules of AGENTS.md change when their slices are built: a second caller of
+- Two more rules of AGENTS.md change when their slices are built: a second caller of
   `config/envfile.read_variable`, and `provider_refusal` learning one more local case.
   Each needs the founder's decision named in its commit.
-- One migration (21), two tables, and one small table or row for the worker's last-seen
-  mark. No existing table changes.
+- Two migrations (21 and 22, in build order): the assistant's tables with the ledger's
+  route column, and the inbox's two tables. And one small table or row for the worker's
+  last-seen mark. No existing table changes except by that one column.
 - The plan depends on a pull request it does not own. If ADR-0023 changes in review,
   sections 4.2, 4.5 and 4.10 are the ones to read again.
 - Hosted models as the everyday choice make "what leaves the box" a daily fact and not a
@@ -1298,6 +2119,34 @@ easy to change.
   knowledge, tool results and delegated answers go to the configured provider on every
   run. Nothing in VANTHOR classifies content. The controls are which workspace a thing
   is in, whether that workspace is local-only, and what a person chose to store.
+- **A conversation is the most personal text VANTHOR has held, and with a hosted chat
+  model all of it leaves**: every line, every remembered fact that is retrieved, every
+  summary, and on a failover to a second host. The controls are the workspace it is in,
+  the local-only mark (built with the assistant for this reason), `--no-save`, and
+  delete. A delete does not reach a backup or a provider's copy.
+- **Remembered text is a standing input.** A summary or a recalled turn that carries
+  hostile text is in front of every later turn until a person deletes it. It is framed
+  as data with a fresh token, bounded, and inspectable, and that is the same defence
+  retrieved knowledge has: necessary, and never measured here against a real model.
+  What limits the damage meanwhile is that the assistant has two tools, both of which
+  show a person their whole argument and wait. The model has no tool that writes
+  memory.
+- **A person approving at a prompt is the weak point of the assistant**, as of
+  `--approve`. A hand-off's objective and a fact's text are a model's words, and a
+  model that was shown hostile text can word them. They are printed as data, whole or
+  not at all, with no way to approve several or always.
+- **The assistant's memory is read by the assistant only.** No worker, no Forge stage
+  and no `vanthor run` retrieves it, and a Forge stage's answer never enters a
+  conversation, so decision 5 can't be passed by talking about a repository. A source
+  test holds both.
+- **Streaming adds a parser of untrusted bytes** and a second path to a response. The
+  path is held to the first by the contract suite, and a tool call is still invisible
+  to everything until the stream has ended properly. Text is shown before the response
+  is validated, as `vanthor run --stream` already does, through the cleaner that makes
+  it safe for a terminal.
+- **A chain's fallback is a second place text goes.** Both are in a file a person
+  wrote. A chain is always judged hosted, so no fallback can turn a local run into a
+  hosted one.
 - **Unattended spending is bounded three ways**: the refusal of a hosted run without a
   budget (decision 4), the reservation that makes the budget hold under several workers
   (ADR-0018), and the stop file. A budget is still enforced from a local file and a
@@ -1322,4 +2171,6 @@ easy to change.
   server and the outbound HTTPS calls to the providers a person named and, for Forge, to
   GitHub.
 - **Nothing here has met a real model**, and this plan is the first to schedule the
-  meeting before building on it.
+  meeting before building on it. That includes the assistant: the founder asked for it
+  before the trial, it is planned before the trial, and I recommend it is not merged
+  before the trial's part B4 was read.
