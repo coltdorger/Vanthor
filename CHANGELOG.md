@@ -6,6 +6,46 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Docs
+
+- **ADR-0024: the plan for v0.8, "Enterprise and Mission Control"**
+  (`docs/decisions/0024-v08-plan-enterprise-and-mission-control.md`). A plan only: no
+  code. Ten slices, the tenth optional: an OpenAI-compatible chat-completions adapter on
+  the standard library, with streaming (for hosts of open-weight models and self-run
+  servers, beside ADR-0023's Bedrock adapter), a budget-capped first real run that
+  answers the open real-model decisions of ADR-0021 and ADR-0022, routes by purpose, the
+  assistant, the always-on box (the v0.5 worker started by an operating-system timer a
+  person installs), a read-only operator view (`vanthor status`, `vanthor inbox`), the
+  approval inbox deferred from v0.5 (a run suspended at a tool call and resumed from a
+  checkpoint), workspaces as tenants (roles, audit export, a report), the simulated
+  enterprise workflow that is the release gate, and Bedrock streaming as a follow-up.
+  Nothing listens, no web UI, no employer system. It answers the founder's question of a
+  hosted or a local model for the always-on assistant (section 6.6), and lists 17
+  decisions for the founder, of which 1 to 5, 13, 15 and 17 block slices.
+- **ADR-0024 amended the same day, for an always-on conversational assistant with a
+  "persistent brain"** (the founder's second input of 2026-12-08). The first version said
+  "no streaming", had no conversational surface and kept agent memory deferred. Now:
+  **streaming** in the OpenAI-compatible adapter (server-sent events over `http.client`
+  under the one deadline, mapped onto the events of ADR-0013, with `gateway/streaming.py`
+  and the runtime unchanged and a tool call invisible until the stream has ended;
+  Bedrock's ConverseStream is a separate, optional slice after PR #98); **routes by
+  purpose** (named chains such as `route_chat` and `route_work` over the existing router,
+  a bound on the wait for a stream's first event, the route in the usage ledger; by
+  purpose, never by difficulty); and **the assistant**, `vanthor chat`, over one
+  long-lived session with memory in three kinds (facts a person approved, summaries of
+  old turns, old turns found again by the v0.3 retrieval), each bounded, marked as data
+  and read by the assistant only, with `vanthor memory` to see, correct and delete, a
+  `hand_off` to an allowed agent after a yes at the terminal, and a local-only workspace
+  for conversations that must not leave the box. Decision 13 is replaced (memory for the
+  assistant's conversation, still none for background agents), decisions 15 to 17 are
+  new, and section 15 answers "is this enough, or do I need something stronger?": enough
+  for a text assistant on this box with hosted models, with limits that a stronger
+  machine does not fix.
+- **ROADMAP.md**: the v0.8 row and a v0.8 section, with the rule "built" (mock provider
+  and fake servers) against "shown" (a recorded real-model step), the ten slices, and
+  the answer to the founder's question.
+- **`docs/devlogs/2026-12-08.md`**.
+
 ### Added
 
 - **`vanthor forge sync ID` and `vanthor forge fix ID`: CI results are read from GitHub,
