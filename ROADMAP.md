@@ -14,7 +14,7 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 | v0.5 | Persistent agents | Mar 2027 | A background agent completes bounded tasks without an interactive session | 🟡 |
 | v0.6 | Multi-agent orchestration | Apr 2027 | Specialized agents collaborate with observable histories | 🟡 |
 | v0.7 | Forge | May 2027 | Approved engineering assignment, from requirements to tested PR | 🟡 slices 1 to 5 of 7 built (5: push and draft pull request, sandbox repository only), runs switched off by default ([ADR-0022](docs/decisions/0022-v07-plan-forge.md)) |
-| v0.8 | Enterprise & Mission Control | Jun – Jul 2027 | Simulated end-to-end enterprise workflow | ⬜ |
+| v0.8 | Enterprise & Mission Control | Jun – Jul 2027 | Simulated end-to-end enterprise workflow | ⬜ planned in 7 slices, nothing built ([ADR-0024](docs/decisions/0024-v08-plan-enterprise-and-mission-control.md)). Blocked on founder decisions 1 to 5 |
 | v0.9 | Ambient intelligence | Aug – Sep 2027 | Personalized voice interaction and authorized device automation | ⬜ |
 | v1.0 | Operational platform | Oct – Nov 2027 | Stable, documented, independently evaluated platform | ⬜ |
 
@@ -351,3 +351,46 @@ checkout's commit again before the first write.
 
 **Agent:** Claude Code. The plan is on `feat/v07-plan`, slice 1 on `feat/v07-assign`,
 slice 2 on `feat/v07-changeset`.
+
+## v0.8 Enterprise and Mission Control: plan
+
+Planned in [ADR-0024](docs/decisions/0024-v08-plan-enterprise-and-mission-control.md) on
+2026-12-08. **Nothing is built.** The gate ("a simulated end-to-end enterprise workflow
+involving task assignment, execution, verification and reporting") is read for one
+founder and one always-on mini PC that calls hosted open-weight models: a second
+workspace plays the company, and no employer system is touched.
+
+**The rule for this milestone** (ADR-0024, section 3): a slice is *built* when its tests
+pass with the mock provider and fake servers, and *shown* when its real-model step was
+run and written down in `docs/trials/`. v0.3 to v0.7 are built and not shown: the
+founder's answer to ADR-0022's decision 6 on 2026-12-08 was "not yet". The release gate
+is not claimed on "built".
+
+| Slice | Contents | Status |
+|---|---|---|
+| 1. The OpenAI-compatible adapter | `gateway/openai_compat.py` on the standard library: chat completions, tool calls, usage and cost, named endpoints, keys by variable name, one deadline per request, no streaming. Hosted for decision 5 unless its address is this machine | ⬜ not built. Should follow PR #98 (ADR-0023, the Bedrock adapter, another thread's) |
+| 2. The first real run | A budget-capped trial on hosted open-weight models: the adapter, the open v0.6 questions (ADR-0021 decisions 16, 26, 42, 58), one Forge assignment and the first real push on the sandbox (ADR-0022 decision 6) | ⛔ blocked: decisions 1 and 2 |
+| 3. The always-on box | `agents run-due` from an operating-system timer a person installs, a backup command, a refusal of unattended hosted runs without a budget, the worker's last-seen mark | ⛔ blocked: decisions 3 and 4 |
+| 4. The operator view | `vanthor status` and `vanthor inbox`: read-only, in a terminal, nothing listens | ⬜ not built. Needs no decision |
+| 5. The approval inbox | A run suspended at a tool call that needs a person, and resumed from a checkpoint (deferred from v0.5, ADR-0020 section 12.6). Opt-in per agent. Migration 21 | ⛔ blocked: decision 5, and part B of slice 2 first |
+| 6. Workspaces as tenants | Roles by operating-system account (for honest use, not a security boundary), audit export and verification, a report the harness writes, a local-only mark for a workspace | ⬜ not built. Needs no decision |
+| 7. The simulated enterprise workflow | The release gate, on the box, with a real hosted model, on the sandbox repository | ⬜ needs slices 1 to 6 |
+
+**Waiting on the founder** (ADR-0024, "Decisions for the founder"). Blocking: **1. which
+hosted providers, with which keys** (slice 2), **2. the first real run and what it may
+spend** (slice 2), **3. how the box runs the worker, and on what operating system**
+(slice 3), **4. an unattended hosted run needs a price, a budget and a per-run limit**
+(slice 3), **5. the runtime may suspend a run** (slice 5). Not blocking, built the
+recommended way: 6 (an OpenAI-compatible endpoint at a loopback address is local for
+decision 5, as Ollama is: until confirmed, every such endpoint counts as hosted), 7 (no
+web UI and no listener in v0.8, although FOUNDATION lists a web dashboard), 8 (what a
+role is), 9 (audit records are exported, never deleted), 10 (a local-only workspace), 11
+(no Asana, Teams or transcript integration), 12 (a local server that forwards to a
+hosted model can't be seen), 13 (agent memory stays deferred), 14 (slice 1 waits for PR
+#98).
+
+**Not in v0.8, by name:** a web dashboard or any listener, Asana, Microsoft Teams,
+meeting transcripts, anything of an employer, notifications to a phone, agent memory,
+and deleting audit records.
+
+**Agent:** Claude Code. The plan is on `plan/v08`.

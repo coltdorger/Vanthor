@@ -6,6 +6,25 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Docs
+
+- **ADR-0024: the plan for v0.8, "Enterprise and Mission Control"**
+  (`docs/decisions/0024-v08-plan-enterprise-and-mission-control.md`). A plan only: no
+  code. Seven slices: an OpenAI-compatible chat-completions adapter on the standard
+  library (for hosts of open-weight models and self-run servers, beside ADR-0023's
+  Bedrock adapter), a budget-capped first real run that answers the open real-model
+  decisions of ADR-0021 and ADR-0022, the always-on box (the v0.5 worker started by an
+  operating-system timer a person installs), a read-only operator view (`vanthor
+  status`, `vanthor inbox`), the approval inbox deferred from v0.5 (a run suspended at a
+  tool call and resumed from a checkpoint), workspaces as tenants (roles, audit export,
+  a report, a local-only mark), and the simulated enterprise workflow that is the
+  release gate. Nothing listens, no web UI, no employer system. It answers the founder's
+  question of a hosted or a local model for the always-on assistant (section 6.6), and
+  lists 14 decisions for the founder, of which 1 to 5 block slices.
+- **ROADMAP.md**: the v0.8 row and a v0.8 section, with the rule "built" (mock provider
+  and fake servers) against "shown" (a recorded real-model step).
+- **`docs/devlogs/2026-12-08.md`**.
+
 ### Added
 
 - **`vanthor forge sync ID` and `vanthor forge fix ID`: CI results are read from GitHub,
