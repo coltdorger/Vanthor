@@ -118,7 +118,12 @@ from vanthor.config.settings import Settings
 from vanthor.context.builder import ContextBuilder
 from vanthor.core.errors import ConfigurationError, PluginError, StorageError
 from vanthor.gateway.accounting import PriceTable
-from vanthor.gateway.factory import DEFAULT_MOCK_MODEL, PROVIDER_NAMES, build_provider
+from vanthor.gateway.factory import (
+    DEFAULT_MOCK_MODEL,
+    PROVIDER_NAMES_SHOWN,
+    build_provider,
+    provider_name,
+)
 from vanthor.gateway.provider import ModelProvider
 from vanthor.gateway.streaming import StreamingModelProvider
 from vanthor.memory import AuditLog, Retriever, SessionStore, count_stored_documents
@@ -147,7 +152,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=sorted(SCENARIOS),
         help="replace the configured provider with a scripted failure scenario",
     )
-    run.add_argument("--provider", choices=PROVIDER_NAMES, help="override VANTHOR_PROVIDER")
+    run.add_argument(
+        "--provider",
+        type=provider_name,
+        metavar="PROVIDER",
+        help=f"override VANTHOR_PROVIDER: {PROVIDER_NAMES_SHOWN}",
+    )
     run.add_argument("--model", help="override VANTHOR_MODEL")
     run.add_argument(
         "--deny-tool",

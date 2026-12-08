@@ -1072,6 +1072,26 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 20",
         ),
     ),
+    # v0.8 slice 3 (ADR-0024, section 13.4): which route of a named chain a
+    # usage line's calls went to (``chat/fast``), and '' for a provider that
+    # was called directly, which is every line written before.
+    #
+    # **One column, and nothing else changes.** The table's key stays
+    # provider and model: a price belongs to those, and two routes of one
+    # chain with the same provider and model are one line (labelled
+    # ``chat/*``, decision 21 of ADR-0024). The label is read by
+    # ``vanthor usage --by route`` and by nothing that decides: no budget,
+    # no reservation and no limit. A version 20 database is read as it is
+    # by a store that only looks: nothing such a store reads names the
+    # column (sqlite_agents.READABLE_VERSIONS).
+    Migration(
+        version=21,
+        name="usage: the route of a named chain on a ledger line",
+        statements=(
+            "ALTER TABLE usage_models ADD COLUMN route TEXT NOT NULL DEFAULT ''",
+            "PRAGMA user_version = 21",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

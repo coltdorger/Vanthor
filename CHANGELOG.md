@@ -48,6 +48,35 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Added
 
+- **Routes by purpose: named chains in the routes file** (v0.8 slice 3, ADR-0024,
+  sections 13 and 16, with decisions 18 to 25). A routes file may have `"chains"` beside
+  `"routes"`: `{"chains": {"chat": [...], "work": [...]}}`, each an ordered list with its
+  fallback. The chain `chat` is the provider `route_chat`, accepted by `VANTHOR_PROVIDER`,
+  `vanthor run --provider` and an agent's stored provider (`agents update coder
+  --provider route_work`, no migration). Each chain is the router of ADR-0012 unchanged
+  in what it decides: routes in the order written, the next one only after a *retryable*
+  failure, one provider call per attempt, no state between calls, and no judging of a
+  request. A chain can't contain a chain. Example:
+  `docs/examples/routes-by-purpose.json`.
+  **`VANTHOR_CHAT_PROVIDER` and `VANTHOR_CHAT_MODEL`** say what the assistant asks
+  (`Settings.for_chat()`); `vanthor chat` itself is slice 4 and not built.
+  **`VANTHOR_FIRST_EVENT_SECONDS`** (default 10): for a streamed request a chain leaves
+  a route that has sent no first event in that time, so a dead host is left in seconds
+  and not at the request's deadline. Only chains, only routes that stream, only until
+  the first event.
+  **The route on responses and in the ledger**: `ModelResponse.route` and
+  `StreamStart.route` (`chat/fast`), stamped by the chain; `usage_models.route`
+  (migration 21, one column); and **`vanthor usage --by route`**, a line per day and
+  route with `-` for calls no chain made.
+  **With no chain in the file nothing changes**: the provider `router` gets no label and
+  no bound, and no JSON output has a new key. **A chain is hosted, whatever its routes
+  are**: `provider_refusal` was not touched, and a chain of nothing but the mock provider
+  is refused for a repository that is not the sandbox. To know before using it: a
+  fallback means a second host reads the text, and a route left at the bound is counted
+  as "usage unknown", so under a cost limit a paid first route ends the run as
+  `cost_unknown` instead of falling back (decision 24, which asks the founder).
+  Built on the mock provider, the Ollama adapter and fake servers. Not shown against a
+  real hosted model: that is slice 2.
 - **`vanthor forge sync ID` and `vanthor forge fix ID`: CI results are read from GitHub,
   and a failure can start a fix round** (v0.7 slice 6, ADR-0022, section 21, with
   decisions 124 to 138). **VANTHOR runs no test**: the repository's CI does, on GitHub,
@@ -130,6 +159,13 @@ All notable changes to VANTHOR are documented here. The format follows
   show | list` and both approval sheets print it (`sandbox` in `--json`).
 
 ### Changed
+
+- **`--provider` (of `vanthor run` and `vanthor agents create/update`) is checked by a
+  function, not a fixed list**, so that it can take `route_NAME`. A wrong name is still
+  refused by the parser with exit code 2. `Settings.provider` is a checked string
+  instead of a `Literal` for the same reason (ADR-0024, decision 25).
+- **Schema version 21.** One column, `usage_models.route`. A version 20 database is
+  read as it is by a command that only looks (decision 23).
 
 - **`fail_push` records a failure it is handed with an unknown word** as
   `invalid_response` (and an unknown step as `unknown`) instead of dropping it

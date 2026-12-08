@@ -154,6 +154,26 @@ route is preferred, a request that needs tools skips routes that can't use them,
 failure falls back to the next route. The reasoning is in
 [ADR-0012](docs/decisions/0012-usage-cost-accounting-and-model-routing.md).
 
+**Routes by purpose** (v0.8, ADR-0024 section 13). The same file can name several chains, one
+per kind of work, each with its own fallback order
+([docs/examples/routes-by-purpose.json](docs/examples/routes-by-purpose.json)). The chain `chat`
+is the provider `route_chat`:
+
+```bash
+VANTHOR_ROUTES_FILE=routes.json uv run vanthor run "hello" --provider route_chat --stream
+uv run vanthor agents update coder --provider route_work   # an agent asks its own chain
+uv run vanthor usage --by route                            # chat/fast, work/main, ...
+```
+
+A person wrote down which work gets which chain. Nothing reads a request and guesses how hard it
+is. Only a retryable failure moves to the next route, and **when it does, a second host reads
+the text**: both are hosts you named in the file. For a streamed answer a chain leaves a route
+that has sent nothing after `VANTHOR_FIRST_EVENT_SECONDS` (10 by default). The chain keeps no
+state, so while the first host is down every call waits that long: swap two lines of the file.
+A route left that way is counted as "usage unknown", so under a cost limit a paid first route
+stops the run instead of falling back (decision 24 of the ADR says why, and what could change).
+A chain counts as a hosted provider whatever its routes are.
+
 ### Streaming
 
 `--stream` asks the provider for a streamed response and shows the text while it is being

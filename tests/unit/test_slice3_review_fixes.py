@@ -866,8 +866,15 @@ def test_m3_every_version_since_the_agents_tables_has_a_way_to_be_read():
     database is read as it is. Migration 20 added two tables
     (``forge_checks`` and ``forge_rounds``) and changed no column, and a
     look at a version 19 database finds no CI outcome and no fix round.
-    ``tests/unit/test_forge_ci_store.py`` shows that."""
+    ``tests/unit/test_forge_ci_store.py`` shows that.
+
+    Decided for migration 21 (ADR-0024, slice 3, decision 23): a version 20
+    database is read as it is. Migration 21 added one column
+    (``usage_models.route``) and no table, no statement of a store that only
+    looks names it, and a report by route of a version 20 database shows
+    every line without a route. ``tests/unit/test_usage_routes.py`` shows
+    that."""
     assert OLDEST_READABLE_VERSION == 7
-    versions = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    versions = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
     assert list(range(OLDEST_READABLE_VERSION, LATEST_VERSION + 1)) == versions
     assert sorted(READABLE_VERSIONS) == versions

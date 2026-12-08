@@ -172,7 +172,8 @@ _SQL_RELEASE_RUN = (
 )
 _SQL_INSERT_MODEL = (
     "INSERT INTO usage_models (user_id, workspace_id, execution_id, provider, model, calls, "
-    "input_tokens, output_tokens, unmetered_calls, cost) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    "input_tokens, output_tokens, unmetered_calls, cost, route) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 _SQL_MODELS_SINCE = (
     "SELECT r.day, r.currency, m.provider, m.model, m.calls, m.input_tokens, m.output_tokens, "
@@ -182,6 +183,18 @@ _SQL_MODELS_SINCE = (
     "WHERE m.user_id = ? AND m.workspace_id = ? AND r.day >= ? "
     "ORDER BY r.day, m.provider, m.model"
 )
+# The same lines with the route each is labelled with (ADR-0024, 13.4). The
+# second statement is for a database from before the column existed, where
+# no line has a route.
+_SQL_ROUTES_SINCE = (
+    "SELECT r.day, r.currency, m.route, m.calls, m.input_tokens, m.output_tokens, "
+    "m.cost, m.execution_id FROM usage_models AS m JOIN usage_runs AS r "
+    "ON r.user_id = m.user_id AND r.workspace_id = m.workspace_id "
+    "AND r.execution_id = m.execution_id "
+    "WHERE m.user_id = ? AND m.workspace_id = ? AND r.day >= ? "
+    "ORDER BY r.day, m.route"
+)
+_SQL_ROUTES_SINCE_UNLABELLED = _SQL_ROUTES_SINCE.replace("m.route", "''")
 
 _ZERO = Decimal(0)
 # The schema version from which a ledger row names its agent.
@@ -191,6 +204,8 @@ _ALSO_COLUMN_VERSION = 12
 # The schema version from which a ledger row names the assignment its run
 # was a stage of.
 _ASSIGNMENT_COLUMN_VERSION = 18
+# The schema version from which a usage line names its route.
+_ROUTE_COLUMN_VERSION = 21
 
 
 def _now() -> datetime:
@@ -439,6 +454,7 @@ class SQLiteUsageStore:
                         line.output_tokens,
                         line.unmetered_calls,
                         None if line.cost is None else _text(line.cost),
+                        line.route,
                     ),
                 )
             settled = _get_run(connection, scope, execution_id)
@@ -539,12 +555,18 @@ class SQLiteUsageStore:
         )
 
     def report(
-        self, scope: Scope, *, by: Literal["day", "model"], since_day: str
+        self, scope: Scope, *, by: Literal["day", "model", "route"], since_day: str
     ) -> tuple[UsageRow, ...]:
         key = (scope.user_id, scope.workspace_id, since_day)
         with self._database.transaction(write=False) as connection:
             if by == "day":
                 return _report_by_day(_runs(connection.execute(_SQL_RUNS_SINCE, key).fetchall()))
+            if by == "route":
+                if schema_version(connection) >= _ROUTE_COLUMN_VERSION:
+                    return _report_by_route(connection.execute(_SQL_ROUTES_SINCE, key).fetchall())
+                return _report_by_route(
+                    connection.execute(_SQL_ROUTES_SINCE_UNLABELLED, key).fetchall()
+                )
             return _report_by_model(connection.execute(_SQL_MODELS_SINCE, key).fetchall())
 
 
@@ -1089,6 +1111,38 @@ def _report_by_model(rows: list[tuple[object, ...]]) -> tuple[UsageRow, ...]:
         total.known_cost += known if known is not None else _ZERO
         total.unknown += 1 if known is None else 0
     return _rows(totals)
+
+
+def _report_by_route(rows: list[tuple[object, ...]]) -> tuple[UsageRow, ...]:
+    """One row per day, route and currency. Lines no chain made are one row
+    with an empty route, so the rows of a day add up to the day."""
+    totals: dict[tuple[str, str, str], _Total] = {}
+    for day, currency, route, calls, input_tokens, output_tokens, cost, run in rows:
+        total = totals.setdefault((str(day), str(route), str(currency)), _Total())
+        known = _optional(cost, f"the usage record of run {run}")
+        try:
+            total.calls += int(str(calls))
+            total.input_tokens += int(str(input_tokens))
+            total.output_tokens += int(str(output_tokens))
+        except ValueError as exc:
+            raise StorageError(f"the usage record of run {run} is not valid") from exc
+        total.runs.add(str(run))
+        total.known_cost += known if known is not None else _ZERO
+        total.unknown += 1 if known is None else 0
+    return tuple(
+        UsageRow(
+            day=day,
+            route=route,
+            currency=currency,
+            runs=len(total.runs),
+            calls=total.calls,
+            input_tokens=total.input_tokens,
+            output_tokens=total.output_tokens,
+            known_cost=total.known_cost,
+            unknown=total.unknown,
+        )
+        for (day, route, currency), total in sorted(totals.items())
+    )
 
 
 def _rows(totals: dict[tuple[str, str, str, str], _Total]) -> tuple[UsageRow, ...]:

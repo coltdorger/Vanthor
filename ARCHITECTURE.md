@@ -161,6 +161,23 @@ passes the same contract suite. Its rules are declared, not learned:
 The response's `provider` and `model` fields say who answered, and they appear in the
 `model.responded` event. A failed route is named in the `model.retry` event.
 
+**Named chains (ADR-0024, section 13 and 16).** A routes file may name several ordered lists
+under `"chains"`. Each is the same `RoutingProvider` with a name: the chain `chat` is the
+provider `route_chat`, built by the factory from that chain's routes, and usable wherever a
+provider is named (`VANTHOR_PROVIDER`, `--provider`, an agent's stored provider, and
+`VANTHOR_CHAT_PROVIDER` for the assistant of slice 4). A chain adds two things and no state:
+
+- **A label.** `ModelResponse.route` and `StreamStart.route` say `CHAIN/ROUTE`. The runtime
+  hands it to accounting, the usage ledger stores it (`usage_models.route`, migration 21), and
+  `vanthor usage --by route` reads it. Nothing that decides reads it. The line's key is still
+  provider and model: two routes with the same pair are one line, labelled `chat/*`.
+- **A bound on the first event of a stream** (`VANTHOR_FIRST_EVENT_SECONDS`). One timer around
+  the router's wait for the route's first event. Past it the route is left with a retryable,
+  unmetered `ProviderError`, and the runtime's next attempt is the next route. Not applied to a
+  route that can't stream, to the unnamed router, or to a provider called directly.
+
+A chain can't contain a chain, and it is judged hosted as a whole for decision 5 of ADR-0022.
+
 ### 4.2 Usage and cost accounting (ADR-0012)
 
 ```text

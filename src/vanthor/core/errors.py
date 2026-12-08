@@ -43,6 +43,7 @@ class ProviderError(VanthorError):
         unmetered: bool = False,
         provider: str | None = None,
         model: str | None = None,
+        route: str | None = None,
     ) -> None:
         super().__init__(message)
         self.retryable = retryable
@@ -57,6 +58,9 @@ class ProviderError(VanthorError):
         # fills these in so a lost call is priced as the route's model.
         self.provider = provider
         self.model = model
+        # The route of a named chain that was asked (``chat/fast``), so that
+        # a lost call's ledger line says which route lost it (ADR-0024, 13.4).
+        self.route = route
 
 
 class InvalidModelResponse(VanthorError):

@@ -15,6 +15,10 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from vanthor.core.messages import Message, Role, Usage
 
+# The longest route label a response may carry: a chain's name (26), a slash
+# and a route's name (64) fit with room to spare.
+MAX_ROUTE_LABEL_CHARS = 96
+
 
 class ToolSpec(BaseModel):
     """What a model is told about a tool: name, purpose and JSON Schema."""
@@ -65,6 +69,11 @@ class ModelResponse(BaseModel):
     # provider the caller invoked. RoutingProvider sets it. Adapters leave it
     # None and the runtime falls back to the name of the provider it called.
     provider: str | None = None
+    # Which route of a named chain answered, as ``CHAIN/ROUTE`` (``chat/fast``).
+    # Only a chain's RoutingProvider sets it (ADR-0024, section 13.4). None for
+    # a provider that was called directly and for the unnamed router. It is a
+    # label for the usage ledger: nothing decides anything by it.
+    route: str | None = Field(default=None, max_length=MAX_ROUTE_LABEL_CHARS)
 
     @model_validator(mode="after")
     def _check(self) -> ModelResponse:

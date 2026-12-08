@@ -669,6 +669,7 @@ class AgentRuntime:
                         output_tokens=entry.output_tokens,
                         unmetered_calls=entry.unmetered_calls,
                         cost=costs.get((entry.provider, entry.model)),
+                        route=entry.route,
                     )
                     for entry in execution.ledger.by_model()
                 ),
@@ -949,6 +950,7 @@ class AgentRuntime:
                 model=response.model,
                 usage=response.usage,
                 request=attempt_request,
+                route=response.route,
             )
             self._emit(
                 execution,
@@ -1037,6 +1039,7 @@ class AgentRuntime:
         usage: Usage,
         complete: bool = True,
         request: ModelRequest | None = None,
+        route: str | None = None,
     ) -> ModelUsage:
         """Record one call in the ledger and re-price the execution.
 
@@ -1050,7 +1053,7 @@ class AgentRuntime:
         try:
             unmetered = sum(entry.unmetered_calls for entry in execution.ledger.by_model())
             entry = execution.ledger.record(
-                provider=provider, model=model, usage=usage, complete=complete
+                provider=provider, model=model, usage=usage, complete=complete, route=route
             )
             if sum(each.unmetered_calls for each in execution.ledger.by_model()) > unmetered:
                 self._worst_cases.setdefault(execution.id, []).append(
@@ -1093,12 +1096,14 @@ class AgentRuntime:
         refused connection, an error status, a configuration problem.
         """
         name, model, usage = self._provider.name, execution.model, Usage()
+        route: str | None = None
         if accumulator is not None and accumulator.started:
             name, model, usage = accumulator.provider or name, accumulator.model, accumulator.usage
+            route = accumulator.route
         elif isinstance(error, ProviderError):
             if not error.unmetered:
                 return
-            name, model = error.provider or name, error.model or model
+            name, model, route = error.provider or name, error.model or model, error.route
         try:
             self._account(
                 execution,
@@ -1107,6 +1112,7 @@ class AgentRuntime:
                 usage=usage,
                 complete=False,
                 request=request,
+                route=route,
             )
         except _Terminate:
             if isinstance(error, Exception):

@@ -1050,6 +1050,8 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
     # And migration 18's (ADR-0022, slice 4): the assignment of a row.
     connection.execute("DROP INDEX usage_runs_by_assignment")
     connection.execute("ALTER TABLE usage_runs DROP COLUMN assignment_id")
+    # And migration 21's (ADR-0024, section 13.4): the route of a usage line.
+    connection.execute("ALTER TABLE usage_models DROP COLUMN route")
     connection.execute("PRAGMA user_version = 6")
     connection.commit()
     connection.close()

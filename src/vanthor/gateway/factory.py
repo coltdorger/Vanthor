@@ -13,8 +13,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+from typing import Self
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
 from vanthor.core.errors import ConfigurationError
 from vanthor.gateway.anthropic import DEFAULT_BASE_URL as DEFAULT_ANTHROPIC_BASE_URL
@@ -23,7 +24,14 @@ from vanthor.gateway.config_files import describe_validation_error, read_json_ob
 from vanthor.gateway.mock import ArithmeticMockProvider
 from vanthor.gateway.ollama import DEFAULT_BASE_URL, DEFAULT_TIMEOUT_SECONDS, OllamaProvider
 from vanthor.gateway.provider import ModelProvider
-from vanthor.gateway.routing import ROUTER_NAME, Route, RoutingProvider
+from vanthor.gateway.routing import (
+    CHAIN_PREFIX,
+    ROUTER_NAME,
+    Route,
+    RoutingProvider,
+    chain_of,
+    is_chain_name,
+)
 
 DEFAULT_MOCK_MODEL = "mock-arithmetic-1"
 # With the router, the model the runtime asks for is only a label: each route
@@ -43,10 +51,37 @@ class RouteConfig(BaseModel):
     supports_tools: bool = True
 
 
-class _RoutesFile(BaseModel):
+# How many chains one routes file may name. A chain is a purpose (``chat``,
+# ``work``), and nobody has dozens of purposes: a bound keeps a mistaken file
+# from building hundreds of providers.
+MAX_CHAINS = 16
+
+
+class RoutesFile(BaseModel):
+    """A routes file: the unnamed router's routes, named chains, or both.
+
+    ``routes`` is the provider ``router``, as before ADR-0024. ``chains`` maps
+    a name to an ordered list of the same kind, and the chain ``chat`` is the
+    provider ``route_chat`` (section 13.2).
+    """
+
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    routes: tuple[RouteConfig, ...] = Field(min_length=1)
+    routes: tuple[RouteConfig, ...] = ()
+    chains: dict[str, tuple[RouteConfig, ...]] = Field(default_factory=dict, max_length=MAX_CHAINS)
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        if not self.routes and not self.chains:
+            raise ValueError("a routes file needs 'routes', 'chains' or both")
+        for name, routes in self.chains.items():
+            if not is_chain_name(name):
+                raise ValueError(
+                    "a chain's name is lower-case letters, digits or '_', at most 26 characters"
+                )
+            if not routes:
+                raise ValueError(f"chain '{name}' needs at least one route")
+        return self
 
 
 class ProviderConfig(BaseModel):
@@ -62,8 +97,14 @@ class ProviderConfig(BaseModel):
     anthropic_api_key: SecretStr | None = None
     anthropic_base_url: str = DEFAULT_ANTHROPIC_BASE_URL
     timeout_seconds: float = Field(default=DEFAULT_TIMEOUT_SECONDS, gt=0)
-    # Only used by the "router" provider, in preference order.
+    # Only used by the "router" provider and by a named chain ("route_NAME"),
+    # in preference order. For a chain these are that chain's routes: whoever
+    # builds the config has already picked them out of the routes file.
     routes: tuple[RouteConfig, ...] = ()
+    # How long a named chain waits for the first event of a streamed answer
+    # before it leaves the route (ADR-0024, section 13.3). None: no bound.
+    # The unnamed router never applies it.
+    first_event_seconds: float | None = Field(default=None, gt=0)
 
     def resolved_model(self) -> str:
         """The model name to request, or a clear error if one is required.
@@ -76,7 +117,7 @@ class ProviderConfig(BaseModel):
             return self.model
         if self.provider == "mock":
             return DEFAULT_MOCK_MODEL
-        if self.provider == ROUTER_NAME:
+        if self.provider == ROUTER_NAME or chain_of(self.provider) is not None:
             return ROUTER_MODEL_LABEL
         raise ConfigurationError(
             f"provider '{self.provider}' needs a model: set VANTHOR_MODEL or pass --model "
@@ -113,17 +154,49 @@ def _build_router(config: ProviderConfig) -> ModelProvider:
             "provider 'router' needs routes: set VANTHOR_ROUTES_FILE to a routes file "
             "(see docs/examples/routes.json)"
         )
+    return RoutingProvider(_routes(config))
+
+
+def _build_chain(config: ProviderConfig) -> ModelProvider:
+    """A named chain: the same router, with a name, a label for the ledger
+    and the bound on a stream's first event (ADR-0024, section 13)."""
+    chain = chain_of(config.provider)
+    if chain is None:  # pragma: no cover - build_provider asked before it called
+        raise ConfigurationError(f"'{config.provider}' does not name a chain")
+    if not config.routes:
+        raise ConfigurationError(
+            f"provider '{config.provider}' needs the chain '{chain}': set VANTHOR_ROUTES_FILE "
+            'to a routes file with "chains" (see docs/examples/routes-by-purpose.json)'
+        )
+    return RoutingProvider(
+        _routes(config), chain=chain, first_event_seconds=config.first_event_seconds
+    )
+
+
+def _routes(config: ProviderConfig) -> list[Route]:
     routes: list[Route] = []
     for route in config.routes:
         builder = _ADAPTERS.get(route.provider)
         if builder is None:
+            if route.provider == ROUTER_NAME or route.provider.startswith(CHAIN_PREFIX):
+                # Said on its own, because it is the mistake a person makes
+                # on purpose: a chain is a list of adapters, never of chains.
+                raise ConfigurationError(
+                    f"route provider '{route.provider}' is a router or a chain: a route names "
+                    f"one of {', '.join(sorted(_ADAPTERS))}, and a chain can't contain a chain"
+                )
             raise ConfigurationError(
                 f"route provider '{route.provider}' is not one of {', '.join(sorted(_ADAPTERS))}"
             )
         # A route is built exactly like a standalone provider, so it gets the
         # same validation and the same per-provider settings.
         leaf = config.model_copy(
-            update={"provider": route.provider, "model": route.model, "routes": ()}
+            update={
+                "provider": route.provider,
+                "model": route.model,
+                "routes": (),
+                "first_event_seconds": None,
+            }
         )
         routes.append(
             Route(
@@ -133,7 +206,7 @@ def _build_router(config: ProviderConfig) -> ModelProvider:
                 supports_tools=route.supports_tools,
             )
         )
-    return RoutingProvider(routes)
+    return routes
 
 
 # Providers that talk to a model themselves. A route must name one of these,
@@ -150,6 +223,26 @@ _BUILDERS: dict[str, Callable[[ProviderConfig], ModelProvider]] = {
 }
 
 PROVIDER_NAMES: tuple[str, ...] = tuple(sorted(_BUILDERS))
+# How a person is told what a provider may be named.
+PROVIDER_NAMES_SHOWN = f"{', '.join(PROVIDER_NAMES)}, or {CHAIN_PREFIX}NAME for a chain"
+
+
+def is_provider_name(name: str) -> bool:
+    """Whether ``name`` can be a provider: a built-in word, or ``route_NAME``
+    for a chain of the routes file. Whether the file has that chain is
+    known only when the file is read (:func:`load_chain`)."""
+    return name in _BUILDERS or chain_of(name) is not None
+
+
+def provider_name(value: str) -> str:
+    """``value`` if it can name a provider, for a command line's ``type=``.
+
+    Raises :class:`ValueError` otherwise, which a parser reports as an
+    invalid value of the option, with exit code 2 like a wrong choice.
+    """
+    if not is_provider_name(value):
+        raise ValueError(f"expected one of {PROVIDER_NAMES_SHOWN}")
+    return value
 
 
 def build_provider(config: ProviderConfig) -> ModelProvider:
@@ -159,20 +252,49 @@ def build_provider(config: ProviderConfig) -> ModelProvider:
     model, or provider settings the adapter rejects.
     """
     builder = _BUILDERS.get(config.provider)
+    if builder is None and chain_of(config.provider) is not None:
+        builder = _build_chain
     if builder is None:
         raise ConfigurationError(
-            f"unknown provider '{config.provider}': expected one of {', '.join(PROVIDER_NAMES)}"
+            f"unknown provider '{config.provider}': expected one of {PROVIDER_NAMES_SHOWN}"
         )
     config.resolved_model()  # fail on a missing model before constructing anything
     return builder(config)
 
 
-def load_routes(path: Path) -> tuple[RouteConfig, ...]:
-    """Load the router's routes from a JSON file (see ``docs/examples/routes.json``)."""
+def load_routes_file(path: Path) -> RoutesFile:
+    """Load a routes file: the router's routes and the named chains."""
     data = read_json_object(path, "routes file")
     try:
-        return _RoutesFile.model_validate(data).routes
+        return RoutesFile.model_validate(data)
     except ValidationError as exc:
         raise ConfigurationError(
             f"invalid routes file '{path}': {describe_validation_error(exc)}"
         ) from exc
+
+
+def load_routes(path: Path) -> tuple[RouteConfig, ...]:
+    """Load the router's routes from a JSON file (see ``docs/examples/routes.json``).
+
+    Empty for a file that only has chains: the provider ``router`` then says
+    that it needs routes.
+    """
+    return load_routes_file(path).routes
+
+
+def load_chain(path: Path, chain: str) -> tuple[RouteConfig, ...]:
+    """The routes of the chain ``chain`` in the routes file at ``path``.
+
+    A chain that is not in the file is an error that names the chains that
+    are, so a typing error in ``VANTHOR_PROVIDER=route_caht`` is found when
+    the provider is built and not at the first call.
+    """
+    chains = load_routes_file(path).chains
+    routes = chains.get(chain)
+    if routes is None:
+        has = ", ".join(sorted(chains)) if chains else "no chains"
+        raise ConfigurationError(
+            f"routes file '{path}' has no chain '{chain}' (it has {has}): "
+            f"the provider {CHAIN_PREFIX}{chain} needs one"
+        )
+    return routes

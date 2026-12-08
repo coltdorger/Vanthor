@@ -1868,6 +1868,155 @@ results of 14.10 before spending anything on hardware or on a dearer model. If t
 says the conversation is too slow or too forgetful, the numbers will say which of the
 four levers it is.
 
+### 16. Slice 3 as built (amendment, 2026-12-08)
+
+Section 13 was the plan. This is what was built from it on `feat/v08-routes`, and the
+eight choices the plan left open or that turned out differently once the code was read.
+They continue this ADR's numbering (the list below ends at 17). None of them blocks
+anything, each has a way back, and **decision 24 is one I would like the founder to
+look at**, because it decides how a fallback behaves when a spending limit is set.
+
+**What exists now.**
+
+- A routes file may have `"chains"` beside (or instead of) `"routes"`. The chain `chat`
+  is the provider `route_chat`. `VANTHOR_PROVIDER`, `vanthor run --provider`, and an
+  agent's stored provider (`agents create --provider route_work`) each accept it.
+  Example: `docs/examples/routes-by-purpose.json`.
+- `VANTHOR_CHAT_PROVIDER` and `VANTHOR_CHAT_MODEL`, read in `config/`, with
+  `Settings.for_chat()`. Nothing calls it yet: `vanthor chat` is slice 4.
+- `VANTHOR_FIRST_EVENT_SECONDS` (default 10): a chain leaves a route whose stream has
+  sent no first event in that time, with a retryable error.
+- `ModelResponse.route` and `StreamStart.route`, stamped by a chain (`chat/fast`), kept
+  on the run's usage entry and on the stored usage line (migration 21, one column).
+- `vanthor usage --by route`: a line per day and route, and `-` for what no chain made.
+- With no chain in the file, and for the provider `router`, nothing changed: no label,
+  no bound, no new key in any JSON output.
+
+**18. The bound on the first event is in the chain's router, not in each adapter.**
+Section 13.3 said "the adapter ends the request". That adapter is slice 1 and does not
+exist here, and the bound is the same question for every adapter ("has this route said
+anything yet?"). So the router asks it, once, with one timer around its wait for the
+route's first event. *What this buys*: Ollama, Anthropic, the mock and every later
+adapter are bounded by the same twenty lines, and a test can show it against a real
+socket today. *What it costs*: the router sees only the seven mapped events. Section
+13.3's "any event counts, including one VANTHOR drops" (a comment line, a reasoning
+fragment) is therefore a duty of slice 1's adapter: it must yield `StreamStart` at the
+first sign of life from the host, before it has anything to show. I wrote that into
+this section so that slice 1 finds it. Cancelling the wait runs the adapter's own
+cleanup, which closes its connection (tested with the Ollama adapter and a server that
+accepts and says nothing). **Way back:** move the timer into an adapter and pass
+`first_event_seconds=None` to the router.
+
+**19. Only a named chain is bounded, and only a route that really streams.** The
+unnamed `router` and a provider called directly get no bound, for two reasons. The
+slice's rule is "with no chain in the file nothing changes", and a 10-second bound on
+an existing `router` with a local Ollama route would break a setup that works today:
+Ollama sends nothing while it loads a model, which can take longer than that. (For the
+same reason, a chain whose first route is a cold local model wants the setting
+raised.) And a route that can't stream is not bounded even inside a chain: its first
+event *is* its whole answer, so the bound would cut a slow answer instead of leaving a
+dead host. That is Bedrock's case until slice 10. **Way back:** hand the setting to
+`router` too, one line in `Settings.provider_config`.
+
+**20. Only a chain labels, and the label is the chain's own.** `route` is
+`CHAIN/ROUTE`, worked out by the router from the names in the file. A response or a
+stream that arrives already naming a route is overwritten, so a provider can't choose
+what the ledger files its answer under. The unnamed router stamps nothing: a label
+`router/NAME` would have been easy, and it would have added a key to events and JSON
+output of setups that have no chain. A usage entry without a route is serialised
+without the key for the same reason. **Way back:** give the unnamed router a label.
+
+**21. A usage line's key stays provider and model. Two routes with the same provider
+and model are one line, labelled `chat/*`.** The plan said "one nullable column". The
+table's primary key is (run, provider, model), and SQLite can't change a primary key
+without rebuilding the table. I did not want this slice to drop and rebuild a table of
+the spending ledger for a label. So the key stays, and the one case it can't tell apart
+(a chain that lists the same host and model twice, which is "ask it again before the
+fallback") is written as one line that says the chain and "more than one route". The
+cost per chain is still exact, and the two routes have the same price by construction.
+Calls with no chain in common are `*`. The column is `NOT NULL DEFAULT ''` and not
+nullable, like every other label column in the schema: one way to say "none".
+**Way back:** a migration that rebuilds `usage_models` with the route in its key.
+
+**22. A chat provider without a chat model does not inherit `VANTHOR_MODEL`.** With
+`VANTHOR_PROVIDER=ollama`, `VANTHOR_MODEL=llama3.2` and `VANTHOR_CHAT_PROVIDER=compat_x`,
+sending `llama3.2` to the other host would fail late with "model not found", or work
+with a model nobody chose. So `for_chat()` takes the chat model or none, and a provider
+that needs a model then says so at start. A chain needs none. `VANTHOR_CHAT_MODEL`
+alone keeps the provider and replaces the model. **Way back:** two lines in
+`Settings.for_chat`.
+
+**23. Migration 21 is this slice's own, and a version 20 database is still read as it
+is by a store that only looks.** Section 13.4 allowed either ("in the migration of
+slice 4 if that is built next, or a migration of its own"). Slice 4 is blocked on
+decisions 13 and 17, so the column could not wait for it. **The numbers in "Consequences"
+move by one: the assistant's tables are migration 22 and the inbox's 23**, or whatever
+is next when each is built. If another branch of v0.8 also adds a migration 21, the
+second one to merge renumbers: one version number and the tests that pin it. No statement of a
+looking store names the new column, and `usage --by route` asks for the schema version
+itself and shows a version 20 database's lines without a route, which is true of them.
+
+**24. A route left at the bound is counted as unmetered, not as free. With a cost limit
+and a paid first route, the turn then stops instead of falling back.** This is the one
+to look at. When the bound fires, the request had gone out. A silent host may be dead,
+or may be working and billing. ADR-0012's rule is "unknown is never zero", and section
+13.4 expected it ("the first route's line, often unmetered"). The consequence, which
+the plan did not spell out: a call with unknown usage makes a paid model's cost
+unknown, and a run with a cost limit whose cost is unknown is stopped (`cost_unknown`).
+A workspace with a budget always has a limit. So, as built:
+
+| First route | Limit or budget | A silent first route |
+|---|---|---|
+| priced at 0 (a server you run) | any | the backup answers |
+| paid | none | the backup answers, and the run's cost is "unknown" |
+| paid | set | **the turn ends as `cost_unknown`**, and the budget is charged an estimate in the cautious direction |
+
+This is not new: a read timeout on the unnamed router has behaved this way since
+ADR-0012 and ADR-0018. It matters more now, because the assistant is the case with a
+paid first route, a budget and a bound that fires often when a host is down. The
+options, for the founder:
+
+- (a) As built. Honest, and the fallback is then mostly useful for free first routes.
+- (b) Count a route that sent *nothing at all* before the bound as "no work can have
+  happened", like a refused connection. The fallback then works under a budget. The
+  risk is a host that bills for a request it never answered within the bound, which
+  the ledger would not see and the provider's invoice would.
+- (c) Keep it unmetered, and let a run go on under its limit by charging the lost
+  call's worst case (the runtime already computes one for the ledger) instead of
+  stopping. Most accurate, and a change to the runtime's limit check, which is
+  ADR-0018's ground.
+
+**Recommendation:** leave (a) until part A of the trial has measured how often a host
+is silent rather than refusing, then (c). Not (b): it is the one that can undercount.
+A test pins (a) so that changing it is a decision and not an accident. **Way back:**
+`unmetered=True` in `_first_event` is the one line for (b).
+
+**25. The provider setting is a checked word, and the chain is looked up when the file
+is read.** `Settings.provider` was a `Literal` of four words. A chain's name can't be
+in a `Literal`, so it is a string checked against the factory (`is_provider_name`):
+a built-in word, or `route_` and a chain name of lower-case letters, digits and `_`,
+at most 26 characters, so that the whole name fits the 32 characters an agent's stored
+provider already allows (no migration for `agents update --provider route_work`). A
+chain as provider without `VANTHOR_ROUTES_FILE` fails when settings load. Whether the
+file *has* the chain is found when the provider is built, which is before any run
+starts and names the chains the file does have. I did not read the file inside the
+settings check: the worker validates settings for every task it claims, and a check
+that reads a file is a check that can fail for a reason that has nothing to do with
+the value. Section 4.8's `compat_NAME` joins the same function in slice 1.
+
+**Not built here, and where it belongs.** A chain refused by a local-only workspace:
+the mark is slice 4's (section 9.4), and so is its test. `/cost` in the assistant:
+slice 4. Today's spending by route and the count of calls that failed over in
+`vanthor status`: slice 6 (the ledger now has what it needs: a failed-over call is two
+lines, and the first has `unmetered_calls`). "Any event counts" for events an adapter
+drops: slice 1 (decision 18).
+
+**What was checked about decision 5.** `provider_refusal` was not touched. A chain is
+hosted because its name is not one of the two that are local, and a test builds a
+chain of nothing but the mock provider and shows it refused for a repository that is
+not the sandbox, at both gates, and allowed for the sandbox as approved. A second test
+reads the function's source for any branch that names a chain.
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -2047,6 +2196,11 @@ plan. **Decision 13 is replaced** (it said "agent memory stays deferred"), and 1
     total of 48,000 characters a turn to start with, in the caps of 14.2, corrected
     after the week of use. One conversation per workspace by default. **Revert:**
     `vanthor memory forget`, and a prune by age later if the size ever asks for one.
+18. to 25. **Slice 3 as built** (section 16, added 2026-12-08): where the first-event
+    bound lives (18), what it applies to (19), who labels a route (20), the ledger's
+    key and its one column (21), the chat model setting (22), migration 21 (23), **how
+    a silent route is counted, and what that does under a cost limit (24: please
+    read)**, and how a provider name is checked (25). Each has its way back there.
 
 ## Consequences
 
