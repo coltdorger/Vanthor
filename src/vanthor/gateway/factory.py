@@ -25,6 +25,12 @@ from vanthor.gateway.anthropic import AnthropicProvider
 from vanthor.gateway.config_files import describe_validation_error, read_json_object
 from vanthor.gateway.mock import ArithmeticMockProvider
 from vanthor.gateway.ollama import DEFAULT_BASE_URL, DEFAULT_TIMEOUT_SECONDS, OllamaProvider
+from vanthor.gateway.openai_compat import (
+    COMPAT_PREFIX,
+    Endpoint,
+    build_endpoint_provider,
+    endpoint_of,
+)
 from vanthor.gateway.provider import ModelProvider
 from vanthor.gateway.routing import (
     CHAIN_PREFIX,
@@ -35,6 +41,7 @@ from vanthor.gateway.routing import (
     is_chain_name,
     why_not_route_names,
 )
+from vanthor.gateway.transport import DEFAULT_CONNECT_TIMEOUT_SECONDS
 
 DEFAULT_MOCK_MODEL = "mock-arithmetic-1"
 # With the router, the model the runtime asks for is only a label: each route
@@ -110,6 +117,18 @@ class ProviderConfig(BaseModel):
     anthropic_api_key: SecretStr | None = None
     anthropic_base_url: str = DEFAULT_ANTHROPIC_BASE_URL
     timeout_seconds: float = Field(default=DEFAULT_TIMEOUT_SECONDS, gt=0)
+    # How long connecting may take, inside timeout_seconds (ADR-0024,
+    # decision 39). For a route of a chain with a bound on the first event it
+    # is at most that bound: the chain has left the route by then anyway.
+    connect_timeout_seconds: float = Field(default=DEFAULT_CONNECT_TIMEOUT_SECONDS, gt=0)
+    # The OpenAI-compatible endpoints of the endpoints file (ADR-0024,
+    # section 4.3). The endpoint NAME is the provider ``compat_NAME``. There
+    # is no default: with none listed, no such provider exists.
+    endpoints: tuple[Endpoint, ...] = ()
+    # The keys that were read for them, by endpoint name. Read in ``cli/``
+    # (the one place), SecretStr so that a repr shows asterisks, and never
+    # written anywhere.
+    endpoint_keys: dict[str, SecretStr] = Field(default_factory=dict)
     # Only used by the "router" provider and by a named chain ("route_NAME"),
     # in preference order. For a chain these are that chain's routes: whoever
     # builds the config has already picked them out of the routes file.
@@ -137,13 +156,41 @@ class ProviderConfig(BaseModel):
             "(for example --model llama3.2 for Ollama)"
         )
 
+    def endpoint(self, provider: str) -> Endpoint | None:
+        """The endpoint the provider name ``compat_NAME`` names, if it is listed."""
+        name = endpoint_of(provider)
+        return next((found for found in self.endpoints if found.name == name), None)
+
 
 def _build_mock(config: ProviderConfig) -> ModelProvider:
     return ArithmeticMockProvider(config.resolved_model())
 
 
 def _build_ollama(config: ProviderConfig) -> ModelProvider:
-    return OllamaProvider(base_url=config.ollama_base_url, timeout_seconds=config.timeout_seconds)
+    return OllamaProvider(
+        base_url=config.ollama_base_url,
+        timeout_seconds=config.timeout_seconds,
+        connect_timeout_seconds=config.connect_timeout_seconds,
+    )
+
+
+def _build_compat(config: ProviderConfig) -> ModelProvider:
+    """An endpoint of the endpoints file. One that is not listed does not
+    exist: there is no default address (ADR-0024, section 4.3)."""
+    endpoint = config.endpoint(config.provider)
+    if endpoint is None:
+        has = ", ".join(sorted(found.provider for found in config.endpoints)) or "none"
+        raise ConfigurationError(
+            f"provider '{config.provider}' is not an endpoint of the endpoints file "
+            f"(it has {has}): set VANTHOR_ENDPOINTS_FILE to a file that lists it "
+            "(see docs/examples/endpoints.json)"
+        )
+    return build_endpoint_provider(
+        endpoint,
+        api_key=config.endpoint_keys.get(endpoint.name),
+        timeout_seconds=config.timeout_seconds,
+        connect_timeout_seconds=config.connect_timeout_seconds,
+    )
 
 
 def _build_anthropic(config: ProviderConfig) -> ModelProvider:
@@ -189,17 +236,17 @@ def _build_chain(config: ProviderConfig) -> ModelProvider:
 def _routes(config: ProviderConfig) -> list[Route]:
     routes: list[Route] = []
     for route in config.routes:
-        builder = _ADAPTERS.get(route.provider)
+        builder = _adapter(route.provider)
         if builder is None:
             if route.provider == ROUTER_NAME or route.provider.startswith(CHAIN_PREFIX):
                 # Said on its own, because it is the mistake a person makes
                 # on purpose: a chain is a list of adapters, never of chains.
                 raise ConfigurationError(
                     f"route provider '{route.provider}' is a router or a chain: a route names "
-                    f"one of {', '.join(sorted(_ADAPTERS))}, and a chain can't contain a chain"
+                    f"one of {_ADAPTERS_SHOWN}, and a chain can't contain a chain"
                 )
             raise ConfigurationError(
-                f"route provider '{route.provider}' is not one of {', '.join(sorted(_ADAPTERS))}"
+                f"route provider '{route.provider}' is not one of {_ADAPTERS_SHOWN}"
             )
         # A route is built exactly like a standalone provider, so it gets the
         # same validation and the same per-provider settings.
@@ -209,6 +256,12 @@ def _routes(config: ProviderConfig) -> list[Route]:
                 "model": route.model,
                 "routes": (),
                 "first_event_seconds": None,
+                # A chain leaves a silent route at its bound. A connection
+                # attempt that outlives the bound would only keep a thread.
+                "connect_timeout_seconds": min(
+                    config.connect_timeout_seconds,
+                    config.first_event_seconds or config.connect_timeout_seconds,
+                ),
             }
         )
         routes.append(
@@ -230,6 +283,16 @@ _ADAPTERS: dict[str, Callable[[ProviderConfig], ModelProvider]] = {
     "anthropic": _build_anthropic,
 }
 
+_ADAPTERS_SHOWN = f"{', '.join(sorted(_ADAPTERS))}, or {COMPAT_PREFIX}NAME for an endpoint"
+
+
+def _adapter(provider: str) -> Callable[[ProviderConfig], ModelProvider] | None:
+    """The builder of a provider that talks to a model itself, or None."""
+    if endpoint_of(provider) is not None:
+        return _build_compat
+    return _ADAPTERS.get(provider)
+
+
 _BUILDERS: dict[str, Callable[[ProviderConfig], ModelProvider]] = {
     **_ADAPTERS,
     ROUTER_NAME: _build_router,
@@ -237,14 +300,18 @@ _BUILDERS: dict[str, Callable[[ProviderConfig], ModelProvider]] = {
 
 PROVIDER_NAMES: tuple[str, ...] = tuple(sorted(_BUILDERS))
 # How a person is told what a provider may be named.
-PROVIDER_NAMES_SHOWN = f"{', '.join(PROVIDER_NAMES)}, or {CHAIN_PREFIX}NAME for a chain"
+PROVIDER_NAMES_SHOWN = (
+    f"{', '.join(PROVIDER_NAMES)}, {COMPAT_PREFIX}NAME for an endpoint, "
+    f"or {CHAIN_PREFIX}NAME for a chain"
+)
 
 
 def is_provider_name(name: str) -> bool:
-    """Whether ``name`` can be a provider: a built-in word, or ``route_NAME``
-    for a chain of the routes file. Whether the file has that chain is
-    known only when the file is read (:func:`load_chain`)."""
-    return name in _BUILDERS or chain_of(name) is not None
+    """Whether ``name`` can be a provider: a built-in word, ``compat_NAME``
+    for an endpoint of the endpoints file, or ``route_NAME`` for a chain of
+    the routes file. Whether a file has that endpoint or that chain is known
+    only when the file is read."""
+    return name in _BUILDERS or endpoint_of(name) is not None or chain_of(name) is not None
 
 
 def provider_name(value: str) -> str:
@@ -269,7 +336,7 @@ def build_provider(config: ProviderConfig) -> ModelProvider:
     Raises :class:`ConfigurationError` for an unknown provider name, a missing
     model, or provider settings the adapter rejects.
     """
-    builder = _BUILDERS.get(config.provider)
+    builder = _BUILDERS.get(config.provider) or _adapter(config.provider)
     if builder is None and chain_of(config.provider) is not None:
         builder = _build_chain
     if builder is None:

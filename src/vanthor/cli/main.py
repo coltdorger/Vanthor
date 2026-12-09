@@ -100,6 +100,7 @@ from vanthor import __version__
 from vanthor.cli import agents as agents_cli
 from vanthor.cli import audit as audit_cli
 from vanthor.cli import budget as budget_cli
+from vanthor.cli import endpoints as endpoints_cli
 from vanthor.cli import forge as forge_cli
 from vanthor.cli import knowledge as knowledge_cli
 from vanthor.cli import plugins as plugins_cli
@@ -369,14 +370,18 @@ def _cmd_run(
         return EXIT_USAGE
 
     provider: ModelProvider
+    endpoint_keys: frozenset[str] = frozenset()
     try:
         if args.scenario:
             # A scenario is a scripted mock, whatever provider is configured.
             provider = build_scenario(args.scenario)
             model = settings.model or DEFAULT_MOCK_MODEL
         else:
-            provider_config = settings.provider_config()
+            # A person typed this command: an endpoint's key may come from
+            # the one line of .env in this directory (ADR-0024, section 4.4).
+            provider_config = endpoints_cli.provider_config(settings, dot_env=True)
             provider, model = build_provider(provider_config), provider_config.resolved_model()
+            endpoint_keys = endpoints_cli.key_values(provider_config)
         prices = settings.prices()
     except ConfigurationError as exc:
         print(f"error: {exc.message}", file=err)
@@ -412,7 +417,8 @@ def _cmd_run(
         # answer they asked for is printed as the model wrote it.)
         events.add(
             runlog_cli.CleanedSink(
-                JsonlSink(args.events_file), secrets_cli.stored_text_secrets(settings, broker)
+                JsonlSink(args.events_file),
+                secrets_cli.stored_text_secrets(settings, broker, endpoint_keys),
             )
         )
 
@@ -434,7 +440,9 @@ def _cmd_run(
         events=events,
         prices=prices,
         stream=args.stream,
-        context=ContextBuilder(budget=settings.context_budget()),
+        context=ContextBuilder(
+            budget=settings.context_budget(), max_output_tokens=settings.max_output_tokens
+        ),
         sessions=store,
         knowledge=retriever,
         spending=spending,
@@ -556,7 +564,9 @@ def _open_background_run(
     """
     nothing = argparse.Namespace(approve=[], deny_tool=[], scenario=None, knowledge=None)
     try:
-        provider_config = settings.provider_config()
+        # Unattended work reads an endpoint's key from the environment only,
+        # never from .env (ADR-0022, decision 123; ADR-0024, section 4.4).
+        provider_config = endpoints_cli.provider_config(settings, dot_env=False)
         provider, model = build_provider(provider_config), provider_config.resolved_model()
         prices = settings.prices()
         retriever = _open_knowledge(nothing, settings, err, announce=announce)
@@ -590,7 +600,9 @@ def _open_background_run(
         broker=broker,
         spending=spending,
         knowledge=retriever,
-        stored_text_secrets=secrets_cli.stored_text_secrets(settings, broker),
+        stored_text_secrets=secrets_cli.stored_text_secrets(
+            settings, broker, endpoints_cli.key_values(provider_config)
+        ),
     )
 
 

@@ -270,6 +270,42 @@ A hosted provider brings two things the local ones don't: a vendor SDK and a cre
   accumulator as every other provider. Tool-call events are held until the stop reason is known.
 - **Not yet:** extended thinking (reasoning blocks are dropped), prompt caching, images.
 
+### 4.5 OpenAI-compatible endpoints (ADR-0024, sections 4 and 17)
+
+`gateway/openai_compat.py` is one adapter for every host that accepts
+`POST {base}/chat/completions` in the common shape, and for servers a person runs. It is
+written on `http.client`: no SDK, so no dependency, no redirect followed and no proxy
+variable read.
+
+- **An endpoint has a name, and the name is the provider.** `VANTHOR_ENDPOINTS_FILE`
+  lists them, and the endpoint `openrouter` is the provider `compat_openrouter`: the key
+  of its prices and of its ledger lines, and what a route or an agent names. There is no
+  default address.
+- **The file names the variable of a key, never the key.** `cli/endpoints.py` reads the
+  value when the provider is built and hands it over as a `SecretStr`. The worker reads
+  the environment only.
+- **One request, one deadline** (`gateway/transport.py`). A socket timeout bounds each
+  read, so a host that drips bytes never times out. Here every read is given only the
+  time that is left, and connecting has a shorter bound of its own.
+- **`stream()` is a translator and nothing more.** It turns server-sent events into the
+  seven events of 4.3 and parses no tool arguments: the one accumulator joins and parses
+  them at the call's end, as for every provider. `StreamStart` comes at the first line of
+  the body, so a chain's first-event bound (4.1) asks "is this host alive". `StreamStop`
+  comes at `[DONE]`, after the usage. An endpoint with `"stream": false` is a class
+  without `stream()`, and the runtime and the router fall back by themselves.
+- **Hosted, always, for an engineering assignment** (section 12.2): also an endpoint on
+  this machine, until decision 6 of ADR-0024 is confirmed.
+- **An endpoint may have its own output cap and deadline** (`max_output_tokens`,
+  `timeout_seconds` in the endpoints file), for a model that reasons before it answers.
+  The adapter says which cap it sent, and the runtime counts a lost call's worst case
+  with that number (`gateway.routing.output_token_cap`).
+- **Review fixes that are rules now** (ADR-0024, section 17.1). No tool of an answer cut
+  at the output limit runs: the adapter refuses `length` with a tool call, and the
+  runtime ends every `MAX_TOKENS` response as `output_truncated`, for all providers.
+  Under a spending limit, a call that failed after it was sent is not retried: it may
+  have been billed, and the run ends as `cost_unknown` before a second request. An error
+  of the adapter chains no other exception, because those keep the text they refused.
+
 ## 5. Security model (summary; see [SECURITY.md](SECURITY.md) and ADR-0008)
 
 - **Default deny.** `AllowlistPolicy()` with no arguments grants nothing. The runtime has no default
@@ -1102,7 +1138,7 @@ vanthor forge push ID       12.3, with one more commit: parent = the commit push
 
 ## 13. Deliberately not built yet
 
-More hosted providers (OpenAI), extended thinking, prompt caching and image input for the Anthropic
+More hosted providers (Bedrock is ADR-0023, on its own branch), extended thinking, prompt caching and image input for the Anthropic
 adapter (ADR-0014 section 7), retry backoff, an async HTTP client for Ollama streaming, a PostgreSQL store for sessions and knowledge, a vector index (retrieval scans every stored vector), ingestion of PDF, HTML or code, retrieval that uses the conversation as well as the objective, a knowledge tool the model can call, summarizing or
 compacting old history, session and knowledge retention and encryption at rest,
 an HTTP API, sandboxed code execution, spending limits

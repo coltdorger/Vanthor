@@ -82,7 +82,9 @@ uv run vanthor run "Calculate 25 multiplied by 17"   # smoke test
 ```
 src/vanthor/
   core/           messages, errors: shared primitives with no internal deps
-  gateway/        provider interface, adapters (mock, Ollama, Anthropic; OpenAI later), the factory,
+  gateway/        provider interface, adapters (mock, Ollama, Anthropic, and the
+                  OpenAI-compatible one for named endpoints), the factory, the transport
+                  with one deadline per request,
                   streaming, model routing (the router, and named chains by purpose),
                   usage and cost accounting, the embedding client
   tools/          Tool definition, registry, validation/execution, builtin/ tools
@@ -497,7 +499,8 @@ function (`_token_source` in `cli/forge.py`), called once by `forge push` and on
 `forge sync`, and by nothing else: from the
 process environment, else from the one line of `.env` in the working directory that
 `config/envfile.read_variable` reads by hand (never a loader, never expanded, never from
-inside a checkout; `cli/forge.py` is its only caller). Never put the token, or anything
+inside a checkout; `cli/forge.py` is one of its two callers, the other is
+`_key_source` in `cli/endpoints.py`, below). Never put the token, or anything
 derived from it, into a row, an audit record, an event, a log, an exception or anything
 printed; every line `_push` prints goes through a redaction that knows it, and a new
 line must too. The order in `_push` is the rule: the checks, the question, the store's
@@ -538,6 +541,49 @@ free**: changing that is decision 24 of ADR-0024, the founder's. An adapter that
 streams must yield `StreamStart` at the host's first sign of life (decision 18).
 Migration 21 added `usage_models.route`, and a version 20 database is read as it is by
 a store that only looks: whoever adds migration 22 decides again.
+
+The OpenAI-compatible adapter (ADR-0024, sections 4 and 17): an endpoint of the
+endpoints file (`VANTHOR_ENDPOINTS_FILE`) is the provider `compat_NAME`, built only by
+`gateway/factory.py`. **There is no default address, and the default provider stays the
+mock**: never add a built-in base URL, and never let a missing file or name fall back to
+one. **The file holds no key**, only the name of a variable (`key_env`, shaped
+`VANTHOR_<NAME>_API_KEY`), and `load_endpoints` refuses a file that seems to hold one
+without quoting anything its author wrote, a value or the name of an unknown field
+(decisions 34 and 50): an endpoint has six fields (`name`, `base_url`, `key_env`,
+`stream`, and since decision 48 the two numbers `max_output_tokens` and
+`timeout_seconds`), and a seventh is an ADR. An adapter that sends an output cap of its
+own says so (`max_output_tokens`, read by `gateway.routing.output_token_cap`): the
+runtime's worst case for a lost call must never be lower than what was sent.
+**A key's value is read in one function** (`_key_source` in `cli/endpoints.py`): from
+the environment for every command, and from the one line of `.env` only where a person
+typed the command (`dot_env=True`, passed by `vanthor run` and by nothing else). **The
+worker reads the environment only** (`_open_background_run` passes `dot_env=False`;
+`cli/worker.py` names nothing of this). The key is a `SecretStr`, goes into the
+`Authorization` header and nowhere else, is scrubbed from host text before that text is
+quoted (`_scrub`), and its value is removed from everything a run stores
+(`HARNESS_KEY_VARIABLE`, and `stored_text_secrets(..., endpoint_keys)` for one that came
+from `.env`). **The adapter is written on `http.client`**: no `urllib.request`, no SDK,
+no redirect followed, no proxy variable read (`tests/security/test_compat_gate.py`).
+**One request has one deadline** (`gateway/transport.py`: every read gets only what is
+left), and connecting has a shorter bound of its own (decision 39). **Model output is
+refused, never repaired**: tool arguments are a JSON object or an
+`InvalidModelResponse`, in `complete()` and in the accumulator alike, and `stream()`
+parses no fragment and yields `StreamStop` only at `[DONE]` after a `finish_reason`.
+A new leniency toward a host (decision 38 lists the few there are, decision 49 added a
+repeated `finish_reason`) is written into the ADR with its reason. **An answer cut at
+the output limit runs no tool** (decision 46): the adapter refuses `length` with a tool
+call, and the runtime ends any `MAX_TOKENS` response as `output_truncated` before a call
+of it reaches the policy, for every provider. **Under a spending limit a call that may
+have been billed is never retried** (decision 47, `_refuse_blind_retry` in
+`runtime/agent.py`): never move that check behind the retry. **An error of the adapter
+chains nothing** (decision 52): raise it after the `except` block, not inside one, because
+a `JSONDecodeError`, a `ValidationError` and an `http.client` error each keep the text
+they were raised about. `http://` is accepted only for an address written as this machine
+(`LOOPBACK_HOSTS`, held equal to `LOCAL_HOSTS` by a test), and for such an address the
+adapter checks the connected peer before it sends. **Every endpoint is hosted for
+decision 5 of ADR-0022, also one at a loopback address**: `provider_refusal` has no
+branch for an endpoint and gets one only in a commit that names the founder's decision 6
+of ADR-0024.
 
 Don't create empty packages for future subsystems (scheduler, …). Create them when
 the first real code for them lands.

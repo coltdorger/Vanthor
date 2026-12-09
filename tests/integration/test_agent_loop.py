@@ -375,3 +375,26 @@ def test_truncated_answer_is_not_reported_as_completed():
     assert ex.state is S.FAILED
     assert ex.error_code == "output_truncated"
     assert ex.result is None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("arguments", [CALC, {}, {"operation": "multiply"}])
+def test_no_tool_of_a_truncated_answer_runs_whichever_provider_sent_it(stream, arguments):
+    """ADR-0024, decision 46. An answer cut at the output token limit can
+    carry a tool call that parses and is still not what the model was
+    writing. Nothing of it reaches the policy or a tool."""
+    truncated = ModelResponse(
+        message=Message.assistant(
+            text="I will ", tool_calls=(ToolCall(id="c1", name="calculator", arguments=arguments),)
+        ),
+        stop_reason=StopReason.MAX_TOKENS,
+    )
+    provider = ScriptedMockProvider([truncated, final("never asked")])
+    h = Harness(provider, stream=stream)
+    ex = h.run()
+    assert (ex.state, ex.error_code) == (S.FAILED, "output_truncated")
+    assert "1 tool call(s)" in (ex.error_message or "") and "not run" in (ex.error_message or "")
+    assert ex.result is None and ex.tool_calls == 0 and len(provider.requests) == 1
+    kinds = [event.type.value for event in h.sink.events]
+    assert not [kind for kind in kinds if kind.startswith(("tool.", "policy."))], kinds
+    assert all(message.role is not Role.TOOL for message in ex.messages)

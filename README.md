@@ -132,6 +132,41 @@ On Windows PowerShell use `$env:ANTHROPIC_API_KEY = "..."` and `$env:VANTHOR_MOD
 The reasoning is in
 [ADR-0014](docs/decisions/0014-anthropic-adapter-and-optional-provider-dependencies.md).
 
+
+### Using an OpenAI-compatible host, or a server you run
+
+One adapter reaches every host that speaks the common `chat/completions` API (OpenRouter,
+Together, Fireworks, Groq, DeepInfra) and servers such as vLLM or llama.cpp. It needs no
+extra and no SDK. **There is no default address**: you name each endpoint in a file, and
+the file names the *variable* that holds its key, never the key.
+
+```bash
+# docs/examples/endpoints.json names an endpoint "openrouter" with
+# "key_env": "VANTHOR_OPENROUTER_API_KEY". Put a spending cap on the key at the provider.
+export VANTHOR_ENDPOINTS_FILE=docs/examples/endpoints.json
+export VANTHOR_OPENROUTER_API_KEY=...        # or one line of .env in this directory
+uv run vanthor run "What is 25 multiplied by 17?" \
+  --provider compat_openrouter --model A-MODEL-ID-FROM-THE-HOSTS-CATALOGUE --stream
+```
+
+A hosted model costs money, and your prompt is sent to that host (and, through an
+aggregator, to the host it picks). VANTHOR ships no prices: add the model to your price
+table under the provider name (`compat_openrouter`), or its cost is reported as unknown
+and a run with a cost limit stops. An endpoint can also be a route of a chain
+(`{"provider": "compat_openrouter", "model": "..."}`). See ADR-0024, sections 4 and 17.
+
+A model that reasons before it answers needs more output tokens and more time than the
+defaults (1,024 tokens, 60 seconds). Give them to its endpoint alone, in the endpoints
+file: `"max_output_tokens": 8192, "timeout_seconds": 300` (the example file does, for
+`openrouter`), and pass `--timeout` for the run as a whole. Two things to expect with a
+cost limit or a budget: an answer cut at the output limit runs no tool and fails as
+`output_truncated`, and a call that failed after it was sent is not retried, because it
+may already have been billed (`cost_unknown`).
+
+**The first run with real money**, step by step for Windows PowerShell (the key, the
+price table, three budgets, one run whole and one streamed, reading `vanthor usage`):
+[docs/runbooks/first-real-run.md](docs/runbooks/first-real-run.md).
+
 ### Token usage, cost and routing
 
 Every run reports its token usage per provider and model, in the `[USAGE]` line, in the

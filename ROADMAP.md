@@ -375,7 +375,7 @@ is not claimed on "built".
 
 | Slice | Contents | Status |
 |---|---|---|
-| 1. The OpenAI-compatible adapter, with streaming | `gateway/openai_compat.py` on the standard library: chat completions, tool calls, usage and cost, named endpoints, keys by variable name, one deadline per request, and `stream()` over server-sent events into the events and the one accumulator of ADR-0013 (a tool call is invisible until the stream has ended). Hosted for decision 5 unless its address is this machine | ⬜ not built. Needs no decision. Should follow PR #98 (ADR-0023, the Bedrock adapter, another thread's) |
+| 1. The OpenAI-compatible adapter, with streaming | `gateway/openai_compat.py` on the standard library: chat completions, tool calls, usage and cost, named endpoints, keys by variable name, one deadline per request, and `stream()` over server-sent events into the events and the one accumulator of ADR-0013 (a tool call is invisible until the stream has ended). Hosted for decision 5 unless its address is this machine | 🟡 built on `feat/v08-openai`, on top of slice 3 (ADR-0024, section 17, decisions 32 to 45), not yet merged. Every endpoint counts as hosted until decision 6 is confirmed. No real host was called: that is slice 2. Built before PR #98 (decision 14): whichever merges second rebases |
 | 2. The first real run | A budget-capped trial on hosted open-weight models: the adapter whole and streamed, the time to the first token, the open v0.6 questions (ADR-0021 decisions 16, 26, 42, 58), one Forge assignment and the first real push on the sandbox (ADR-0022 decision 6) | ⛔ blocked: decisions 1 and 2 |
 | 3. Routes by purpose | Named chains in the routes file (`route_chat`, `route_work`), each with a fallback, a bound on the wait for a stream's first event, the route in the usage ledger (`vanthor usage --by route`). By purpose, never by difficulty: the router still judges no request | ✅ built (mock provider and fake servers), not shown: its real-model step is slice 2. ADR-0024 section 16, decisions 18 to 25. Migration 21 is this slice's, so the assistant's is 22 |
 | 4. The assistant | `vanthor chat`: one long-lived session, streamed. Memory in three kinds (facts a person approved, summaries of old turns, old turns found again by retrieval), bounded, marked as data, read by the assistant only. `hand_off` to an allowed agent and `remember`, each after a yes at the terminal. `vanthor memory` to see, correct and delete. The local-only mark for a workspace. Migration 21 | ⛔ blocked: decisions 13 and 17 to build, decision 15 and slice 2 to show |
@@ -395,9 +395,9 @@ and will sometimes miss, it does not speak first, and there is no voice before v
 retrieval, and only for conversations that must not leave the house a machine built for
 local models.
 
-**Waiting on the founder** (ADR-0024, "Decisions for the founder"). Blocking: **1. which
-hosted providers, with which keys** (slice 2), **2. the first real run and what it may
-spend** (slice 2), **3. how the box runs the worker, and on what operating system**
+**Waiting on the founder** (ADR-0024, "Decisions for the founder"). **Decided on 2026-12-09:
+1** (one OpenAI-compatible host, not chosen yet, plus Bedrock) **and 2** (the first real
+run, capped at USD 1 per run, 5 per day, 10 in total). Blocking: **3. how the box runs the worker, and on what operating system**
 (slice 5), **4. an unattended hosted run needs a price, a budget and a per-run limit**
 (slice 5), **5. the runtime may suspend a run** (slice 7), **13. the assistant's
 conversation remembers** (slice 4; it replaces "agent memory stays deferred", which

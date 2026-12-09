@@ -447,3 +447,102 @@ def test_a_message_only_response_is_not_needed_for_the_usage_line():
     assert final("x").usage == Usage(input_tokens=10, output_tokens=5)
     assert tool_use(CALL).usage == Usage(input_tokens=10, output_tokens=10)
     assert Message.assistant(text="x").text == "x"
+
+
+# ====================== a failed call that may have been billed (ADR-0024, 47)
+def lost(message: str = "timed out after it was sent") -> ProviderError:
+    """A retryable failure of a call that went out: the host may have
+    generated, and billed, an answer nobody received."""
+    return ProviderError(message, retryable=True, unmetered=True)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_under_a_cost_limit_a_call_that_may_have_been_billed_is_not_retried(ledger, stream):
+    provider = ScriptedMockProvider([lost(), final("a second billed call")])
+    h = harness(provider, ledger, max_cost="30", stream=stream, model="mock-scripted-1")
+    execution = h.run()
+    assert (execution.state, execution.error_code) == (S.BUDGET_EXHAUSTED, "cost_unknown")
+    # The point: one request went out, not two.
+    assert len(provider.requests) == 1
+    assert events(h, E.MODEL_RETRY) == []
+    message = execution.error_message or ""
+    assert "was not retried" in message and "timed out after it was sent" in message
+    # The model has a price: what is unknown is what the lost call used.
+    assert "mock/mock-scripted-1 (usage_missing)" in message
+    assert [e["limit"] for e in events(h, E.LIMIT_REACHED)] == ["max_cost"]
+
+
+def test_a_budget_alone_is_a_limit_that_refuses_the_blind_retry(ledger):
+    """No max_cost of the run's own: what the budget's reservation left the
+    run is its limit, and it is protected the same way."""
+    budget(ledger, "day", "100")
+    budget(ledger, "run", "40")
+    provider = ScriptedMockProvider([lost(), final("a second billed call")])
+    h = harness(provider, ledger, model="mock-scripted-1")
+    execution = h.run()
+    assert (execution.state, execution.error_code) == (S.BUDGET_EXHAUSTED, "cost_unknown")
+    assert len(provider.requests) == 1
+    (settled,) = events(h, E.BUDGET_SETTLED)
+    assert settled["cost_known"] is False
+
+
+def test_it_is_also_refused_after_calls_that_were_paid_for(ledger):
+    provider = ScriptedMockProvider([tool_use(CALL), lost(), final("3")])
+    h = harness(provider, ledger, max_cost="100", model="mock-scripted-1")
+    execution = h.run()
+    assert (execution.state, execution.error_code) == (S.BUDGET_EXHAUSTED, "cost_unknown")
+    assert len(provider.requests) == 2 and execution.tool_calls == 1
+
+
+def test_without_a_limit_the_same_failure_is_retried_as_before(ledger):
+    provider = ScriptedMockProvider([lost(), final("recovered")])
+    h = Harness(provider, prices=PRICES)
+    execution = h.run()
+    assert (execution.state, execution.result) == (S.COMPLETED, "recovered")
+    assert len(provider.requests) == 2 and len(events(h, E.MODEL_RETRY)) == 1
+    # The cost is unknown, and with no limit that is a report, not a stop.
+    assert execution.cost.total is None
+
+
+def test_a_failure_that_cant_have_cost_anything_is_retried_under_a_limit(ledger):
+    """A refused connection, an error status: nothing was generated. The
+    cost is still known, so the limit can still be evaluated."""
+    refused = ProviderError("HTTP 503", retryable=True)
+    provider = ScriptedMockProvider([refused, final("recovered")])
+    h = harness(provider, ledger, max_cost="30")
+    execution = h.run()
+    assert (execution.state, execution.result) == (S.COMPLETED, "recovered")
+    assert len(provider.requests) == 2 and execution.cost.total == D(15)
+
+
+def test_a_lost_call_to_a_model_priced_at_zero_is_retried_under_a_limit(ledger):
+    """Free by declaration (a server a person runs): an unmetered call to
+    it costs 0, the cost stays known, and the retry goes ahead."""
+    free = PriceTable(
+        prices=(ModelPrice(model="mock-scripted-1", input_per_million=0, output_per_million=0),)
+    )
+    provider = ScriptedMockProvider([lost(), final("recovered")])
+    h = harness(provider, ledger, max_cost="30", prices=free, model="mock-scripted-1")
+    execution = h.run()
+    assert (execution.state, execution.result) == (S.COMPLETED, "recovered")
+    assert len(provider.requests) == 2
+
+
+def test_a_chain_does_not_fall_back_past_a_lost_paid_call_under_a_limit(ledger):
+    """With a router the retry would go to the next route: a second host,
+    a second bill, under a limit that had already stopped counting."""
+    from vanthor.gateway.routing import Route, RoutingProvider
+
+    first = ScriptedMockProvider([lost("no first event")])
+    second = ScriptedMockProvider([final("from the backup")])
+    router = RoutingProvider(
+        [
+            Route(name="main", provider=first, model="mock-scripted-1"),
+            Route(name="backup", provider=second, model="mock-scripted-1"),
+        ],
+        chain="work",
+    )
+    h = harness(router, ledger, max_cost="30", model="mock-scripted-1")
+    execution = h.run()
+    assert (execution.state, execution.error_code) == (S.BUDGET_EXHAUSTED, "cost_unknown")
+    assert len(first.requests) == 1 and second.requests == []

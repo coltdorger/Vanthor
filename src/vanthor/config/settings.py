@@ -47,6 +47,7 @@ from vanthor.gateway.factory import (
     load_routes,
 )
 from vanthor.gateway.ollama import DEFAULT_BASE_URL, DEFAULT_TIMEOUT_SECONDS
+from vanthor.gateway.openai_compat import Endpoint, endpoint_of, load_endpoints
 from vanthor.gateway.routing import ROUTER_NAME, chain_of
 from vanthor.memory.knowledge import (
     DEFAULT_CHUNK_CHARS,
@@ -78,10 +79,13 @@ class Settings(BaseModel):
 
     environment: Literal["development", "test", "production"] = "development"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
-    # One of the built-in words (mock, ollama, anthropic, router), or
-    # ``route_NAME`` for the chain NAME of the routes file (ADR-0024,
-    # section 13.2). The shape is checked here. Whether the file has the
-    # chain is checked when the file is read, which is before any run starts.
+    # One of the built-in words (mock, ollama, anthropic, router),
+    # ``compat_NAME`` for the endpoint NAME of the endpoints file (ADR-0024,
+    # section 4.3), or ``route_NAME`` for the chain NAME of the routes file
+    # (section 13.2). The shape is checked here. Whether the file has the
+    # endpoint or the chain is checked when the file is read, which is
+    # before any run starts. The default stays the mock: nothing leaves this
+    # machine until a person names somewhere for it to go.
     provider: str = "mock"
     # None means "the provider's default". Only the mock has one; a real
     # provider reports a clear error when the model is missing (see
@@ -94,6 +98,14 @@ class Settings(BaseModel):
     # The override exists for tests and gateways. It must be https, except for
     # a local host, because every request carries the key.
     anthropic_base_url: str = DEFAULT_ANTHROPIC_BASE_URL
+    # The OpenAI-compatible endpoints: a JSON file of names and addresses,
+    # and for each the NAME of the variable that holds its key. Never a key.
+    # Read only when a provider or a route may name one of them.
+    endpoints_file: Path | None = None
+    # The most output tokens one model call may produce (``max_tokens`` on
+    # the wire). The same name, default and bounds as ADR-0023 gives it for
+    # Bedrock: one setting, defined on two branches until both are merged.
+    max_output_tokens: int = Field(default=1024, ge=1, le=131_072)
     # How long one model call may take. The execution-wide timeout_seconds
     # below still bounds the whole run.
     provider_timeout_seconds: float = Field(default=DEFAULT_TIMEOUT_SECONDS, gt=0, le=600)
@@ -234,6 +246,17 @@ class Settings(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _endpoint_needs_endpoints_file(self) -> Self:
+        for name in (self.provider, self.chat_provider):
+            if name is not None and endpoint_of(name) is not None and self.endpoints_file is None:
+                # An endpoint exists only in the endpoints file: there is no
+                # default address a text could be sent to by a typing error.
+                raise ValueError(
+                    f"the provider {name} needs VANTHOR_ENDPOINTS_FILE: no endpoint is known"
+                )
+        return self
+
+    @model_validator(mode="after")
     def _first_event_bound_is_inside_the_deadline(self) -> Self:
         # The bound is one timer inside the request's own deadline. At or
         # past that deadline it can never fire: the chain would leave a dead
@@ -285,12 +308,31 @@ class Settings(BaseModel):
             anthropic_base_url=self.anthropic_base_url,
             timeout_seconds=self.provider_timeout_seconds,
             routes=self.routes(),
+            endpoints=self.endpoints(),
             # Only a chain is handed the bound: the unnamed router and every
             # provider called directly behave as before (decision 19).
             first_event_seconds=(
                 self.first_event_seconds if chain_of(self.provider) is not None else None
             ),
         )
+
+    def endpoints(self) -> tuple[Endpoint, ...]:
+        """The endpoints the selected provider may use.
+
+        Empty unless the provider is an endpoint, the router or a chain
+        (whose routes may name one): a run with the mock provider never
+        opens the file, so a mistake in it can't stop such a run. Raises
+        :class:`ConfigurationError` when the file can't be read or holds a
+        key.
+        """
+        if self.endpoints_file is None:
+            return ()
+        uses = (
+            endpoint_of(self.provider) is not None
+            or self.provider == ROUTER_NAME
+            or chain_of(self.provider) is not None
+        )
+        return load_endpoints(self.endpoints_file) if uses else ()
 
     def routes(self) -> tuple[RouteConfig, ...]:
         """The routes of the selected provider: the router's, or one chain's.
