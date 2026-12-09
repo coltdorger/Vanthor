@@ -123,6 +123,13 @@ All notable changes to VANTHOR are documented here. The format follows
     is gone from its JSON document (`{"set": true}` remains): `vanthor stop --status`
     says where and why. The inbox prints no `answer:` command built from a stored ID
     that is not a valid name.
+- **An endpoint may name a proxy** (`"proxy": "http://HOST:PORT"` in the endpoints file,
+  ADR-0024 decision 72), for a machine that reaches the internet only through one, such
+  as a cloud container. The request goes through a `CONNECT` tunnel, so TLS and the
+  certificate check stay with the host and the proxy never sees the key. Only for an
+  `https://` endpoint on another machine, never taken from `HTTPS_PROXY`, and a refused
+  tunnel is its own clear error. The first-run runbook has a section for a cloud
+  container.
 - **An endpoint's own output cap and deadline** (ADR-0024, decision 48):
   `"max_output_tokens"` and `"timeout_seconds"` in the endpoints file, used for that
   endpoint in place of `VANTHOR_MAX_OUTPUT_TOKENS` and `VANTHOR_PROVIDER_TIMEOUT_SECONDS`.

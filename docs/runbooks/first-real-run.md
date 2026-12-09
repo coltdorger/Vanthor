@@ -284,6 +284,35 @@ uv run vanthor stop --clear
 and keeps new ones from starting. `--status` only says whether runs are stopped.
 `--clear` lets runs start again.
 
+## In a cloud container, or behind a proxy
+
+The steps above are for a laptop. In a Linux cloud container (the Claude cloud
+environment, for example) three things differ:
+
+- **The key is a variable of the environment**, not a line of `.env`. Check it is there
+  without printing it: `test -n "$VANTHOR_OPENROUTER_API_KEY" && echo set`.
+- **`openrouter.ai` must be an allowed host** of the environment's network settings.
+- **The container reaches the internet only through a proxy, and VANTHOR reads no proxy
+  variable** (ADR-0024, decision 72). Copy the endpoints file and give the endpoint the
+  proxy, written `http://HOST:PORT`. The container's `HTTPS_PROXY` says which:
+
+  ```bash
+  python3 - <<'PY'
+  import json, os
+  from urllib.parse import urlsplit
+  data = json.load(open("docs/examples/endpoints.json"))
+  proxy = urlsplit(os.environ["HTTPS_PROXY"])
+  data["endpoints"][0]["proxy"] = f"http://{proxy.hostname}:{proxy.port}"
+  json.dump(data, open("/tmp/endpoints-cloud.json", "w"), indent=2)
+  PY
+  export VANTHOR_ENDPOINTS_FILE=/tmp/endpoints-cloud.json
+  ```
+
+  Without it the run ends with `connection ... failed (gaierror)` and nothing is sent.
+
+The settings of step 3 are `export NAME=value` lines, and `vanthor budget set` needs
+`--yes` when there is no terminal to ask on (a script, or an agent running the steps).
+
 ## When you are done
 
 - Close the PowerShell window: the settings of step 3 are gone with it. The key stays in

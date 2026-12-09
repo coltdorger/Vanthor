@@ -551,9 +551,9 @@ mock**: never add a built-in base URL, and never let a missing file or name fall
 one. **The file holds no key**, only the name of a variable (`key_env`, shaped
 `VANTHOR_<NAME>_API_KEY`), and `load_endpoints` refuses a file that seems to hold one
 without quoting anything its author wrote, a value or the name of an unknown field
-(decisions 34 and 50): an endpoint has six fields (`name`, `base_url`, `key_env`,
-`stream`, and since decision 48 the two numbers `max_output_tokens` and
-`timeout_seconds`), and a seventh is an ADR. An adapter that sends an output cap of its
+(decisions 34 and 50): an endpoint has seven fields (`name`, `base_url`, `key_env`,
+`stream`, since decision 48 the two numbers `max_output_tokens` and
+`timeout_seconds`, and since decision 72 `proxy`), and an eighth is an ADR. An adapter that sends an output cap of its
 own says so (`max_output_tokens`, read by `gateway.routing.output_token_cap`): the
 runtime's worst case for a lost call must never be lower than what was sent.
 **A key's value is read in one function** (`_key_source` in `cli/endpoints.py`): from
@@ -565,7 +565,10 @@ worker reads the environment only** (`_open_background_run` passes `dot_env=Fals
 quoted (`_scrub`), and its value is removed from everything a run stores
 (`HARNESS_KEY_VARIABLE`, and `stored_text_secrets(..., endpoint_keys)` for one that came
 from `.env`). **The adapter is written on `http.client`**: no `urllib.request`, no SDK,
-no redirect followed, no proxy variable read (`tests/security/test_compat_gate.py`).
+no redirect followed, no proxy variable read (`tests/security/test_compat_gate.py`). The
+one proxy is the `http://HOST:PORT` an endpoint names (decision 72): a CONNECT tunnel,
+only for an `https://` endpoint on another machine, so TLS and the certificate check
+stay with the host.
 **One request has one deadline** (`gateway/transport.py`: every read gets only what is
 left), and connecting has a shorter bound of its own (decision 39). **Model output is
 refused, never repaired**: tool arguments are a JSON object or an
