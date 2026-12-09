@@ -271,7 +271,15 @@ def test_agents_and_the_queue_are_changed_by_a_persons_commands_only():
         "cancel_task",
         "retry_task",
     }
-    assert _callers(by_a_person) == {name: {"cli/agents.py"} for name in by_a_person}
+    expected = {name: {"cli/agents.py"} for name in by_a_person}
+    # One named exception (ADR-0024, founder decision 17, section 19): the
+    # assistant's `hand_off` tool queues one ordinary task through the same
+    # `enqueue`, only after a person at the terminal was shown the agent and
+    # the whole objective and said yes, with that person's account as the
+    # actor. `enqueue` and nothing else: `vanthor chat` creates and changes
+    # no agent, and cancels and retries nothing. A third caller is an ADR.
+    expected["enqueue"] = {"cli/agents.py", "cli/chat.py"}
+    assert _callers(by_a_person) == expected
 
 
 def test_schedules_are_changed_by_a_persons_commands_and_fired_by_the_worker_only():

@@ -94,18 +94,25 @@ src/vanthor/
                   process an enabled plugin's code runs in (ADR-0019). The only place that
                   imports a module by a configured name, and the only place that starts a
                   process, both only for a plugin a person enabled
-  context/        context assembly: what the model sees, and the context budget
+  context/        context assembly: what the model sees, and the context budget.
+                  `assistant.py`: the layered request of one `vanthor chat` turn
+                  (ADR-0024, section 19)
   memory/         durable sessions, project knowledge, workspace policies, the audit log,
                   budgets and the usage ledger, registered agents, their task queue,
                   their schedules and triggers, the stored event log of their runs,
                   retention (what a prune removes), the two whole-file looks of the
                   operator view (`sqlite_overview.py`), delegations between agents,
-                  proposals of knowledge with the conflicts between answers, and
-                  registered repositories with their assignments (ADR-0022):
+                  proposals of knowledge with the conflicts between answers,
+                  registered repositories with their assignments (ADR-0022), and the
+                  assistant's memory (`assistant.py`, `sqlite_assistant.py`,
+                  `recall.py`) with the local-only mark (`sqlite_marks.py`):
                   the storage protocols, their SQLite adapters (sqlite.py is the only module
                   that may import sqlite3), chunking and retrieval
   agents/         what one agent can do with another: the `delegate` tool, built for one
-                  claimed task (ADR-0021). The store it calls is in memory/
+                  claimed task (ADR-0021). The store it calls is in memory/.
+                  `assistant.py`: the two tools of `vanthor chat` (`remember`,
+                  `hand_off`), built for one turn. `external.py`: the bridge to an
+                  external agent, and the fakes that are all v0.8 has of one
   forge/          engineering assignments (ADR-0022): reading which commit a registered
                   checkout is at, from the plain files under `.git`. The file tools
                   of one assignment (called only by cli/forge_run.py, and only where
@@ -124,8 +131,9 @@ src/vanthor/
   config/         validated settings from VANTHOR_* env vars
   cli/            the `vanthor` command, the worker that runs queued tasks and
                   queues what schedules owe (`vanthor agents run-due`, `agents work`,
-                  ADR-0020), and the operator view that only looks (`vanthor status`,
-                  `vanthor inbox`, ADR-0024 section 18)
+                  ADR-0020), the operator view that only looks (`vanthor status`,
+                  `vanthor inbox`, ADR-0024 section 18), and the assistant
+                  (`vanthor chat`, `vanthor memory`, ADR-0024 section 19)
 tests/unit | integration | security | contract (every provider must pass tests/contract)
 ```
 
@@ -365,9 +373,10 @@ stored while it was on (an agent's file tools, a policy rule) is tolerated and m
 refused and not deleted (decision 70). A task is a stage's task only because
 `forge_stages` names its ID: never decide it from an objective, an agent or an argument.
 A stage's task is queued only by the write that approves (`approve(start=True)`,
-`approve_plan`), with the queue's own `insert_task`: this is the one place outside
-`cli/agents.py` that queues a task for a person, and it adds no harness-queued kind of
-task. A stage's run is shown the file tools and no other tool (not `delegate`, not a
+`approve_plan`), with the queue's own `insert_task`: this is one of the two places outside
+`cli/agents.py` that queue a task for a person (the other, a named exception, is
+`hand_off` in `cli/chat.py` after a yes at the terminal: ADR-0024, founder decision 17),
+and it adds no harness-queued kind of task. A stage's run is shown the file tools and no other tool (not `delegate`, not a
 plugin's), and no stage runs beside a plugin's tool with one of the four names
 (`tool_name_taken`; `plugins enable` refuses such a manifest). **Before each run of
 either stage the checkout's commit is read again**, read-only, and `check_base` marks the
@@ -542,7 +551,9 @@ timer in the router, for chains only, and a route left by it is **unmetered, nev
 free**: changing that is decision 24 of ADR-0024, the founder's. An adapter that
 streams must yield `StreamStart` at the host's first sign of life (decision 18).
 Migration 21 added `usage_models.route`, and a version 20 database is read as it is by
-a store that only looks: whoever adds migration 22 decides again.
+a store that only looks. Migration 22 added the assistant's tables and
+`workspace_marks` and changed no column, so a version 21 database is read as it is too
+(decision 83): whoever adds migration 23 decides again.
 
 The OpenAI-compatible adapter (ADR-0024, sections 4 and 17): an endpoint of the
 endpoints file (`VANTHOR_ENDPOINTS_FILE`) is the provider `compat_NAME`, built only by
@@ -620,6 +631,44 @@ one caller. It is not called a failover count, because it misses runs that moved
 (decisions 56 and 67). What a later slice builds (the worker's last-seen mark, the last backup, approval
 requests) is named on the screen under "not yet": take a line from there when you build
 it. `tests/security/test_status_gate.py` pins all of this.
+
+The assistant (ADR-0024, sections 14 and 19; founder decisions 13 and 17): `vanthor
+chat` is a run like `vanthor run --session`, built by `_open_chat_run` from the same
+functions, with `ChatContextBuilder` in place of the plain builder. **Don't give it a
+loop of its own, and don't change the runtime for it** beyond `extra_messages`.
+**Only `cli/chat.py` and `cli/memory.py` open the assistant's store**, and the worker,
+`cli/agents.py`, Forge and `vanthor run` name nothing of it: a background agent still has
+no memory, and a Forge stage's answer never enters the conversation (a report is taken
+only from the task a hand-off queued). **Remembered text is data**: it goes in a user
+message between delimiters with a token chosen for that request, never in the system
+prompt, inside the caps of `memory/assistant.py`, which are constants (decision 81: a
+changed bound is a line in the ADR). A piece that does not fit is left out whole, never
+cut. Lexical recall is computed in the process (`rank_by_words`, decision 82): there is
+no index table, so a delete has one place to delete from. Keep it that way or add the
+index and its delete together. **`remember` and `hand_off` exist only in a chat turn and
+always ask**: `AssistantPolicy` has no path that returns "allow" for them, `chat` has
+no `--approve`, and their handlers refuse a text they would have to change (a secret, a
+character a terminal does not show). Don't add a third tool, an argument beyond a name
+and a text, or a way to answer the question in advance, without a founder decision.
+`hand_off` calls `enqueue` and nothing else of the agent store, with the person as
+actor: `cli/chat.py` creates, changes, cancels and retries nothing. **No tool lists,
+edits, pins or deletes a memory**: only `vanthor memory`, typed by a person.
+**External agents are simulated** (`agents/external.py`, section 19.3): `claude_code`,
+`cursor` and `grok` are fakes that record and return a receipt marked `SIMULATED`. That
+module and `agents/assistant.py` import nothing that starts a process, opens a
+connection or opens a file. **A real bridge is a founder decision that has not been
+made** (decision 91): don't build one, don't add a second place that starts a process,
+and don't let a fake's receipt be worded as if something ran. The same for a worker on a
+second machine (decision 92). `vanthor chat eval` (section 19.4) sends its twenty
+requests only to fakes that record into a list: add a case, don't edit one, and never
+let it run without a cost cap against a hosted model.
+**The local-only mark** (sections 9.4 and 19.5) is a row, never a setting, written only
+by `vanthor policy providers` and read by `cli/locality.py` **before a provider is
+built**. "On this machine" is the mock or Ollama at a loopback address; a router, a chain
+and a named endpoint are not, until an ADR says how to prove one is. Every new command
+that builds a provider or an embedder asks `provider_refusal` or `embedding_refusal`
+first. It is separate from `provider_refusal` in `cli/forge_run.py`, which this slice
+did not touch. `tests/security/test_assistant_gate.py` pins all of this.
 
 Don't create empty packages for future subsystems (scheduler, …). Create them when
 the first real code for them lands.

@@ -272,8 +272,14 @@ OLDEST_READABLE_VERSION = 7
 # ``vanthor usage --by route``, which asks for the version itself. A look at
 # a version 20 database finds no route on any usage line, which is true of
 # it: nothing labelled a call before the column existed.
+# Version 21 is read as it is too (ADR-0024, slice 4, decision 83).
+# Migration 22 added the assistant's tables and the local-only mark, and
+# changed no column. No statement a looking store of the queue, of Forge or
+# of the operator view names one of them. A look at a version 21 database
+# finds no fact, no summary, no hand-off and no local-only mark, which is
+# true of it: nothing could store one before the tables existed.
 READABLE_VERSIONS: frozenset[int] = frozenset(
-    {7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21}
+    {7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22}
 )
 # The schema version from which a task can have been delegated.
 DELEGATION_VERSION = 11

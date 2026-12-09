@@ -860,6 +860,7 @@ class AgentRuntime:
             len(request.messages)
             - (1 if execution.knowledge else 0)
             - (1 if execution.delegated else 0)
+            - self._context.extra_messages
         )
         dropped = len(execution.messages) - sent
         if dropped > 0 and dropped != execution.context_dropped:

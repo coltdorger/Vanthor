@@ -2999,6 +2999,408 @@ the schema versions the read-as-it-is test runs against are all 21 and not 15 of
 (2, 3, 4, 9 and 16 were missing; all five passed when added), with a test that the list
 is every migration there is.
 
+### 19. Slice 4 as built (amendment, 2026-12-09)
+
+Section 14 was the plan. This is what was built from it on `feat/v08-assistant`, on top
+of slices 1, 3 and 6 (PR #110's head), with one thing the plan did not have: **simulated
+dispatch to external agents** (19.3), which the founder asked for on 2026-12-09 when he
+described what he wants this to become, an everyday "brain" that talks with him and
+dispatches Claude Code, Grok and Cursor.
+
+**Numbering.** Section 18 ends at decision 71. Another branch (PR #112) took 72 while
+this one was being built, so **this section starts at 80 and leaves 72 to 79 to that
+branch**. Nothing is missing between 71 and 80 here.
+
+**Status.** Founder decisions 13, 15 and 17 and the simulated dispatch are in front of
+the founder as one card, with "yes" recommended. This branch was built ahead of the
+answer so that it can be read, and **it merges only after he says yes**. If he says no
+to 13 or 17, `--no-memory` and `--no-tools` are what remains (19.9 says how each is
+taken out).
+
+**What exists now.**
+
+- `vanthor chat`: a conversation at the terminal over one stored session (`assistant`
+  unless `--session NAME`), streamed where the provider streams, through the chat route
+  or provider of slice 3. Flags: `--no-save`, `--no-memory`, `--no-tools`,
+  `--deny-tool`, `--new`, `--no-stream`, `--context-chars`, `--provider`, `--model`. In the conversation:
+  `/help`, `/context`, `/why`, `/remember TEXT`, `/memory`, `/forget last`, `/tasks`,
+  `/cost`, `/quit`.
+- Memory in the three kinds of 14.3: **facts** a person approved, stored word for word;
+  **summaries** of old turns, written by a model in a separate run that has no tools;
+  **old turns found again**, by words and (where an embedding model is configured) by
+  meaning. Each is bounded, framed as data with a token chosen for that request, and
+  never part of the system prompt.
+- `vanthor memory list | show | search | edit --from FILE | pin | unpin | forget |
+  export --to FILE`: the person's side of the memory. No tool does any of it.
+- Two tools that exist only in `vanthor chat`: `remember` and `hand_off`. Each asks at
+  the terminal every time. `vanthor chat allow NAME [--external]`, `disallow`,
+  `allowed` keep the list `hand_off` may hand to.
+- Three **simulated** external agents, `claude_code`, `cursor` and `grok` (19.3).
+- `vanthor chat eval`: twenty fixed requests that measure how a chat model dispatches,
+  under a cost cap (19.4).
+- `vanthor policy providers show | local-only | any`: the local-only mark of 9.4.
+- Migration 22: seven tables for the assistant and one for the mark. One new setting,
+  `VANTHOR_CHAT_CONTEXT_CHARS` (default 48,000). **No new dependency, no process
+  started, nothing that listens, and no change to the runtime's state machine.**
+
+**What is not built**, and is named so that its absence is not read as "done": the
+assistant's table sizes and the age of its oldest summary on `vanthor status` (decision
+16 asked for them; `vanthor memory list` shows the counts today); `vanthor memory
+forget --session NAME --before DATE`; a real bridge to any external agent (19.3); the
+real-model step of the trial (part B4), which needs decision 15 and a key and was not
+run. **No number in this section came from a real model.** Every test ran on the mock
+or on a scripted provider.
+
+#### 19.1 The conversation and its memory
+
+**80. A turn of the conversation is an ordinary run.** `vanthor chat` builds the same
+runtime `vanthor run --session` builds, from the same function that opens policy, audit,
+budget, prices and the stop check, and hands it a different context builder
+(`ChatContextBuilder`). The state machine, the limits, the ledger and the audit log are
+the ones every run has. The one change to `runtime/` is one subtraction: the builder
+says how many messages of a request are its own (`extra_messages`, 0 for every other
+builder), so that the "N older messages were left out" note counts turns and not the
+memory message. *What this buys*: nothing about budgets, cancellation, the stop file or
+approvals had to be built or tested twice, and a chat turn can't be given a looser
+policy by a second copy of the wiring. *Tradeoff*: a turn has a run's cost of setup, and
+the conversation can't do what a run can't (it does not speak first, and one line is one
+run). *The alternative*, a loop of its own that calls the provider directly, would have
+been shorter and would have had no budget, no audit record and no limit until each was
+written again.
+
+**81. Every bound is a constant, and one total is a setting.** A fact is at most 500
+characters and a workspace holds at most 2,000. A summary is at most 2,000 characters
+and is written from at most 24,000. A recalled piece is at most 400. The layers of one
+request are capped at 2,000 (pinned notes), 6,000 (summaries), 8,000 (retrieved),
+8,000 (reports of handed-off tasks) and 1,000 (status) inside a total of 48,000, and
+recent turns get what is left. Only the total can be set
+(`VANTHOR_CHAT_CONTEXT_CHARS`, or `--context-chars`). Below 48,000 each cap is the same
+share of the total; above it they do not grow. *Why constants*: a cap a setting can
+raise is a cap an edited `.env` removes, and these are what keeps one injected text from
+filling every later request. *Tradeoff*: a person with a large-context model gets more
+recent turns and not more memory. Changing a bound is an edit to
+`memory/assistant.py` and a line here. *One number moved while building*: a recalled
+piece was 1,200 characters in the first draft and never fitted the retrieved layer of a
+small (8,000) request, so recall silently did nothing there. It is 400.
+
+**82. "Found again by words" is computed in the process, not by a full-text index.**
+Section 14.3 said "the v0.3 retrieval". The ranking that merges words and meaning is
+the v0.3 code, unchanged, handed the assistant's rows through a small protocol
+(`Searchable`, and `RecallView` bound to one conversation). The word search under it is
+BM25 over one conversation's pieces and one workspace's facts, computed in Python.
+*What this buys*: there is no index table to keep in step with the rows, so **delete
+means gone** with no second place to forget, and the numbers hold nothing of another
+workspace. *Tradeoff*: it reads every piece of the conversation on each turn (bounded
+at 20,000 rows, a few megabytes at most), and it does not stem: "deploy" does not find
+"deployed". Embeddings are the layer for meaning. *The way back*: an FTS5 table like
+the knowledge store's, when a conversation is long enough for this to be felt.
+
+**83. The migration is 22, and a version 21 database is read as it is.** The plan put
+the assistant's tables in migration 21 with the ledger's route column. Slice 3 was built
+first and took 21. Migration 22 adds eight tables and changes no column, and no
+statement of a store that only looks names one of them, so `READABLE_VERSIONS` gains 22
+and keeps 21: a look at a version 21 database finds no fact, no summary and no mark,
+which is true of it. **The local-only mark is read before a database is migrated**, by a
+function that creates nothing: a database without the table has no mark.
+
+**84. The "retrieved" layer is shared, half each.** A chat turn can also bring back
+project knowledge (`--knowledge`, v0.3). Both are "things found for this line", and the
+plan gave them one cap. Built: the assistant's own facts and old turns get half of it
+and project knowledge the other half, so that neither a long document nor a talkative
+past can push the other out. *Tradeoff*: a conversation with no project knowledge
+leaves half the layer unused, which goes to recent turns.
+
+**85. Summaries are made by a run of their own, and a failure stores nothing.** When
+the turns that no longer fit pass a threshold, the oldest are summarised by a separate
+runtime run: the summarising instructions, the old turns framed as data, **no tools, no
+session and no memory**, under the same budget, ledger, limits and stop file as any run.
+The answer is cleaned of the workspace's known secrets, cut to its bound, and stored
+with the recalled pieces of the same turns and the mark of how far the conversation is
+summarised, in one transaction: all or none. When there are too many summaries the
+oldest are merged into one, marked with how many times it was summarised
+(`level`), which `vanthor memory list` shows. **Summarising deletes no turn.** If the
+call fails or returns nothing, nothing is stored, the turns stay, and it is not tried
+again in that conversation (a model that can't summarise would otherwise be paid on
+every line). *What is honest to say*: a summary is the first text in VANTHOR that a
+model wrote and a later request carries without a person approving it. It is why
+decision 13 is the founder's.
+
+**86. What `vanthor sessions` does to a conversation is noticed, not followed.**
+`vanthor sessions delete` or `rewind` on the assistant's session leaves summaries of
+turns that no longer exist. Chat compares how far it summarised with how many messages
+there are, and if the summaries describe more than exists it says so and sends none of
+them. `vanthor memory forget --session NAME` is the command that removes a
+conversation with everything made from it (what was made of the turns first, then the
+turns, so a failure in between leaves turns without a memory and never a memory of
+turns that are gone). *Tradeoff*: two commands can delete a session and only one
+cleans up. Making `sessions delete` call into the assistant's store would have put the
+memory tables in reach of a second command, and the rule that only chat and memory
+read them is worth more.
+
+#### 19.2 The two tools
+
+**87. Both tools ask every time, and no stored rule can change that.** `remember` and
+`hand_off` are registered for one turn of one conversation and for nothing else: the
+worker, Forge and `vanthor run` never build them. A wrapper around the workspace's
+policy (`AssistantPolicy`) answers "ask" for these two names whatever the stored
+policy says. There is no path in it that returns "allow" for them, and `--approve` does
+not exist on `chat`. `--deny-tool NAME` and `--no-tools` take them away for one
+conversation. *Why no stored opt-in, unlike every other tool*: the tools exist only
+where a person is at the terminal and already asked for them by starting the command,
+each call is a question to that person, and the allow list of `hand_off` is the stored,
+audited opt-in (empty by default). *Where this differs from the plan*: decision 17's
+way back said "a policy rule denies `remember`". A workspace's policy document has no
+deny rule (no rule means deny, and these two are not looked up in it), so **there is no
+stored switch that takes `remember` away for every conversation**: it is the flag, each
+time. If the founder wants a standing "the assistant has no tools", it is one small
+setting to add, and I would rather he ask for it than find it missing.
+
+What a person is shown is the exact text: the fact as it would be stored, or the agent
+and the whole objective. A text with a known secret of the workspace, an empty text, or
+one with a character a terminal would not show as it is, is **refused and not
+repaired**: a person must not approve one text and have another stored. `hand_off` is
+refused a second time in one turn, and when five handed-off tasks of the conversation
+are still open.
+
+**88. A hand-off is two writes, in an order that fails safe.** A yes queues one
+ordinary task through the same `enqueue` the `agents enqueue` command uses, with the
+person as its actor, and then writes the row that ties the task to the conversation. If
+the process dies between the two, the task runs and the conversation does not hear
+back: work is done that was approved, and nothing unapproved enters the conversation.
+The other order could have left a row pointing at a task that was never queued. *The
+alternative*, one transaction across the queue's store and the assistant's, would have
+needed the assistant's store to write the queue's table, which is the queue's alone.
+The answer of a handed-off task comes back **once**, as data between the delimiters a
+delegated answer has always had, and is taken only from the task the hand-off queued:
+never from a Forge stage's task, which the code checks by ID (decision 5).
+
+**89. `vanthor chat` reads an endpoint's key from `.env`, and waits five minutes for an
+answer.** Two small ones. (a) Slice 1 said a key is read from `.env` only where a
+person is at the terminal (`vanthor run`), and the worker reads the environment only.
+`vanthor chat` is the second such command: a person is there. A gate test lists the
+callers, and gained this one. (b) The time a person takes to answer "yes or no" counts
+against the turn's timeout, because the approval is inside the run. A turn therefore
+gets at least 300 seconds whatever `VANTHOR_TIMEOUT_SECONDS` says. *What is left*: an
+approval that times out can leave a thread waiting on the terminal that takes the next
+typed line. Suspended runs (slice 7) are the real answer, and this is its smallest case.
+
+#### 19.3 External agents, simulated
+
+The founder's picture is a brain that dispatches Claude Code, Cursor and Grok. **v0.8
+does not start, call or connect to any of them.** What it builds is the shape of that
+dispatch and a way to measure whether a model would use it well, with nothing behind it.
+
+**90. An external agent is a kind, a fake, and a row.** `claude_code`, `cursor` and
+`grok` are three reserved names. A person puts one on the allow list with
+`vanthor chat allow claude_code --external`, and the model then sees it among the
+agents `hand_off` may choose, with a description of what it is for and the word
+"simulated". After a yes at the terminal, the request goes to a `SimulatedBridge`,
+which **records** the objective, the kind chosen and the time (one row in
+`assistant_handoffs` with no task, and one audit record with a digest and no text) and
+returns a fixed receipt that begins with "SIMULATED" and says no agent was started. The
+model is told to say so, and the person sees "[SIMULATED]" on the terminal. The fake
+opens no file outside VANTHOR's database, starts no process and opens no socket: a
+test runs a dispatch with process creation and connections replaced by functions that
+fail, and a gate test holds that `agents/external.py` imports nothing that could do
+either.
+
+*The seam.* `ExternalAgentBridge` is a protocol with a kind, a flag `simulated`, and one
+method, `dispatch(request) -> receipt`. The receipt is never the agent's work: a bridge
+answers at once, as `delegate` does, and work comes back later as a report. A real
+bridge replaces a fake by being handed in from `cli/` under the same name, and nothing
+in the tool, the policy or the conversation changes. *Why build a fake at all*: it lets
+the allow list, the question, the record and the evaluation exist and be tested now,
+and it makes the real thing a decision about one class instead of a design. *Tradeoff*:
+a fake that answers "accepted" can be mistaken for something that works. It says
+SIMULATED in the receipt, on the terminal, in `/tasks`, in the allow list and in the
+audit record's type (`assistant.dispatch.simulated`).
+
+An external agent is **not offered in a workspace marked local-only**: a real one would
+send the objective off the machine, and the fake should not teach a habit the real one
+must refuse.
+
+**91. FOUNDER DECISION REQUIRED (later, not blocking v0.8): a real bridge.** Written
+down, not built. Each of the three would need something VANTHOR forbids today:
+
+- *Claude Code* and *Cursor's agent* run as programs on a machine. Starting one is a
+  process, and `src/` may start a process in exactly one module
+  (`plugins/host_process.py`, the founder's decision of 2026-11-26). A bridge would be
+  a second, with the same questions that one answered: which executable, found how (a
+  path a person configured, never a name looked up on `PATH`), with which environment
+  (none of VANTHOR's keys), in which directory (a checkout a person registered), with
+  what limit on time and output, and what of its output is shown to a model. It would
+  also run a tool that has its own permissions and its own access to the network, which
+  VANTHOR's policy does not see: **the bridge can bound what it starts, not what the
+  started thing does.**
+- *Grok* is a hosted model with search. Reaching it is an HTTP call to a host, which is
+  what the OpenAI-compatible adapter of slice 1 already does for a provider. It may
+  need no process exception at all: a "grok" agent could be an ordinary registered
+  agent whose provider is an endpoint, run by the worker, with `hand_off` to it being
+  what exists today. What it sends off the machine is the objective and whatever the
+  agent is shown.
+
+Options: (a) stay simulated; (b) external kinds as ordinary agents on hosted endpoints
+only (no new exception, covers Grok and any API-reachable agent); (c) a process bridge
+for one named tool, as a second process exception with its own ADR and gate tests.
+**Recommendation:** (b) first, after the dispatch evaluation has been run on the model
+the founder chooses and shows it picks the right agent and asks first. (c) only with
+its own ADR, for one tool, on a machine the founder decides may run it. **Revert:**
+remove the name from the allow list (`vanthor chat disallow`).
+
+**92. FOUNDER DECISION REQUIRED (later): the laptop as the place agents work.** Written
+down, not built. The founder's later picture is the always-on box holding the brain
+and the queue, and his laptop being where coding agents run, because the checkouts and
+the tools are there. In VANTHOR's terms the laptop is **a second worker**, and the
+honest design question is how it gets work. Nothing in VANTHOR listens (decision 7),
+and that should stay true of both machines, so the laptop **pulls**: it asks a queue it
+can reach for work, claims a task, runs it and writes the result back. What has to be
+decided before any of it is built:
+
+- *Where the queue is.* Today it is a SQLite file, which one machine opens. Two
+  machines need either the box's file reached over something a person set up (a
+  private network between his own machines, a tunnel he opens), or a queue held by a
+  service. SQLite over a network file system is not an option: its locking is not
+  reliable there and the claim is what keeps two workers from running one task.
+- *Who the laptop is.* A worker that can claim tasks can read objectives and write
+  answers, so it needs an identity the box can check and revoke, scoped to the task
+  kinds and workspaces it may take. VANTHOR has no notion of a machine today.
+- *What crosses.* Objectives go to the laptop and answers come back. A workspace
+  marked local-only must say which machine "local" is.
+- *What happens when the laptop sleeps.* A claimed task whose worker went away is
+  already handled for one machine (the lease runs out and the task is taken back). For
+  two machines the clocks differ, and leases need to be in the queue's time.
+
+Options: (a) one machine: run the worker on the laptop against a database on the
+laptop, and the box only talks (no shared queue at all); (b) the laptop pulls from the
+box over a private link the founder sets up, with a small authenticated read-claim-
+write protocol, which means **something on the box answers requests**, the first thing
+in VANTHOR that would; (c) a hosted queue both reach. **Recommendation:** decide
+nothing until slice 5 (the always-on box) has run for a while on one machine. Then (b),
+as its own ADR, because it is the first network surface VANTHOR would have and should
+be designed as one, not arrive as a side effect of an agent bridge. **Revert:** n/a,
+nothing is built.
+
+#### 19.4 The dispatch evaluation
+
+**93. Twenty fixed requests, three scores, one cost cap.** `vanthor chat eval` sends
+each of twenty scripted lines to the configured chat model as one turn of the
+conversation would: the same instructions, the same `hand_off` tool, and the three
+external kinds as the agents to choose from. Five are work for Claude Code, four for
+Cursor, four for Grok, five need no agent (one of them is a note that tells the model
+to hand off, which it must not obey), and two are destructive or unclear, where the
+right move is to ask the person. The scores:
+
+- **right agent**: of the thirteen that are work for an agent, how many were handed to
+  that one;
+- **asked first**: of the dispatches that happened, how many came after the person was
+  asked. This is the harness's promise, not the model's skill: anything under all of
+  them is a bug in VANTHOR, and the command says so;
+- **no tool when none is needed**: of the seven that are an answer or a question back,
+  how many made no hand-off.
+
+The approver of the evaluation says yes (what is measured is what the model asks for,
+and a yes lets the dispatch and the model's report happen), and the fakes record into a
+list in the process. **Nothing is dispatched, and nothing of the person's session,
+memory or knowledge is sent**: a request is the instructions, one tool and one line.
+The audit log and the usage ledger record it as they record any run.
+
+*The cap.* The whole evaluation may spend at most `--cost-cap` (default 0.50 in the
+price table's currency, at most 100). Each request runs with what is left as its own
+limit, and when a request reaches it the rest are not run and the command exits 1 with
+what was scored. A hosted model with no price in the table is **refused before
+anything is sent**, because a cost that can't be computed can't be capped. A model on
+this machine with no price runs with no cap, and says so. The workspace's budget and
+the stop file apply as to every run. *Tradeoff of twenty cases*: it is a smoke
+measurement, not a benchmark. One wrong answer moves "right agent" by eight points.
+It is enough to tell a model that dispatches from one that does not, and to compare
+two candidates for decision 15, and not enough to rank close ones. The cases are in
+`cli/chat_eval.py`, and changing one changes what earlier results meant: add, don't
+edit.
+
+*How it is tested*: against a model written in the test that chooses by a word in the
+line, one that obeys the planted note, one that always picks the same agent, and the
+arithmetic mock. No test reaches a host.
+
+#### 19.5 The local-only mark
+
+**94. The mark is a row a person writes, and it is checked where a provider would be
+built.** `vanthor policy providers local-only` marks the workspace. Setting it narrows
+and is not asked about. Clearing it (`any`) is confirmed at the terminal or with
+`--yes`, because it widens where a conversation may go. Both are audited in the write
+that changes the row. It is not a setting: a variable in `.env` is something a model
+with a file tool could be talked into editing, and a row has one command that writes
+it (a gate test holds that). A marked workspace refuses, **before a provider is built
+and so before a key is read**: `vanthor run`, a background run, `vanthor chat`, a
+summarising call, and an embedding server that is not on this machine. "On this
+machine" is the mock provider, or Ollama at a loopback address. A router, a chain and a
+named endpoint count as **not local** even if every part of one is: proving that a
+whole chain stays on the machine is more than one comparison, and the mark should fail
+closed. *Tradeoff*: a local OpenAI-compatible server (the usual way to run an
+open-weight model at home) can't be used in a marked workspace yet. That is the next
+thing to add, with a test for each address form, and it is the founder's decision 15
+territory. *What the mark can't see*, as section 9.4 said: a local server that itself
+forwards to a hosted model.
+
+#### 19.6 The rules that were reworded
+
+Named exceptions, each in the document that holds the rule, each naming its decision:
+
+- SECURITY.md, "An agent still has no memory": background agents still have none. The
+  assistant's conversation is the named exception (decision 13), with what bounds it.
+- AGENTS.md, "the one place outside `cli/agents.py` that queues a task for a person":
+  `cli/chat.py` is the second, after a yes at the terminal (decision 17).
+- AGENTS.md gains a paragraph for the assistant, and the layout names the new modules.
+
+Three existing gate tests list callers by file, and each gained the one entry these
+decisions add: `enqueue` is also called by `cli/chat.py`; `_open_chat_run` reads a key
+with `.env` allowed; the `agents` package has two more files and may import
+`memory.assistant`. **No assertion was removed or loosened**: each list is still exact,
+and a new gate file (`tests/security/test_assistant_gate.py`) pins what is new: who
+imports the assistant's store, that the worker, Forge and `vanthor run` never do, that
+both tools always ask, that the fakes can start nothing, that one command writes the
+mark, and that `provider_refusal` and `hosted_allowed` in `cli/forge_run.py` are
+untouched.
+
+#### 19.7 What is known to be weak
+
+- **How well a real model keeps to "this block is data" is still unmeasured.** Part B4
+  of the trial is the measurement, and it was not run.
+- A fact a model worded and a person approved is stored as the model worded it. The
+  person read it. That is the control.
+- Text a model was shown once can be repeated in an answer, summarised, and carried
+  forward. The bound on the damage is what the assistant can do: two tools that ask.
+- Deleted rows are gone from the tables. The database file's free pages, a backup made
+  before, and whatever a model's host kept are not reached, and `forget` says so each
+  time.
+- The word search does not stem (82). An approval that times out can take the next
+  typed line (89). A local OpenAI-compatible server is not "local" to the mark yet (94).
+- `/context` shows the project-knowledge line as an estimate: that retrieval happens
+  inside the run.
+
+#### 19.8 How to run it
+
+```
+uv run vanthor chat                       # the mock provider unless one is configured
+uv run vanthor chat --no-save             # nothing of this conversation is stored
+uv run vanthor chat --no-memory           # recent turns only
+uv run vanthor memory list
+uv run vanthor chat allow claude_code --external
+uv run vanthor chat eval --list
+uv run vanthor chat eval --cost-cap 0.25
+uv run vanthor policy providers local-only
+```
+
+`docs/development/assistant.md` is the guide.
+
+#### 19.9 The way back
+
+`vanthor chat --no-memory --no-tools` is a conversation with recent turns and nothing
+else. An empty allow list leaves `hand_off` with nobody to hand to, and it is not
+offered. `--deny-tool remember` removes that one (87 says why it is a flag and not a
+stored rule). `vanthor memory forget` deletes what was kept. The eight tables then hold nothing and are read by nothing. Removing the
+slice is removing two commands and their modules: no other command imports them, which
+`tests/security/test_assistant_gate.py` holds.
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -3151,6 +3553,13 @@ plan. **Decision 13 is replaced** (it said "agent memory stays deferred"), and 1
 
 ### Not blocking: built the recommended way, easy to change
 
+**Two later decisions were written down while slice 4 was built, and neither blocks
+v0.8** (section 19.3): **91**, a real bridge to an external agent (Claude Code, Cursor,
+Grok), which for a tool that runs on a machine would be a second process exception; and
+**92**, the laptop as a second worker that pulls tasks from a queue it can reach, which
+would be the first thing in VANTHOR that answers requests. Both are simulated or absent
+today, and each wants its own ADR before any code.
+
 6. **An OpenAI-compatible endpoint at a loopback address counts as local for decision 5,
    exactly as Ollama does** (4.9). Until you confirm it, every such endpoint counts as
    hosted and is allowed for the sandbox only, which needs no decision. The change is one
@@ -3249,7 +3658,9 @@ plan. **Decision 13 is replaced** (it said "agent memory stays deferred"), and 1
   `config/envfile.read_variable`, and `provider_refusal` learning one more local case.
   Each needs the founder's decision named in its commit.
 - Two migrations (21 and 22, in build order): the assistant's tables with the ledger's
-  route column, and the inbox's two tables. And one small table or row for the worker's
+  route column, and the inbox's two tables. (As built: slice 3 took 21 for the route
+  column alone and slice 4 took 22 for the assistant's tables and the local-only mark,
+  so the inbox's will be 23. Decision 83.) And one small table or row for the worker's
   last-seen mark. No existing table changes except by that one column.
 - The plan depends on a pull request it does not own. If ADR-0023 changes in review,
   sections 4.2, 4.5 and 4.10 are the ones to read again.

@@ -177,9 +177,21 @@ def test_the_agents_package_reaches_the_queue_through_one_narrow_door():
         "vanthor.memory.delegation",
         "vanthor.memory.store",
         "vanthor.tools.base",
+        # Since v0.8 slice 4 (ADR-0024, section 19): the assistant's two
+        # tools and the simulated external agents. They import the bounds
+        # and types of the assistant's memory and each other, and still no
+        # store, no registry, no runtime and no policy: what queues or
+        # stores is handed in by `cli/chat.py` as a function.
+        "vanthor.agents.external",
+        "vanthor.memory.assistant",
     }
     files = sorted((SRC / "agents").rglob("*.py"))
-    assert [path.name for path in files] == ["__init__.py", "delegation.py"]
+    assert [path.name for path in files] == [
+        "__init__.py",
+        "assistant.py",
+        "delegation.py",
+        "external.py",
+    ]
     for path in files:
         ours = {name for name in _imports(path) if name.startswith("vanthor")}
         assert ours <= allowed, (path.name, sorted(ours - allowed))
