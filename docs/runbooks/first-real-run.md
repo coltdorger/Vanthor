@@ -6,7 +6,7 @@ of the trial in [ADR-0024](../decisions/0024-v08-plan-enterprise-and-mission-con
 section 5: does "compatible" hold for this host, whole and streamed. Nothing here touches
 Forge, agents or the worker.
 
-For Windows PowerShell, in `C:\Users\ColtDorger\ClaudeProjects\vanthor`. Every `vanthor`
+For Windows PowerShell, in `$HOME\ClaudeProjects\vanthor`. Every `vanthor`
 command below is checked against the real command line by a test
 (`tests/unit/test_runbook_first_real_run.py`), so a command that stops existing fails CI.
 
@@ -33,7 +33,7 @@ server, so its token counts and costs are made up.
 Slice 1 must be merged into the milestone branch first (PR #108). Then:
 
 ```powershell
-cd C:\Users\ColtDorger\ClaudeProjects\vanthor
+cd $HOME\ClaudeProjects\vanthor
 git status
 git fetch origin
 git checkout milestone/v0.8
