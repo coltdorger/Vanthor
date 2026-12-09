@@ -126,6 +126,13 @@ class Settings(BaseModel):
     # uses. Usually a chain: VANTHOR_CHAT_PROVIDER=route_chat.
     chat_provider: str | None = None
     chat_model: str | None = Field(default=None, min_length=1)
+    # The most characters one turn of `vanthor chat` sends: instructions
+    # aside, everything (pinned notes, summaries, what was retrieved,
+    # reports, status and the recent turns). VANTHOR does not know a model's
+    # context window, so this has to be set below it. The default is far
+    # below any window worth using: a small request is faster and cheaper
+    # on every turn (ADR-0024, section 14.2).
+    chat_context_chars: int = Field(default=48_000, ge=4_000, le=2_000_000)
     # How long a named chain waits for the first event of a streamed answer
     # before it leaves that route for the next one. Only chains use it, only
     # for a streamed request, and only until the first event: an answer that

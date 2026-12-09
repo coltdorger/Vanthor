@@ -369,6 +369,12 @@ vanthor stop --clear
 vanthor status                             # one screen: last run, what waits, queue, spending
 vanthor inbox                              # what waits for you, each with its command. Reads only
 
+vanthor chat                               # the assistant: a conversation that remembers (docs/development/assistant.md)
+vanthor memory list                        # what it remembers. `memory forget ID` deletes
+vanthor chat allow claude_code --external  # an external agent, SIMULATED in v0.8: recorded, never started
+vanthor chat eval --cost-cap 0.25          # does the chat model dispatch well? 20 requests, to fakes
+vanthor policy providers local-only        # this workspace only runs models on this machine
+
 vanthor secrets map weather api_token WEATHER_TOKEN   # the NAME of a variable, never a value
 vanthor secrets list                                  # names, and whether each is set
 ```

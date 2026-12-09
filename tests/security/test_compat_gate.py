@@ -388,7 +388,10 @@ def test_a_key_is_read_in_one_function_and_dot_env_only_for_a_typed_command():
     assert callers == ["cli/endpoints.py", "cli/forge.py"]
 
     # Who asks for a key, and with what: `vanthor run` with .env, the
-    # background run without. Nothing else in src/ asks.
+    # background run without, and `vanthor chat` (ADR-0024, slice 4,
+    # decision 89) with .env: like `run` it is a command a person typed and
+    # stays in front of, and it adds no reader of the file. Nothing else in
+    # src/ asks.
     asked: dict[str, list[object]] = {}
     for path in sorted(SRC.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -401,7 +404,11 @@ def test_a_key_is_read_in_one_function_and_dot_env_only_for_a_typed_command():
                         assert isinstance(keyword.value, ast.Constant)
                         where = f"{path.relative_to(SRC).as_posix()}:{outer.name}"
                         asked.setdefault(where, []).append(keyword.value.value)
-    assert asked == {"cli/main.py:_cmd_run": [True], "cli/main.py:_open_background_run": [False]}
+    assert asked == {
+        "cli/main.py:_cmd_run": [True],
+        "cli/main.py:_open_background_run": [False],
+        "cli/main.py:_open_chat_run": [True],
+    }
 
 
 def test_the_worker_has_no_reader_of_dot_env_and_never_asks_for_one():

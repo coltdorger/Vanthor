@@ -873,8 +873,21 @@ def test_m3_every_version_since_the_agents_tables_has_a_way_to_be_read():
     (``usage_models.route``) and no table, no statement of a store that only
     looks names it, and a report by route of a version 20 database shows
     every line without a route. ``tests/unit/test_usage_routes.py`` shows
-    that."""
+    that.
+
+    Decided for migration 22 (ADR-0024, slice 4, decision 83): a version 21
+    database is read as it is. Migration 22 added the assistant's tables and
+    the local-only mark and changed no column, and no statement of a store
+    that only looks names one of them. ``tests/unit/test_assistant_store.py``
+    shows that.
+
+    Decided for migration 23 (ADR-0024, slice 4, decision 95): a version 22
+    database is read as it is. Migration 23 added two columns to the
+    assistant's tables (the anchor of a summary mark, the role of a recalled
+    piece) and no table. The assistant's looking store reads a version 22
+    database with every piece without a role, and no other looking store
+    names either column. ``tests/unit/test_assistant_store.py`` shows that."""
     assert OLDEST_READABLE_VERSION == 7
-    versions = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+    versions = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
     assert list(range(OLDEST_READABLE_VERSION, LATEST_VERSION + 1)) == versions
     assert sorted(READABLE_VERSIONS) == versions

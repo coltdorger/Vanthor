@@ -6,6 +6,109 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Added (v0.8 slice 4: the assistant, with simulated dispatch)
+
+Built ahead of the founder's answer to decisions 13, 15 and 17 of ADR-0024 and to the
+simulated dispatch, and **merged only after he says yes**. ADR-0024 section 19 says what
+was built and why, decisions 80 to 94 (72 to 79 are left to another branch). **No real
+model was used: every test runs on the mock or a scripted provider.**
+
+- **`vanthor chat`**: a conversation at the terminal over one stored session, streamed
+  where the provider streams, through `VANTHOR_CHAT_PROVIDER` / `VANTHOR_CHAT_MODEL`
+  (slice 3). A turn is an ordinary run: the same policy, audit log, budget, limits and
+  stop file. `--no-save`, `--no-memory`, `--no-tools`, `--deny-tool`, `--new`,
+  `--session`, `--context-chars`, and `/context`, `/why`, `/remember`, `/memory`,
+  `/forget last`, `/tasks`, `/cost` inside it.
+- **Memory in three kinds**, for this command only: facts a person approved (word for
+  word), summaries of older turns written by a model in a run with no tools, and older
+  turns found again by words (BM25, computed in the process) and, where an embedding
+  model is set, by meaning. Each is bounded by constants inside a total of 48,000
+  characters (`VANTHOR_CHAT_CONTEXT_CHARS`), sent as data between delimiters with a
+  token per request, and never in the system prompt. Background agents, Forge and
+  `vanthor run` read none of it.
+- **`vanthor memory`** `list | show | search | edit | pin | unpin | forget | export`:
+  the person's side. Delete removes the rows and their embeddings, and the audit log
+  keeps a keyed digest and no text.
+- **Two tools that exist only in chat and ask every time**: `remember` and `hand_off`.
+  `hand_off` queues one ordinary task for an agent on a list a person keeps
+  (`vanthor chat allow | disallow | allowed`), and its answer comes back once as marked
+  data. Never Forge, never the inbox.
+- **Simulated external agents**: `claude_code`, `cursor` and `grok` can be allowed with
+  `--external`. A fake records the request and returns a receipt marked `SIMULATED`.
+  **Nothing is started or contacted.** `ExternalAgentBridge` is the seam a real bridge
+  would fill, which is a founder decision that is written down and not built (decision
+  91), as is the laptop as a second worker (decision 92).
+- **`vanthor chat eval`**: twenty fixed requests that score a chat model on right agent,
+  asked first, and no tool when none is needed, against fakes, under `--cost-cap`
+  (default 0.50). A hosted model without a price is refused.
+- **`vanthor policy providers show | local-only | any`**: a workspace marked local-only
+  refuses a run, a background run, the assistant and an embedding call before a provider
+  is built, unless the model is the mock or Ollama at a loopback address.
+- **Migration 22**: `assistant_facts`, `assistant_summaries`, `assistant_pieces`,
+  `assistant_progress`, `assistant_vectors`, `assistant_targets`, `assistant_handoffs`
+  and `workspace_marks`. No existing table changes. A version 21 database is read as it
+  is by a store that only looks.
+- `docs/development/assistant.md`: how to run all of it.
+
+### Fixed (v0.8 slice 4, independent review: ADR-0024 section 19.10, decisions 95 to 106)
+
+- **Stale summaries no longer come back** once a deleted or rewound conversation grows
+  past the old mark. The mark carries a digest of the identity of the message it ends at
+  (no text), and memory that does not match stays unused, and nothing is summarised on
+  top of it, until `vanthor memory forget --session`. **Migration 23** adds
+  `assistant_progress.anchor` and `assistant_pieces.role`. A version 22 database is read
+  as it is by a store that only looks.
+- **`vanthor chat --deny-tool NAME` removes any tool**, also a built-in one and a
+  plugin's: it was applied only to `remember` and `hand_off`.
+- **A hand-off whose task was queued but could not be tied to the conversation** is
+  reported as that, with the task's ID, to the model and at the terminal. It used to
+  say "nothing was handed off".
+- **A question that timed out no longer swallows the next typed line**: one shared
+  reader for the prompt and for approvals, and a line that says the question is closed.
+- `remember`, `/remember` and a hand-off's objective refuse characters that are
+  printable and draw nothing (the Braille blank, the Hangul fillers).
+- `--no-save` no longer prints a false warning about stale summaries, and its help and
+  banner say what is still stored: a fact or a hand-off a person says yes to.
+- `vanthor memory forget SUMMARY_ID` also deletes the recalled pieces (and embeddings)
+  of the turns the summary covered, and says how many.
+- A recalled piece is what one side said, and the delimiter line says which side. A
+  line inside a text that begins like `Person (date):` is broken up where it is shown,
+  also in what the summarising model reads.
+- Every line of an answer after the first is printed behind a gutter, so a model can't
+  draw `you> ` or an approval question.
+- `vanthor chat eval` works out what a request could cost at worst and does not send one
+  that could pass what is left of `--cost-cap`.
+- A `/remember` line that arrives with other input (a paste) is shown and asked about.
+  A tool declined once is not asked about again in the same turn. External targets and
+  the local-only mark are read again after the yes.
+- ADR-0024, decision 88: the sentence that said a Forge stage's task is excluded "by
+  ID" was wrong about the code and is corrected.
+
+### Changed (v0.8 slice 4)
+
+- **SECURITY.md**: "an agent has no memory" now says *a background agent*, with the
+  assistant's conversation as the one named exception (founder decision 13) and what is
+  not solved about it. Three rows for the assistant, the simulated agents and the
+  local-only mark.
+- **AGENTS.md**: `cli/chat.py` is the second place outside `cli/agents.py` that queues
+  a task for a person, as a named exception (founder decision 17). A paragraph of rules
+  for the assistant.
+- Three gate tests that list callers by file gained the one entry each that these
+  decisions add (`enqueue` from `cli/chat.py`; a key read with `.env` allowed in
+  `_open_chat_run`; two files in `agents/`). No assertion was removed or loosened.
+- `KnowledgeRetriever` takes anything that can be searched (`Searchable`), so the
+  assistant's recall uses the v0.3 ranking unchanged. The runtime's "older messages
+  were left out" note no longer counts a builder's own messages.
+
+### Not built (v0.8 slice 4)
+
+- A real bridge to any external agent, and a worker on a second machine.
+- The assistant's table sizes on `vanthor status` (decision 16), and
+  `memory forget --session NAME --before DATE`.
+- A standing "no tools" switch: `--deny-tool` and `--no-tools` are per conversation.
+- A local OpenAI-compatible server counting as local for the local-only mark.
+- The real-model step (part B4 of the trial).
+
 ### Docs
 
 - **Runbook: Forge on the sandbox, driven from Claude Code**
