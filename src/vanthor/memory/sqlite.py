@@ -30,7 +30,7 @@ import uuid
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 from re import fullmatch
 
 from pydantic import ValidationError
@@ -1072,6 +1072,191 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 20",
         ),
     ),
+    # v0.8 slice 3 (ADR-0024, section 13.4): which route of a named chain a
+    # usage line's calls went to (``chat/fast``), and '' for a provider that
+    # was called directly, which is every line written before.
+    #
+    # **One column, and nothing else changes.** The table's key stays
+    # provider and model: a price belongs to those, and two routes of one
+    # chain with the same provider and model are one line (labelled
+    # ``chat/*``, decision 21 of ADR-0024). The label is read by
+    # ``vanthor usage --by route`` and by nothing that decides: no budget,
+    # no reservation and no limit. A version 20 database is read as it is
+    # by a store that only looks: nothing such a store reads names the
+    # column (sqlite_agents.READABLE_VERSIONS).
+    Migration(
+        version=21,
+        name="usage: the route of a named chain on a ledger line",
+        statements=(
+            "ALTER TABLE usage_models ADD COLUMN route TEXT NOT NULL DEFAULT ''",
+            "PRAGMA user_version = 21",
+        ),
+    ),
+    # v0.8 slice 4 (ADR-0024, sections 14.9 and 19): what the assistant
+    # remembers, whom it may hand work to, what it handed on, and the mark
+    # that keeps a workspace's content on this machine (section 9.4).
+    #
+    # **Eight tables, and no existing table changes.** The ``assistant_*``
+    # tables are read and written only by ``memory/sqlite_assistant.py``,
+    # for ``vanthor chat`` and ``vanthor memory``: no worker, no
+    # ``vanthor run`` and nothing of Forge names one. ``workspace_marks``
+    # is ``memory/sqlite_marks.py``'s. A version 21 database is read as it
+    # is by a store that only looks: nothing such a store reads is in these
+    # tables, and a database without ``workspace_marks`` has no mark, which
+    # is true of it (sqlite_agents.READABLE_VERSIONS).
+    #
+    # The search over facts and recalled pieces is computed in the process
+    # (decision 82), so there is no full-text index here to keep in step:
+    # a row that is deleted is gone from every search with that one
+    # statement.
+    Migration(
+        version=22,
+        name="assistant: facts, summaries, recall, hand-offs, and the local-only mark",
+        statements=(
+            """
+            CREATE TABLE assistant_facts (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                id           TEXT NOT NULL,
+                text         TEXT NOT NULL,
+                pinned       INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+                origin       TEXT NOT NULL CHECK (origin IN ('person', 'model')),
+                created_at   TEXT NOT NULL,
+                updated_at   TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE TABLE assistant_summaries (
+                user_id        TEXT NOT NULL,
+                workspace_id   TEXT NOT NULL,
+                id             TEXT NOT NULL,
+                session_id     TEXT NOT NULL,
+                first_position INTEGER NOT NULL CHECK (first_position >= 0),
+                last_position  INTEGER NOT NULL CHECK (last_position >= first_position),
+                covers_from    TEXT NOT NULL,
+                covers_to      TEXT NOT NULL,
+                level          INTEGER NOT NULL DEFAULT 1 CHECK (level >= 1),
+                text           TEXT NOT NULL,
+                edited         INTEGER NOT NULL DEFAULT 0 CHECK (edited IN (0, 1)),
+                created_at     TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE INDEX assistant_summaries_by_session
+                ON assistant_summaries (user_id, workspace_id, session_id, first_position)
+            """,
+            """
+            CREATE TABLE assistant_pieces (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                id           TEXT NOT NULL,
+                session_id   TEXT NOT NULL,
+                position     INTEGER NOT NULL CHECK (position >= 0),
+                said_at      TEXT NOT NULL,
+                text         TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE INDEX assistant_pieces_by_session
+                ON assistant_pieces (user_id, workspace_id, session_id, position)
+            """,
+            """
+            CREATE TABLE assistant_progress (
+                user_id            TEXT NOT NULL,
+                workspace_id       TEXT NOT NULL,
+                session_id         TEXT NOT NULL,
+                summarised_through INTEGER NOT NULL CHECK (summarised_through >= 0),
+                PRIMARY KEY (user_id, workspace_id, session_id)
+            )
+            """,
+            """
+            CREATE TABLE assistant_vectors (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                kind         TEXT NOT NULL CHECK (kind IN ('fact', 'turn')),
+                ref_id       TEXT NOT NULL,
+                model        TEXT NOT NULL,
+                dimensions   INTEGER NOT NULL CHECK (dimensions > 0),
+                vector       BLOB NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, kind, ref_id, model)
+            )
+            """,
+            """
+            CREATE TABLE assistant_targets (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                name         TEXT NOT NULL,
+                kind         TEXT NOT NULL CHECK (kind IN ('agent', 'external')),
+                added_at     TEXT NOT NULL,
+                added_by     TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, name)
+            )
+            """,
+            """
+            CREATE TABLE assistant_handoffs (
+                user_id         TEXT NOT NULL,
+                workspace_id    TEXT NOT NULL,
+                id              TEXT NOT NULL,
+                session_id      TEXT NOT NULL,
+                kind            TEXT NOT NULL CHECK (kind IN ('agent', 'external')),
+                target          TEXT NOT NULL,
+                task_id         TEXT NOT NULL DEFAULT '',
+                objective       TEXT NOT NULL,
+                acknowledgement TEXT NOT NULL DEFAULT '',
+                created_at      TEXT NOT NULL,
+                created_by      TEXT NOT NULL,
+                reported_at     TEXT,
+                PRIMARY KEY (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE INDEX assistant_handoffs_by_session
+                ON assistant_handoffs (user_id, workspace_id, session_id, created_at)
+            """,
+            """
+            CREATE TABLE workspace_marks (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                local_only   INTEGER NOT NULL DEFAULT 0 CHECK (local_only IN (0, 1)),
+                updated_at   TEXT NOT NULL,
+                updated_by   TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id)
+            )
+            """,
+            "PRAGMA user_version = 22",
+        ),
+    ),
+    # v0.8 slice 4, review fixes (ADR-0024, section 19.10, decisions 95 and
+    # 102). Two columns, no table.
+    #
+    # ``assistant_progress.anchor`` says *which* session a mark belongs to:
+    # a digest of the identity (position, run, time; no text) of the last
+    # message a summary covers. A session that was deleted and begun again,
+    # or rewound and continued, has another message at that position, and
+    # its old summaries are then not used however long it grows. '' is a
+    # mark written before the column existed: it is held to the count alone.
+    #
+    # ``assistant_pieces.role`` says who wrote a recalled piece (``person``
+    # or ``assistant``), so that the harness can say it on the delimiter
+    # line instead of inside the text. '' is a piece stored before the
+    # column existed: a whole turn with its labels in the text.
+    #
+    # A version 22 database is read as it is by a store that only looks:
+    # no statement of a looking store names either column
+    # (sqlite_agents.READABLE_VERSIONS).
+    Migration(
+        version=23,
+        name="assistant: whose session a summary mark is, and who wrote a recalled piece",
+        statements=(
+            "ALTER TABLE assistant_progress ADD COLUMN anchor TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE assistant_pieces ADD COLUMN role TEXT NOT NULL DEFAULT '' "
+            "CHECK (role IN ('', 'person', 'assistant'))",
+            "PRAGMA user_version = 23",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 
@@ -1140,6 +1325,67 @@ def _new_revision() -> str:
 Connection = sqlite3.Connection
 
 
+# What a look says when a writer stopped in the middle of a write (a crash, a
+# power cut) and left its rollback journal behind. A file opened for reading
+# only can't play the journal back, and reading the half-written pages would
+# show a state that never existed, so SQLite refuses and so does the look.
+HOT_JOURNAL_MESSAGE = (
+    "a writer stopped mid-write, and a command that only looks changes nothing, so it "
+    "can't repair that. The next writing command recovers it: `vanthor agents run-due` "
+    "does, also with nothing to run"
+)
+
+
+def _is_hot_journal(exc: sqlite3.Error) -> bool:
+    return getattr(exc, "sqlite_errorname", "") == "SQLITE_READONLY_ROLLBACK"
+
+
+def read_only_uri(path: PurePath, *, label: str = "database") -> str:
+    """The SQLite URI that opens the file at ``path`` for reading only.
+
+    ``path`` must be absolute (:class:`SQLiteDatabase` resolves it first).
+    ``as_uri`` writes a Windows drive as ``file:///C:/...`` and
+    percent-encodes what a URI gives a meaning to (``?``, ``#``, ``%``, a
+    space, anything not ASCII), and SQLite decodes it again, so a directory
+    named ``reports #3`` or ``what?`` opens like any other.
+
+    **A network share (a UNC path) is refused**, in words. Its URI has the
+    host where SQLite accepts only nothing or ``localhost``, and the
+    spelling that is said to get around that (four slashes) can't be tested
+    on anything this project runs on. A refusal that names the way out is
+    better than a look that may open something else (decision 63).
+    """
+    if isinstance(path, PureWindowsPath) and path.drive.startswith("\\\\"):
+        raise StorageError(
+            f"the {label} at {path} is on a network share, which a command that only looks "
+            "can't open for reading only: map the share to a drive letter, or copy the file"
+        )
+    return f"{path.as_uri()}?mode=ro"
+
+
+def recover(path: Path) -> None:
+    """Let SQLite finish what a writer that stopped mid-write left behind.
+
+    Called first by a command that writes anyway (the worker). A rollback
+    journal next to the file is the sign. Opening the file read-write and
+    reading from it is all it takes: SQLite sees that nobody holds the
+    journal, plays it back and removes it. While a live writer holds it,
+    nothing is touched. Every failure is left for the command's own first
+    statement to report: this is a courtesy, not a check.
+    """
+    if not (path.is_file() and path.with_name(path.name + "-journal").is_file()):
+        return
+    with (
+        contextlib.suppress(sqlite3.Error),
+        contextlib.closing(
+            sqlite3.connect(path, timeout=DEFAULT_BUSY_TIMEOUT_SECONDS, isolation_level=None)
+        ) as connection,
+    ):
+        connection.execute("BEGIN")
+        _user_version(connection)
+        connection.execute("COMMIT")
+
+
 class SQLiteDatabase:
     """One SQLite file: where it is, how it is opened, and its schema version.
 
@@ -1147,10 +1393,17 @@ class SQLiteDatabase:
     connection open. ``label`` is how error messages name the file.
 
     ``read_only`` is for a command that only looks (ADR-0020, section 11.7):
-    such a database opens no write transaction, and its connections are told
-    by SQLite itself to change nothing (``PRAGMA query_only``). Its owner
-    does not call :meth:`prepare`, so the file is read at the schema version
-    it has.
+    such a database opens no write transaction, and **the file itself is
+    opened for reading only** (``mode=ro``, ADR-0024 decision 63), with
+    ``PRAGMA query_only`` on top. ``query_only`` alone was not enough: it
+    refuses statements that write, but a read-write connection still rolls
+    a crashed writer's journal back into the file and checkpoints a
+    write-ahead log when it closes, and creates the file when it is not
+    there. A file opened ``mode=ro`` can do none of the three. What follows
+    from it: after a writer stopped mid-write, a look fails with a sentence
+    that says so (:data:`HOT_JOURNAL_MESSAGE`) until a command that writes
+    has repaired the file (:func:`recover`). Its owner does not call
+    :meth:`prepare`, so the file is read at the schema version it has.
     """
 
     def __init__(
@@ -1202,15 +1455,14 @@ class SQLiteDatabase:
             if write:
                 raise StorageError(f"the {self._label} at {self._path} was opened for reading only")
             if not self._path.is_file():
-                # Connecting would create an empty file, and a look creates
-                # nothing.
+                # For the plain sentence. What keeps a look from creating a
+                # file is ``mode=ro`` below, also when the file goes away
+                # between this line and the next.
                 raise StorageError(f"there is no {self._label} at {self._path}")
         try:
             # isolation_level=None is autocommit: transactions begin and end
             # only where this module says so.
-            with contextlib.closing(
-                sqlite3.connect(self._path, timeout=self._busy_timeout, isolation_level=None)
-            ) as connection:
+            with contextlib.closing(self._connect()) as connection:
                 connection.execute("PRAGMA foreign_keys = ON")
                 if self._read_only:
                     connection.execute("PRAGMA query_only = ON")
@@ -1223,7 +1475,27 @@ class SQLiteDatabase:
                     raise
                 connection.execute("COMMIT")
         except sqlite3.Error as exc:
+            if self._read_only and _is_hot_journal(exc):
+                raise StorageError(
+                    f"the {self._label} at {self._path} can't be read now: {HOT_JOURNAL_MESSAGE}"
+                ) from exc
             raise StorageError(f"the {self._label} at {self._path} failed: {exc}") from exc
+
+    def _connect(self) -> sqlite3.Connection:
+        if not self._read_only:
+            return sqlite3.connect(self._path, timeout=self._busy_timeout, isolation_level=None)
+        try:
+            resolved = self._path.resolve()
+        except OSError as exc:
+            raise StorageError(
+                f"the {self._label} at {self._path} can't be found: {exc.strerror or exc}"
+            ) from exc
+        return sqlite3.connect(
+            read_only_uri(resolved, label=self._label),
+            uri=True,
+            timeout=self._busy_timeout,
+            isolation_level=None,
+        )
 
     @contextlib.contextmanager
     def step(self, connection: sqlite3.Connection) -> Iterator[None]:

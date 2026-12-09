@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
+from vanthor.cli import locality
 from vanthor.config.settings import Settings
 from vanthor.core.errors import ConfigurationError, EmbeddingError, StorageError
 from vanthor.gateway.embeddings import OllamaEmbedder
@@ -151,6 +152,11 @@ def build_embedder(settings: Settings) -> Embedder | None:
     """The embedder the settings ask for, or None: the semantic layer is opt-in."""
     if settings.embedding_model is None:
         return None
+    # A workspace marked local-only sends its text to no embedding server
+    # that is not on this machine (ADR-0024, section 9.4).
+    refused = locality.embedding_refusal(settings)
+    if refused:
+        raise StorageError(refused)
     return OllamaEmbedder(
         model=settings.embedding_model,
         base_url=settings.ollama_base_url,

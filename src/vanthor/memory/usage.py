@@ -186,6 +186,10 @@ class UsageLine(_Frozen):
     unmetered_calls: int = Field(default=0, ge=0)
     # None when it can't be computed (no price, or token counts missing).
     cost: Amount | None = None
+    # The route of a named chain these calls went to (``chat/fast``), or ""
+    # for a provider that was called directly (ADR-0024, section 13.4). A
+    # label for reports: no budget and no decision reads it.
+    route: str = Field(default="", max_length=MAX_NAME_CHARS)
 
 
 class RunUsage(_Frozen):
@@ -285,11 +289,14 @@ class BudgetStatus(_Frozen):
 
 
 class UsageRow(_Frozen):
-    """One line of a usage report: a day, or a day and a model."""
+    """One line of a usage report: a day, a day and a model, or a day and
+    a route."""
 
     day: str
     provider: str = ""
     model: str = ""
+    # Only in a report by route: the label, or "" for calls no chain made.
+    route: str = ""
     runs: int = Field(default=0, ge=0)
     calls: int = Field(default=0, ge=0)
     input_tokens: int = Field(default=0, ge=0)
@@ -301,6 +308,35 @@ class UsageRow(_Frozen):
     # How many of the runs (or of the model's entries) have an unknown cost.
     # When it is not 0, ``known_cost`` is a lower bound.
     unknown: int = Field(default=0, ge=0)
+
+
+class RouteUse(_Frozen):
+    """What one route of a named chain was asked, over the days of a look."""
+
+    # The label a usage line carries: the chain and the route (``chat/fast``).
+    route: str
+    runs: int = Field(default=0, ge=0)
+    calls: int = Field(default=0, ge=0)
+    # Calls whose usage was never reported: a host that did not answer, a
+    # connection that closed. They are in ``calls`` too.
+    unmetered: int = Field(default=0, ge=0)
+
+
+class ChainUse(_Frozen):
+    """How a named chain's routes were used (ADR-0024, sections 7 and 13.4):
+    the "routes used" count ``vanthor status`` shows.
+
+    The ledger has one line per run and model, so this counts **runs**: a
+    run with lines of two routes of one chain moved on at least once. It
+    can't say how many calls of that run did.
+    """
+
+    chain: str
+    # Runs with at least one line of this chain.
+    runs: int = Field(default=0, ge=0)
+    # Of those, runs with lines of more than one of its routes.
+    moved_on: int = Field(default=0, ge=0)
+    routes: tuple[RouteUse, ...] = ()
 
 
 @runtime_checkable
@@ -437,7 +473,7 @@ class BudgetStore(Protocol):
     def status(self, scope: Scope) -> BudgetStatus: ...
 
     def report(
-        self, scope: Scope, *, by: Literal["day", "model"], since_day: str
+        self, scope: Scope, *, by: Literal["day", "model", "route"], since_day: str
     ) -> tuple[UsageRow, ...]:
         """Usage of the runs that started on or after ``since_day`` (UTC)."""
         ...

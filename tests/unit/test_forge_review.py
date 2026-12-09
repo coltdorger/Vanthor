@@ -222,7 +222,7 @@ def test_the_states_of_slice_4_and_the_moves_between_them():
 
 
 def test_migration_18_adds_one_table_and_one_column_of_the_ledger():
-    assert LATEST_VERSION == 20 and REVIEWS_VERSION == 18 and 18 in READABLE_VERSIONS
+    assert LATEST_VERSION == 23 and REVIEWS_VERSION == 18 and 18 in READABLE_VERSIONS
     migration = MIGRATIONS[17]
     statements = [" ".join(s.split()) for s in migration.statements]
     assert migration.version == 18 and statements[-1] == "PRAGMA user_version = 18"

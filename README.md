@@ -132,6 +132,41 @@ On Windows PowerShell use `$env:ANTHROPIC_API_KEY = "..."` and `$env:VANTHOR_MOD
 The reasoning is in
 [ADR-0014](docs/decisions/0014-anthropic-adapter-and-optional-provider-dependencies.md).
 
+
+### Using an OpenAI-compatible host, or a server you run
+
+One adapter reaches every host that speaks the common `chat/completions` API (OpenRouter,
+Together, Fireworks, Groq, DeepInfra) and servers such as vLLM or llama.cpp. It needs no
+extra and no SDK. **There is no default address**: you name each endpoint in a file, and
+the file names the *variable* that holds its key, never the key.
+
+```bash
+# docs/examples/endpoints.json names an endpoint "openrouter" with
+# "key_env": "VANTHOR_OPENROUTER_API_KEY". Put a spending cap on the key at the provider.
+export VANTHOR_ENDPOINTS_FILE=docs/examples/endpoints.json
+export VANTHOR_OPENROUTER_API_KEY=...        # or one line of .env in this directory
+uv run vanthor run "What is 25 multiplied by 17?" \
+  --provider compat_openrouter --model A-MODEL-ID-FROM-THE-HOSTS-CATALOGUE --stream
+```
+
+A hosted model costs money, and your prompt is sent to that host (and, through an
+aggregator, to the host it picks). VANTHOR ships no prices: add the model to your price
+table under the provider name (`compat_openrouter`), or its cost is reported as unknown
+and a run with a cost limit stops. An endpoint can also be a route of a chain
+(`{"provider": "compat_openrouter", "model": "..."}`). See ADR-0024, sections 4 and 17.
+
+A model that reasons before it answers needs more output tokens and more time than the
+defaults (1,024 tokens, 60 seconds). Give them to its endpoint alone, in the endpoints
+file: `"max_output_tokens": 8192, "timeout_seconds": 300` (the example file does, for
+`openrouter`), and pass `--timeout` for the run as a whole. Two things to expect with a
+cost limit or a budget: an answer cut at the output limit runs no tool and fails as
+`output_truncated`, and a call that failed after it was sent is not retried, because it
+may already have been billed (`cost_unknown`).
+
+**The first run with real money**, step by step for Windows PowerShell (the key, the
+price table, three budgets, one run whole and one streamed, reading `vanthor usage`):
+[docs/runbooks/first-real-run.md](docs/runbooks/first-real-run.md).
+
 ### Using Amazon Bedrock (Ergo, Nova and other Bedrock models)
 
 The Bedrock adapter calls Bedrock's Converse API with a **Bedrock API key** and needs no extra
@@ -172,6 +207,33 @@ To choose between several models, set `VANTHOR_PROVIDER=router` and list the rou
 route is preferred, a request that needs tools skips routes that can't use them, and a transient
 failure falls back to the next route. The reasoning is in
 [ADR-0012](docs/decisions/0012-usage-cost-accounting-and-model-routing.md).
+
+**Routes by purpose** (v0.8, ADR-0024 section 13). The same file can name several chains, one
+per kind of work, each with its own fallback order
+([docs/examples/routes-by-purpose.json](docs/examples/routes-by-purpose.json)). The chain `chat`
+is the provider `route_chat`:
+
+```bash
+VANTHOR_ROUTES_FILE=routes.json uv run vanthor run "hello" --provider route_chat --stream
+uv run vanthor agents update coder --provider route_work   # an agent asks its own chain
+uv run vanthor usage --by route                            # chat/fast, work/main, ...
+```
+
+A person wrote down which work gets which chain. Nothing reads a request and guesses how hard it
+is. Only a retryable failure moves to the next route, and **when it does, a second host reads
+the text**: both are hosts you named in the file. For a streamed answer a chain leaves a route
+that has sent nothing after `VANTHOR_FIRST_EVENT_SECONDS` (10 by default). The chain keeps no
+state, so while the first host is down every call waits that long: swap two lines of the file.
+A route left that way is counted as "usage unknown", so under a cost limit a paid first route
+stops the run instead of falling back (decision 24 of the ADR says why, and what could change).
+A chain counts as a hosted provider whatever its routes are.
+
+Three things to know before you write the file. Attempts wrap around: after the last route the
+next attempt is the first again, so **a chain of one route has no fallback** and a retry asks
+the same route a second time. A key written twice (two `"chat"` chains) is refused, and so is
+a chain with two routes of one name, in every chain of the file, when the file is read.
+And `VANTHOR_FIRST_EVENT_SECONDS` must be less than `VANTHOR_PROVIDER_TIMEOUT_SECONDS` when a
+chain is the provider: at or past it the wait could never end early.
 
 ### Streaming
 
@@ -323,6 +385,14 @@ vanthor usage --by model --days 7
 
 vanthor stop                               # no run starts, running ones end at their next step
 vanthor stop --clear
+vanthor status                             # one screen: last run, what waits, queue, spending
+vanthor inbox                              # what waits for you, each with its command. Reads only
+
+vanthor chat                               # the assistant: a conversation that remembers (docs/development/assistant.md)
+vanthor memory list                        # what it remembers. `memory forget ID` deletes
+vanthor chat allow claude_code --external  # an external agent, SIMULATED in v0.8: recorded, never started
+vanthor chat eval --cost-cap 0.25          # does the chat model dispatch well? 20 requests, to fakes
+vanthor policy providers local-only        # this workspace only runs models on this machine
 
 vanthor secrets map weather api_token WEATHER_TOKEN   # the NAME of a variable, never a value
 vanthor secrets list                                  # names, and whether each is set

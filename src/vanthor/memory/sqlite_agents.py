@@ -85,6 +85,7 @@ from vanthor.memory.agents import (
     Enqueued,
     Finished,
     Fired,
+    QueueOverview,
     Recovered,
     RunRecord,
     TaskOutcome,
@@ -265,7 +266,27 @@ OLDEST_READABLE_VERSION = 7
 # changed no column. A look at a version 19 database finds no CI result and
 # no fix round, which is true of it: nothing read one before the tables
 # existed.
-READABLE_VERSIONS: frozenset[int] = frozenset({7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20})
+# Version 20 is read as it is too (ADR-0024, slice 3, decision 23).
+# Migration 21 added one column, ``usage_models.route``, and no table. No
+# statement a looking store runs names it: the one reader is
+# ``vanthor usage --by route``, which asks for the version itself. A look at
+# a version 20 database finds no route on any usage line, which is true of
+# it: nothing labelled a call before the column existed.
+# Version 21 is read as it is too (ADR-0024, slice 4, decision 83).
+# Migration 22 added the assistant's tables and the local-only mark, and
+# changed no column. No statement a looking store of the queue, of Forge or
+# of the operator view names one of them. A look at a version 21 database
+# finds no fact, no summary, no hand-off and no local-only mark, which is
+# true of it: nothing could store one before the tables existed.
+# Version 22 is read as it is too (ADR-0024, slice 4, decision 95).
+# Migration 23 added two columns (the anchor of a summary mark, the role of
+# a recalled piece: both in the assistant's tables) and no table. The statements that name them
+# are run only by ``vanthor chat``, whose store migrates before it reads. A
+# look at a version 22 database finds every recalled piece without a role
+# and every summary mark without an anchor, which is true of it.
+READABLE_VERSIONS: frozenset[int] = frozenset(
+    {7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23}
+)
 # The schema version from which a task can have been delegated.
 DELEGATION_VERSION = 11
 # The schema version from which a delegation can carry a deadline for
@@ -586,6 +607,22 @@ _SQL_LIST_RUNS = (
     "WHERE user_id = ? AND workspace_id = ? AND (? IS NULL OR agent_id = ?) "
     "AND (? IS NULL OR task_id = ?) ORDER BY rowid DESC LIMIT ?"
 )
+# For a look at the whole queue (ADR-0024, section 7). Every column named
+# here has been in the two tables since migration 7 created them, so one
+# statement serves every readable version. The stamps are text of one width
+# (:func:`_stamp`), so they compare as time does.
+_SQL_OVERVIEW_TASKS = (
+    "SELECT status, COUNT(*), "
+    "COALESCE(SUM(available_at <= ?), 0), "
+    "COALESCE(SUM(lease_expires_at IS NOT NULL AND lease_expires_at <= ?), 0), "
+    "COALESCE(SUM(COALESCE(finished_at, updated_at) >= ?), 0) "
+    "FROM agent_tasks WHERE user_id = ? AND workspace_id = ? GROUP BY status"
+)
+_SQL_LAST_RUN = (
+    f"SELECT {_SQL_RUN_COLUMNS} FROM agent_runs "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1"
+)
+_SQL_OLDEST_RUN = "SELECT MIN(started_at) FROM agent_runs WHERE user_id = ? AND workspace_id = ?"
 _SQL_ALL_RUNS = (
     f"SELECT {_SQL_RUN_COLUMNS} FROM agent_runs "  # noqa: S608 - constants only
     "WHERE user_id = ? AND workspace_id = ? AND (? IS NULL OR agent_id = ?) "
@@ -1573,6 +1610,33 @@ class SQLiteAgentStore:
             for name in agents
         )
 
+    def overview(self, scope: Scope, *, now: datetime | None = None) -> QueueOverview:
+        """The queue as counts, and the run that started last: what
+        ``vanthor status`` shows. Reads only, and decides nothing. ``now``
+        is the moment the caller's whole screen is drawn for."""
+        key = (scope.user_id, scope.workspace_id)
+        now = self._clock() if now is None else now
+        moment = _stamp(now)
+        today = _stamp(now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0))
+        with self._database.transaction(write=False) as connection:
+            readable_version(self._database, connection)
+            counted = connection.execute(
+                _SQL_OVERVIEW_TASKS, (moment, moment, today, *key)
+            ).fetchall()
+            last = connection.execute(_SQL_LAST_RUN, key).fetchone()
+            (oldest,) = connection.execute(_SQL_OLDEST_RUN, key).fetchone()
+        by_status = {str(row[0]): tuple(int(value) for value in row[1:]) for row in counted}
+        return QueueOverview(
+            tasks=tuple(
+                (status, by_status[status][0]) for status in TASK_STATUSES if status in by_status
+            ),
+            due=by_status.get("queued", (0, 0, 0, 0))[1],
+            lease_expired=by_status.get("running", (0, 0, 0, 0))[2],
+            failed_today=by_status.get("failed", (0, 0, 0, 0))[3],
+            last_run=None if last is None else _run_record(last),
+            oldest_run_at=_optional_moment(oldest, "the start of the oldest stored run"),
+        )
+
     def trends(
         self,
         scope: Scope,
@@ -1628,10 +1692,11 @@ class SQLiteAgentStore:
 
 def has_agent_tables(path: Path) -> bool:
     """Whether the database at ``path`` exists and has the agents' tables.
-    Changes nothing: a reader treats a missing or older database as empty."""
+    Changes nothing, and can't: the file is opened for reading only (ADR-0024,
+    decision 63). A reader treats a missing or older database as empty."""
     if not path.is_file():
         return False
-    database = SQLiteDatabase(path, label="agent database")
+    database = SQLiteDatabase(path, label="agent database", read_only=True)
     with database.transaction(write=False) as connection:
         return connection.execute(_SQL_TABLE_EXISTS, ("agent_tasks",)).fetchone() is not None
 

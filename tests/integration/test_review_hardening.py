@@ -474,12 +474,17 @@ def test_a_cut_stream_with_no_usage_makes_a_priced_run_unknown_and_trips_max_cos
     assert first.cost.total is None
     assert first.cost.unknown[0].unknown_reason == "usage_missing"
 
-    second = runtime_for(ScriptedMockProvider(retried), stream=True, limits=limits).run_sync("x")
-    # The retry succeeded, but the cut attempt is not forgotten: with a cost
-    # limit set, a run whose cost can't be known is stopped.
+    provider = ScriptedMockProvider(retried)
+    second = runtime_for(provider, stream=True, limits=limits).run_sync("x")
+    # The cut attempt is not forgotten: with a cost limit set, a run whose
+    # cost can't be known is stopped. Since ADR-0024, decision 47, it is
+    # stopped BEFORE the retry: the cut call may have been billed, and the
+    # retry would be a second billed call under a limit that lost count.
+    # (Until then the retry was sent, answered, and the run stopped after.)
     assert (second.state, second.error_code) == (S.BUDGET_EXHAUSTED, "cost_unknown")
     assert second.cost.total is None
-    assert (second.model_calls, second.ledger.by_model()[0].unmetered_calls) == (1, 1)
+    assert (second.model_calls, second.ledger.by_model()[0].unmetered_calls) == (0, 1)
+    assert len(provider.requests) == 1
 
 
 def test_a_free_model_stays_free_through_a_cut_stream():

@@ -43,7 +43,13 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from vanthor.core.errors import InvalidModelResponse
 from vanthor.core.messages import MAX_TOKEN_COUNT, Message, ToolCall, Usage
 from vanthor.gateway.adapter_support import strict_json_loads
-from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse, StopReason
+from vanthor.gateway.provider import (
+    MAX_ROUTE_LABEL_CHARS,
+    ModelProvider,
+    ModelRequest,
+    ModelResponse,
+    StopReason,
+)
 
 # Text plus tool-call argument characters one response may accumulate. The
 # same order of magnitude as the Ollama adapter's 4 MiB body cap.
@@ -65,10 +71,13 @@ class StreamStart(_Event):
 
     ``model`` falls back to the requested model and ``provider`` to the
     provider that was called, exactly like the fields on ``ModelResponse``.
+    ``route`` is the route of a named chain that answers (``chat/fast``), set
+    by that chain's router and by nothing else (ADR-0024, section 13.4).
     """
 
     model: str | None = None
     provider: str | None = None
+    route: str | None = Field(default=None, max_length=MAX_ROUTE_LABEL_CHARS)
 
 
 class TextDelta(_Event):
@@ -187,6 +196,7 @@ class StreamAccumulator:
         self._stop_reason: StopReason | None = None
         self._model: str | None = None
         self._provider: str | None = None
+        self._route: str | None = None
         self._text: list[str] = []
         self._chars = 0
         # Insertion order is the order the calls were started, which is the
@@ -224,6 +234,11 @@ class StreamAccumulator:
     def provider(self) -> str | None:
         return self._provider
 
+    @property
+    def route(self) -> str | None:
+        """The route of a named chain that is answering, if a chain said so."""
+        return self._route
+
     # ---------------------------------------------------------------- input
     def add(self, event: StreamEvent) -> None:
         if self.stopped:
@@ -238,6 +253,7 @@ class StreamAccumulator:
                 raise InvalidModelResponse("stream started twice")
             self._started = True
             self._model, self._provider = event.model or None, event.provider or None
+            self._route = event.route or None
             return
         if not self._started:
             raise InvalidModelResponse("stream did not begin with a start event")
@@ -318,6 +334,7 @@ class StreamAccumulator:
                 usage=self.usage,
                 model=self.model,
                 provider=self._provider,
+                route=self._route,
             )
         except ValidationError as exc:
             # Events validate themselves, so this takes a provider that built
@@ -368,7 +385,7 @@ def replay_as_stream(
     """
     if chunk_chars is not None and chunk_chars < 1:
         raise ValueError("chunk_chars must be at least 1")
-    yield StreamStart(model=response.model, provider=response.provider)
+    yield StreamStart(model=response.model, provider=response.provider, route=response.route)
     if response.message.text:
         for piece in _pieces(response.message.text, chunk_chars):
             yield TextDelta(text=piece)

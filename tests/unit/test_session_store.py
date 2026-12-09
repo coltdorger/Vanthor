@@ -459,8 +459,18 @@ def test_a_new_database_is_at_the_latest_version(store, db):
     # ADR-0022, slice 3), and the review of an assignment (migration 18,
     # ADR-0022, slice 4), and a linked GitHub repository with the push of a
     # change set (migration 19, ADR-0022, slice 5), and what CI said about
-    # a pushed commit with the fix rounds (migration 20, ADR-0022, slice 6).
+    # a pushed commit with the fix rounds (migration 20, ADR-0022, slice 6),
+    # and the assistant's memory, allow list and hand-offs with the
+    # local-only mark (migration 22, ADR-0024, slice 4).
     assert tables == {
+        "assistant_facts",
+        "assistant_summaries",
+        "assistant_pieces",
+        "assistant_progress",
+        "assistant_vectors",
+        "assistant_targets",
+        "assistant_handoffs",
+        "workspace_marks",
         "forge_checks",
         "forge_rounds",
         "forge_pushes",

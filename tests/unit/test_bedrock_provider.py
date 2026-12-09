@@ -6,12 +6,21 @@ from pydantic import SecretStr
 from tests.conftest import run
 from tests.contract import fake_bedrock
 from tests.contract.fake_http import Reply, ScriptedHttpServer, json_reply
+from vanthor.cli import locality
 from vanthor.config.settings import Settings
 from vanthor.core.errors import ConfigurationError, InvalidModelResponse, ProviderError
 from vanthor.core.messages import Message, ToolCall, ToolResult
 from vanthor.gateway.bedrock import BedrockProvider, default_base_url
-from vanthor.gateway.factory import ProviderConfig, build_provider
+from vanthor.gateway.factory import (
+    ProviderConfig,
+    RouteConfig,
+    build_provider,
+    is_provider_name,
+    provider_name,
+)
 from vanthor.gateway.provider import ModelRequest, StopReason, ToolSpec
+from vanthor.gateway.routing import RoutingProvider
+from vanthor.memory.sqlite_marks import write_local_only
 from vanthor.security.secrets import reserved_variable
 
 KEY = SecretStr(fake_bedrock.FAKE_API_KEY)
@@ -160,3 +169,53 @@ def test_missing_key_and_bad_region_fail_at_startup():
 
 def test_the_key_variable_is_never_handed_to_a_plugin():
     assert reserved_variable("AWS_BEARER_TOKEN_BEDROCK")
+
+
+# ===================================== with v0.8 (ADR-0024), after the merge of PR #98
+def test_bedrock_is_a_provider_name_where_a_name_is_checked():
+    # Settings.provider became a checked string in v0.8 (decisions 25 and 32).
+    assert is_provider_name("bedrock") and provider_name("bedrock") == "bedrock"
+    chat = Settings.from_env({"VANTHOR_CHAT_PROVIDER": "bedrock", "VANTHOR_CHAT_MODEL": MODEL})
+    assert chat.for_chat().provider == "bedrock" and chat.for_chat().model == MODEL
+    with pytest.raises(ConfigurationError, match="anthropic, bedrock, mock, ollama, router"):
+        Settings.from_env({"VANTHOR_PROVIDER": "bedrok"})
+
+
+def test_bedrock_is_a_route_of_a_chain_with_its_own_settings():
+    config = ProviderConfig(
+        provider="route_work",
+        routes=(
+            RouteConfig(provider="bedrock", model=MODEL, name="ergo"),
+            RouteConfig(provider="mock", name="spare"),
+        ),
+        bedrock_api_key=KEY,
+        bedrock_region="us-west-2",
+    )
+    chain = build_provider(config)
+    assert isinstance(chain, RoutingProvider)
+    ergo = chain.routes[0]
+    assert isinstance(ergo.provider, BedrockProvider) and ergo.model == MODEL
+    assert ergo.provider.base_url == default_base_url("us-west-2")
+    # Without the key the chain is not built: found at startup, not at a call.
+    with pytest.raises(ConfigurationError, match="AWS_BEARER_TOKEN_BEDROCK"):
+        build_provider(config.model_copy(update={"bedrock_api_key": None}))
+
+
+def test_bedrock_is_never_on_this_machine(tmp_path):
+    """ADR-0024, section 4.9: hosted always, whatever its endpoint override
+    says. So a workspace marked local-only starts no run with it."""
+    settings = Settings.from_env(
+        {
+            "VANTHOR_PROVIDER": "bedrock",
+            "VANTHOR_MODEL": MODEL,
+            "VANTHOR_BEDROCK_BASE_URL": "http://127.0.0.1:9",
+            "AWS_BEARER_TOKEN_BEDROCK": fake_bedrock.FAKE_API_KEY,
+            "VANTHOR_DB_PATH": str(tmp_path / "vanthor.db"),
+        }
+    )
+    assert not locality.on_this_machine(settings)
+    assert locality.provider_refusal(settings) == ""  # not marked: nothing to refuse
+    assert write_local_only(settings.database_path(), settings.scope(), True, actor="test")
+    refusal = locality.provider_refusal(settings)
+    assert "marked local-only" in refusal and "the provider bedrock" in refusal
+    assert "Nothing was sent" in refusal

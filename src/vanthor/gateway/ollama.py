@@ -80,6 +80,11 @@ from vanthor.gateway.streaming import (
 # some systems (notably Windows) "localhost" tries IPv6 first and stalls.
 DEFAULT_BASE_URL = "http://127.0.0.1:11434"
 DEFAULT_TIMEOUT_SECONDS = 60.0
+# How long connecting may take, inside the timeout above. A host that drops
+# every packet never answers a connection attempt, and while ``connect()``
+# blocks there is no socket yet that the caller could shut down: this is how
+# long such a thread lives (issue #107, ADR-0024 decision 39).
+DEFAULT_CONNECT_TIMEOUT_SECONDS = 10.0
 # A chat response is a few kilobytes. The cap exists so a broken or hostile
 # server cannot make the harness buffer an unbounded body.
 DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -194,6 +199,7 @@ class OllamaProvider:
         *,
         base_url: str = DEFAULT_BASE_URL,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        connect_timeout_seconds: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
         id_factory: Callable[[], str] = new_tool_call_id,
     ) -> None:
@@ -203,6 +209,8 @@ class OllamaProvider:
             raise ConfigurationError(f"invalid Ollama base URL: {exc}") from exc
         if timeout_seconds <= 0:
             raise ConfigurationError("the Ollama timeout must be greater than zero")
+        if connect_timeout_seconds <= 0:
+            raise ConfigurationError("the Ollama connect timeout must be greater than zero")
         if max_response_bytes <= 0:
             raise ConfigurationError("the Ollama response size cap must be greater than zero")
         parts = urlsplit(f"{self._base_url}/api/chat")
@@ -211,6 +219,8 @@ class OllamaProvider:
         # trust store.
         self._tls = ssl.create_default_context() if parts.scheme == "https" else None
         self._timeout = float(timeout_seconds)
+        # Never more than the whole call's timeout.
+        self._connect_timeout = min(float(connect_timeout_seconds), self._timeout)
         self._max_response_bytes = max_response_bytes
         self._id_factory = id_factory
 
@@ -426,16 +436,22 @@ class OllamaProvider:
         connection: http.client.HTTPConnection
         if self._tls is not None:
             connection = http.client.HTTPSConnection(
-                self._host, self._port, timeout=self._timeout, context=self._tls
+                self._host, self._port, timeout=self._connect_timeout, context=self._tls
             )
         else:
-            connection = http.client.HTTPConnection(self._host, self._port, timeout=self._timeout)
+            connection = http.client.HTTPConnection(
+                self._host, self._port, timeout=self._connect_timeout
+            )
         # Until the request is on the wire a failure means no work was done.
         # After that the server may have generated (and a paid one billed)
         # an answer nobody received.
-        sent = False
+        connected = sent = False
         try:
             connection.connect()
+            connected = True
+            # Connecting had its own, shorter bound. From here each read has
+            # the call's timeout, as before.
+            connection.sock.settimeout(self._timeout)
             if not call.attach(connection.sock):
                 raise ProviderError("the ollama call was abandoned before it was sent")
             connection.request(
@@ -460,7 +476,7 @@ class OllamaProvider:
             raise
         except (OSError, http.client.HTTPException) as exc:
             # Timeouts, refused and reset connections are all OSError.
-            raise self._transport_error(exc, sent=sent) from exc
+            raise self._transport_error(exc, connected=connected, sent=sent) from exc
         finally:
             call.detach()
             # The handle may already be closed by abort() (Windows path).
@@ -520,7 +536,9 @@ class OllamaProvider:
             message += " (is the model pulled? try `ollama pull <model>`)"
         return ProviderError(message, retryable=is_retryable_status(status))
 
-    def _transport_error(self, exc: Exception, *, sent: bool) -> ProviderError:
+    def _transport_error(
+        self, exc: Exception, *, sent: bool, connected: bool = True
+    ) -> ProviderError:
         if isinstance(exc, ssl.SSLCertVerificationError):
             # A certificate problem does not fix itself between attempts.
             return ProviderError(
@@ -535,6 +553,12 @@ class OllamaProvider:
                 unmetered=True,
             )
         if isinstance(exc, TimeoutError):
+            if not connected:
+                return ProviderError(
+                    f"cannot connect to ollama at {self._base_url}: no answer to the "
+                    f"connection attempt within {self._connect_timeout:g}s. Is Ollama running?",
+                    retryable=True,
+                )
             return ProviderError(
                 f"ollama request timed out after {self._timeout:g}s",
                 retryable=True,

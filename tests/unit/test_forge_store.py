@@ -859,7 +859,7 @@ def test_a_store_that_only_looks_writes_nothing_and_creates_nothing(store, db, t
 def test_a_look_at_a_version_14_database_finds_no_forge_and_changes_nothing(db, monkeypatch, clock):
     """The decision migration 15 owed (ADR-0022, section 15.6): a version
     14 database is read as it is."""
-    assert LATEST_VERSION == 20 and FORGE_VERSION == 15
+    assert LATEST_VERSION == 23 and FORGE_VERSION == 15
     assert {14, 15} <= READABLE_VERSIONS
     with monkeypatch.context() as patch:
         patch.setattr("vanthor.memory.sqlite.MIGRATIONS", MIGRATIONS[:14])

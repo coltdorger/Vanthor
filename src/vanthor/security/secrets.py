@@ -97,6 +97,11 @@ MIN_SECRET_CHARS = 8
 # removed from everything a run stores** (:func:`harness_tokens`), whether
 # or not anything was ever pushed.
 HARNESS_TOKEN_VARIABLE = re.compile(r"VANTHOR_[A-Z0-9_]{1,48}_TOKEN")
+# The same for the key of an OpenAI-compatible endpoint (ADR-0024, section
+# 4.4): a person names such a variable in the endpoints file, the harness
+# reads it when it builds the provider, and its value is removed from
+# everything a run stores, whether or not this run used that endpoint.
+HARNESS_KEY_VARIABLE = re.compile(r"VANTHOR_[A-Z0-9_]{1,48}_API_KEY")
 
 
 def harness_tokens(environ: Mapping[str, str]) -> frozenset[str]:
@@ -106,7 +111,10 @@ def harness_tokens(environ: Mapping[str, str]) -> frozenset[str]:
     return frozenset(
         value
         for name, value in environ.items()
-        if HARNESS_TOKEN_VARIABLE.fullmatch(name) is not None
+        if (
+            HARNESS_TOKEN_VARIABLE.fullmatch(name) is not None
+            or HARNESS_KEY_VARIABLE.fullmatch(name) is not None
+        )
         and MIN_SECRET_CHARS <= len(value) <= MAX_SECRET_CHARS
     )
 

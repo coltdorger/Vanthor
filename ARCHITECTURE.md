@@ -162,6 +162,33 @@ passes the same contract suite. Its rules are declared, not learned:
 The response's `provider` and `model` fields say who answered, and they appear in the
 `model.responded` event. A failed route is named in the `model.retry` event.
 
+**Named chains (ADR-0024, section 13 and 16).** A routes file may name several ordered lists
+under `"chains"`. Each is the same `RoutingProvider` with a name: the chain `chat` is the
+provider `route_chat`, built by the factory from that chain's routes, and usable wherever a
+provider is named (`VANTHOR_PROVIDER`, `--provider`, an agent's stored provider, and
+`VANTHOR_CHAT_PROVIDER` for the assistant of slice 4). A chain adds two things and no state:
+
+- **A label.** `ModelResponse.route` and `StreamStart.route` say `CHAIN/ROUTE`. The runtime
+  hands it to accounting, the usage ledger stores it (`usage_models.route`, migration 21), and
+  `vanthor usage --by route` reads it. Nothing that decides reads it. The line's key is still
+  provider and model: two routes with the same pair are one line, labelled `chat/*`.
+- **A bound on the first event of a stream** (`VANTHOR_FIRST_EVENT_SECONDS`). One timer around
+  the router's wait for the route's first event. Past it the route is left with a retryable,
+  unmetered `ProviderError`, and the runtime's next attempt is the next route. Not applied to a
+  route that can't stream, to the unnamed router, or to a provider called directly.
+
+A chain can't contain a chain, and it is judged hosted as a whole for decision 5 of ADR-0022.
+
+After the review (ADR-0024, section 16.1): the router always writes the label, also when it
+is none, and the runtime keeps a label only when the provider it calls is a chain and the label
+is that chain's (`AgentRuntime._own_route`), so no provider outside a chain can choose what the
+ledger files its answer under. A chain's call that was lost without saying who had been asked
+is filed under the route it went to: the runtime asks `RoutingProvider.asked(request)`, which
+can answer because selection keeps no state. The routes file is read with repeated keys refused
+and with every chain's route names checked. `vanthor usage` reads through `read_report`, which
+opens the database for reading only and migrates nothing. Attempts wrap around
+(`eligible[(attempt - 1) % len(eligible)]`): a chain of one route has no fallback.
+
 ### 4.2 Usage and cost accounting (ADR-0012)
 
 ```text
@@ -243,6 +270,42 @@ A hosted provider brings two things the local ones don't: a vendor SDK and a cre
 - **Streaming** maps the SDK's raw events onto the stream events of section 4.3 and uses the same
   accumulator as every other provider. Tool-call events are held until the stop reason is known.
 - **Not yet:** extended thinking (reasoning blocks are dropped), prompt caching, images.
+
+### 4.5 OpenAI-compatible endpoints (ADR-0024, sections 4 and 17)
+
+`gateway/openai_compat.py` is one adapter for every host that accepts
+`POST {base}/chat/completions` in the common shape, and for servers a person runs. It is
+written on `http.client`: no SDK, so no dependency, no redirect followed and no proxy
+variable read.
+
+- **An endpoint has a name, and the name is the provider.** `VANTHOR_ENDPOINTS_FILE`
+  lists them, and the endpoint `openrouter` is the provider `compat_openrouter`: the key
+  of its prices and of its ledger lines, and what a route or an agent names. There is no
+  default address.
+- **The file names the variable of a key, never the key.** `cli/endpoints.py` reads the
+  value when the provider is built and hands it over as a `SecretStr`. The worker reads
+  the environment only.
+- **One request, one deadline** (`gateway/transport.py`). A socket timeout bounds each
+  read, so a host that drips bytes never times out. Here every read is given only the
+  time that is left, and connecting has a shorter bound of its own.
+- **`stream()` is a translator and nothing more.** It turns server-sent events into the
+  seven events of 4.3 and parses no tool arguments: the one accumulator joins and parses
+  them at the call's end, as for every provider. `StreamStart` comes at the first line of
+  the body, so a chain's first-event bound (4.1) asks "is this host alive". `StreamStop`
+  comes at `[DONE]`, after the usage. An endpoint with `"stream": false` is a class
+  without `stream()`, and the runtime and the router fall back by themselves.
+- **Hosted, always, for an engineering assignment** (section 12.2): also an endpoint on
+  this machine, until decision 6 of ADR-0024 is confirmed.
+- **An endpoint may have its own output cap and deadline** (`max_output_tokens`,
+  `timeout_seconds` in the endpoints file), for a model that reasons before it answers.
+  The adapter says which cap it sent, and the runtime counts a lost call's worst case
+  with that number (`gateway.routing.output_token_cap`).
+- **Review fixes that are rules now** (ADR-0024, section 17.1). No tool of an answer cut
+  at the output limit runs: the adapter refuses `length` with a tool call, and the
+  runtime ends every `MAX_TOKENS` response as `output_truncated`, for all providers.
+  Under a spending limit, a call that failed after it was sent is not retried: it may
+  have been billed, and the run ends as `cost_unknown` before a second request. An error
+  of the adapter chains no other exception, because those keep the text they refused.
 
 ## 5. Security model (summary; see [SECURITY.md](SECURITY.md) and ADR-0008)
 
@@ -1074,9 +1137,34 @@ vanthor forge push ID       12.3, with one more commit: parent = the commit push
   the push. Their rows are written again, not added (ADR-0022, decision 134), which
   is why migration 20 only adds `forge_checks` and `forge_rounds`.
 
+### 12.5 The operator view (ADR-0024, sections 7 and 18)
+
+```text
+vanthor status | vanthor inbox          cli/status.py: constructs no store, writes nothing
+  ├─ cli/worker.read_store ─► SQLiteAgentStore(read_only).overview / list_agents / list_tasks
+  ├─ memory/sqlite_usage    ─► read_status, read_report, read_chain_use, read_agent_periods
+  ├─ memory/sqlite_overview ─► read_schema_version, read_workspaces (--all-workspaces)
+  └─ handed in by cli/main.py:  cli/forge.waiting, cli/proposals.waiting
+                                (each opens its own store for reading only),
+                                and the stop command's question (one lstat)
+```
+
+Every arrow is a database opened with `read_only=True`: SQLite opens the file itself for
+reading only (`mode=ro` in a URI, with `PRAGMA query_only` on top, and no `prepare`;
+decision 63). Nothing is created or migrated, an older file is read at its version, and
+tests compare the file's bytes before and after for each schema version, beside a
+journal a crashed writer left and beside a write-ahead log. After a writer stopped
+mid-write a look fails and says so: `recover` in `memory/sqlite.py` repairs, and the
+worker calls it before its first look. The view decides
+nothing: the inbox names the command that shows a thing and the commands that answer it.
+It prints counts, IDs and what a person typed, never a model's text. Nothing listens
+(decision 7), and `--json` is what a later reader would read. The "routes used" line
+counts runs that have usage lines of more than one route of a chain: a count of runs, and
+a lower bound (decisions 56 and 67).
+
 ## 13. Deliberately not built yet
 
-More hosted providers (OpenAI), extended thinking, prompt caching and image input for the Anthropic
+More hosted providers (Bedrock is ADR-0023, on its own branch), extended thinking, prompt caching and image input for the Anthropic
 adapter (ADR-0014 section 7), retry backoff, an async HTTP client for Ollama streaming, a PostgreSQL store for sessions and knowledge, a vector index (retrieval scans every stored vector), ingestion of PDF, HTML or code, retrieval that uses the conversation as well as the objective, a knowledge tool the model can call, summarizing or
 compacting old history, session and knowledge retention and encryption at rest,
 an HTTP API, sandboxed code execution, spending limits

@@ -1038,6 +1038,16 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
         # commit, and the fix rounds of an assignment.
         "forge_checks",
         "forge_rounds",
+        # And migration 22 (ADR-0024, slice 4): the assistant's memory, its
+        # allow list and hand-offs, and the local-only mark.
+        "assistant_facts",
+        "assistant_summaries",
+        "assistant_pieces",
+        "assistant_progress",
+        "assistant_vectors",
+        "assistant_targets",
+        "assistant_handoffs",
+        "workspace_marks",
     ):
         connection.execute(f"DROP TABLE {table}")
     # And migration 10's column on the ledger, so that this is a version 6
@@ -1050,6 +1060,8 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
     # And migration 18's (ADR-0022, slice 4): the assignment of a row.
     connection.execute("DROP INDEX usage_runs_by_assignment")
     connection.execute("ALTER TABLE usage_runs DROP COLUMN assignment_id")
+    # And migration 21's (ADR-0024, section 13.4): the route of a usage line.
+    connection.execute("ALTER TABLE usage_models DROP COLUMN route")
     connection.execute("PRAGMA user_version = 6")
     connection.commit()
     connection.close()

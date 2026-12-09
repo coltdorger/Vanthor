@@ -17,7 +17,7 @@ import argparse
 import json
 from typing import TextIO
 
-from vanthor.cli import security
+from vanthor.cli import locality, security
 from vanthor.cli.approval import confirm
 from vanthor.config.settings import Settings, env_name
 from vanthor.core.errors import PluginError, StorageError
@@ -25,6 +25,7 @@ from vanthor.memory.agents import BUILTIN_ORIGIN
 from vanthor.memory.audit import POLICY_CHANGED
 from vanthor.memory.delegation import DELEGATE_TOOL
 from vanthor.memory.forge import FILE_TOOLS, WRITE_TOOL
+from vanthor.memory.sqlite_marks import write_local_only
 from vanthor.observability.events import terminal_safe
 from vanthor.plugins import discover
 from vanthor.security.workspace import ToolRule, WorkspacePolicy
@@ -55,6 +56,22 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
             action="store_true",
             help="confirm without being asked (needed when there is no terminal)",
         )
+    providers = actions.add_parser(
+        "providers",
+        help="where this workspace's content may be sent: any provider, or only a model "
+        "on this machine",
+    )
+    providers.add_argument(
+        "mode",
+        choices=("show", "local-only", "any"),
+        help="show: what is stored. local-only: refuse every run, chat and embedding that "
+        "is not the mock provider or Ollama on this machine. any: clear that mark",
+    )
+    providers.add_argument(
+        "--yes",
+        action="store_true",
+        help="confirm clearing the mark without being asked (needed when there is no terminal)",
+    )
 
 
 def run(
@@ -63,6 +80,8 @@ def run(
     try:
         if args.action == "show":
             return _show(args, settings, out)
+        if args.action == "providers":
+            return _providers(args, settings, out, err, stdin)
         return _change(args, settings, out, err, stdin)
     except (StorageError, PluginError) as exc:
         print(terminal_safe(f"error: {exc.message}"), file=err)
@@ -119,6 +138,71 @@ def _show(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
         print(terminal_safe(f"  {name:<24} {grant.version:<12} {capabilities}"), file=out)
     if not document.plugins:
         print("  (none)", file=out)
+    return EXIT_OK
+
+
+def _providers(
+    args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
+) -> int:
+    """The local-only mark of this workspace (ADR-0024, section 9.4).
+
+    Setting it narrows, so it is not asked about. Clearing it widens where
+    a conversation and a workspace's knowledge may go, so it is confirmed:
+    typed on a terminal, or ``--yes`` where there is none. Both are audited
+    in the write that changes the row. No setting and no model can do
+    either."""
+    scope, path = settings.scope(), settings.database_path()
+    marked = locality.is_local_only(settings)
+    if args.mode == "show":
+        if marked:
+            print(terminal_safe(f"Providers for {scope}: local-only."), file=out)
+            print(
+                "  Runs, the assistant and embeddings are refused unless the model is the "
+                "mock provider or Ollama at a loopback address. `vanthor policy providers "
+                "any` clears it.",
+                file=out,
+            )
+        else:
+            print(terminal_safe(f"Providers for {scope}: any."), file=out)
+            print(
+                "  A run uses whatever provider it is configured with. `vanthor policy "
+                "providers local-only` keeps this workspace's content on this machine.",
+                file=out,
+            )
+        return EXIT_OK
+    wanted = args.mode == "local-only"
+    if wanted == marked:
+        print(
+            terminal_safe(f"Nothing to change: {scope} is already {args.mode}."),
+            file=out,
+        )
+        return EXIT_OK
+    method = "not_required"
+    if not wanted:
+        approved, method = confirm(
+            f"Clear the local-only mark of {scope}? Its conversations, knowledge and tasks "
+            "may then be sent to whatever provider a run is configured with.",
+            stdin=stdin,
+            err=err,
+            assume_yes=args.yes,
+        )
+        if not approved:
+            reason = (
+                "there is no terminal to ask on: use --yes to confirm"
+                if method == "non_interactive"
+                else "not confirmed"
+            )
+            print(f"Nothing was changed ({reason}).", file=err)
+            return EXIT_FAILED
+    write_local_only(path, scope, wanted, actor=security.actor())
+    print(terminal_safe(f"Providers for {scope}: {args.mode}."), file=out)
+    if wanted:
+        print(
+            "  From now on nothing in this workspace starts with a model that is not on "
+            "this machine. What was sent before the mark can't be taken back. VANTHOR "
+            "can't see a local server that itself forwards to a hosted model.",
+            file=out,
+        )
     return EXIT_OK
 
 

@@ -717,12 +717,18 @@ def test_the_environment_is_read_for_secrets_in_exactly_one_place():
     # moment of a push (section 8: "read in cli/forge.py only").
     # tests/security/test_forge_push_gate.py holds that it is one read, in
     # one function, and that no run is handed the value.
+    # And one since ADR-0024 slice 1: `cli/endpoints.py` reads the one
+    # variable an endpoints file names for an endpoint's key, at the moment
+    # a provider is built (section 4.4: "read in one function, in cli/").
+    # tests/security/test_compat_gate.py holds that it is one read, in one
+    # function, and who may also be given a line of .env.
     assert readers == {
         "config/paths.py",
         "config/settings.py",
         "cli/main.py",
         "cli/secrets.py",
         "cli/forge.py",
+        "cli/endpoints.py",
     }
     example = Path(__file__).resolve().parents[2] / "examples" / "plugins"
     for path in example.rglob("*.py"):

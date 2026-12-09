@@ -82,8 +82,11 @@ uv run vanthor run "Calculate 25 multiplied by 17"   # smoke test
 ```
 src/vanthor/
   core/           messages, errors: shared primitives with no internal deps
-  gateway/        provider interface, adapters (mock, Ollama, Anthropic; OpenAI later), the factory,
-                  streaming, model routing, usage and cost accounting, the embedding client
+  gateway/        provider interface, adapters (mock, Ollama, Anthropic, Bedrock,
+                  and the OpenAI-compatible one for named endpoints), the factory, the transport
+                  with one deadline per request,
+                  streaming, model routing (the router, and named chains by purpose),
+                  usage and cost accounting, the embedding client
   tools/          Tool definition, registry, validation/execution, builtin/ tools
   security/       permission policies, per-workspace policy documents, approvals and the
                   secrets broker (Sentinel)
@@ -91,17 +94,25 @@ src/vanthor/
                   process an enabled plugin's code runs in (ADR-0019). The only place that
                   imports a module by a configured name, and the only place that starts a
                   process, both only for a plugin a person enabled
-  context/        context assembly: what the model sees, and the context budget
+  context/        context assembly: what the model sees, and the context budget.
+                  `assistant.py`: the layered request of one `vanthor chat` turn
+                  (ADR-0024, section 19)
   memory/         durable sessions, project knowledge, workspace policies, the audit log,
                   budgets and the usage ledger, registered agents, their task queue,
                   their schedules and triggers, the stored event log of their runs,
-                  retention (what a prune removes), delegations between agents,
-                  proposals of knowledge with the conflicts between answers, and
-                  registered repositories with their assignments (ADR-0022):
+                  retention (what a prune removes), the two whole-file looks of the
+                  operator view (`sqlite_overview.py`), delegations between agents,
+                  proposals of knowledge with the conflicts between answers,
+                  registered repositories with their assignments (ADR-0022), and the
+                  assistant's memory (`assistant.py`, `sqlite_assistant.py`,
+                  `recall.py`) with the local-only mark (`sqlite_marks.py`):
                   the storage protocols, their SQLite adapters (sqlite.py is the only module
                   that may import sqlite3), chunking and retrieval
   agents/         what one agent can do with another: the `delegate` tool, built for one
-                  claimed task (ADR-0021). The store it calls is in memory/
+                  claimed task (ADR-0021). The store it calls is in memory/.
+                  `assistant.py`: the two tools of `vanthor chat` (`remember`,
+                  `hand_off`), built for one turn. `external.py`: the bridge to an
+                  external agent, and the fakes that are all v0.8 has of one
   forge/          engineering assignments (ADR-0022): reading which commit a registered
                   checkout is at, from the plain files under `.git`. The file tools
                   of one assignment (called only by cli/forge_run.py, and only where
@@ -118,9 +129,11 @@ src/vanthor/
   runtime/        execution record, state machine, the agent loop (Core)
   observability/  structured events and sinks
   config/         validated settings from VANTHOR_* env vars
-  cli/            the `vanthor` command, and the worker that runs queued tasks and
+  cli/            the `vanthor` command, the worker that runs queued tasks and
                   queues what schedules owe (`vanthor agents run-due`, `agents work`,
-                  ADR-0020)
+                  ADR-0020), the operator view that only looks (`vanthor status`,
+                  `vanthor inbox`, ADR-0024 section 18), and the assistant
+                  (`vanthor chat`, `vanthor memory`, ADR-0024 section 19)
 tests/unit | integration | security | contract (every provider must pass tests/contract)
 ```
 
@@ -177,7 +190,8 @@ in: it does not import `security`. What a run writes outside the database
 its store with `read_only=True`: such a
 store migrates nothing and can't write, and a command that changes something opens the
 writing store only after its checks and its question. This is a rule of the `agents`
-commands: `budget show` still migrates the database it reads (issue #66). Only `cli/prune.py` prunes, and only
+commands: `budget show` still migrates the database it reads (issue #66), while `usage`
+reads through `read_report` and migrates nothing (ADR-0024, decision 29). Only `cli/prune.py` prunes, and only
 `memory/sqlite_retention.py` has a `DELETE` for a task, a run or a stored event: each repeats
 the finished statuses in its own `WHERE`, none names the audit log or the usage ledger, and the
 audit record is appended in the same transaction. The worker never prunes. An agent's budget
@@ -359,9 +373,10 @@ stored while it was on (an agent's file tools, a policy rule) is tolerated and m
 refused and not deleted (decision 70). A task is a stage's task only because
 `forge_stages` names its ID: never decide it from an objective, an agent or an argument.
 A stage's task is queued only by the write that approves (`approve(start=True)`,
-`approve_plan`), with the queue's own `insert_task`: this is the one place outside
-`cli/agents.py` that queues a task for a person, and it adds no harness-queued kind of
-task. A stage's run is shown the file tools and no other tool (not `delegate`, not a
+`approve_plan`), with the queue's own `insert_task`: this is one of the two places outside
+`cli/agents.py` that queue a task for a person (the other, a named exception, is
+`hand_off` in `cli/chat.py` after a yes at the terminal: ADR-0024, founder decision 17),
+and it adds no harness-queued kind of task. A stage's run is shown the file tools and no other tool (not `delegate`, not a
 plugin's), and no stage runs beside a plugin's tool with one of the four names
 (`tool_name_taken`; `plugins enable` refuses such a manifest). **Before each run of
 either stage the checkout's commit is read again**, read-only, and `check_base` marks the
@@ -495,7 +510,8 @@ function (`_token_source` in `cli/forge.py`), called once by `forge push` and on
 `forge sync`, and by nothing else: from the
 process environment, else from the one line of `.env` in the working directory that
 `config/envfile.read_variable` reads by hand (never a loader, never expanded, never from
-inside a checkout; `cli/forge.py` is its only caller). Never put the token, or anything
+inside a checkout; `cli/forge.py` is one of its two callers, the other is
+`_key_source` in `cli/endpoints.py`, below). Never put the token, or anything
 derived from it, into a row, an audit record, an event, a log, an exception or anything
 printed; every line `_push` prints goes through a redaction that knows it, and a new
 line must too. The order in `_push` is the rule: the checks, the question, the store's
@@ -515,6 +531,160 @@ the client checks the token's shape itself; and **the worker never reads `.env` 
 `forge_remotes`** (decision 123). Migration 19 added `forge_remotes` and `forge_pushes`
 (no column for a token), and a version 18 database is read as it is by a store that only
 looks: whoever adds migration 20 decides again.
+
+Routes by purpose (ADR-0024, sections 13 and 16): a named chain of the routes file is
+the provider `route_NAME`, built only by `gateway/factory.py` as a `RoutingProvider`
+with a name. **The router keeps no state between calls**: no circuit breaker, no memory
+of which host failed, nothing assigned to `self` outside `__init__`
+(`tests/security/test_routes_gate.py`). It moves on only when the runtime retries, and
+the runtime retries only after a *retryable* `ProviderError`: never make a refusal, a
+wrong key or an answer that can't be mapped retryable to reach a second host. **A chain
+is hosted, whatever its routes are**: `provider_refusal` has no branch for a chain and
+must not get one, and a chain can't contain a chain. **The route label
+(`ModelResponse.route`, `usage_models.route`) is for reports**: only a chain's router
+stamps it, from the names in the file, and nothing that decides (a policy, a
+reservation, a limit, the queue, Forge) may read it. The router always writes it, also
+when it is none, and the runtime keeps one only from its own chain (`_own_route`, asked in
+`_account`): never hand a response's `route` to the ledger past that function (decision
+26). The ledger's key stays provider and model. The bound on a stream's first event (`VANTHOR_FIRST_EVENT_SECONDS`) is one
+timer in the router, for chains only, and a route left by it is **unmetered, never
+free**: changing that is decision 24 of ADR-0024, the founder's. An adapter that
+streams must yield `StreamStart` at the host's first sign of life (decision 18).
+Migration 21 added `usage_models.route`, and a version 20 database is read as it is by
+a store that only looks. Migration 22 added the assistant's tables and
+`workspace_marks` and changed no column, so a version 21 database is read as it is too
+(decision 83). Migration 23 added two columns to the assistant's tables (the anchor of a
+summary mark, the role of a recalled piece), and a version 22 database is read as it is
+(decision 95: the assistant's looking store reads it without them): whoever adds
+migration 24 decides again.
+
+The OpenAI-compatible adapter (ADR-0024, sections 4 and 17): an endpoint of the
+endpoints file (`VANTHOR_ENDPOINTS_FILE`) is the provider `compat_NAME`, built only by
+`gateway/factory.py`. **There is no default address, and the default provider stays the
+mock**: never add a built-in base URL, and never let a missing file or name fall back to
+one. **The file holds no key**, only the name of a variable (`key_env`, shaped
+`VANTHOR_<NAME>_API_KEY`), and `load_endpoints` refuses a file that seems to hold one
+without quoting anything its author wrote, a value or the name of an unknown field
+(decisions 34 and 50): an endpoint has seven fields (`name`, `base_url`, `key_env`,
+`stream`, since decision 48 the two numbers `max_output_tokens` and
+`timeout_seconds`, and since decision 72 `proxy`), and an eighth is an ADR. An adapter that sends an output cap of its
+own says so (`max_output_tokens`, read by `gateway.routing.output_token_cap`): the
+runtime's worst case for a lost call must never be lower than what was sent.
+**A key's value is read in one function** (`_key_source` in `cli/endpoints.py`): from
+the environment for every command, and from the one line of `.env` only where a person
+typed the command (`dot_env=True`, passed by `vanthor run` and by nothing else). **The
+worker reads the environment only** (`_open_background_run` passes `dot_env=False`;
+`cli/worker.py` names nothing of this). The key is a `SecretStr`, goes into the
+`Authorization` header and nowhere else, is scrubbed from host text before that text is
+quoted (`_scrub`), and its value is removed from everything a run stores
+(`HARNESS_KEY_VARIABLE`, and `stored_text_secrets(..., endpoint_keys)` for one that came
+from `.env`). **The adapter is written on `http.client`**: no `urllib.request`, no SDK,
+no redirect followed, no proxy variable read (`tests/security/test_compat_gate.py`). The
+one proxy is the `http://HOST:PORT` an endpoint names (decision 72): a CONNECT tunnel,
+only for an `https://` endpoint on another machine, so TLS and the certificate check
+stay with the host.
+**One request has one deadline** (`gateway/transport.py`: every read gets only what is
+left), and connecting has a shorter bound of its own (decision 39). **Model output is
+refused, never repaired**: tool arguments are a JSON object or an
+`InvalidModelResponse`, in `complete()` and in the accumulator alike, and `stream()`
+parses no fragment and yields `StreamStop` only at `[DONE]` after a `finish_reason`.
+A new leniency toward a host (decision 38 lists the few there are, decision 49 added a
+repeated `finish_reason`) is written into the ADR with its reason. **An answer cut at
+the output limit runs no tool** (decision 46): the adapter refuses `length` with a tool
+call, and the runtime ends any `MAX_TOKENS` response as `output_truncated` before a call
+of it reaches the policy, for every provider. **Under a spending limit a call that may
+have been billed is never retried** (decision 47, `_refuse_blind_retry` in
+`runtime/agent.py`): never move that check behind the retry. **An error of the adapter
+chains nothing** (decision 52): raise it after the `except` block, not inside one, because
+a `JSONDecodeError`, a `ValidationError` and an `http.client` error each keep the text
+they were raised about. `http://` is accepted only for an address written as this machine
+(`LOOPBACK_HOSTS`, held equal to `LOCAL_HOSTS` by a test), and for such an address the
+adapter checks the connected peer before it sends. **Every endpoint is hosted for
+decision 5 of ADR-0022, also one at a loopback address**: `provider_refusal` has no
+branch for an endpoint and gets one only in a commit that names the founder's decision 6
+of ADR-0024.
+
+The operator view (ADR-0024, sections 7 and 18): **`vanthor status` and `vanthor inbox`
+only look.** `cli/status.py` constructs no store, opens none that writes or migrates, and
+calls nothing that changes an agent, a task, a budget, a proposal, an assignment or the
+stop file: every reader it uses opens the database with `read_only=True`, an older
+database is read at the version it has, and the file is the same bytes afterwards (tested
+per schema version). **`read_only=True` means SQLite opened the file for reading only**
+(`mode=ro` in a URI, decision 63), not a read-write connection with `PRAGMA query_only`:
+that one still rolls a crashed writer's journal back, checkpoints a write-ahead log and
+creates a missing file. Never open a database for a look in any other way, and that
+includes `has_agent_tables` and `has_forge_tables`. After a writer stopped mid-write a
+look fails and says so, and does not repair: `recover` in `memory/sqlite.py` does, and
+only the worker calls it, before its first look. A second caller is a command that
+writes anyway, never one that only looks. **It never gets an option or a sub-command that decides**: no
+`--yes`, no "approve all", no retry. The inbox names the command that shows a thing and
+the commands that answer it, and runs none. **It imports neither the Forge store nor the
+proposal store**: what waits at a gate is said by the command that owns the gate (a
+function `waiting` in `cli/forge.py` and in `cli/proposals.py`, handed over by
+`cli/main.py`), and a new gate does the same. It is handed the stop command's question
+the same way and never names the stop file's path: **neither in its source nor in what
+it prints**. The answer's words hold the path, so the view uses only whether there is an
+answer, and points to `vanthor stop --status` (decision 70). A command in an `answer:`
+line is put together only from an ID that matches `IDENTIFIER_PATTERN` (decision 71). `memory/sqlite_overview.py` holds the
+only statements in `memory/` scoped to a user and not to a workspace: they return
+workspace names for `--all-workspaces` and nothing else, and no other statement may join
+them without an ADR. **No text a model wrote is printed**: not
+an objective (a delegated task's is a model's), an answer, an error message, a plan or a
+proposal's text, only counts, IDs and what a person typed, through `terminal_safe`.
+**Nothing listens** (decision 7): no socket, no server, no page, and `--json` is the seam.
+The "routes used" count (`read_chain_use`) is one more report of the route label and has
+one caller. It is not called a failover count, because it misses runs that moved on
+(decisions 56 and 67). What a later slice builds (the worker's last-seen mark, the last backup, approval
+requests) is named on the screen under "not yet": take a line from there when you build
+it. `tests/security/test_status_gate.py` pins all of this.
+
+The assistant (ADR-0024, sections 14 and 19; founder decisions 13 and 17): `vanthor
+chat` is a run like `vanthor run --session`, built by `_open_chat_run` from the same
+functions, with `ChatContextBuilder` in place of the plain builder. **Don't give it a
+loop of its own, and don't change the runtime for it** beyond `extra_messages`.
+**Only `cli/chat.py` and `cli/memory.py` open the assistant's store**, and the worker,
+`cli/agents.py`, Forge and `vanthor run` name nothing of it: a background agent still has
+no memory, and a Forge stage's answer never enters the conversation (a report is taken
+only from the task a hand-off queued). **Remembered text is data**: it goes in a user
+message between delimiters with a token chosen for that request, never in the system
+prompt, inside the caps of `memory/assistant.py`, which are constants (decision 81: a
+changed bound is a line in the ADR). A piece that does not fit is left out whole, never
+cut. Lexical recall is computed in the process (`rank_by_words`, decision 82): there is
+no index table, so a delete has one place to delete from. Keep it that way or add the
+index and its delete together. **`remember` and `hand_off` exist only in a chat turn and
+always ask**: `AssistantPolicy` has no path that returns "allow" for them, `chat` has
+no `--approve`, and their handlers refuse a text they would have to change (a secret, a
+character a terminal does not show). Don't add a third tool, an argument beyond a name
+and a text, or a way to answer the question in advance, without a founder decision.
+`hand_off` calls `enqueue` and nothing else of the agent store, with the person as
+actor: `cli/chat.py` creates, changes, cancels and retries nothing. **No tool lists,
+edits, pins or deletes a memory**: only `vanthor memory`, typed by a person.
+**External agents are simulated** (`agents/external.py`, section 19.3): `claude_code`,
+`cursor` and `grok` are fakes that record and return a receipt marked `SIMULATED`. That
+module and `agents/assistant.py` import nothing that starts a process, opens a
+connection or opens a file. **A real bridge is a founder decision that has not been
+made** (decision 91): don't build one, don't add a second place that starts a process,
+and don't let a fake's receipt be worded as if something ran.
+**Since the review (section 19.10):** a summary mark is this session's only while the
+message it ends at is still there (`message_anchor`, decision 95): never go back to
+counting messages, and never clear stale memory without a person's `memory forget`.
+`--deny-tool` removes any tool, from the registry and in the policy (96). A recalled
+piece's speaker is its `role` column and its delimiter line, never text inside it, and
+a transcript line the harness did not write is broken up with `unlabelled` (102).
+Every line of an answer after the first goes behind `ANSWER_GUTTER`: only the harness
+writes in column 0 (103). A conversation reads its terminal through one `SharedInput`
+(98): don't add a second reader of stdin. What a person approves is checked with
+`as_shown`, which refuses printable blanks (99). The same for a worker on a
+second machine (decision 92). `vanthor chat eval` (section 19.4) sends its twenty
+requests only to fakes that record into a list: add a case, don't edit one, and never
+let it run without a cost cap against a hosted model.
+**The local-only mark** (sections 9.4 and 19.5) is a row, never a setting, written only
+by `vanthor policy providers` and read by `cli/locality.py` **before a provider is
+built**. "On this machine" is the mock or Ollama at a loopback address; a router, a chain
+and a named endpoint are not, until an ADR says how to prove one is. Every new command
+that builds a provider or an embedder asks `provider_refusal` or `embedding_refusal`
+first. It is separate from `provider_refusal` in `cli/forge_run.py`, which this slice
+did not touch. `tests/security/test_assistant_gate.py` pins all of this.
 
 Don't create empty packages for future subsystems (scheduler, …). Create them when
 the first real code for them lands.

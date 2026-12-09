@@ -46,7 +46,7 @@ from vanthor.cli.worker import OpenRun, indented, open_store, read_schedule_stor
 from vanthor.config.settings import Settings
 from vanthor.core.errors import ConfigurationError, PluginError, StorageError
 from vanthor.gateway.accounting import format_money
-from vanthor.gateway.factory import PROVIDER_NAMES
+from vanthor.gateway.factory import PROVIDER_NAMES_SHOWN, provider_name
 from vanthor.memory.agents import (
     BUILTIN_ORIGIN,
     DEDUPE_KEY_PATTERN,
@@ -283,7 +283,10 @@ def _add_config_options(parser: argparse.ArgumentParser) -> None:
         "--instructions", help="standing instructions, added to the system prompt of every run"
     )
     parser.add_argument(
-        "--provider", choices=PROVIDER_NAMES, help="the provider that answers this agent"
+        "--provider",
+        type=provider_name,
+        metavar="PROVIDER",
+        help=f"the provider that answers this agent: {PROVIDER_NAMES_SHOWN}",
     )
     parser.add_argument("--model", help="the model that answers this agent")
     parser.add_argument(

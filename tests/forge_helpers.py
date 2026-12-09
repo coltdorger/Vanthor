@@ -383,10 +383,20 @@ def before_review(schema):
     And before migration 19 (slice 5, section 20.9), which only adds: without
     the tables of linked GitHub repositories and of pushes. And before
     migration 20 (slice 6, section 21), which only adds too: without the
-    tables of CI outcomes and of fix rounds."""
-    column = " assignment_id TEXT NOT NULL DEFAULT '',"
+    tables of CI outcomes and of fix rounds.
+
+    And before migration 21 (ADR-0024, slice 3, section 13.4), which adds one
+    column and nothing else: with the table of usage lines as it was before
+    a line could name its route.
+
+    And before migration 22 (ADR-0024, slice 4, section 19), which only adds:
+    without the assistant's tables and the table of the local-only mark."""
+    columns = {
+        "usage_runs": " assignment_id TEXT NOT NULL DEFAULT '',",
+        "usage_models": " route TEXT NOT NULL DEFAULT '',",
+    }
     return [
-        (kind, name, sql.replace(column, "") if name == "usage_runs" and sql else sql)
+        (kind, name, sql.replace(columns[name], "") if name in columns and sql else sql)
         for kind, name, sql in schema
         if "forge_reviews" not in name
         and name != "usage_runs_by_assignment"
@@ -394,4 +404,6 @@ def before_review(schema):
         and "forge_checks" not in name
         and "forge_rounds" not in name
         and "forge_pushes" not in name
+        and not name.startswith(("assistant_", "sqlite_autoindex_assistant_"))
+        and "workspace_marks" not in name
     ]

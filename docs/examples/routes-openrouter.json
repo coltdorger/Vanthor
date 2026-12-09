@@ -1,0 +1,11 @@
+{
+  "chains": {
+    "work": [
+      {
+        "name": "ergo",
+        "provider": "compat_openrouter",
+        "model": "amazon/ergo-1.0"
+      }
+    ]
+  }
+}

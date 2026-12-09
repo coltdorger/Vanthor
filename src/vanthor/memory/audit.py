@@ -216,6 +216,24 @@ FORGE_PR_OPENED = "forge.pr.opened"
 FORGE_CHECKS_READ = "forge.checks.read"
 FORGE_SYNC_FAILED = "forge.sync.failed"
 FORGE_FIX_QUEUED = "forge.fix.queued"
+# v0.8 slice 4: the assistant (ADR-0024, sections 14 and 19). A record
+# holds counts, IDs, a kind and a keyed digest of a text, never the text:
+# a fact, a summary and a handed-off objective are a person's or a model's
+# words, and the log is forever. ``assistant.memory.forgotten`` is what is
+# left of something that was deleted. ``assistant.dispatch.simulated``: a
+# hand-off to an external kind of agent, which in v0.8 is recorded and
+# nothing else (no process, no connection). ``workspace.local_only``: the
+# mark of section 9.4 was set or cleared.
+ASSISTANT_FACT_STORED = "assistant.fact.stored"
+ASSISTANT_MEMORY_EDITED = "assistant.memory.edited"
+ASSISTANT_MEMORY_PINNED = "assistant.memory.pinned"
+ASSISTANT_MEMORY_FORGOTTEN = "assistant.memory.forgotten"
+ASSISTANT_SUMMARY_STORED = "assistant.summary.stored"
+ASSISTANT_TARGET_ALLOWED = "assistant.target.allowed"
+ASSISTANT_TARGET_REMOVED = "assistant.target.removed"
+ASSISTANT_HANDOFF = "assistant.handoff"
+ASSISTANT_DISPATCH_SIMULATED = "assistant.dispatch.simulated"
+WORKSPACE_LOCAL_ONLY = "workspace.local_only"
 
 
 class _Frozen(BaseModel):

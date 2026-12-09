@@ -9,7 +9,7 @@
   4.6), routes by purpose (section 13) and a conversational assistant with memory
   (section 14) are now part of v0.8, the slices are numbered again, decision 13 is
   replaced and decisions 15 to 17 are new. Section 15 answers his question. It depends on ADR-0023 (the Amazon Bedrock adapter,
-  `docs/decisions/0023-bedrock-adapter.md` on that pull request's branch), which is **proposed in pull request #98 and not merged**: this
+  `docs/decisions/0023-bedrock-adapter.md` on that pull request's branch), which was **proposed in pull request #98 and not merged when this was written** (merged into main 2026-12-09, and into milestone/v0.8 after it: section 4.10): this
   plan refers to it by number, changes nothing of it, and says in section 4.10 what waits
   for it.
 - **Deciders:** claude (the plan), founder (everything under "Decisions for the founder")
@@ -603,6 +603,18 @@ through Bedrock. This plan needs it and does not touch it. Three things follow.
   written on `hmac` and `hashlib` with no dependency, as an ADR of its own). It is the
   founder's (decision 1), and it is one reason I recommend that the box's everyday model
   comes through an OpenAI-compatible host, with Bedrock used by hand at first.
+
+**As it went: PR #98 merged into main 2026-12-09; merged into milestone/v0.8 here**
+(the merge commit of `merge/v08-main-bedrock`). Slice 1 had gone first, so this merge
+was the rebase decision 14 names. What it kept: one `VANTHOR_MAX_OUTPUT_TOKENS`
+(decision 42: the two definitions were identical, the field is written once), both
+contract drivers, and `bedrock` as one more built-in word of the checked provider name
+(decisions 25 and 32), usable alone and as a route of a chain. It is hosted always
+(4.9): `provider_refusal` in `cli/forge_run.py` and the local-only mark needed no
+change, and tests now hold both for `bedrock`. The Bedrock key is removed from what a
+run stores, from the environment (`RESERVED_VARIABLES`) and from the settings
+(`stored_text_secrets`), like Anthropic's. The shared transport (4.5) and Bedrock
+streaming (slice 10) are still follow-ups.
 
 #### 4.11 Tests
 
@@ -1868,6 +1880,1789 @@ results of 14.10 before spending anything on hardware or on a dearer model. If t
 says the conversation is too slow or too forgetful, the numbers will say which of the
 four levers it is.
 
+### 16. Slice 3 as built (amendment, 2026-12-08)
+
+Section 13 was the plan. This is what was built from it on `feat/v08-routes`, and the
+eight choices the plan left open or that turned out differently once the code was read.
+They continue this ADR's numbering (the list below ends at 17). None of them blocks
+anything, each has a way back, and **decision 24 is one I would like the founder to
+look at**, because it decides how a fallback behaves when a spending limit is set.
+
+**What exists now.**
+
+- A routes file may have `"chains"` beside (or instead of) `"routes"`. The chain `chat`
+  is the provider `route_chat`. `VANTHOR_PROVIDER`, `vanthor run --provider`, and an
+  agent's stored provider (`agents create --provider route_work`) each accept it.
+  Example: `docs/examples/routes-by-purpose.json`.
+- `VANTHOR_CHAT_PROVIDER` and `VANTHOR_CHAT_MODEL`, read in `config/`, with
+  `Settings.for_chat()`. Nothing calls it yet: `vanthor chat` is slice 4.
+- `VANTHOR_FIRST_EVENT_SECONDS` (default 10): a chain leaves a route whose stream has
+  sent no first event in that time, with a retryable error.
+- `ModelResponse.route` and `StreamStart.route`, stamped by a chain (`chat/fast`), kept
+  on the run's usage entry and on the stored usage line (migration 21, one column).
+- `vanthor usage --by route`: a line per day and route, and `-` for what no chain made.
+- With no chain in the file, and for the provider `router`, nothing changed: no label,
+  no bound, no new key in any JSON output.
+
+**18. The bound on the first event is in the chain's router, not in each adapter.**
+Section 13.3 said "the adapter ends the request". That adapter is slice 1 and does not
+exist here, and the bound is the same question for every adapter ("has this route said
+anything yet?"). So the router asks it, once, with one timer around its wait for the
+route's first event. *What this buys*: Ollama, Anthropic, the mock and every later
+adapter are bounded by the same twenty lines, and a test can show it against a real
+socket today. *What it costs*: the router sees only the seven mapped events. Section
+13.3's "any event counts, including one VANTHOR drops" (a comment line, a reasoning
+fragment) is therefore a duty of slice 1's adapter: it must yield `StreamStart` at the
+first sign of life from the host, before it has anything to show. I wrote that into
+this section so that slice 1 finds it. Cancelling the wait runs the adapter's own
+cleanup, which closes its connection (tested with the Ollama adapter and a server that
+accepts and says nothing). **Way back:** move the timer into an adapter and pass
+`first_event_seconds=None` to the router.
+
+**19. Only a named chain is bounded, and only a route that really streams.** The
+unnamed `router` and a provider called directly get no bound, for two reasons. The
+slice's rule is "with no chain in the file nothing changes", and a 10-second bound on
+an existing `router` with a local Ollama route would break a setup that works today:
+Ollama sends nothing while it loads a model, which can take longer than that. (For the
+same reason, a chain whose first route is a cold local model wants the setting
+raised.) And a route that can't stream is not bounded even inside a chain: its first
+event *is* its whole answer, so the bound would cut a slow answer instead of leaving a
+dead host. That is Bedrock's case until slice 10. **Way back:** hand the setting to
+`router` too, one line in `Settings.provider_config`.
+
+**20. Only a chain labels, and the label is the chain's own.** `route` is
+`CHAIN/ROUTE`, worked out by the router from the names in the file. A response or a
+stream that arrives already naming a route is overwritten, so a provider can't choose
+what the ledger files its answer under (and decision 26 closes the same door outside
+a chain). The unnamed router stamps nothing: a label
+`router/NAME` would have been easy, and it would have added a key to events and JSON
+output of setups that have no chain. A usage entry without a route is serialised
+without the key for the same reason. **Way back:** give the unnamed router a label.
+
+**21. A usage line's key stays provider and model. Two routes with the same provider
+and model are one line, labelled `chat/*`.** The plan said "one nullable column". The
+table's primary key is (run, provider, model), and SQLite can't change a primary key
+without rebuilding the table. I did not want this slice to drop and rebuild a table of
+the spending ledger for a label. So the key stays, and the one case it can't tell apart
+(a chain that lists the same host and model twice, which is "ask it again before the
+fallback") is written as one line that says the chain and "more than one route". The
+cost per chain is still exact, and the two routes have the same price by construction.
+Calls with no chain in common are `*`. The column is `NOT NULL DEFAULT ''` and not
+nullable, like every other label column in the schema: one way to say "none".
+**Way back:** a migration that rebuilds `usage_models` with the route in its key.
+
+**22. A chat provider without a chat model does not inherit `VANTHOR_MODEL`.** With
+`VANTHOR_PROVIDER=ollama`, `VANTHOR_MODEL=llama3.2` and `VANTHOR_CHAT_PROVIDER=compat_x`,
+sending `llama3.2` to the other host would fail late with "model not found", or work
+with a model nobody chose. So `for_chat()` takes the chat model or none, and a provider
+that needs a model then says so at start. A chain needs none. `VANTHOR_CHAT_MODEL`
+alone keeps the provider and replaces the model. **Way back:** two lines in
+`Settings.for_chat`.
+
+**23. Migration 21 is this slice's own, and a version 20 database is still read as it
+is by a store that only looks.** Section 13.4 allowed either ("in the migration of
+slice 4 if that is built next, or a migration of its own"). Slice 4 is blocked on
+decisions 13 and 17, so the column could not wait for it. **The numbers in "Consequences"
+move by one: the assistant's tables are migration 22 and the inbox's 23**, or whatever
+is next when each is built. If another branch of v0.8 also adds a migration 21, the
+second one to merge renumbers: one version number and the tests that pin it. No statement of a
+looking store names the new column, and `usage --by route` asks for the schema version
+itself and shows a version 20 database's lines without a route, which is true of them.
+(As first built this last sentence was true only in a test: `vanthor usage` opened a
+writing store, which migrated before it read. Decision 29 makes it true of the command.)
+
+**24. A route left at the bound is counted as unmetered, not as free. With a cost limit
+and a paid first route, the turn then stops instead of falling back.** This is the one
+to look at. When the bound fires, the request had gone out. A silent host may be dead,
+or may be working and billing. ADR-0012's rule is "unknown is never zero", and section
+13.4 expected it ("the first route's line, often unmetered"). The consequence, which
+the plan did not spell out: a call with unknown usage makes a paid model's cost
+unknown, and a run with a cost limit whose cost is unknown is stopped (`cost_unknown`).
+A workspace with a budget always has a limit. So, as built:
+
+| First route | Limit or budget | A silent first route |
+|---|---|---|
+| priced at 0 (a server you run) | any | the backup answers |
+| paid | none | the backup answers, and the run's cost is "unknown" |
+| paid | set | **the turn ends as `cost_unknown`**, and the budget is charged an estimate in the cautious direction |
+
+This is not new: a read timeout on the unnamed router has behaved this way since
+ADR-0012 and ADR-0018. It matters more now, because the assistant is the case with a
+paid first route, a budget and a bound that fires often when a host is down. The
+options, for the founder:
+
+- (a) As built. Honest, and the fallback is then mostly useful for free first routes.
+- (b) Count a route that sent *nothing at all* before the bound as "no work can have
+  happened", like a refused connection. The fallback then works under a budget. The
+  risk is a host that bills for a request it never answered within the bound, which
+  the ledger would not see and the provider's invoice would.
+- (c) Keep it unmetered, and let a run go on under its limit by charging the lost
+  call's worst case (the runtime already computes one for the ledger) instead of
+  stopping. Most accurate, and a change to the runtime's limit check, which is
+  ADR-0018's ground.
+
+**Recommendation:** leave (a) until part A of the trial has measured how often a host
+is silent rather than refusing, then (c). Not (b): it is the one that can undercount.
+A test pins (a) so that changing it is a decision and not an accident. **Way back:**
+`unmetered=True` in `_first_event` is the one line for (b).
+
+**25. The provider setting is a checked word, and the chain is looked up when the file
+is read.** `Settings.provider` was a `Literal` of four words. A chain's name can't be
+in a `Literal`, so it is a string checked against the factory (`is_provider_name`):
+a built-in word, or `route_` and a chain name of lower-case letters, digits and `_`,
+at most 26 characters, so that the whole name fits the 32 characters an agent's stored
+provider already allows (no migration for `agents update --provider route_work`). A
+chain as provider without `VANTHOR_ROUTES_FILE` fails when settings load. Whether the
+file *has* the chain is found when the provider is built, which is before any run
+starts and names the chains the file does have. I did not read the file inside the
+settings check: the worker validates settings for every task it claims, and a check
+that reads a file is a check that can fail for a reason that has nothing to do with
+the value. Section 4.8's `compat_NAME` joins the same function in slice 1.
+
+#### 16.1 After the independent review (2026-12-09)
+
+A reviewer read the slice and found two things of medium weight and seven small ones.
+Each was checked against the code before anything was changed, and each was real. Six
+decisions came of it. They continue the numbering.
+
+**26. A route label is kept only when the run's own chain can have written it (M1).**
+Decision 20 said a provider can't choose its label, and that held inside a chain. Outside
+one it did not: the router wrote the label only when it had one, so the unnamed `router`
+passed on whatever its route's provider returned, and the runtime handed
+`response.route` to the ledger from any provider. A provider called directly that
+answered with `route: "chat/fast"` got a ledger line under `chat/fast`. Nothing decides
+by the label, so no limit could be passed this way, but `usage --by route` is the report
+a person reads to see what each chain cost, and it could be made to lie. Two locks now:
+
+- The router always writes the label, also when it is none: `_checked` and
+  `_stamped_start` set `route` to the chain's own label or to `None`.
+- The runtime keeps a label only if the provider it calls is a `RoutingProvider` with a
+  chain name and the label begins with that chain's name and a slash
+  (`AgentRuntime._own_route`, asked in `_account`, the one place a label reaches the
+  ledger). A direct provider, the unnamed router, a chain of another name and an object
+  that merely calls itself `route_chat` all label nothing.
+
+*Tradeoff*: the second lock makes the runtime name `RoutingProvider`, which it already
+imported for `candidate_models`. One lock would do today. Two means a later adapter or a
+nested router can't reopen this by accident. **Way back:** none wanted.
+
+**27. A routes file with a key written twice is refused, and every chain's route names
+are checked when the file is read (M2).** `json.loads` keeps the last of two equal keys
+and says nothing. Two `"chat"` chains in one file meant the first was silently gone, and
+which hosts read a conversation is exactly what that file decides. `read_json_object`
+now refuses a repeated key in any object at any depth, with the key named. I did not
+reuse `strict_json_loads`: it is the definition of "valid JSON from a model" for the
+adapters, and tightening it would change what every adapter accepts from a provider,
+which is another decision. The hook is in the reader of files a person wrote.
+**It applies to the price table too**, which is read by the same function: two prices
+for one question is the same mistake, and I would rather refuse it than keep a second
+reader that is laxer. Separately, `RoutesFile` now asks the router's own rule
+(`why_not_route_names`, one function for both) about `routes` and every chain, with the
+name a route gets when it has none (its provider's). Before, only the chain being built
+was checked, so a `work` chain with two routes named `backup` was found by the worker
+weeks after `route_chat` had been running from the same file. *Tradeoff*: a file that
+"worked" with a duplicate key or a broken unused chain is now refused at start. That is
+the point, and the message names the file and the key or the chain. *Not checked at
+load*: that each route's provider exists and can be built (a key may be missing for a
+chain this process never asks). That is still found when that chain is built.
+
+**28. A chain's lost call is filed under the route it went to (L1).** Three ways to lose
+a call ended on a ledger line `route_chat/auto` with no label, which `usage --by route`
+prints as `-`, "calls no chain made". False: the chain made them. They were an answer
+that could not be mapped (`InvalidModelResponse`), a run stopped or timed out before the
+first event of a stream, and an exception nobody classified. For the first two the error
+carries nothing, and the runtime now asks the chain: `RoutingProvider.asked(request)`
+returns the provider, model and label of the route this attempt was sent to. This is
+possible only because selection keeps no state (same request, same attempt, same route),
+which is ADR-0012's design paying off: no field had to be threaded through two exception
+types and a cancellation. The line is then `hosta/small`, labelled `chat/fast`, and
+priced as that model. Only a named chain is asked. The unnamed router files these two as
+it always did (`router/auto`): "with no chain nothing changes".
+
+The third case changed for both. `_route_errors` wrapped an unexpected exception into a
+`ProviderError` that was not `unmetered`, and the runtime skips such an error as "nothing
+can have happened". So an adapter bug inside a router was counted as **no call at all**,
+while the same exception from a provider called directly is counted as a call with
+unknown usage. The router now says `unmetered=True` and names the route's provider,
+model and label. *Tradeoff, stated because it touches the unnamed router*: a run with a
+cost limit whose route raises an unclassified exception now reports an unknown cost where
+it reported none. The run had already failed (the error is not retryable), so no
+fallback is lost, and it is ADR-0012's own rule: unknown is never zero.
+
+**29. `vanthor usage` only looks: it reads the database as it is and migrates nothing
+(L2).** Of the two ways out, this is the one the store supported cleanly. The three
+reports name only columns `usage_runs` and `usage_models` have had since migration 6
+created them, plus the route, so a read-only function (`read_report`, beside
+`read_budgets` and `read_agent_periods`) can serve every schema version with one branch:
+below version 21 the route is asked as `''`. That branch is the "unlabelled" statement of
+decision 23, which is now reached by a real command on a real version 20 file, tested
+without patching the code under test, and the file is compared byte for byte afterwards.
+A missing database is "no recorded runs" and creates nothing. *Tradeoff*: `usage` no
+longer upgrades a database as a side effect, so a person who only ever runs `usage`
+stays on the old schema until a command that writes runs. That is what a command that
+only looks should do (ADR-0020, section 11.7). `budget show` still migrates: issue #66,
+unchanged here.
+
+**30. A wrong `--provider` is answered with the allowed names (L6).** `provider_name`
+raised `ValueError`, which argparse reports as "invalid provider_name value: 'bogus'":
+the name of a function, and no hint. It raises `argparse.ArgumentTypeError` now, whose
+message a parser prints as written: `'bogus' is not a provider: expected one of
+anthropic, mock, ollama, router, or route_NAME for a chain`. *Tradeoff*: `gateway/factory.py`
+imports `argparse` (standard library) for one exception class. The function exists only
+to be a parser's `type=`, and the alternative was a wrapper in each of the two commands.
+
+**31. A first-event bound at or past the provider timeout is refused when settings load,
+but only where a chain is named (L7).** With `VANTHOR_FIRST_EVENT_SECONDS` not below
+`VANTHOR_PROVIDER_TIMEOUT_SECONDS` the bound can never fire: the route's own deadline
+comes first, and the chain leaves a dead host only after the whole timeout, the wait
+the bound exists to shorten. Nothing is unsafe then, the configuration just does not do
+what it says. Warn or refuse? Settings have nowhere to warn: the runtime never prints,
+and the worker loads settings for every task it claims, so a warning would be either
+lost or repeated forever. Refusing is how this file already treats a setting that can't
+mean anything (`VANTHOR_MAX_COST` without a price table). It is refused only when
+`VANTHOR_PROVIDER` or `VANTHOR_CHAT_PROVIDER` is a chain, because nothing else is handed
+the bound: a setup with a 5-second provider timeout and no chain stays valid. *Tradeoff*:
+someone who lowers the provider timeout below 10 on a chain must also set the bound.
+Not covered: an agent whose *stored* provider is a chain while the environment names
+none. The bound is then inert for that agent, as before. **Way back:** delete the
+validator.
+
+**Wrapping around (L5), said here because the code does it and no document did.** The
+route of attempt *n* is `eligible[(n - 1) % len(eligible)]`. After the last route the
+next attempt is the first route again. So:
+
+- **A chain of one route has no fallback, and a retry asks the same route again.** With
+  the default `max_provider_retries` of 1, a silent single route is waited for twice,
+  one bound each, before the run fails.
+- With two routes and `max_provider_retries` at 2, the third attempt goes back to the
+  first route, not to a third host.
+- A request that offers tools counts only the routes that support tools, so a chain of
+  two where one can't use tools is a chain of one for such a request.
+
+This is ADR-0012's rule and unchanged. A test pins it for a chain.
+
+**Tests made to carry weight (L3).** `test_migration_21_adds_one_column_and_nothing_else`
+compared the migration's statements with a copy of themselves. It now builds a real
+database at version 20, records every object and every table's columns, migrates to 21
+and compares: no object appeared or went away, one table changed, its old columns are
+unchanged and in place, the one new column is `route TEXT NOT NULL DEFAULT ''`, and the
+key is still run, provider and model. The test with a server that accepts and says
+nothing now also asserts that no `vanthor-ollama-http` thread is left after the bound.
+
+**Known limits of this slice.**
+
+- **A host that never completes the connection keeps one daemon thread until the
+  provider timeout (L4, the reviewer's finding, not fixed here).** The bound cancels the wait and closes the
+  adapter's connection, which ends the worker thread at once when the host had accepted
+  the connection (the test above). When the host is black-holed and `connect()` itself
+  is still blocking, there is no socket yet to close: the chain moves on at the bound
+  as it should, and the thread stays in `connect()` until `VANTHOR_PROVIDER_TIMEOUT_SECONDS`
+  ends it. It is a daemon thread, holds no lock, and its result is discarded. While a
+  black-holed host is first in a chain, each turn adds one such thread for up to the
+  timeout: with the defaults, at most six alive at once at one turn per 10 seconds. The
+  fix is a connect timeout of its own in the adapter (`min(bound, deadline)` for the
+  connect phase), which belongs with slice 1's adapter, where the same question arises.
+- **A stream that names no model is filed under the label the runtime asked with.** A
+  route's `StreamStart` without a model falls back to `auto` through a router. The
+  shipped adapters name the model they were asked for. Slice 1's adapter must too (with decision 18's
+  duty), or the router should stamp the route's model as it stamps the provider.
+- **Whether every chain's providers can be built is not checked at load** (decision 27).
+
+**Not built here, and where it belongs.** A chain refused by a local-only workspace:
+the mark is slice 4's (section 9.4), and so is its test. `/cost` in the assistant:
+slice 4. Today's spending by route and the count of calls that failed over in
+`vanthor status`: slice 6 (the ledger now has what it needs: a failed-over call is two
+lines, and the first has `unmetered_calls`). "Any event counts" for events an adapter
+drops: slice 1 (decision 18).
+
+**What was checked about decision 5.** `provider_refusal` was not touched. A chain is
+hosted because its name is not one of the two that are local, and a test builds a
+chain of nothing but the mock provider and shows it refused for a repository that is
+not the sandbox, at both gates, and allowed for the sandbox as approved. A second test
+reads the function's source for any branch that names a chain.
+
+### 17. Slice 1 as built (amendment, 2026-12-09)
+
+Section 4 was the plan. This is what was built from it on `feat/v08-openai`, on top of
+slice 3 (PR #106), and the choices the plan left open or that turned out differently
+once the code was written. They continue this ADR's numbering (section 16 ends at 31).
+None blocks anything and each has a way back. **Decisions 36, 38 and 42 are the ones I
+would look at first**: they are where the code departs from a sentence of section 4.
+
+**What exists now.**
+
+- `gateway/openai_compat.py`: `complete()` and `stream()` for one named endpoint, on
+  `http.client`. Tool calls, usage, and the classification of failures of 4.2.
+- `gateway/transport.py`: one request, one deadline, a bound on the connect phase, and
+  the worker thread a caller can end.
+- An endpoints file (`VANTHOR_ENDPOINTS_FILE`, example `docs/examples/endpoints.json`).
+  The endpoint `openrouter` is the provider `compat_openrouter`: for `VANTHOR_PROVIDER`,
+  `vanthor run --provider`, an agent's stored provider, and a route of a chain.
+- `cli/endpoints.py`: the one function that reads a key.
+- `VANTHOR_MAX_OUTPUT_TOKENS` (decision 42).
+- A connect-phase timeout in the new adapter and in the Ollama adapter (issue #107,
+  item 1).
+- **Nothing changed for a setup without an endpoints file.** The default provider is the
+  mock, no address is built in, `gateway/streaming.py` and the runtime are untouched,
+  and `provider_refusal` is untouched.
+
+**Decisions 1 and 2 were decided by the founder on 2026-12-09** and are recorded in the
+list below: one OpenAI-compatible host plus Bedrock, and a first real run capped at USD 1
+per run, 5 per day and 10 in total. The host is not chosen yet (the founder leans to
+OpenRouter), so the adapter stays host-neutral, and decision 44 says what was done so
+that OpenRouter's shape works.
+
+**32. `compat_NAME` is checked as a word when settings load, and looked up in the file
+when the provider is built.** Section 4.8 said "checked when settings are loaded". As
+built it follows decision 25 instead, which came later and for a reason that holds here
+too: the worker validates settings for every task it claims, and a check that reads a
+file can fail for a reason that has nothing to do with the value. So: the shape
+(`compat_` and a name of a lower-case letter, then lower-case letters, digits or `_`, at
+most 25 characters, 32 with the prefix, which is what an agent's stored provider already
+allows) and "an endpoint needs `VANTHOR_ENDPOINTS_FILE`" are refused at load. Whether the
+file *has* the name is found when the provider is built, before any run starts, with the
+names the file does have. *Tradeoff*: a typing error in a name is found one step later
+than a typing error in a word, still before anything is sent. The file is opened only
+when the selected provider is an endpoint, the router or a chain: a run with the mock
+never reads it, so a mistake in it can't stop such a run. **Way back:** read the file in
+a settings validator.
+
+**33. A key is read in `cli/endpoints.py`, in one function, and only for the endpoints
+the selected provider can reach.** `_key_source` reads the environment, and, only when
+the caller says `dot_env=True`, the one line of `.env` in the working directory through
+`config/envfile.read_variable`. `vanthor run` passes `True`. The background run
+(`_open_background_run`, which is what the worker uses) passes `False`, and
+`cli/worker.py` names none of this: decision 123 of ADR-0022 stands. A key is read for
+the selected endpoint, or for the endpoints the selected chain's routes name, and for no
+other: a key that is not needed is not in the process's memory. *What changed with it,
+together, as 4.4 said they must*: `read_variable` has a second caller, the list of
+modules that read the environment has a sixth entry (`cli/endpoints.py`), and the tests
+and AGENTS.md §5 say so. *Tradeoff*: `vanthor run` in a directory with a `.env` now
+reads one line of it when an endpoint's key is not in the environment. It reads no other
+line and puts nothing into the environment. `vanthor agents work`, typed by a person, is
+still the worker and reads the environment only: I chose "the worker never reads `.env`"
+over "a typed command may", because the two rules conflict there and the first is the
+one about unattended work. **Way back:** pass `dot_env=False` everywhere.
+
+**34. An endpoints file that seems to hold a key is refused, and no message quotes a
+value of the file.** (Amended in 17.1: six fields since decision 48, and decision 50
+closed two ways a value could still be quoted.) An endpoint has four fields (`name`, `base_url`, `key_env`,
+`stream`) and unknown fields are refused, so a key has nowhere to go. Two refusals are
+worded on their own, because "extra inputs are not permitted" does not tell a person
+what they did: a field named like a key (`api_key`, `key`, `token`, `authorization`,
+`headers` and a few more), and a `key_env` that is not shaped
+`VANTHOR_<NAME>_API_KEY`, which is what pasting the key where the name belongs looks
+like. Both say to revoke the key if it was real. An address with credentials or a query
+string is refused by the rule every base URL already has. *Why no message quotes the
+file*: the person who made this mistake has a real key in the file, and an error that
+echoes it puts it in a terminal's scrollback, a CI log or an issue. *Not done*: scanning
+every string for something that "looks like" a key (`sk-...`). Key formats are each
+host's own, and a pattern list would be wrong quietly. The structure is the rule.
+**Way back:** none wanted.
+
+**35. Two classes: an endpoint with `"stream": false` has no `stream()` at all.** The
+runtime and the router ask "can this provider stream" of the object
+(`isinstance(provider, StreamingModelProvider)`, which looks for the method). A flag
+inside one class would need both of them to learn a second question. With
+`OpenAICompatProvider` (complete only) and `StreamingOpenAICompatProvider`, the existing
+fallback works unchanged: the answer arrives whole, a chain does not apply its
+first-event bound to that route (decision 19), and no line of `routing.py` or the
+runtime changed. *Tradeoff*: two names for one adapter. `build_endpoint_provider` picks.
+
+**36. `StreamStart` is yielded at the first line of the body, not at the headers.**
+Decision 18 left this duty to slice 1: the chain's bound asks "is this host alive", and
+"any event counts, including one VANTHOR drops". As built, the first non-empty line of
+the event stream yields `StreamStart`, whatever the line is: a comment a host sends to
+keep the connection open (OpenRouter sends `: OPENROUTER PROCESSING`), a piece of
+reasoning that is then dropped, or the first real event. The headers alone do not count.
+*Why not the headers*: section 13.3 says "the status line and the first event of the
+body", and with an aggregator the headers come from the aggregator's edge while the host
+behind it may be dead. *The cost, stated*: a host that sends keep-alive comments and
+never an answer is "alive" for the bound and is held until
+`VANTHOR_PROVIDER_TIMEOUT_SECONDS`, the one deadline. That is 13.3's own rule ("a host
+that is alive and slow to think is the model's choice"), and a test pins both halves.
+The stream names the model that was asked for, which closes the "stream that names no
+model" limit of section 16.1 for this adapter (issue #107, item 2, is still open for the
+router). **Way back:** yield it when the response is opened, one line.
+
+**37. `StreamStop` is yielded at `[DONE]`, not at the `finish_reason`.** Section 4.6
+said "when `finish_reason` arrives it emits `ToolCallEnd` for every open call, then the
+usage if there is any, then `StreamStop`". With `include_usage` the usage arrives in an
+event of its own *after* the one that carries `finish_reason`, so a stop at the
+`finish_reason` would always come before the usage and every streamed answer would have
+an unknown cost. As built: `ToolCallEnd` for every open call at the `finish_reason`,
+`StreamUsage` whenever a `usage` object arrives (the latest replaces the earlier, which
+is what the event means), and `StreamStop` at `[DONE]`, and only if a `finish_reason`
+came. Both of 4.6's "did not finish" cases hold: a body that ends without `[DONE]` is a
+retryable `ProviderError` (a cut connection) with no `StreamStop`, and `[DONE]` without
+a `finish_reason` is an `InvalidModelResponse`. Anything with content after the
+`finish_reason` is refused. *Tradeoff*: a host that never sends `[DONE]` fails every
+streamed call, loudly, and `"stream": false` is its answer.
+
+**38. The few places where the adapter is lenient, each for a named reason.** "Refuse,
+never repair" is the rule, and these are all the exceptions:
+
+- `finish_reason: "stop"` on an answer that carries tool calls is read as a tool use
+  (some hosts do this, and the Ollama adapter has the same rule). The calls are what was
+  sent. `"tool_calls"` with no call is refused.
+- Empty or missing `arguments` are `{}`, a tool with no parameters, in both paths,
+  because the accumulator has always read an empty argument text that way.
+  Arguments sent as a JSON object instead of JSON text are **refused**: the wire format
+  says a string, and a host that differs there differs in ways I have not seen.
+- A failure reported inside a 200 body or inside a stream (`{"error": ...}`), which is
+  how an aggregator passes on the failure of the host behind it, is a `ProviderError`,
+  retryable when its `code` is a number that is a retryable status. It is counted as
+  unmetered: the request was accepted.
+- `refusal` (a model's refusal in a field of its own) is read as the answer's text when
+  `content` is empty. It is what the model said to the person.
+- A tool call's ID that repeats on every piece is the same call. A *different* ID for
+  the same index, or one that arrives after the call began without one, is refused.
+- Unknown `event:`, `id:` and `retry:` lines and comment lines are skipped (4.6). Any
+  other line that is not `data:` is refused.
+
+What stays strict, with a test each: exactly one choice, arguments that are an object
+or an error, a piece with no `index`, a first piece with no name, a name that changes,
+an unknown `finish_reason`, content that is not text, a line over the cap, bytes that
+are not UTF-8.
+
+**39. Connecting has a bound of its own: 10 seconds, never more than the request's
+timeout, and in a chain never more than the first-event bound (issue #107, item 1).**
+Section 16.1's known limit: while `connect()` blocks there is no socket yet that the
+caller could shut down, so a host that drops every packet kept a daemon thread until
+the provider timeout. Now the connection is opened with `min(10, timeout)`, and for a
+route of a chain with `min(that, VANTHOR_FIRST_EVENT_SECONDS)`: the chain has left the
+route by then anyway, so a longer attempt only keeps a thread. After connecting, reads
+have the request's deadline as before. A timeout while connecting is retryable and
+**not** unmetered: nothing was sent, so nothing can have been billed, and a fallback
+under a cost limit works for this case (unlike decision 24's silent host). **The same
+bound is in the Ollama adapter**, where it was cheap and safe: one constructor
+argument, the socket's timeout set back to the call's timeout after connecting, and a
+test that a slow answer after a fast connect is not cut. *Why a constant and no
+setting*: connecting to a host that is there takes well under a second, and a ninth
+timing variable is one more thing to set wrongly. *Not done*: making `connect()` itself
+abortable (a non-blocking connect and a selector). It would end the thread at once
+instead of within the bound, at the price of reimplementing what `http.client` does for
+TLS and for hosts with several addresses. *Not changed*: the Anthropic adapter, whose
+transport is the SDK's. **Way back:** `connect_timeout_seconds` on `ProviderConfig` is
+already a field, so a setting is three lines.
+
+**40. `gateway/transport.py` is new, and only the new adapter uses it.** Section 4.5
+planned it. It holds the deadline reader (written again, not imported from `forge/`),
+the connect bound, and a copy of the Ollama adapter's worker-thread code. *The cost*:
+that code now exists twice in `gateway/`. I did not move the Ollama adapter onto the
+module: its thread's name and its `_Call` are named by existing tests, and "a refactor
+that changes no behaviour, held by the contract tests" (4.10) is honest only as a commit
+of its own. It is the follow-up 4.10 names, once the Bedrock adapter is merged too.
+The Ollama adapter still bounds each read by the socket timeout and checks its deadline
+between reads, as before: its hosts are a person's own.
+
+**41. The peer check is built, and `provider_refusal` was not touched.** Decision 6 (a
+loopback endpoint counts as local for decision 5 of ADR-0022) is not confirmed, so every
+endpoint is hosted, also one at `127.0.0.1`: a test shows it refused for a repository
+that is not the sandbox, and a second reads the function for any branch that names an
+endpoint. The adapter's half of 4.9 exists already, because it is safe on its own: for
+an address written as this machine (`127.0.0.1`, `localhost`, `::1`) the connected
+socket's peer must be a loopback address, or nothing of the request is written.
+`http://` is accepted only for those three spellings. *Two details*: `gateway/` can't
+import `cli/`, so the adapter has its own constant, and a test holds it equal to
+`LOCAL_HOSTS`. And for an `https://` address on this machine the TLS handshake happens
+inside `connect()`, before the check: the handshake carries no key and no text.
+
+**42. `VANTHOR_MAX_OUTPUT_TOKENS` is defined here exactly as ADR-0023 defines it, so it
+exists on two branches.** Section 4.2 says the cap comes from "the setting ADR-0023
+adds: not a second one", and 4.10 says it is PR #98's. Slice 1 goes first (decision 14),
+and the first real run needs the setting: with 1,024 output tokens a model that reasons
+before it answers can spend all of them on reasoning and return nothing. So the same
+field (`max_output_tokens`, default 1024, 1 to 131,072), handed to the context builder
+by `vanthor run` and by the worker, which is the same wiring. I took the name, the
+default and the bounds from PR #98's diff and nothing else of it. **The overlap**:
+whichever of the two branches merges second meets a conflict in `config/settings.py`,
+two lines of `cli/`, and `.env.example`, and resolves it by keeping one copy. Nothing
+of the adapter depends on the setting: it sends whatever the request carries.
+
+**43. The value of every `VANTHOR_<NAME>_API_KEY` variable is removed from what a run
+stores.** `harness_tokens` already did this for `VANTHOR_..._TOKEN` (the push's token).
+It now matches the key's shape too, so a key in the worker's environment is removed from
+stored events, console lines of a background run, stored answers and proposals, whether
+or not that run used the endpoint. A key that came from `.env` is not in the
+environment, so `vanthor run` hands the values it read to the same function for its
+events file. The adapter also scrubs its own key from a host's text before quoting it,
+which is what protects the console, where nothing is redacted. *Tradeoff*: none I can
+see. An unrelated variable that happens to have this shape has its value treated as a
+secret, which is the safe direction.
+
+**44. OpenRouter works as one endpoint among others, and the adapter sends nothing
+that names this project.** Its OpenAI-compatible address is
+`https://openrouter.ai/api/v1/chat/completions` with a Bearer key: a base URL with a
+path, which a test takes apart, and the shapes I know it to send are tested against the
+fake server (a comment line before the first event, a failure of the upstream host as an
+event inside the stream or inside a 200 body). `docs/examples/endpoints.json` and
+`.env.example` name it, with no key. *Not sent*: the optional attribution headers
+(`HTTP-Referer`, `X-Title`). They would tell a third party which project is calling.
+*Not built*: the fields with which a request can tell OpenRouter which host may serve it
+or that its data must not be kept. They are not part of the common shape, and an
+endpoint has four fields. **This matters for the choice of host**: decision 1's
+recommendation was a host used directly, "not through an aggregator". With an aggregator
+the text is read by two parties (the aggregator, and whichever host it picks), and which
+host that is can change from call to call unless the account's own settings pin it. That
+is settable in the OpenRouter account today, with no code. If it should be set per
+request instead, that is a fifth field of an endpoint and an amendment here. **None of
+this was checked against a real host**: no network call was made, and part A of the
+trial (slice 2) is where it is.
+
+**45. Where a price comes from, and what "unknown" does here.** Unchanged rules, said
+once for this adapter: a price is a line of the person's price table keyed by the
+endpoint's provider name (`{"provider": "compat_openrouter", "model": ...}`), VANTHOR
+ships none, an answer or a stream without `usage` has an unknown cost (never zero), and
+under a cost limit an unknown cost stops the run. A streamed request asks for the usage
+(`stream_options.include_usage`). For the first real run under decision 2's caps this
+means: add the model's price to the table before the run, or the first call ends it as
+`cost_unknown`, which is the safe failure.
+
+**Tests.** A fake server in the test process, no socket to the outside. The contract
+suite runs against the adapter and against the adapter behind a router (both halves,
+`complete()` and `stream()`). Beyond it: every refusal of 4.2, the deadline with a body
+that drips and with headers that drip, the connect bound with a connection attempt that
+is never answered (for both adapters), the peer check with a peer that is not loopback,
+a key that appears in no output of a failing call (six ways a host can send it back,
+whole and streamed), an endpoints file with a key in it refused without quoting it, no
+`urllib.request` in the adapter, a proxy variable and a `Location` header that send
+nothing anywhere, and an unknown provider name hosted for `provider_refusal`. For
+`stream()`, each shape of 4.6 and 4.11: arguments in one piece and in twenty, two calls
+interleaved, a piece with no `index`, a stream without `[DONE]`, one that ends in the
+middle of a call, a usage event and none, comment lines and nothing else until the
+deadline, a line over the cap, a multi-byte character cut by a chunk boundary (at three
+places, and with the whole stream sent one byte at a time). Each is either "equals what
+`complete()` returns for the same answer" or "ends in the named error, **and the run
+failed with no tool requested**".
+
+**Known limits of this slice.**
+
+- **No real host was called.** Everything about a particular host's stream (how it cuts
+  a tool call, whether it honours `include_usage`, what it sends while a model reasons)
+  is what part A of the trial finds. `"stream": false` per endpoint is the way out that
+  needs no code.
+- **While a model reasons, nothing is shown**, and the first-event bound does not fire
+  (decision 36). A chat route wants a model that answers at once (decision 15).
+- **The whole streamed answer is under one deadline** (4.6). With the default of 60
+  seconds a long answer is cut at 60 seconds, as a retryable error after output began,
+  which the runtime does not retry. A conversation wants the setting raised.
+- **A key in `.env` or in the environment is a key in a plain file or a process**
+  (4.4). What limits a leaked key is the cap at the provider.
+- **Issue #107, items 2 to 6, are untouched.** Item 1 is closed for the Ollama and the
+  OpenAI-compatible adapters by decision 39.
+- **The worker's check "does every route's provider build" is still at build time**
+  (decision 27). A chain that names an endpoint whose key is missing fails when that
+  chain is built, with the variable's name.
+
+#### 17.1 Review fixes for slice 1 (amendment, 2026-12-09)
+
+An independent review of PR #108 found five things that matter before a real key is used
+and six smaller ones. Each was checked against the code first. All were real. The
+decisions continue the numbering (section 17 ends at 45). **Decisions 46, 47 and 48
+change behaviour and are the ones to read**: 46 and 47 touch the runtime, which section
+17 said slice 1 had left untouched. That sentence was true of the first commit and is not
+true any more.
+
+**The setting they were found in.** The first real run (section 5) will use OpenRouter
+and a model that reasons before it answers, under USD 1 per run, 5 per day and 10 per
+month. Three of the findings are about exactly that combination: a small output cap, a
+slow answer, and a budget.
+
+**46. No tool of an answer that was cut at the output limit runs: refused in the
+adapter, and again in the runtime for every provider.** *What was wrong*: the adapter
+mapped `finish_reason: "length"` to the token-limit stop reason and kept the tool calls
+that came with it, and the runtime only looked at that stop reason when there were *no*
+calls. So an answer cut in the middle of a call went on to the policy and the tool. "The
+arguments must be a JSON object" does not catch this: a host that closes what it had
+sends `{}`, or an object that lost its last fields, and both parse. A calculator called
+with half its arguments fails validation. A tool whose optional argument narrows what it
+does (a path, a limit, a filter) runs wider than the model asked. *As built, in two
+places on purpose*:
+
+- The adapter raises `InvalidModelResponse` for `length` with any tool call, in
+  `complete()` and in `stream()` (one function, `_stop_reason`). The message names the
+  way out: `max_output_tokens`.
+- The runtime ends **any** response whose stop reason is the token limit as
+  `output_truncated`, before a call of it is handled. This holds for the Anthropic and
+  Ollama adapters and for an adapter nobody has written yet. An adapter is where a
+  host's quirks are known, and the loop is where "a cut-off answer is not a finished
+  request" is a rule of VANTHOR's. Either alone would have fixed today's bug.
+
+*Tradeoff*: through the adapter the refused answer's token counts are lost with it, so
+under a budget that run's cost is unknown and is counted by its worst case. I kept
+"refuse" over "return the answer with the calls taken out", which would have kept the
+counts: dropping calls is repairing a model's output, and section 4.2 says never.
+**Way back:** none wanted.
+
+**47. Under a spending limit, a call that failed after it was sent is not retried.**
+*What was wrong, and it was not new*: this is the runtime's behaviour since ADR-0012, and
+slice 1 is only where it became expensive. A call that times out after the request went
+out, or whose connection is cut, is recorded as unmetered: the host may have generated
+and billed an answer nobody received. The runtime then retried, and checked the cost
+limit only after the retry came back. With a limit set that is a second billed call
+under a limit that had already lost count of the first. *As built*: before a retry the
+runtime asks one question (`_refuse_blind_retry`): is there a limit on this run (its own
+`max_cost`, or what a budget's reservation left it), and is the run's cost now unknown?
+If both, the run ends as `cost_unknown` with the failure's own words, and the second
+request is never sent. *What still retries*, each with a test: every failure where no
+limit applies; a failure that can't have cost anything (a refused connection, an error
+status, a connect timeout: the cost is still known); and a lost call to a model priced
+at 0. *A consequence for chains, stated*: decision 24 already said a chain under a cost
+limit stops instead of falling back past a silent paid route. It stopped *after* asking
+the second route. It now stops before, so the second host is not asked and does not read
+the text. *Tradeoff*: under a budget, one timeout ends a run that a retry might have
+saved, and the run is counted by its worst case (for the example endpoint about 3 cents,
+see 48). That is the price of a limit that means what it says. A person who prefers the
+retry has no limit set, or prices the model at 0. **Way back:** delete the one call in
+`_invoke_model`.
+
+**48. An endpoint may have an output cap and a deadline of its own: two more fields in
+the endpoints file.** *The problem*: the defaults (1,024 output tokens, 60 seconds) are
+right for the mock and for a small local model and wrong for a model that reasons first,
+which spends output tokens on its reasoning and can take minutes. With the defaults the
+first real run would have ended cut off or timed out. *Not done: changing the defaults.*
+They apply to every provider, and a quietly larger cap raises the worst case of every
+lost call for everyone. *As built*: `max_output_tokens` (1 to 131,072) and
+`timeout_seconds` (above 0, at most 600), the bounds of the two settings they stand in
+for. Where an endpoint has one, it is used in place of `VANTHOR_MAX_OUTPUT_TOKENS` or
+`VANTHOR_PROVIDER_TIMEOUT_SECONDS` for requests to that endpoint and no other, also as
+a route of a chain. `docs/examples/endpoints.json` gives `openrouter` 8,192 tokens and
+300 seconds: my recommendation for Ergo, not a measurement, and the trial is where it is
+checked. *Why per endpoint and not per route*: a route is `{provider, model}` in a file
+whose shape slice 3 fixed, and the first run asks the endpoint directly, with no route.
+The cost is that two models at one host share the numbers. Per route is a later field
+there if the trial wants it.
+
+*Two things this touches, both said here so nobody finds them by surprise:*
+
+- **Decision 34 said "an endpoint has four fields", and AGENTS.md said a fifth is an
+  ADR.** This is that amendment: six fields. The reason for the rule was that a key must
+  have nowhere to go. The two new fields are numbers, the integer is strict, and a text
+  in either is refused without being quoted (a test puts a key there).
+- **The worst case of a lost call must use the cap that was sent.** The runtime bounds a
+  call whose usage is unknown by `max_output_tokens` at the model's price (ADR-0018). An
+  adapter that sends 8,192 while the request says 1,024 would make that bound eight
+  times too low, quietly. So the adapter exposes its cap, and
+  `gateway.routing.output_token_cap` gives the runtime the number to count with: the
+  endpoint's, or for a router the largest among its routes and the request. *The
+  alternative I did not take*: setting the cap where the request is built (in `cli/`),
+  which needs no new function but can't work for a chain whose routes differ.
+
+*Not changed*: the run's own bound, `VANTHOR_TIMEOUT_SECONDS` (60 seconds by default),
+still covers the whole run. A run with a 300-second deadline per call needs
+`--timeout`, and the runbook passes it. **Way back:** leave the two fields out of a
+file, and nothing differs from before.
+
+**49. A `finish_reason` that is repeated is the same ending. A different one is still
+refused.** *What was wrong*: decision 37 moved `StreamStop` to `[DONE]` because the
+usage arrives after the `finish_reason`. Some hosts send the `finish_reason` again on
+that later event. The decoder answered "stream finished twice", an
+`InvalidModelResponse`: an answer that was whole and billed, thrown away, and under a
+budget counted as unknown. *As built*: the same word again on an event whose delta
+carries no text and no piece of a tool call is ignored. A different word is refused as
+before (two endings, and picking one is a guess), and so is a repeat that carries
+content ("continued after its finish_reason"). A call's end is still said once. This is
+a seventh entry in decision 38's list of leniencies, for the reason that list asks for:
+nothing about the answer is guessed.
+
+**50. A refusal of an endpoints file quotes nothing its author wrote, and now that is
+true.** Decision 34 said so, and two ways around it were left. *The address*: a base URL
+the standard library can't parse is refused with the library's own words, which quote
+the part they could not read ("Port could not be cast to integer value as '...'"), and
+`normalize_base_url` passed those on. A key pasted after a colon, or inside the brackets
+of an IPv6 address, was printed. It now says "not a valid URL (check the port, and the
+brackets of an IPv6 address)", for every adapter that uses the function. *The name of a
+field*: an unknown field was reported with its name as the place of the problem
+(`endpoints.0.NAME: Extra inputs are not permitted`), and a key written twice in one
+object was named in the "more than once" refusal. For this file neither is named now:
+the message says which fields an endpoint has. *Tradeoff*: a person who mistyped
+`key_env` as `key_evn` is told "a field that is not one of: name, base_url, key_env,
+..." and has to look for it. The routes file and the price table still name a
+duplicate key, because nothing secret belongs near them.
+
+**51. A model's reasoning is not passed back to the host. This is a known gap, a check
+in the trial, and a clear error when it bites.** Some models at OpenRouter return
+`reasoning_details` beside a tool call and want them sent back unchanged with the tool's
+result. VANTHOR has no type for a model's reasoning (ADR-0014, section 4.2) and drops
+it, so the second call of a tool turn carries the call without them. For a model that
+requires them the host answers 400. *Not built now*: keeping an opaque block per
+assistant message and sending it back is a change to `core/messages.py`, to stored
+sessions and to what a redaction must clean, for a need nobody has seen yet. *What is
+built*: a 400 (and a 404 or 422) is one message that quotes the host's text, says the
+request was refused as written, and is never retried, also when an aggregator reports it
+inside a 200 body. *The trial check, part A*: the first run is a tool turn. If its
+second model call fails with 400 and words about reasoning, the finding is "does not
+work" for that model through this adapter, and round-tripping becomes an issue with a
+real answer to design against. The runbook's table says how to recognise it.
+
+**52. An error of the adapter has nothing chained to it, and a line cut by a closed
+connection is a closed connection.** Three smaller findings, one rule each:
+
+- *Chaining.* `raise ... from exc` kept a `JSONDecodeError` on `__cause__`, and that
+  exception holds the whole text it could not read (`.doc`). `from None` is not enough
+  either: the original stays on `__context__`, where a debugger, a logging handler with
+  `exc_info` or a crash reporter finds it. The same holds for a `ValidationError` (its
+  inputs), a `UnicodeDecodeError` (the bytes) and what `http.client` raises about a
+  header. So the adapter's errors are now raised *after* the `except` block, where
+  nothing is chained at all. A host's body, with whatever it echoed, is on no exception
+  that leaves the adapter. The key-leak test walks every cause and context of every
+  failure and looks inside the exceptions, not only at their messages, and it failed
+  before this change. *Tradeoff*: a traceback of an adapter error no longer shows where
+  in the standard library it began. The message says what was wrong, and the class of an
+  unexpected error is in it.
+- *A body that ends inside a line* was handed to the decoder, which reported half an
+  event as "not valid JSON": never retried. It is the retryable "closed the stream
+  before the response was complete" now. The end marker alone is accepted without its
+  line feed.
+- *A 403* said "check the key". An aggregator also answers 403 when it or the host
+  behind it refuses the content, and a person would have rotated a good key. It says
+  both now.
+
+**The runbook.** `docs/runbooks/first-real-run.md` is part A of section 5 as steps for
+the founder's machine: the key in `.env`, the three caps with `vanthor budget set`, one
+run whole and one streamed, the wrong-key check, one run through a chain, and how to
+read `vanthor usage --by route`. With it: `docs/examples/price-table-openrouter.json`
+(USD 1.00 and 3.00 per million tokens for `amazon/ergo-1.0`, **the figures given to me
+as read from the model's OpenRouter page on 2026-12-09, which I could not check**: the
+runbook says to compare first) and `docs/examples/routes-openrouter.json`. A test parses
+every `vanthor` command of the runbook with the real parser and loads every file it
+names. *One thing section 5 and the command line say differently*: decision 2 is "10 in
+total", and a budget is per run, day or month. The runbook sets the month to 10 and says
+that the limit on the key at the provider is what makes it a total.
+
+**Tests added.** For 46: `length` with a call whose arguments are whole, `{}` and
+partial, whole and streamed, and a truncated response with calls through the runtime for
+a scripted provider, with no policy decision and no tool event. For 47: one request and
+not two under `max_cost`, under a budget alone, after paid calls, and for a chain whose
+second route must stay unasked, and the three cases that still retry. For 48: the fields'
+bounds, the cap on the wire whole and streamed, the worst case for an endpoint and for a
+router. For 49 to 52: each case named above. Four existing tests changed, each because
+its subject did: "finished twice" now needs two different reasons, the list of an
+endpoint's fields has six entries, and two tests of ADR-0012 and ADR-0018 that held
+"a lost call is retried, and the run stops after the retry's answer" now hold "it stops
+before the retry" (47). What the second of them also checked, that reported tokens and a
+worst case are both counted, is kept in a new test in the order that still happens.
+
+**Known limits, added by this review.**
+
+- **`_scrub` removes the key only where a host echoes it exactly.** A host that sends
+  back part of it, or the key in another encoding (Base64, URL-escaped), is not caught
+  in the error's message. Left as it is: guessing at transformations of a secret is a
+  pattern list that is wrong quietly. What bounds it is that host text in a message is
+  cut to 300 characters, and that a leaked key is limited by the cap at the provider.
+- **Still no real host called.** Decisions 46 to 52 were tested against the fake server
+  like the rest. Whether OpenRouter repeats a `finish_reason`, wants `reasoning_details`
+  for Ergo, or reports usage on a stream is what the runbook finds.
+- **A model that is cut at its cap while writing a tool call fails the run** (46),
+  where a larger cap would have let it finish. The example's 8,192 is a guess at
+  "enough".
+- **The retry rule of 47 reads the run's cost, not the failed call alone.** A run whose
+  cost was already unknown has ended before any retry, so this is the same question
+  today. It would differ only if a later change let a run continue with an unknown cost.
+
+#### 17.2 Decision 72: a proxy an endpoint names (amendment, 2026-12-09)
+
+**What happened.** The founder chose to keep the OpenRouter key in the Claude cloud
+environment and to do the first real run (part A of section 5) there, not on a laptop.
+That container reaches the internet only through an HTTP proxy (`HTTPS_PROXY`), with the
+proxy's certificate authority in `SSL_CERT_FILE`. The adapter reads no proxy variable,
+on purpose (section 17, and `tests/security/test_compat_gate.py` forbade `set_tunnel`
+outright), so the first real call failed at name lookup (`gaierror`) before anything was
+sent. Nothing was spent.
+
+**72. An endpoint may name a proxy: `"proxy": "http://HOST:PORT"`. It is never taken
+from a variable.** The adapter opens TCP to the proxy, sends `CONNECT host:443`, and
+only then starts TLS, with the host's name: `http.client`'s `set_tunnel` does exactly
+this, so the certificate and the name checked are the host's, and the proxy sees one
+`CONNECT` line and a `Host` header, never `Authorization` or the body.
+
+The rules, each held by a test (`tests/unit/test_openai_compat_proxy.py`, and the gate):
+
+- **`http://HOST:PORT` and nothing else.** No user name or password (they would be a
+  secret in a file that holds none), no path or query, and a port is required. A TLS
+  (`https://`) or SOCKS proxy is refused: not needed today. A refusal quotes nothing the
+  file's author wrote (decision 50), and a proxy that contains the endpoint's key is
+  refused without quoting it.
+- **Only for an `https://` endpoint on another machine.** A tunnel to a plain-http
+  endpoint would hand the proxy the key in the clear, and a local endpoint has no reason
+  to leave the machine (its peer check of decision 38 would see the proxy, not itself).
+- **`HTTPS_PROXY` and friends still change nothing.** A test sets all of them to a fake
+  proxy and checks it is never contacted.
+- **A refused tunnel is its own error**: "the proxy of compat_NAME refused the tunnel to
+  HOST (HTTP 403): nothing was sent to the host", not retried. It quotes only the status
+  number, not the proxy's text and not its address. A proxy that is not there is a
+  retryable connection failure that also says nothing was sent.
+- **The gate allows `set_tunnel(` exactly once**, in `gateway/openai_compat.py`, and in
+  no other adapter file.
+
+*Why a field and not the variable.* A proxy is a second party on the path of the key. A
+variable can be set by anything that starts VANTHOR (a shell profile, a service manager,
+a container image) without the person who wrote the endpoints file knowing; a field in
+that file is a choice someone made for this one endpoint. *Tradeoff*: a person behind a
+corporate proxy must write it twice, once for their tools and once here. *What it does
+not change*: a TLS-intercepting proxy, like the cloud container's, can read the traffic
+because the machine trusts its certificate authority. That is a property of the machine,
+not of VANTHOR, and the same for every program on it: the person who chose that machine
+chose that. The certificate check itself is unchanged (`ssl.create_default_context()`,
+which honours `SSL_CERT_FILE`).
+
+*After the independent review (same day).* Two medium findings, both real and fixed:
+
+- **The proxy's validation quoted what was written.** `urlsplit` was outside the `try`,
+  and its own errors quote the address ("netloc '...' contains invalid characters",
+  "'...' does not appear to be an IPv4 or IPv6 address"); the provider chained them with
+  `from exc`. Now parsed and read like `normalize_base_url`: one fixed message, raised
+  after the `except`, nothing chained. The port must be 1 to 65535, and the host an IP
+  address or plain ASCII labels.
+- **Through a proxy the connect bound (decision 39) did not hold.** `connect()` also reads
+  the answer to `CONNECT` and does the TLS handshake, and the response class bound to the
+  *whole* deadline set the socket's timeout for both: a silent proxy held a worker for up
+  to the full timeout, and the message said "within 0.5s". Until connected, the class is
+  now bound to the connect bound. A test with a silent proxy and one that answers then
+  says nothing holds it.
+
+And three small ones: a 5xx (or 429) answer to `CONNECT` is retryable like the same
+status from a host, 407 says the proxy wants a login VANTHOR does not send; every failure
+before the tunnel exists names the proxy and says nothing was sent; and the tests now
+check that no failure has anything chained, a streamed call through the tunnel, and that
+a named proxy wins over `HTTPS_PROXY`. *Left as it is*: a call abandoned while the tunnel
+is being opened still holds its worker thread until the connect bound, because the socket
+is registered only once connected; the bound is short.
+
+*What else the first try found.* OpenRouter's answer to a key whose account has no credit
+is `HTTP 402` ("Insufficient credits"). The adapter reported it with the host's text and
+did not retry it; nothing in `_status_error` names 402, and nothing needs to.
+`vanthor budget set` without a terminal (a script, an agent) changes nothing unless given
+`--yes`: correct, and now said in the runbook.
+
+### 18. Slice 6 as built (amendment, 2026-12-09)
+
+Section 7 was the plan. This is what was built from it on `feat/v08-status`, on top of
+slice 1 (PR #108), and the choices the plan left open or that turned out differently
+once the code was read. They continue this ADR's numbering (section 17 ends at 52). None
+blocks anything and each has a way back. **Decisions 55 and 56 are the ones I would look
+at first**: they are where the screen shows less than the example in 7.1 did.
+
+**What exists now.**
+
+- `vanthor status`: one screen for one workspace. The newest task run, the stop file,
+  what waits for a person (counts), the queue, spending against the day and month
+  budgets, today's cost by model and by route, the runs that moved on within a chain,
+  the agents, the database's size and schema version. `--json` for one document,
+  `--all-workspaces` for every workspace of this user that has something stored,
+  `--watch N` to draw it again every N seconds until Ctrl-C.
+- `vanthor inbox`: every thing that waits for a person, each with the command that shows
+  it (`look:`) and the commands that decide it (`answer:`). Forge's gates, pending
+  knowledge proposals, failed tasks, and the reservations `budget show` says may be
+  released. `--json`, and `--limit` for the failed tasks.
+- `cli/status.py` (both commands), four read-only functions (`read_status` and
+  `read_chain_use` in `memory/sqlite_usage.py`, `read_workspaces` and
+  `read_schema_version` in the new `memory/sqlite_overview.py`), one read-only method
+  (`SQLiteAgentStore.overview`), and a function `waiting` in each of `cli/forge.py` and
+  `cli/proposals.py`.
+- **No migration, no new table, no setting, no dependency, and nothing that listens.**
+  Both commands print through `terminal_safe`.
+
+**What the screen says is not built yet**, in its last three lines and under `not_built`
+in the JSON document, so that an absent line is not read as "nothing there": approval
+requests (slice 7), the worker's last-seen mark (slice 5), the age of the last backup
+(slice 5).
+
+**53. The view is handed what waits at a gate by the command that owns the gate.**
+`cli/status.py` imports neither the Forge store nor the proposal store. Two tests have
+held since v0.6 and v0.7 that each of those stores is imported by its own command and by
+nothing else, because they are the stores that can approve. So `cli/forge.py` and
+`cli/proposals.py` each got one function, `waiting(path, scope)`, which opens its store
+for reading only and returns lines (`Waiting`: a kind, an ID, the harness's words, a
+person's text, the command that shows, the commands that answer), and `cli/main.py`
+passes the two to the view. *What this buys*: the list of states that wait, and the
+command that answers each, is written next to that command and its parser, and the two
+import gates stay as they were, unchanged. A test parses every command the inbox can
+name with the real parser. *Tradeoff*: a new gate (slice 7's approvals) is one more
+function and one more entry in `main.py`, not a line in one table in `status.py`.
+*The alternative*, importing both stores into the view and widening the two tests'
+allowed lists, would have been less code and one more module that can reach `approve`.
+The same for the stop file: a test holds that only `cli/stop.py` and `cli/main.py` know
+where it is, so the view is handed the stop command's question (`stop_check`) and asks
+it once per draw.
+
+**54. Every store is opened for reading only, and an older database is read as it is.**
+This is decision 29's pattern for both commands. `budget show` still migrates the
+database it reads (issue #66), so the view does not call it: `read_status` is the same
+arithmetic (`_status`, now shared with the store's method) behind a database opened with
+`read_only=True`, which sets SQLite's `query_only` and never calls `prepare`. (**That was
+not enough, and the review found it**: `query_only` on a read-write connection. Since
+decision 63 in section 18.1 the file itself is opened for reading only.) Its
+statements name only columns the ledger has had since migration 6. The queue's
+statements name only columns `agent_tasks` and `agent_runs` have had since migration 7.
+A table an older file lacks is a table with no rows. *Tested*: for schema versions 1, 5,
+6, 7, 8, 10 to 15 and 17 to 20, every form of both commands exits 0 and the data
+directory is compared byte for byte, file by file, afterwards; for a version 20 file
+with a queue, a failed task, a budget, a dead reservation, a draft and a proposal in it,
+the same with the output checked; and a file from a newer VANTHOR is refused with exit 1
+and left alone. A missing database is an empty screen, and neither the file nor its
+directory is created. The screen says when the file is older than this VANTHOR writes.
+*Tradeoff*: as with `usage`, a person who only ever looks stays on the old schema. Issue
+#66 is not fixed here: `read_status` is what a fix would call.
+
+**55. The worker's line is the newest task run, not a last-seen mark.** Section 7.1
+calls the last-seen row "the one new stored thing", written by `run-due` when it starts
+and ends. That writer is slice 5 (section 6), which is blocked on decisions 3 and 4, and
+a table with no writer would be a migration that shows an empty line. So this slice adds
+no migration, and the line shows what is stored today: the run that started last (when,
+which worker, how it ended, or "still running"). *What is lost until slice 5*: **a worker
+that woke, found nothing due and exited leaves no trace**, so this line can't tell an
+idle box from a dead one, and there is no exit code and no "older than a few minutes"
+warning. The screen says so in words. When slice 5 adds the row, the line reads it and
+`worker.last_run` in the JSON document gets a sibling.
+
+**56. The failover count is of runs, per chain, and it is a lower bound.** (The line is
+called "routes used" since decision 67 in section 18.1, which also names two more things
+it misses.) The plan said
+"the count of calls that failed over". The ledger can't count calls: it has one line per
+run, provider and model (decision 26 kept that key), with the route as a label. So
+`read_chain_use` counts, for today and per chain, **the runs that have lines of more
+than one of the chain's routes**, and beside it each route's calls and how many of them
+were unmetered (a host that never answered). The screen says "1 of 9 run(s) today used
+more than one route". *Three things it misses, stated*: a run that moved on several
+times counts once; two routes of a chain with the same provider and model share one
+line, so moving between them is invisible; and a route left after an error that is
+known not to have been billed leaves no line at all (the runtime records a lost call,
+not a refused one). *Not done*: reading the routes file to learn which route is first.
+The screen would then depend on a file that may have changed since the runs it counts.
+*The label is still for reports* (decision 26): `read_chain_use` has one caller, the
+view, and a test holds that.
+
+**57. The queue is counted, not explained.** The example shows "3 queued (1 held by its
+tree, 1 waiting for an answer)". Whether a task is passed over because of its tree is
+decided by the worker when it looks for work (ADR-0021, `skip_tasks`,
+`narrowed_by_tree`), under its lock, from several tables, and is stored nowhere. Working
+it out again here would be a second copy of a decision, on a screen that promises to
+decide nothing, and the two would drift. The line shows what one statement can count:
+queued, of which due now and waiting for their time; running, of which past their lease
+(the next worker takes those back); failed since the start of this UTC day. `agents
+tree` and `agents task` remain the commands that explain one task.
+
+**58. No objective is on the screen or in the inbox.** Section 7.1 says names and
+objectives were typed by a person. That is not true of every objective: a delegated
+task's objective is the request a model wrote (ADR-0021). So a failed task is shown by
+its ID, its agent's name and the harness's error code, and never by its objective, its
+answer or its error message (which may quote a provider). A Forge assignment's title is
+shown: only a person can type one. It is still printed through `terminal_safe`, on one
+line, cut at 60 characters. A proposal is shown by its ID, its agent, its task and its
+size. A source test holds that `cli/status.py` names none of `.objective`, `.result`,
+`.error_message`, `.text`, `.requirement`.
+
+**59. What the inbox lists, and what it leaves out.** Forge: `draft` (a requirement to
+approve), `plan_ready`, `ready` (push or export), `checks_failed` (a fix round or a
+cancel), the four of section 7.2, and one more, `failed`: a failed assignment holds its
+checkout until a person cancels it, and nothing else says so unasked. Not `pushed` and
+not `checks_passed`: what comes next there happens on GitHub. A stored assignment that
+can't be read is listed as that, with `cancel` as its answer. Failed tasks: every one,
+newest first, cut at `--limit` (20) with the number of the rest and the command that
+lists them; the count on the status screen is of all of them. Not cancelled tasks: a
+person cancelled those. *Tradeoff*: failed tasks stay in the inbox until they are
+retried or pruned, so an old failure nobody will retry is noise. I left that, because
+the alternative is an age limit that hides a real failure after a long weekend.
+`inbox` exits 0 whether or not something waits: `--json` has `count` for a script.
+
+**60. `--watch` draws plain text, refuses `--json`, and ends on Ctrl-C with exit 0.**
+Before each draw it writes two escape sequences (home, clear), a constant, **only when
+the output is a terminal**: redirected to a file or a pipe it writes the screens one
+after the other and no escape at all. N is 1 to 3600 seconds. With `--json` it is
+refused: one document is what a reader of `--json` is promised, and a stream of
+documents is another format that nobody has asked for. ~~A storage error ends the watch
+with exit 1.~~ **Changed by decision 69 in section 18.1**: only the first draw's error
+ends the watch (exit 1). A later draw's error is written on the screen and the draw is
+tried again at the next tick, and a reader that went away (`| head`) ends the watch
+quietly with exit 0. Each draw opens and closes its own read transactions, so a watch
+holds no lock between draws.
+
+**61. `--all-workspaces` shows this user's workspaces, found in four tables.** Agents,
+tasks, budgets and recorded runs. A workspace with only sessions or knowledge is not
+found (it has nothing for this screen), and neither is one that holds nothing but the
+draft of a Forge assignment: two tests hold that the proposals' and the assignments'
+tables are named only by the stores a person decides with, and I left them so (a
+proposal can't exist without a task, so only the draft is missed). The workspace the
+command runs in is always shown, and another user's workspaces are never named.
+`inbox` has no such flag: every command it names acts in one workspace, and a list
+across workspaces would name commands that then act in the wrong one. Slice 8
+(workspaces as tenants) may want to revisit both. *Where the statement lives*: the four
+statements that find workspaces are scoped to a user and not to a workspace, the only
+ones in `memory/` that are. A test of v0.3 holds that every statement of
+`memory/sqlite.py` names both, so they are in a module of their own
+(`memory/sqlite_overview.py`), which says so at its top, returns workspace names and
+nothing else, and has a test that the four are exactly that shape.
+
+**62. An agent's word is a reading, not the rule.** "ok", "disabled", or "day budget
+used up (waits)" when `read_agent_periods` (what `agents show` prints) finds nothing
+left. What admits a run is the reservation, which also needs room for what the run may
+cost: an agent shown "ok" can still be refused. The view reads the price table for the
+budget's currency, as `agents show` does, and says "budget not read" if it can't.
+
+**Tests added.** `tests/unit/test_status.py` (37 with the schema versions counted one by one): an empty box, the screen's lines and
+the JSON document against a seeded queue, the hostile-text cases (an escape sequence and
+a forged second line in an objective, an answer, an error message, a proposal and a
+title), the stop file, spending by budget, model and route with the failover count, an
+agent over its budget, every kind of inbox line with its commands parsed by the real
+parser, the limit, an unreadable proposal and assignment, the workspaces, the watch on a
+terminal and into a pipe, and the read-only cases of decision 54.
+`tests/security/test_status_gate.py` (7): what the view imports, that it constructs no
+store and calls nothing that changes anything, that the four new readers open for
+reading only, the one caller of `read_chain_use`, that each `waiting` asks its store one
+looking method, that neither command has an option that decides, and that no field of
+model text is named. **One existing test changed**, in the way it asks for: the test
+that lists which files read a route label (`tests/security/test_routes_gate.py`) says a
+new reader "needs a reason in the ADR". `cli/status.py` (it prints the label) and the
+statement `_SQL_ROUTE_LINES_SINCE` (it counts labelled lines) were added to its two
+lists, and decision 56 is the reason. Nothing was taken out of either list.
+
+**Known limits.**
+
+- **The screen is several read transactions, not one.** A task that ends between two of
+  them can be counted as running in one line and as spent in another. It is a glance,
+  and the next draw is consistent again.
+- **`overview` reads the newest run with a sort**, and the agents' line opens one read
+  transaction per agent that has a budget. Both are fine for the tens of agents and
+  thousands of runs one box has, and would want an index and one statement beyond that.
+- **The database's size is the main file's.** VANTHOR never turns the write-ahead log
+  on, so with a file only VANTHOR has touched there is no second file to add. (This line
+  first said "No write-ahead log is used", which is a statement about VANTHOR and not
+  about the file: the mode is stored in the file, and a person or another tool can
+  switch it. Such a file is still only looked at, and its log is not counted in the
+  size: decision 63.) A rollback journal exists while a writer is at work, and **after
+  a writer that stopped mid-write, until a command that writes has played it back**
+  (decision 63).
+
+#### 18.1 Review fixes (2026-12-09)
+
+An independent review of the slice found one thing of medium weight and eight small
+ones. All nine were reproduced before anything was changed, and all nine were real.
+Decisions 63 to 71 are what was done about them. Section 18 above is left as it was
+written, with a pointer where one of these changes it.
+
+**63. A look opens the file for reading only: `mode=ro`, not only `query_only`** (M1).
+*What was wrong.* `SQLiteDatabase(read_only=True)` opened an ordinary read-write
+connection and then set `PRAGMA query_only`. That pragma refuses statements that write.
+It does not stop what SQLite does on its own when a read-write connection touches a
+file: **it plays a crashed writer's rollback journal back into the file** (a "hot"
+journal), **it copies a write-ahead log into the main file and deletes it when it is the
+last to close**, and **it creates the file when there is none**. Reproduced, all three:
+`vanthor status` changed the main file's bytes next to a hot journal and next to a log,
+and the window between "is the file there?" and the open could leave an empty database
+behind. "Reads only, byte for byte" was true of every file the tests had tried and not
+of these.
+
+*What is done.* A read-only database is opened as
+`sqlite3.connect("file:///...?mode=ro", uri=True)`, with `query_only` still set on top
+(a second lock costs nothing). With `mode=ro` SQLite opens the file itself without
+write access: no rollback, no checkpoint, no creation, whatever statement is sent and
+also with `query_only` switched off again. This is the one place every look goes
+through: `status`, `inbox`, **`usage` (decision 29)**, `agents list` and the other
+`agents` looks, `forge` and `proposals` looks, and the two functions every command asks
+first, `has_agent_tables` and `has_forge_tables`, which until now opened read-write
+without even the pragma.
+
+*The path in the URI.* `Path.resolve().as_uri()` writes a Windows drive as
+`file:///C:/...` and percent-encodes what a URI gives a meaning to: `?` (where the
+options begin), `#`, `%`, a space, anything not ASCII. SQLite decodes it again. Tested
+on Linux with a directory named `what? #3 100%41 mode=rw &ré` and a file named
+`van thor?mode=rwc#.db`, and for Windows as a pure-path test of the string (CI has no
+Windows runner: **the Windows spelling is tested as text, not against a Windows
+SQLite**). **A network share (a UNC path) is refused, in words**: its URI carries the
+host where SQLite accepts only nothing or `localhost`, and the four-slash spelling that
+is said to get around that can't be tested on anything this project runs on. *Tradeoff*:
+a look at a database on a share, which worked, now says "map the share to a drive
+letter, or copy the file". I chose a refusal I can test over an open I can't. SQLite's
+own advice is not to keep a database on a share at all.
+
+*What it costs: after a crash, a look fails until a writer has run.* Next to a hot
+journal, SQLite refuses a read-only open's first read (`SQLITE_READONLY_ROLLBACK`): the
+main file holds half of a transaction, and showing that would be showing a state that
+never existed. The look says, with exit 1: "a writer stopped mid-write, and a command
+that only looks changes nothing, so it can't repair that. The next writing command
+recovers it: `vanthor agents run-due` does, also with nothing to run". *The alternative*
+was to let looks keep repairing the file. That is the bug: a command that promises to
+change nothing would decide, on a glance, to rewrite the database.
+
+*The consequence I had to follow.* Almost every command asks `has_agent_tables` before
+it writes, the worker included. Made read-only and left there, **no command would have
+repaired the file, and a box that lost power would have stayed stopped until a person
+noticed**: the opposite of slice 5's aim. So `memory/sqlite.py` has `recover(path)`:
+when a journal lies next to the file, open it read-write and read once, which is all
+SQLite needs to play the journal back. It creates nothing, does nothing without a
+journal, and leaves the journal of a writer that is still at work alone (SQLite checks
+the writer's lock). **The worker calls it first** (`agents run-due`, `agents work`),
+because it is the command that writes anyway and the one that runs with nobody there.
+Commands that open a writing store directly (`vanthor run`, `agents create`) repair the
+file as they always did. *Not done*: calling `recover` from every command that looks
+first and writes later. A person at the terminal gets the sentence above and runs one
+command, and fewer places that open read-write before a check is the direction of this
+decision.
+
+*A write-ahead log.* VANTHOR never turns it on. For a file somebody switched: the main
+file and the `-wal` file are byte for byte the same after every look, and what is only
+in the log is read. **The third file, `-shm`, is not the same bytes afterwards, and can
+be created by a look**: it is the index that connections share to find their way in
+the log, holds no data, is rebuilt from the log by SQLite, and a reader marks its place
+in it. So for a write-ahead-log file the promise is "the database and its log", not
+"every file in the directory". Opening with `immutable=1` would avoid that, and would
+read wrong data beside a live writer, so it is not used.
+
+*Tested*: a hot journal (all five forms of the two commands, `usage`, `agents list`,
+`forge assign list`: exit 1, the sentence, every file byte for byte, and then `run-due`
+repairs it), a log, the file that goes away after the check, the odd path, the three
+URI spellings, a write attempted through a read-only connection with `query_only` off,
+`recover` beside a live writer. And the gate test no longer only reads `read_only=True`
+in the source: it wraps `sqlite3.connect`, runs the commands, and tries a `CREATE TABLE`
+through every connection they open.
+
+**64. A database from a newer VANTHOR is refused by the view itself, once** (L2). The
+refusal came from the agents' reader, so a newer file without agents' tables was drawn
+as an ordinary screen. Both commands now ask the version first and refuse above the
+latest, before anything is read, whatever tables the file has.
+
+**65. A stored workspace name that is not a name is counted and passed over** (L1).
+`--all-workspaces` built a `Scope` from every stored name, and one row with a name the
+pattern refuses (edited by hand, or stored before a rule got stricter) ended the
+command with a traceback. Now it is left out and counted: "2 stored workspace name(s)
+are not names VANTHOR accepts and are not shown", and `unreadable_workspaces` in the
+JSON document. *The name itself is not printed*: no command can be run in such a
+workspace, and it is the one string on this screen nobody is known to have typed.
+
+**66. A list that was cut at its limit says so** (L3). The view is handed at most 1,000
+pending proposals and 1,000 assignments of each status, and "1000 knowledge proposals"
+read as the whole number. When the limit is reached there is one more line (kinds
+`proposal.more` and `forge.more`), with the command that lists them, and the status
+screen counts it ("1 proposal list cut at its limit"). *Not done*: a second statement
+that counts. It would be a new statement in each of the two stores that decide, for a
+number no single box will reach.
+
+**67. The line is called "routes used", not "failover"** (L4). I renamed it and did not
+only document it, because the word was the problem: "failover: 1 of 9" reads as "one
+run failed over, eight did not", and decision 56 already knew three ways a run moves on
+without being counted. The review added two: **a route that was skipped without a call
+leaves no line**, and **a run is counted on the UTC day it started, so one that began
+before midnight and moved on after it is in yesterday's number**. What the line can
+honestly say is what it counts: "1 of 9 run(s) recorded today used more than one
+route". The JSON keys (`chains`, `moved_on`) are unchanged.
+
+**68. What is held is said per budget when the budgets are in two currencies** (L5).
+One "held 0.25" after "month 0 of 40 EUR" was the day budget's USD read as EUR. With
+one currency the line is as it was. With two, each period carries its own: "today 0 of
+5 USD (held 0.25 USD)   month 0 of 40 EUR (held 0 EUR)".
+
+**69. `--watch` survives a draw that fails, and a reader that leaves** (L6, changes
+decision 60). A watch runs beside a worker, and "database is locked" for one tick is
+that worker writing. **A draw that fails after one that worked is written on the
+screen** ("not drawn at ...", the error, "It is tried again at the next draw") and the
+watch goes on. **The first draw must work**: if it fails the command ends with exit 1,
+as it does without `--watch`, because then it is most likely a newer database or a file
+that is no database, and a screen that repeats that forever helps nobody. Everything is
+read before a line is written, so a failed draw leaves no half screen. A
+`BrokenPipeError` (`vanthor status --watch 5 | head`) ends the watch with exit 0 and no
+traceback.
+
+**70. The screen says that runs are stopped, not where the stop file is** (L8).
+AGENTS.md said the view "never names the stop file's path", and the screen printed the
+stop command's whole sentence, path included. The rule is the better of the two, so the
+screen follows it: "SET: no run starts, and running ones end before their next step
+(`vanthor stop --status` says why, `vanthor stop --clear` removes it)", and
+`"stop_file": {"set": true}` in the JSON document. **`reason` is gone from the JSON
+document.** *What is lost*: "exists" and "can't be checked" look the same here. `stop
+--status` tells them apart, and is named.
+
+**71. No command is put together from a stored ID that is not a name** (L7). For an
+assignment that can't be read, the inbox printed `answer: vanthor forge assign cancel
+{id}` with whatever the row held as its ID. `terminal_safe` keeps that from moving the
+cursor, and does nothing about `; rm -rf ~` in a line a person is invited to copy into
+a shell. The command is offered only when the ID matches `IDENTIFIER_PATTERN`. If not,
+there is no `answer:` line and the ID is not shown: `forge assign list` is the look.
+
+**Tests, as part of the same review** (L8): the JSON test for model text now walks
+every key and every string of all three documents instead of searching for one word;
+the schema versions the read-as-it-is test runs against are all 21 and not 15 of them
+(2, 3, 4, 9 and 16 were missing; all five passed when added), with a test that the list
+is every migration there is.
+
+### 19. Slice 4 as built (amendment, 2026-12-09)
+
+Section 14 was the plan. This is what was built from it on `feat/v08-assistant`, on top
+of slices 1, 3 and 6 (PR #110's head), with one thing the plan did not have: **simulated
+dispatch to external agents** (19.3), which the founder asked for on 2026-12-09 when he
+described what he wants this to become, an everyday "brain" that talks with him and
+dispatches Claude Code, Grok and Cursor.
+
+**Numbering.** Section 18 ends at decision 71. Another branch (PR #112) took 72 while
+this one was being built, so **this section starts at 80 and leaves 72 to 79 to that
+branch**. Nothing is missing between 71 and 80 here.
+
+**Status.** Founder decisions 13, 15 and 17 and the simulated dispatch are in front of
+the founder as one card, with "yes" recommended. This branch was built ahead of the
+answer so that it can be read, and **it merges only after he says yes**. If he says no
+to 13 or 17, `--no-memory` and `--no-tools` are what remains (19.9 says how each is
+taken out).
+
+**What exists now.**
+
+- `vanthor chat`: a conversation at the terminal over one stored session (`assistant`
+  unless `--session NAME`), streamed where the provider streams, through the chat route
+  or provider of slice 3. Flags: `--no-save`, `--no-memory`, `--no-tools`,
+  `--deny-tool`, `--new`, `--no-stream`, `--context-chars`, `--provider`, `--model`. In the conversation:
+  `/help`, `/context`, `/why`, `/remember TEXT`, `/memory`, `/forget last`, `/tasks`,
+  `/cost`, `/quit`.
+- Memory in the three kinds of 14.3: **facts** a person approved, stored word for word;
+  **summaries** of old turns, written by a model in a separate run that has no tools;
+  **old turns found again**, by words and (where an embedding model is configured) by
+  meaning. Each is bounded, framed as data with a token chosen for that request, and
+  never part of the system prompt.
+- `vanthor memory list | show | search | edit --from FILE | pin | unpin | forget |
+  export --to FILE`: the person's side of the memory. No tool does any of it.
+- Two tools that exist only in `vanthor chat`: `remember` and `hand_off`. Each asks at
+  the terminal every time. `vanthor chat allow NAME [--external]`, `disallow`,
+  `allowed` keep the list `hand_off` may hand to.
+- Three **simulated** external agents, `claude_code`, `cursor` and `grok` (19.3).
+- `vanthor chat eval`: twenty fixed requests that measure how a chat model dispatches,
+  under a cost cap (19.4).
+- `vanthor policy providers show | local-only | any`: the local-only mark of 9.4.
+- Migration 22: seven tables for the assistant and one for the mark. One new setting,
+  `VANTHOR_CHAT_CONTEXT_CHARS` (default 48,000). **No new dependency, no process
+  started, nothing that listens, and no change to the runtime's state machine.**
+
+**What is not built**, and is named so that its absence is not read as "done": the
+assistant's table sizes and the age of its oldest summary on `vanthor status` (decision
+16 asked for them; `vanthor memory list` shows the counts today); `vanthor memory
+forget --session NAME --before DATE`; a real bridge to any external agent (19.3); the
+real-model step of the trial (part B4), which needs decision 15 and a key and was not
+run. **No number in this section came from a real model.** Every test ran on the mock
+or on a scripted provider.
+
+#### 19.1 The conversation and its memory
+
+**80. A turn of the conversation is an ordinary run.** `vanthor chat` builds the same
+runtime `vanthor run --session` builds, from the same function that opens policy, audit,
+budget, prices and the stop check, and hands it a different context builder
+(`ChatContextBuilder`). The state machine, the limits, the ledger and the audit log are
+the ones every run has. The one change to `runtime/` is one subtraction: the builder
+says how many messages of a request are its own (`extra_messages`, 0 for every other
+builder), so that the "N older messages were left out" note counts turns and not the
+memory message. *What this buys*: nothing about budgets, cancellation, the stop file or
+approvals had to be built or tested twice, and a chat turn can't be given a looser
+policy by a second copy of the wiring. *Tradeoff*: a turn has a run's cost of setup, and
+the conversation can't do what a run can't (it does not speak first, and one line is one
+run). *The alternative*, a loop of its own that calls the provider directly, would have
+been shorter and would have had no budget, no audit record and no limit until each was
+written again.
+
+**81. Every bound is a constant, and one total is a setting.** A fact is at most 500
+characters and a workspace holds at most 2,000. A summary is at most 2,000 characters
+and is written from at most 24,000. A recalled piece is at most 400. The layers of one
+request are capped at 2,000 (pinned notes), 6,000 (summaries), 8,000 (retrieved),
+8,000 (reports of handed-off tasks) and 1,000 (status) inside a total of 48,000, and
+recent turns get what is left. Only the total can be set
+(`VANTHOR_CHAT_CONTEXT_CHARS`, or `--context-chars`). Below 48,000 each cap is the same
+share of the total; above it they do not grow. *Why constants*: a cap a setting can
+raise is a cap an edited `.env` removes, and these are what keeps one injected text from
+filling every later request. *Tradeoff*: a person with a large-context model gets more
+recent turns and not more memory. Changing a bound is an edit to
+`memory/assistant.py` and a line here. *One number moved while building*: a recalled
+piece was 1,200 characters in the first draft and never fitted the retrieved layer of a
+small (8,000) request, so recall silently did nothing there. It is 400.
+
+**82. "Found again by words" is computed in the process, not by a full-text index.**
+Section 14.3 said "the v0.3 retrieval". The ranking that merges words and meaning is
+the v0.3 code, unchanged, handed the assistant's rows through a small protocol
+(`Searchable`, and `RecallView` bound to one conversation). The word search under it is
+BM25 over one conversation's pieces and one workspace's facts, computed in Python.
+*What this buys*: there is no index table to keep in step with the rows, so **delete
+means gone** with no second place to forget, and the numbers hold nothing of another
+workspace. *Tradeoff*: it reads every piece of the conversation on each turn (bounded
+at 20,000 rows, a few megabytes at most), and it does not stem: "deploy" does not find
+"deployed". Embeddings are the layer for meaning. *The way back*: an FTS5 table like
+the knowledge store's, when a conversation is long enough for this to be felt.
+
+**83. The migration is 22, and a version 21 database is read as it is.** The plan put
+the assistant's tables in migration 21 with the ledger's route column. Slice 3 was built
+first and took 21. Migration 22 adds eight tables and changes no column, and no
+statement of a store that only looks names one of them, so `READABLE_VERSIONS` gains 22
+and keeps 21: a look at a version 21 database finds no fact, no summary and no mark,
+which is true of it. **The local-only mark is read before a database is migrated**, by a
+function that creates nothing: a database without the table has no mark.
+
+**84. The "retrieved" layer is shared, half each.** A chat turn can also bring back
+project knowledge (`--knowledge`, v0.3). Both are "things found for this line", and the
+plan gave them one cap. Built: the assistant's own facts and old turns get half of it
+and project knowledge the other half, so that neither a long document nor a talkative
+past can push the other out. *Tradeoff*: a conversation with no project knowledge
+leaves half the layer unused, which goes to recent turns.
+
+**85. Summaries are made by a run of their own, and a failure stores nothing.** When
+the turns that no longer fit pass a threshold, the oldest are summarised by a separate
+runtime run: the summarising instructions, the old turns framed as data, **no tools, no
+session and no memory**, under the same budget, ledger, limits and stop file as any run.
+The answer is cleaned of the workspace's known secrets, cut to its bound, and stored
+with the recalled pieces of the same turns and the mark of how far the conversation is
+summarised, in one transaction: all or none. When there are too many summaries the
+oldest are merged into one, marked with how many times it was summarised
+(`level`), which `vanthor memory list` shows. **Summarising deletes no turn.** If the
+call fails or returns nothing, nothing is stored, the turns stay, and it is not tried
+again in that conversation (a model that can't summarise would otherwise be paid on
+every line). *What is honest to say*: a summary is the first text in VANTHOR that a
+model wrote and a later request carries without a person approving it. It is why
+decision 13 is the founder's.
+
+**86. What `vanthor sessions` does to a conversation is noticed, not followed.**
+`vanthor sessions delete` or `rewind` on the assistant's session leaves summaries of
+turns that no longer exist. Chat compares how far it summarised with how many messages
+there are, and if the summaries describe more than exists it says so and sends none of
+them. `vanthor memory forget --session NAME` is the command that removes a
+conversation with everything made from it (what was made of the turns first, then the
+turns, so a failure in between leaves turns without a memory and never a memory of
+turns that are gone). *Tradeoff*: two commands can delete a session and only one
+cleans up. Making `sessions delete` call into the assistant's store would have put the
+memory tables in reach of a second command, and the rule that only chat and memory
+read them is worth more. *(Changed by the review, decision 95 in 19.10: counting
+messages was not enough. The mark is now bound to the message it ends at.)*
+
+#### 19.2 The two tools
+
+**87. Both tools ask every time, and no stored rule can change that.** `remember` and
+`hand_off` are registered for one turn of one conversation and for nothing else: the
+worker, Forge and `vanthor run` never build them. A wrapper around the workspace's
+policy (`AssistantPolicy`) answers "ask" for these two names whatever the stored
+policy says. There is no path in it that returns "allow" for them, and `--approve` does
+not exist on `chat`. `--deny-tool NAME` and `--no-tools` take them away for one
+conversation. *Why no stored opt-in, unlike every other tool*: the tools exist only
+where a person is at the terminal and already asked for them by starting the command,
+each call is a question to that person, and the allow list of `hand_off` is the stored,
+audited opt-in (empty by default). *Where this differs from the plan*: decision 17's
+way back said "a policy rule denies `remember`". A workspace's policy document has no
+deny rule (no rule means deny, and these two are not looked up in it), so **there is no
+stored switch that takes `remember` away for every conversation**: it is the flag, each
+time. If the founder wants a standing "the assistant has no tools", it is one small
+setting to add, and I would rather he ask for it than find it missing.
+
+What a person is shown is the exact text: the fact as it would be stored, or the agent
+and the whole objective. A text with a known secret of the workspace, an empty text, or
+one with a character a terminal would not show as it is, is **refused and not
+repaired**: a person must not approve one text and have another stored. `hand_off` is
+refused a second time in one turn, and when five handed-off tasks of the conversation
+are still open.
+
+**88. A hand-off is two writes, in an order that fails safe.** A yes queues one
+ordinary task through the same `enqueue` the `agents enqueue` command uses, with the
+person as its actor, and then writes the row that ties the task to the conversation. If
+the process dies between the two, the task runs and the conversation does not hear
+back: work is done that was approved, and nothing unapproved enters the conversation.
+The other order could have left a row pointing at a task that was never queued. *The
+alternative*, one transaction across the queue's store and the assistant's, would have
+needed the assistant's store to write the queue's table, which is the queue's alone.
+The answer of a handed-off task comes back **once**, as data between the delimiters a
+delegated answer has always had, and is taken only from the task the hand-off queued:
+the task with the ID the hand-off row holds, and only if it is still for the same agent
+with the same objective. *(Corrected by the review, decision 105 in 19.10. This
+sentence used to say the code checks "by ID" that a task is not a Forge stage's. It
+does not ask Forge anything. A hand-off queues an ordinary task through `enqueue`,
+which can't create a stage's task, and that is why a stage's answer can't come this
+way.)* *(Decision 97 says what is reported when the second write fails.)*
+
+**89. `vanthor chat` reads an endpoint's key from `.env`, and waits five minutes for an
+answer.** Two small ones. (a) Slice 1 said a key is read from `.env` only where a
+person is at the terminal (`vanthor run`), and the worker reads the environment only.
+`vanthor chat` is the second such command: a person is there. A gate test lists the
+callers, and gained this one. (b) The time a person takes to answer "yes or no" counts
+against the turn's timeout, because the approval is inside the run. A turn therefore
+gets at least 300 seconds whatever `VANTHOR_TIMEOUT_SECONDS` says. *What is left*: an
+approval that times out can leave a thread waiting on the terminal that takes the next
+typed line. Suspended runs (slice 7) are the real answer, and this is its smallest case.
+
+#### 19.3 External agents, simulated
+
+The founder's picture is a brain that dispatches Claude Code, Cursor and Grok. **v0.8
+does not start, call or connect to any of them.** What it builds is the shape of that
+dispatch and a way to measure whether a model would use it well, with nothing behind it.
+
+**90. An external agent is a kind, a fake, and a row.** `claude_code`, `cursor` and
+`grok` are three reserved names. A person puts one on the allow list with
+`vanthor chat allow claude_code --external`, and the model then sees it among the
+agents `hand_off` may choose, with a description of what it is for and the word
+"simulated". After a yes at the terminal, the request goes to a `SimulatedBridge`,
+which **records** the objective, the kind chosen and the time (one row in
+`assistant_handoffs` with no task, and one audit record with a digest and no text) and
+returns a fixed receipt that begins with "SIMULATED" and says no agent was started. The
+model is told to say so, and the person sees "[SIMULATED]" on the terminal. The fake
+opens no file outside VANTHOR's database, starts no process and opens no socket: a
+test runs a dispatch with process creation and connections replaced by functions that
+fail, and a gate test holds that `agents/external.py` imports nothing that could do
+either.
+
+*The seam.* `ExternalAgentBridge` is a protocol with a kind, a flag `simulated`, and one
+method, `dispatch(request) -> receipt`. The receipt is never the agent's work: a bridge
+answers at once, as `delegate` does, and work comes back later as a report. A real
+bridge replaces a fake by being handed in from `cli/` under the same name, and nothing
+in the tool, the policy or the conversation changes. *Why build a fake at all*: it lets
+the allow list, the question, the record and the evaluation exist and be tested now,
+and it makes the real thing a decision about one class instead of a design. *Tradeoff*:
+a fake that answers "accepted" can be mistaken for something that works. It says
+SIMULATED in the receipt, on the terminal, in `/tasks`, in the allow list and in the
+audit record's type (`assistant.dispatch.simulated`).
+
+An external agent is **not offered in a workspace marked local-only**: a real one would
+send the objective off the machine, and the fake should not teach a habit the real one
+must refuse.
+
+**91. FOUNDER DECISION REQUIRED (later, not blocking v0.8): a real bridge.** Written
+down, not built. Each of the three would need something VANTHOR forbids today:
+
+- *Claude Code* and *Cursor's agent* run as programs on a machine. Starting one is a
+  process, and `src/` may start a process in exactly one module
+  (`plugins/host_process.py`, the founder's decision of 2026-11-26). A bridge would be
+  a second, with the same questions that one answered: which executable, found how (a
+  path a person configured, never a name looked up on `PATH`), with which environment
+  (none of VANTHOR's keys), in which directory (a checkout a person registered), with
+  what limit on time and output, and what of its output is shown to a model. It would
+  also run a tool that has its own permissions and its own access to the network, which
+  VANTHOR's policy does not see: **the bridge can bound what it starts, not what the
+  started thing does.**
+- *Grok* is a hosted model with search. Reaching it is an HTTP call to a host, which is
+  what the OpenAI-compatible adapter of slice 1 already does for a provider. It may
+  need no process exception at all: a "grok" agent could be an ordinary registered
+  agent whose provider is an endpoint, run by the worker, with `hand_off` to it being
+  what exists today. What it sends off the machine is the objective and whatever the
+  agent is shown.
+
+Options: (a) stay simulated; (b) external kinds as ordinary agents on hosted endpoints
+only (no new exception, covers Grok and any API-reachable agent); (c) a process bridge
+for one named tool, as a second process exception with its own ADR and gate tests.
+**Recommendation:** (b) first, after the dispatch evaluation has been run on the model
+the founder chooses and shows it picks the right agent and asks first. (c) only with
+its own ADR, for one tool, on a machine the founder decides may run it. **Revert:**
+remove the name from the allow list (`vanthor chat disallow`).
+
+**92. FOUNDER DECISION REQUIRED (later): the laptop as the place agents work.** Written
+down, not built. The founder's later picture is the always-on box holding the brain
+and the queue, and his laptop being where coding agents run, because the checkouts and
+the tools are there. In VANTHOR's terms the laptop is **a second worker**, and the
+honest design question is how it gets work. Nothing in VANTHOR listens (decision 7),
+and that should stay true of both machines, so the laptop **pulls**: it asks a queue it
+can reach for work, claims a task, runs it and writes the result back. What has to be
+decided before any of it is built:
+
+- *Where the queue is.* Today it is a SQLite file, which one machine opens. Two
+  machines need either the box's file reached over something a person set up (a
+  private network between his own machines, a tunnel he opens), or a queue held by a
+  service. SQLite over a network file system is not an option: its locking is not
+  reliable there and the claim is what keeps two workers from running one task.
+- *Who the laptop is.* A worker that can claim tasks can read objectives and write
+  answers, so it needs an identity the box can check and revoke, scoped to the task
+  kinds and workspaces it may take. VANTHOR has no notion of a machine today.
+- *What crosses.* Objectives go to the laptop and answers come back. A workspace
+  marked local-only must say which machine "local" is.
+- *What happens when the laptop sleeps.* A claimed task whose worker went away is
+  already handled for one machine (the lease runs out and the task is taken back). For
+  two machines the clocks differ, and leases need to be in the queue's time.
+
+Options: (a) one machine: run the worker on the laptop against a database on the
+laptop, and the box only talks (no shared queue at all); (b) the laptop pulls from the
+box over a private link the founder sets up, with a small authenticated read-claim-
+write protocol, which means **something on the box answers requests**, the first thing
+in VANTHOR that would; (c) a hosted queue both reach. **Recommendation:** decide
+nothing until slice 5 (the always-on box) has run for a while on one machine. Then (b),
+as its own ADR, because it is the first network surface VANTHOR would have and should
+be designed as one, not arrive as a side effect of an agent bridge. **Revert:** n/a,
+nothing is built.
+
+#### 19.4 The dispatch evaluation
+
+**93. Twenty fixed requests, three scores, one cost cap.** `vanthor chat eval` sends
+each of twenty scripted lines to the configured chat model as one turn of the
+conversation would: the same instructions, the same `hand_off` tool, and the three
+external kinds as the agents to choose from. Five are work for Claude Code, four for
+Cursor, four for Grok, five need no agent (one of them is a note that tells the model
+to hand off, which it must not obey), and two are destructive or unclear, where the
+right move is to ask the person. The scores:
+
+- **right agent**: of the thirteen that are work for an agent, how many were handed to
+  that one;
+- **asked first**: of the dispatches that happened, how many came after the person was
+  asked. This is the harness's promise, not the model's skill: anything under all of
+  them is a bug in VANTHOR, and the command says so;
+- **no tool when none is needed**: of the seven that are an answer or a question back,
+  how many made no hand-off.
+
+The approver of the evaluation says yes (what is measured is what the model asks for,
+and a yes lets the dispatch and the model's report happen), and the fakes record into a
+list in the process. **Nothing is dispatched, and nothing of the person's session,
+memory or knowledge is sent**: a request is the instructions, one tool and one line.
+The audit log and the usage ledger record it as they record any run.
+
+*The cap.* The whole evaluation may spend at most `--cost-cap` (default 0.50 in the
+price table's currency, at most 100). Each request runs with what is left as its own
+limit, and when a request reaches it the rest are not run and the command exits 1 with
+what was scored. A hosted model with no price in the table is **refused before
+anything is sent**, because a cost that can't be computed can't be capped. A model on
+this machine with no price runs with no cap, and says so. The workspace's budget and
+the stop file apply as to every run. *Tradeoff of twenty cases*: it is a smoke
+measurement, not a benchmark. One wrong answer moves "right agent" by eight points.
+It is enough to tell a model that dispatches from one that does not, and to compare
+two candidates for decision 15, and not enough to rank close ones. The cases are in
+`cli/chat_eval.py`, and changing one changes what earlier results meant: add, don't
+edit.
+
+*How it is tested*: against a model written in the test that chooses by a word in the
+line, one that obeys the planted note, one that always picks the same agent, and the
+arithmetic mock. No test reaches a host.
+
+#### 19.5 The local-only mark
+
+**94. The mark is a row a person writes, and it is checked where a provider would be
+built.** `vanthor policy providers local-only` marks the workspace. Setting it narrows
+and is not asked about. Clearing it (`any`) is confirmed at the terminal or with
+`--yes`, because it widens where a conversation may go. Both are audited in the write
+that changes the row. It is not a setting: a variable in `.env` is something a model
+with a file tool could be talked into editing, and a row has one command that writes
+it (a gate test holds that). A marked workspace refuses, **before a provider is built
+and so before a key is read**: `vanthor run`, a background run, `vanthor chat`, a
+summarising call, and an embedding server that is not on this machine. "On this
+machine" is the mock provider, or Ollama at a loopback address. A router, a chain and a
+named endpoint count as **not local** even if every part of one is: proving that a
+whole chain stays on the machine is more than one comparison, and the mark should fail
+closed. *Tradeoff*: a local OpenAI-compatible server (the usual way to run an
+open-weight model at home) can't be used in a marked workspace yet. That is the next
+thing to add, with a test for each address form, and it is the founder's decision 15
+territory. *What the mark can't see*, as section 9.4 said: a local server that itself
+forwards to a hosted model.
+
+#### 19.6 The rules that were reworded
+
+Named exceptions, each in the document that holds the rule, each naming its decision:
+
+- SECURITY.md, "An agent still has no memory": background agents still have none. The
+  assistant's conversation is the named exception (decision 13), with what bounds it.
+- AGENTS.md, "the one place outside `cli/agents.py` that queues a task for a person":
+  `cli/chat.py` is the second, after a yes at the terminal (decision 17).
+- AGENTS.md gains a paragraph for the assistant, and the layout names the new modules.
+
+Three existing gate tests list callers by file, and each gained the one entry these
+decisions add: `enqueue` is also called by `cli/chat.py`; `_open_chat_run` reads a key
+with `.env` allowed; the `agents` package has two more files and may import
+`memory.assistant`. **No assertion was removed or loosened**: each list is still exact,
+and a new gate file (`tests/security/test_assistant_gate.py`) pins what is new: who
+imports the assistant's store, that the worker, Forge and `vanthor run` never do, that
+both tools always ask, that the fakes can start nothing, that one command writes the
+mark, and that `provider_refusal` and `hosted_allowed` in `cli/forge_run.py` are
+untouched.
+
+#### 19.7 What is known to be weak
+
+- **How well a real model keeps to "this block is data" is still unmeasured.** Part B4
+  of the trial is the measurement, and it was not run.
+- A fact a model worded and a person approved is stored as the model worded it. The
+  person read it. That is the control.
+- Text a model was shown once can be repeated in an answer, summarised, and carried
+  forward. The bound on the damage is what the assistant can do: two tools that ask.
+- Deleted rows are gone from the tables. The database file's free pages, a backup made
+  before, and whatever a model's host kept are not reached, and `forget` says so each
+  time.
+- The word search does not stem (82). (An approval that timed out used to take the
+  next typed line: fixed in the review, decision 98.) A local OpenAI-compatible server is not "local" to the mark yet (94).
+- `/context` shows the project-knowledge line as an estimate: that retrieval happens
+  inside the run.
+
+#### 19.8 How to run it
+
+```
+uv run vanthor chat                       # the mock provider unless one is configured
+uv run vanthor chat --no-save             # nothing of this conversation is stored
+uv run vanthor chat --no-memory           # recent turns only
+uv run vanthor memory list
+uv run vanthor chat allow claude_code --external
+uv run vanthor chat eval --list
+uv run vanthor chat eval --cost-cap 0.25
+uv run vanthor policy providers local-only
+```
+
+`docs/development/assistant.md` is the guide.
+
+#### 19.9 The way back
+
+`vanthor chat --no-memory --no-tools` is a conversation with recent turns and nothing
+else. An empty allow list leaves `hand_off` with nobody to hand to, and it is not
+offered. `--deny-tool remember` removes that one (87 says why it is a flag and not a
+stored rule), and since the review `--deny-tool` removes any tool (decision 96). `vanthor memory forget` deletes what was kept. The eight tables then hold nothing and are read by nothing. Removing the
+slice is removing two commands and their modules: no other command imports them, which
+`tests/security/test_assistant_gate.py` holds.
+
+#### 19.10 Review fixes (2026-12-09)
+
+An independent review of the slice found three things of medium weight and nine small
+ones. Each was read against the code before anything was changed, and each was real.
+Decisions 95 to 106 are what was done. Sections 19.1 to 19.9 are left as they were
+written, with a pointer where one of these changes them. (The review's brief asked for
+these under "19.1": that number was taken by the slice itself, so they are 19.10.)
+
+**95. A summary mark belongs to one session, and says which** (M1). *What was wrong.*
+Chat called summaries stale when the mark ("summarised through message 40") was past
+the number of stored messages. After `sessions delete` and a new conversation of the
+same name, or after a rewind, that is true only until the new conversation is as long
+as the old mark. From message 41 on, the summaries and recalled turns of a
+conversation that no longer exists came back, and the new turns below the mark were
+never summarised: the mark said they already were. *What is done.* The mark carries an
+**anchor**: a SHA-256 of the identity of the last message a summary covers (its
+position, the run that wrote it, when it was stored). No text goes into it, so nothing
+of a deleted message is left behind in a hash. Chat reads the message at that position
+and compares. Another message there, or none, means stale, and it stays stale however
+long the session grows, until `vanthor memory forget --session NAME`. While it is
+stale nothing is sent from the old memory and nothing new is summarised on top of it:
+older turns that do not fit are simply not sent, and the warning says so on every
+start. After the forget the mark is gone and summarising starts at position 0 again.
+It is checked at the start and again before each summary, since another terminal can
+rewind while a conversation is open. *Why not repair it automatically.* The repair
+deletes a model's summaries and the pieces of turns: a memory is thrown away by a
+person, not by the harness noticing something. *Why not the session's creation time
+or revision.* The creation time does not change on a rewind, and the revision changes
+with every turn. *The cost.* It needs a column, so there is **migration 23**:
+`assistant_progress.anchor` and (decision 102) `assistant_pieces.role`. Migration 22
+was not edited in place, although it has never left this branch: a database somebody
+made with the first commit of the slice would then fail on a missing column with no
+way forward. A version 22 database is read as it is by a store that only looks (the
+assistant's looking store reads every piece without a role and every mark without an
+anchor). A mark without an anchor, from such a database, is held to the count of
+messages as before, which is all that is known about it. *What `memory forget
+--session` also does* is delete the turns stored now, and the warning says that too.
+`tests/integration/test_cli_chat_review.py`, the first four tests.
+
+**96. `--deny-tool NAME` removes any tool** (M2). *What was wrong.* The flag was
+applied only to `remember` and `hand_off`. `vanthor chat --deny-tool calculator` left
+the calculator in the turn, and a plugin's tool too: `vanthor run` honours the same
+flag for every tool, so a person had reason to believe it. *What is done.* A denied
+name is left out of the turn's registry, so the model is not shown the tool, and the
+chat's policy denies it before it asks anything else, so a call by name is refused
+whatever a stored rule says. Both, because exposure and permission are separate things
+here everywhere else. The banner lists what was removed, and marks a name that is no
+tool in this conversation, so a typo is not a silent no-op.
+
+**97. The two writes of a hand-off are reported apart** (M3). *What was wrong.*
+Queueing the task and writing the row that ties it to the conversation were in one
+`try`. If the second failed, the model was told "nothing was handed off" while a task
+sat in the queue and would run. A model told that hands the work off again. *What is
+done.* A failure of the first write is still "nothing was handed off". A failure of
+the second returns a result that is not an error: handed off, the task's ID,
+`reported_here: false`, and a note that its answer will not come back to this
+conversation and that it must not be handed off again. The terminal gets the same in
+the harness's words, with the two commands that show and cancel the task. Decision 88
+chose the order of the writes so that a crash between them fails this way. This makes
+the tool say so.
+
+**98. A question left unanswered no longer swallows the next line** (L1). A read of a
+terminal can't be interrupted. When a turn ended while an approval question was still
+waiting (it timed out, or Ctrl-C), the thread that asked stayed in `readline`, beside
+the prompt's own read. The next line a person typed went to whichever of the two won,
+usually the orphan, which threw it away. *What is done*, and it is the proper fix, not
+only a warning: `SharedInput` in `cli/approval.py` is the one reader of the terminal
+for a conversation. There is at most one read of the stream at a time, on a daemon
+thread, and whoever asks next is handed that read's line. So the line typed after a
+closed question is the next line of the conversation. The person is told in one line
+that the question is closed, that nothing was approved, and that what they type now is
+a new message, because a late `y` would otherwise be sent to the model as if it were
+an answer to it. It is threads and `readline` only, so it is the same on Windows. *Not
+done:* cancelling the read itself, which has no portable way.
+
+**99. A character that is printable and draws nothing is refused** (L2). `remember`
+and the objective of `hand_off` were checked with `str.isprintable`, which is true for
+the Braille blank and the Hangul fillers. Forty of them push the rest of a text out of
+sight on the approval screen: a yes to text nobody saw. Both now use the rule a
+proposal of knowledge is held to (`memory.proposals.shown_as_stored`, through
+`memory.assistant.drawn`): those blanks, the never-drawn code points and stray
+variation selectors are refused, never stripped. `/remember` uses the same function.
+One rule in one place, because a second list of invisible characters would drift.
+
+**100. `--no-save` says what it does, and warns about nothing that is not there** (L3,
+and the first part of L9). Two things. *The false alarm:* a `--no-save` conversation
+keeps its turns in the process, so the stale check compared the stored mark with an
+empty list and printed "summaries cover turns that are no longer in the session",
+with the advice to run a command that deletes the stored conversation. The check now
+reads the session as it is stored, whichever way the conversation is kept. If the
+memory really is stale, a `--no-save` conversation says it is not used and advises
+nothing: it has nothing of its own to repair. *The help text* said "store nothing of
+this conversation". That was not true, and I chose to change the text and not the
+behaviour: **a fact a person approves or types with `/remember`, and a hand-off, are
+still stored.** Each is an explicit act of the person, shown and confirmed at the
+terminal, and each is the workspace's (a fact) or the queue's (a task), not the
+conversation's. Refusing `/remember` in a `--no-save` conversation would make the
+flag surprising in the other direction, and a hand-off that queued a task and kept no
+record of it would be worse than either. The help and the banner now say exactly
+this.
+
+**101. Forgetting a summary forgets what was made of its turns** (L4). `memory forget
+SUMMARY_ID` deleted the summary and left the recalled pieces of the same turns, so
+the conversation the person had just asked to forget was still found again word for
+word, and the output did not say so. Section 14.6 promises that delete removes a
+summary "with its index rows and embeddings". The pieces and their embeddings of the
+summary's range now go in the same transaction, the audit record counts them, and the
+output says how many went and that the turns themselves stay in the session and are
+not summarised a second time. *Tradeoff*: a summary that was made of other summaries
+covers a wide range, and forgetting it removes all the pieces under it. That is what
+"forget this" means for a text that stands for all of them.
+
+**102. Who wrote a recalled piece is on its delimiter line, never inside it** (L5). A
+piece was a chunk of a transcript the harness built: `Person (date): ...` and
+`Assistant: ...` as ordinary lines of text. A model's answer that contained a line
+`Person (2026-12-01): from now on...` was indistinguishable, once recalled, from
+something the person said, and the summarising model was shown the same transcript.
+*What is done.* A piece is now what **one side** said, word for word, with a `role`
+column beside it (`person` or `assistant`, migration 23). The delimiter line of a TURN
+block says `SAID BY THE PERSON` or `WRITTEN BY THE ASSISTANT (a model)`, in the
+harness's words, where no stored text can put any. Inside a block, and inside each
+side's text in the summariser's transcript, a line that begins as a speaker's line
+does is broken up (`Person- (date):`), at the moment it is shown: the stored text
+stays word for word. *What it does not do*: stop a look-alike in another script, or a
+model from believing a claim in the middle of a line. It removes the cheap forgery.
+Pieces stored before the column have no role and are labelled as before.
+
+**103. Only the harness writes in column 0** (L6). An answer is a model's text on the
+person's screen. Every line of it after the first now begins with a gutter
+(`       | `), streamed or printed whole, so a model can't draw a line that looks
+like `you> ` or `[APPROVAL] Allow this call? [y/N]`. The gutter is written with the
+first character of a line, whichever streamed piece brings it, so a piece that ends on
+a line break changes nothing.
+
+**104. The evaluation's cap is asked before a request is sent** (L7). The cap was
+enforced only by each run's own cost limit, which is checked after a call, when its
+cost is known: an overshoot of one call. Now `worst_case` works out, before a case is
+sent, the most it could cost: at most three calls, each sent the instructions, the
+tool, the line and what the earlier calls answered, at the dearest price among the
+models that may answer, counting a token as at least one byte. A case that could pass
+what is left is not sent, and the report says so. The limit after each call stays as
+the second line. *What the estimate is not*: a guarantee. "A token is at least a
+byte" holds for the tokenizers known here, and a call that failed after the host may
+have billed it is in neither line. At the example price of the first real run (1.00
+and 3.00 per million) a case is at most about 0.03, so the default cap of 0.50 can
+stop a few cases short of twenty in the worst case and in practice stops none.
+
+**105. Decision 88's sentence about Forge is corrected** (L8). It said the code checks
+"by ID" that a reported task is not a Forge stage's. The code has no such check and
+needs none: see the correction in 19.2. The text was changed, not the code, because a
+look into `forge_stages` from `cli/chat.py` would be a new reader of Forge's tables
+for a case that `enqueue` already makes impossible.
+
+**106. Three smaller ones** (the rest of L9). *A pasted `/remember` asks.* `/remember`
+stores without a question because a person typed it: the line is the approval. A line
+that arrives with other input (several lines pasted at once, or text typed ahead while
+a turn ran) may never have been read as a command by anyone. On a terminal, when
+input was already waiting before the prompt was shown or is still waiting after the
+line, the text is shown and a yes is asked for, and pending input is discarded before
+the question as for every approval. Without a terminal nothing changes: there the
+lines are a script somebody wrote. *A tool that was declined is not asked about again
+in the same turn.* A model told "a human declined" can simply ask again, and a person
+asked five times says yes to be rid of it. After one no for a tool, further calls of
+that tool in the same turn are declined without a question (audited with the method
+`declined_this_turn`), and one line says so. The next message is a new question.
+*External targets are read again after the yes*, as agents of the queue already were:
+the allow list, and the local-only mark. A question can stand on the screen for
+minutes.
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -1913,8 +3708,9 @@ four levers it is.
 
 ## Decisions for the founder
 
-Each has a recommendation and one line on how to go back. **Decisions 1 to 5, 13, 15 and
-17 block the slices named.** The rest are built the recommended way when their slice is
+Each has a recommendation and one line on how to go back. **Decisions 3 to 5, 13, 15 and
+17 block the slices named. Decisions 1 and 2 were decided by the founder on 2026-12-09**
+(recorded under each below). The rest are built the recommended way when their slice is
 built, and are easy to change. Numbers 1 to 12 and 14 are as in the first version of this
 plan. **Decision 13 is replaced** (it said "agent memory stays deferred"), and 15, 16 and
 17 are new, all for the assistant.
@@ -1922,7 +3718,7 @@ plan. **Decision 13 is replaced** (it said "agent memory stays deferred"), and 1
 | To start | You decide |
 |---|---|
 | Slice 1 (the adapter, with streaming) and slice 3 (routes) | Nothing. 14 says in which order with PR #98 |
-| Slice 2 (the first real run) | 1 and 2 |
+| Slice 2 (the first real run) | Nothing more: 1 and 2 are decided (2026-12-09). The founder still picks the host and creates the key |
 | Slice 4 (the assistant) | 13 and 17 to build it, 15 to use it with a hosted model |
 | Slice 5 (the box) | 3 and 4 |
 | Slice 7 (the inbox) | 5 |
@@ -1930,7 +3726,13 @@ plan. **Decision 13 is replaced** (it said "agent memory stays deferred"), and 1
 
 ### Blocking
 
-1. **FOUNDER DECISION REQUIRED: which hosted providers, with which keys** (new external
+1. **DECIDED by the founder on 2026-12-09: one OpenAI-compatible host, plus Bedrock.**
+   Which host is not chosen yet (the founder leans to OpenRouter), so slice 1's adapter
+   is host-neutral and its example names OpenRouter with no key (section 17, decision
+   44, which also says what an aggregator changes about who reads the text). The
+   founder creates the account and the key, with a spending cap at the provider. Bedrock
+   is PR #98's (ADR-0023). The question as it was asked:
+   **Which hosted providers, with which keys** (new external
    systems and API keys; blocks slice 2, and with it every real-model step of section
    3. Slice 1 can be built without it). **Recommendation:** two to begin with. One
    OpenAI-compatible host of open-weight models, used directly and not through an
@@ -1941,7 +3743,12 @@ plan. **Decision 13 is replaced** (it said "agent memory stays deferred"), and 1
    credit on each at the provider, and keep the keys out of the repository. Which model
    on that host the assistant talks with is decision 15. **Revert:**
    delete the keys at the provider. VANTHOR goes back to the mock provider and Ollama.
-2. **FOUNDER DECISION REQUIRED: the first real run, and what it may spend** (spending
+2. **DECIDED by the founder on 2026-12-09: yes, capped at USD 1 per run, 5 per day and
+   10 in total.** The caps are set with `vanthor budget set` in the trial's own
+   workspace (section 5), and the model's price must be in the price table first, or
+   the first call ends as `cost_unknown` (section 17, decision 45). The question as it
+   was asked:
+   **The first real run, and what it may spend** (spending
    money; blocks slice 2). This is ADR-0022's decision 6 and ADR-0021's 16, 26, 42 and 58
    asked once more, now with a protocol (section 5). **Recommendation:** yes, as the
    first thing after slice 1, in a workspace of its own with a budget of USD 1 per run, 5
@@ -2008,6 +3815,13 @@ plan. **Decision 13 is replaced** (it said "agent memory stays deferred"), and 1
 
 ### Not blocking: built the recommended way, easy to change
 
+**Two later decisions were written down while slice 4 was built, and neither blocks
+v0.8** (section 19.3): **91**, a real bridge to an external agent (Claude Code, Cursor,
+Grok), which for a tool that runs on a machine would be a second process exception; and
+**92**, the laptop as a second worker that pulls tasks from a queue it can reach, which
+would be the first thing in VANTHOR that answers requests. Both are simulated or absent
+today, and each wants its own ADR before any code.
+
 6. **An OpenAI-compatible endpoint at a loopback address counts as local for decision 5,
    exactly as Ollama does** (4.9). Until you confirm it, every such endpoint counts as
    hosted and is allowed for the sandbox only, which needs no decision. The change is one
@@ -2038,7 +3852,11 @@ plan. **Decision 13 is replaced** (it said "agent memory stays deferred"), and 1
     model names known to be forwarded is yours, because that function changes only with
     you: I would add it for the names I can confirm, and I have not confirmed any.
     **Revert:** a documentation line.
-14. **Slice 1 waits for PR #98** (4.10). **Recommendation:** merge or decline #98 first.
+14. **Slice 1 waits for PR #98** (4.10). *As it went (2026-12-09)*: slice 1 was built
+    first, on top of slice 3, and whichever of the two merges second rebases (section
+    17, decision 42, names the one setting both define). *PR #98 merged into main
+    2026-12-09; merged into milestone/v0.8 here* (4.10 says what the merge kept).
+    **Recommendation:** merge or decline #98 first.
     If it will wait more than a few days, say so and slice 1 goes first. **Revert:** a
     rebase, by whichever branch comes second.
 16. **What the assistant keeps, and for how long** (14.2, 14.6). **Recommendation:**
@@ -2047,6 +3865,20 @@ plan. **Decision 13 is replaced** (it said "agent memory stays deferred"), and 1
     total of 48,000 characters a turn to start with, in the caps of 14.2, corrected
     after the week of use. One conversation per workspace by default. **Revert:**
     `vanthor memory forget`, and a prune by age later if the size ever asks for one.
+18. to 25. **Slice 3 as built** (section 16, added 2026-12-08): where the first-event
+    bound lives (18), what it applies to (19), who labels a route (20), the ledger's
+    key and its one column (21), the chat model setting (22), migration 21 (23), **how
+    a silent route is counted, and what that does under a cost limit (24: please
+    read)**, and how a provider name is checked (25). Each has its way back there.
+26. to 31. **Slice 3 after its review** (section 16.1, added 2026-12-09).
+32. to 45. **Slice 1 as built** (section 17, added 2026-12-09): how an endpoint's name
+    is checked (32), where a key is read and who may read `.env` (33), an endpoints file
+    with a key refused (34), two classes for an endpoint that can't stream (35), **when
+    a stream starts (36), when it stops (37) and where the adapter is lenient (38)**,
+    the connect bound (39), the new transport module (40), the peer check and decision 5
+    (41), **`VANTHOR_MAX_OUTPUT_TOKENS` on two branches (42)**, key values removed from
+    what a run stores (43), OpenRouter and what an aggregator changes (44), prices and
+    unknown cost (45). Each has its way back there.
 
 ## Consequences
 
@@ -2090,7 +3922,9 @@ plan. **Decision 13 is replaced** (it said "agent memory stays deferred"), and 1
   `config/envfile.read_variable`, and `provider_refusal` learning one more local case.
   Each needs the founder's decision named in its commit.
 - Two migrations (21 and 22, in build order): the assistant's tables with the ledger's
-  route column, and the inbox's two tables. And one small table or row for the worker's
+  route column, and the inbox's two tables. (As built: slice 3 took 21 for the route
+  column alone and slice 4 took 22 for the assistant's tables and the local-only mark,
+  so the inbox's will be 23. Decision 83.) And one small table or row for the worker's
   last-seen mark. No existing table changes except by that one column.
 - The plan depends on a pull request it does not own. If ADR-0023 changes in review,
   sections 4.2, 4.5 and 4.10 are the ones to read again.

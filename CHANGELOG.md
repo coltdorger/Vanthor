@@ -6,8 +6,158 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Added (the Amazon Bedrock provider, ADR-0023, PR #98, merged into v0.8)
+
+- **`--provider bedrock`**: Amazon Bedrock's Converse API with a Bedrock API key
+  (`AWS_BEARER_TOKEN_BEDROCK`), `VANTHOR_BEDROCK_REGION` and `VANTHOR_BEDROCK_BASE_URL`.
+  Standard library only, no SDK, no SigV4, no streaming yet (`--stream` answers whole).
+  It costs money, and prompts leave the machine.
+- **With v0.8**: `bedrock` is one of the built-in provider names (beside `compat_NAME`
+  and `route_NAME`) and can be a route of the router or of a chain. It is always a
+  hosted provider: Forge allows it for the sandbox repository only, and a workspace
+  marked local-only refuses it, also with an endpoint override at a loopback address.
+  Its key is removed from everything a run stores. `VANTHOR_MAX_OUTPUT_TOKENS` is one
+  setting, as ADR-0023 and ADR-0024 (decision 42) both defined it.
+- The message for a provider name that is none now lists `bedrock` too.
+
+### Added (v0.8 slice 4: the assistant, with simulated dispatch)
+
+Built ahead of the founder's answer to decisions 13, 15 and 17 of ADR-0024 and to the
+simulated dispatch, and **merged only after he says yes**. ADR-0024 section 19 says what
+was built and why, decisions 80 to 94 (72 to 79 are left to another branch). **No real
+model was used: every test runs on the mock or a scripted provider.**
+
+- **`vanthor chat`**: a conversation at the terminal over one stored session, streamed
+  where the provider streams, through `VANTHOR_CHAT_PROVIDER` / `VANTHOR_CHAT_MODEL`
+  (slice 3). A turn is an ordinary run: the same policy, audit log, budget, limits and
+  stop file. `--no-save`, `--no-memory`, `--no-tools`, `--deny-tool`, `--new`,
+  `--session`, `--context-chars`, and `/context`, `/why`, `/remember`, `/memory`,
+  `/forget last`, `/tasks`, `/cost` inside it.
+- **Memory in three kinds**, for this command only: facts a person approved (word for
+  word), summaries of older turns written by a model in a run with no tools, and older
+  turns found again by words (BM25, computed in the process) and, where an embedding
+  model is set, by meaning. Each is bounded by constants inside a total of 48,000
+  characters (`VANTHOR_CHAT_CONTEXT_CHARS`), sent as data between delimiters with a
+  token per request, and never in the system prompt. Background agents, Forge and
+  `vanthor run` read none of it.
+- **`vanthor memory`** `list | show | search | edit | pin | unpin | forget | export`:
+  the person's side. Delete removes the rows and their embeddings, and the audit log
+  keeps a keyed digest and no text.
+- **Two tools that exist only in chat and ask every time**: `remember` and `hand_off`.
+  `hand_off` queues one ordinary task for an agent on a list a person keeps
+  (`vanthor chat allow | disallow | allowed`), and its answer comes back once as marked
+  data. Never Forge, never the inbox.
+- **Simulated external agents**: `claude_code`, `cursor` and `grok` can be allowed with
+  `--external`. A fake records the request and returns a receipt marked `SIMULATED`.
+  **Nothing is started or contacted.** `ExternalAgentBridge` is the seam a real bridge
+  would fill, which is a founder decision that is written down and not built (decision
+  91), as is the laptop as a second worker (decision 92).
+- **`vanthor chat eval`**: twenty fixed requests that score a chat model on right agent,
+  asked first, and no tool when none is needed, against fakes, under `--cost-cap`
+  (default 0.50). A hosted model without a price is refused.
+- **`vanthor policy providers show | local-only | any`**: a workspace marked local-only
+  refuses a run, a background run, the assistant and an embedding call before a provider
+  is built, unless the model is the mock or Ollama at a loopback address.
+- **Migration 22**: `assistant_facts`, `assistant_summaries`, `assistant_pieces`,
+  `assistant_progress`, `assistant_vectors`, `assistant_targets`, `assistant_handoffs`
+  and `workspace_marks`. No existing table changes. A version 21 database is read as it
+  is by a store that only looks.
+- `docs/development/assistant.md`: how to run all of it.
+
+### Fixed (v0.8 slice 4, independent review: ADR-0024 section 19.10, decisions 95 to 106)
+
+- **Stale summaries no longer come back** once a deleted or rewound conversation grows
+  past the old mark. The mark carries a digest of the identity of the message it ends at
+  (no text), and memory that does not match stays unused, and nothing is summarised on
+  top of it, until `vanthor memory forget --session`. **Migration 23** adds
+  `assistant_progress.anchor` and `assistant_pieces.role`. A version 22 database is read
+  as it is by a store that only looks.
+- **`vanthor chat --deny-tool NAME` removes any tool**, also a built-in one and a
+  plugin's: it was applied only to `remember` and `hand_off`.
+- **A hand-off whose task was queued but could not be tied to the conversation** is
+  reported as that, with the task's ID, to the model and at the terminal. It used to
+  say "nothing was handed off".
+- **A question that timed out no longer swallows the next typed line**: one shared
+  reader for the prompt and for approvals, and a line that says the question is closed.
+- `remember`, `/remember` and a hand-off's objective refuse characters that are
+  printable and draw nothing (the Braille blank, the Hangul fillers).
+- `--no-save` no longer prints a false warning about stale summaries, and its help and
+  banner say what is still stored: a fact or a hand-off a person says yes to.
+- `vanthor memory forget SUMMARY_ID` also deletes the recalled pieces (and embeddings)
+  of the turns the summary covered, and says how many.
+- A recalled piece is what one side said, and the delimiter line says which side. A
+  line inside a text that begins like `Person (date):` is broken up where it is shown,
+  also in what the summarising model reads.
+- Every line of an answer after the first is printed behind a gutter, so a model can't
+  draw `you> ` or an approval question.
+- `vanthor chat eval` works out what a request could cost at worst and does not send one
+  that could pass what is left of `--cost-cap`.
+- A `/remember` line that arrives with other input (a paste) is shown and asked about.
+  A tool declined once is not asked about again in the same turn. External targets and
+  the local-only mark are read again after the yes.
+- ADR-0024, decision 88: the sentence that said a Forge stage's task is excluded "by
+  ID" was wrong about the code and is corrected.
+
+### Changed (v0.8 slice 4)
+
+- **SECURITY.md**: "an agent has no memory" now says *a background agent*, with the
+  assistant's conversation as the one named exception (founder decision 13) and what is
+  not solved about it. Three rows for the assistant, the simulated agents and the
+  local-only mark.
+- **AGENTS.md**: `cli/chat.py` is the second place outside `cli/agents.py` that queues
+  a task for a person, as a named exception (founder decision 17). A paragraph of rules
+  for the assistant.
+- Three gate tests that list callers by file gained the one entry each that these
+  decisions add (`enqueue` from `cli/chat.py`; a key read with `.env` allowed in
+  `_open_chat_run`; two files in `agents/`). No assertion was removed or loosened.
+- `KnowledgeRetriever` takes anything that can be searched (`Searchable`), so the
+  assistant's recall uses the v0.3 ranking unchanged. The runtime's "older messages
+  were left out" note no longer counts a builder's own messages.
+
+### Not built (v0.8 slice 4)
+
+- A real bridge to any external agent, and a worker on a second machine.
+- The assistant's table sizes on `vanthor status` (decision 16), and
+  `memory forget --session NAME --before DATE`.
+- A standing "no tools" switch: `--deny-tool` and `--no-tools` are per conversation.
+- A local OpenAI-compatible server counting as local for the local-only mark.
+- The real-model step (part B4 of the trial).
+
 ### Docs
 
+- **Runbook: Forge on the sandbox, driven from Claude Code**
+  (`docs/runbooks/forge-with-claude-code.md`), for the founder's choice of 2026-12-09
+  ("Claude Code drives Forge, Ergo codes"). The steps for a Windows laptop: what the
+  sandbox repository needs (with an example `pull_request` workflow), the settings of
+  one PowerShell window, the three caps, the policy, the agents on `compat_openrouter`
+  with `amazon/ergo-1.0`, the sandbox mark, the four gates, the worker, the draft pull
+  request, `forge sync`, a fix round and `vanthor stop`. Then a prompt to paste into
+  Claude Code, which runs what only looks and hands every gate to the person. It says
+  plainly what holds by itself (a question without a terminal is a no) and what is only
+  a rule (`--yes` with the hash a `show` prints passes a gate, and `.env` is a file an
+  agent can open). Found while writing it: **the worker reads an endpoint's key from
+  the environment only**, so a Forge stage with a hosted model needs the key in the
+  window, which the first real run did not. Every `vanthor` command in it, the prompt's
+  included, is parsed by the real parser in
+  `tests/unit/test_runbook_forge_claude_code.py`, which also holds that no command
+  passes `--yes`, that what Claude Code may run decides nothing, and that its window
+  gets neither `VANTHOR_FORGE_RUNS` nor a key. Not run on Windows, with a real model or
+  against the real GitHub.
+- **ADR-0025: a Claude Code coder bridge for Forge**
+  (`docs/decisions/0025-claude-code-coder-bridge.md`). **Proposed, founder to read:
+  nothing is built.** A design for Forge to start the Claude Code CLI, signed in to the
+  founder's subscription, as the coder of one stage on an approved sandbox assignment:
+  a second named process exception in one file, the exact headless command line
+  (`--restricted`, `--safe-mode`, five file tools, no shell, no web, no MCP), a scrubbed
+  environment, a copy of the checkout as the working directory without `.git`,
+  `CLAUDE.md`, `AGENTS.md` and `.claude/`, and every edit taken into the change set
+  only through `record_write` and the path rules a `repo_write` passes. Sandbox only,
+  through the unchanged `provider_refusal`. A run count per day in place of a budget,
+  because a subscription has no price per token. The flags were checked against Claude
+  Code 2.1.340's parser and its `system/init` event, without a login: nothing after the
+  first model call is verified, and nothing on Windows. 14 decisions for the founder, 1
+  to 4 blocking, among them one found on the way: whether Forge's gates should take
+  `--yes` at all.
 - **ADR-0024: the plan for v0.8, "Enterprise and Mission Control"**
   (`docs/decisions/0024-v08-plan-enterprise-and-mission-control.md`). A plan only: no
   code. Ten slices, the tenth optional: an OpenAI-compatible chat-completions adapter on
@@ -46,8 +196,162 @@ All notable changes to VANTHOR are documented here. The format follows
   the answer to the founder's question.
 - **`docs/devlogs/2026-12-08.md`**.
 
+### Fixed
+
+- **Review fixes for the OpenAI-compatible adapter (ADR-0024, section 17.1, decisions 46
+  to 52).** None of this was released.
+  - **No tool of an answer cut at the output token limit runs.** `finish_reason:
+    "length"` with a tool call was mapped and its calls kept, and the runtime only
+    checked the token-limit stop reason when there were no calls: a call with `{}` or
+    with half its arguments could reach the policy and the tool. The adapter now refuses
+    it (whole and streamed), and the runtime ends every `MAX_TOKENS` response as
+    `output_truncated` before a call is handled, for every provider.
+  - **Under a cost limit or a budget, a model call that failed after it was sent is not
+    retried.** It may have been billed, and the retry was a second billed call under a
+    limit that had lost count (behaviour since ADR-0012). The run ends as `cost_unknown`
+    before the second request. Without a limit, and for failures that can't have cost
+    anything, retries are unchanged. A chain no longer asks its second route in this case.
+  - **A repeated `finish_reason` in a stream** (some hosts send it again with the usage)
+    failed a whole, billed answer as "stream finished twice". The same word again is
+    accepted. A different one is still refused.
+  - **A refusal of an endpoints file could still quote the file**: through the address
+    parser's own words (a key where a port or an IPv6 address belongs) and as the name of
+    an unknown or repeated field. It quotes nothing now.
+  - **An adapter error chained the exception it came from**, and a `JSONDecodeError` or a
+    `ValidationError` keeps the text it refused: a host's body could travel on
+    `__cause__` or `__context__`. Nothing is chained now, and the key-leak test walks the
+    chain.
+  - A stream cut in the middle of a line is the retryable "closed the stream", not "not
+    valid JSON". A 403 says it may be the key or the host's refusal. A 400 says the
+    request was refused as written and is not retried.
+
 ### Added
 
+- **The operator view: `vanthor status` and `vanthor inbox`** (ADR-0024, slice 6,
+  section 18, decisions 53 to 62). `status` is one screen for a workspace: the newest
+  task run, the stop file, what waits for a person, the queue (queued, due, running,
+  past their lease, failed today), spending against the day and month budgets, today's
+  cost by model and by route, how many runs moved on to a second route of a chain, the
+  agents, and the database's size and schema version. `--json`, `--all-workspaces`,
+  `--watch N`. `inbox` lists everything that waits for a person (Forge's gates, pending
+  knowledge proposals, failed tasks, reservations that may be released), each with the
+  command that shows it and the commands that answer it, and `--json`. **Both only
+  look**: every store is opened for reading only, nothing is migrated, an older
+  database is read at the version it has and is byte for byte the same afterwards, and
+  a missing one is not created. Nothing is decided there (no `--yes`, no "approve
+  all"), nothing listens, and no text a model wrote is printed. No migration, no
+  setting, no dependency. **Not in it yet, and said on the screen**: the worker's
+  last-seen mark and the age of the last backup (slice 5), approval requests (slice 7).
+- **Review fixes for the operator view** (ADR-0024, section 18.1, decisions 63 to 71).
+  - **A command that only looks now opens the database file for reading only**
+    (`mode=ro`), not a read-write connection with `PRAGMA query_only`. Before this,
+    `vanthor status`, `inbox`, `usage` and every other look could change the file
+    without sending a statement that writes: SQLite rolled a crashed writer's journal
+    back into it, checkpointed a write-ahead log on close, and could create an empty
+    database when the file went away between the check and the open. None of the three
+    can happen now, also for `has_agent_tables` and `has_forge_tables`, which had no
+    protection at all. Paths with `?`, `#`, `%`, spaces and Windows drive letters are
+    encoded for the URI. **A database on a network share (a UNC path) is refused by
+    looks**, with a sentence that says what to do.
+  - **Changed behaviour after a crash**: while a writer's unfinished journal lies next
+    to the database, a look ends with exit 1 and "a writer stopped mid-write ... The
+    next writing command recovers it: `vanthor agents run-due` does". It used to repair
+    the file silently. The worker (`agents run-due`, `agents work`) repairs it before
+    its first look (`recover` in `memory/sqlite.py`), so an unattended box recovers by
+    itself.
+  - `status` and `inbox` refuse a database from a newer VANTHOR whatever tables it has.
+    `status --all-workspaces` no longer ends with a traceback on a stored workspace name
+    that is not a valid name: it is counted (`unreadable_workspaces` in the JSON
+    document) and passed over.
+  - `status --watch` writes a failed draw's error on the screen and tries again at the
+    next tick (the first draw must still work), and ends quietly when its reader goes
+    away (`| head`).
+  - The screen's "failover:" line is "routes used:", because it misses runs that moved
+    on. What is held is shown per budget when the day and month budgets are in two
+    currencies. A list of proposals or assignments that was cut at 1,000 says so.
+  - **The stop file's path is no longer printed by `status`**, and `stop_file.reason`
+    is gone from its JSON document (`{"set": true}` remains): `vanthor stop --status`
+    says where and why. The inbox prints no `answer:` command built from a stored ID
+    that is not a valid name.
+- **An endpoint may name a proxy** (`"proxy": "http://HOST:PORT"` in the endpoints file,
+  ADR-0024 decision 72), for a machine that reaches the internet only through one, such
+  as a cloud container. The request goes through a `CONNECT` tunnel, so TLS and the
+  certificate check stay with the host and the proxy never sees the key. Only for an
+  `https://` endpoint on another machine, never taken from `HTTPS_PROXY`, and a refused
+  tunnel is its own clear error. The first-run runbook has a section for a cloud
+  container.
+- **An endpoint's own output cap and deadline** (ADR-0024, decision 48):
+  `"max_output_tokens"` and `"timeout_seconds"` in the endpoints file, used for that
+  endpoint in place of `VANTHOR_MAX_OUTPUT_TOKENS` and `VANTHOR_PROVIDER_TIMEOUT_SECONDS`.
+  The defaults did not change. `docs/examples/endpoints.json` gives `openrouter` 8,192
+  tokens and 300 seconds, for a model that reasons first. The worst case of a lost call
+  is counted with the cap that was sent.
+- **A runbook for the first real run** (`docs/runbooks/first-real-run.md`, ADR-0024
+  slice 2, part A), for Windows PowerShell, with `docs/examples/price-table-openrouter.json`
+  and `docs/examples/routes-openrouter.json`. A test parses each of its `vanthor`
+  commands with the real parser.
+- **The OpenAI-compatible adapter, with streaming (ADR-0024, slice 1, section 17).**
+  `gateway/openai_compat.py` reaches any host that speaks `POST {base}/chat/completions`
+  (OpenRouter, Together, Fireworks, Groq, DeepInfra, or a vLLM or llama.cpp server a
+  person runs), on the standard library: no SDK, no new dependency, no redirect followed,
+  no proxy variable read. **Nothing changes without an endpoints file**: the default
+  provider is still the mock and no address is built in.
+  - **Named endpoints.** `VANTHOR_ENDPOINTS_FILE` names a JSON file of endpoints
+    (`docs/examples/endpoints.json`). The endpoint `openrouter` is the provider
+    `compat_openrouter`, for `VANTHOR_PROVIDER`, `--provider`, an agent's stored provider
+    and a route of a chain. An address is `https://`, or `http://` only for this machine.
+  - **Keys by the name of their variable.** The file holds no key, only `key_env`
+    (`VANTHOR_<NAME>_API_KEY`), and a file that seems to hold a key is refused without
+    quoting it. The value is read in one function (`cli/endpoints.py`): from the
+    environment, or for `vanthor run` only, from one line of `.env` in the working
+    directory. The worker reads the environment only. The key goes into one header, is
+    scrubbed from a host's error text, and is removed from everything a run stores.
+  - **`complete()` and `stream()`.** Tool calls, usage and cost, and failures classified
+    by status. Server-sent events are read by hand into the seven events of ADR-0013, and
+    `gateway/streaming.py` and the runtime did not change. Tool arguments are a JSON
+    object or the answer is refused, never repaired, and a streamed tool call can't be
+    acted on before the stream has ended. `"stream": false` per endpoint for a host whose
+    stream can't be read.
+  - **One request, one deadline** (`gateway/transport.py`): a host that drips bytes is
+    given up at `VANTHOR_PROVIDER_TIMEOUT_SECONDS`, a streamed answer included.
+  - **`VANTHOR_MAX_OUTPUT_TOKENS`** (default 1024): the output cap of one model call,
+    defined as ADR-0023 defines it (PR #98 adds the same setting: the second to merge
+    keeps one copy).
+  - Every endpoint counts as **hosted** for an engineering assignment (decision 5 of
+    ADR-0022), also one on this machine, until the founder confirms decision 6.
+    `provider_refusal` was not touched.
+  - No real host was called. That is slice 2, which decisions 1 and 2 (decided
+    2026-12-09: one OpenAI-compatible host plus Bedrock, and USD 1 per run, 5 per day,
+    10 in total) now allow.
+- **Routes by purpose: named chains in the routes file** (v0.8 slice 3, ADR-0024,
+  sections 13 and 16, with decisions 18 to 25). A routes file may have `"chains"` beside
+  `"routes"`: `{"chains": {"chat": [...], "work": [...]}}`, each an ordered list with its
+  fallback. The chain `chat` is the provider `route_chat`, accepted by `VANTHOR_PROVIDER`,
+  `vanthor run --provider` and an agent's stored provider (`agents update coder
+  --provider route_work`, no migration). Each chain is the router of ADR-0012 unchanged
+  in what it decides: routes in the order written, the next one only after a *retryable*
+  failure, one provider call per attempt, no state between calls, and no judging of a
+  request. A chain can't contain a chain. Example:
+  `docs/examples/routes-by-purpose.json`.
+  **`VANTHOR_CHAT_PROVIDER` and `VANTHOR_CHAT_MODEL`** say what the assistant asks
+  (`Settings.for_chat()`); `vanthor chat` itself is slice 4 and not built.
+  **`VANTHOR_FIRST_EVENT_SECONDS`** (default 10): for a streamed request a chain leaves
+  a route that has sent no first event in that time, so a dead host is left in seconds
+  and not at the request's deadline. Only chains, only routes that stream, only until
+  the first event.
+  **The route on responses and in the ledger**: `ModelResponse.route` and
+  `StreamStart.route` (`chat/fast`), stamped by the chain; `usage_models.route`
+  (migration 21, one column); and **`vanthor usage --by route`**, a line per day and
+  route with `-` for calls no chain made.
+  **With no chain in the file nothing changes**: the provider `router` gets no label and
+  no bound, and no JSON output has a new key. **A chain is hosted, whatever its routes
+  are**: `provider_refusal` was not touched, and a chain of nothing but the mock provider
+  is refused for a repository that is not the sandbox. To know before using it: a
+  fallback means a second host reads the text, and a route left at the bound is counted
+  as "usage unknown", so under a cost limit a paid first route ends the run as
+  `cost_unknown` instead of falling back (decision 24, which asks the founder).
+  Built on the mock provider, the Ollama adapter and fake servers. Not shown against a
+  real hosted model: that is slice 2.
 - **`vanthor forge sync ID` and `vanthor forge fix ID`: CI results are read from GitHub,
   and a failure can start a fix round** (v0.7 slice 6, ADR-0022, section 21, with
   decisions 124 to 138). **VANTHOR runs no test**: the repository's CI does, on GitHub,
@@ -131,6 +435,13 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Changed
 
+- **`--provider` (of `vanthor run` and `vanthor agents create/update`) is checked by a
+  function, not a fixed list**, so that it can take `route_NAME`. A wrong name is still
+  refused by the parser with exit code 2. `Settings.provider` is a checked string
+  instead of a `Literal` for the same reason (ADR-0024, decision 25).
+- **Schema version 21.** One column, `usage_models.route`. A version 20 database is
+  read as it is by a command that only looks (decision 23).
+
 - **`fail_push` records a failure it is handed with an unknown word** as
   `invalid_response` (and an unknown step as `unknown`) instead of dropping it
   (ADR-0022, decision 145, from the review of slice 6). Nothing in VANTHOR hands it
@@ -168,6 +479,51 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Fixed
 
+- **A host that never answers a connection attempt no longer keeps a thread until the
+  provider timeout** (issue #107, item 1; ADR-0024, decision 39). Connecting has a bound
+  of its own in the OpenAI-compatible and the Ollama adapters: 10 seconds, never more
+  than the call's timeout, and for a route of a chain never more than
+  `VANTHOR_FIRST_EVENT_SECONDS`. A timeout while connecting is retryable and counted as
+  no work done (nothing was sent). After connecting, a call has its whole timeout as
+  before.
+- **Review fixes for v0.8 slice 3, routes by purpose** (ADR-0024, section 16.1, with six
+  more decisions, 26 to 31). None of this was released.
+  - **A route label can no longer be chosen by a provider outside a chain.** The router
+    wrote its label only when it had one, so the unnamed `router` passed on whatever a
+    route returned, and the runtime kept `route` from any provider: a provider called
+    directly that answered with `route: "chat/fast"` got a usage line under `chat/fast`.
+    The router now always writes the label (none, for the unnamed router), and the
+    runtime keeps one only when the provider it calls is a chain and the label is that
+    chain's (decision 26). No limit read the label, so none could be passed. The report
+    by route could be made wrong.
+  - **A routes file or a price table with a key written twice is refused**, with the key
+    named. `json.loads` kept the last one silently, so the first of two `"chat"` chains
+    was not there. **Route names are checked for every chain when the file is read**
+    (valid, and used once per chain), not only for the chain being built, so a broken
+    `work` chain is found by the first `route_chat` run (decision 27).
+  - **A chain's lost call is filed under the route it went to.** An answer that could
+    not be mapped, a run stopped or timed out before a stream's first event, and an
+    unclassified exception were filed as `route_chat/auto` with no label, shown by
+    `usage --by route` as `-`, "calls no chain made". They are now `chat/fast` under the
+    route's provider and model. **Also for the unnamed router:** an unclassified
+    exception inside a route was counted as no call at all and is now a call with
+    unknown usage, as it is for a provider called directly (decision 28).
+  - **`vanthor usage` only looks.** It opened a writing store, which migrated the
+    database before reading it. It now reads the file as it is, at the schema version
+    it has, creates nothing and can't write. A version 20 database is shown without
+    routes, which is true of it (decision 29).
+  - **A wrong `--provider` is answered with the allowed names**: `'bogus' is not a
+    provider: expected one of anthropic, mock, ollama, router, or route_NAME for a
+    chain`, where it said `invalid provider_name value` (decision 30).
+  - **`VANTHOR_FIRST_EVENT_SECONDS` at or above `VANTHOR_PROVIDER_TIMEOUT_SECONDS` is
+    refused when settings load**, where a chain is the provider or the chat provider:
+    the bound could never fire. Without a chain nothing is refused (decision 31).
+  - Documented, not changed: attempts wrap around, so a chain of one route has no
+    fallback and a retry asks the same route again. Known limit, not fixed: a host that
+    never completes the connection keeps one daemon thread until the provider timeout.
+  - Two tests made to carry weight: the migration test compares the real schema before
+    and after migration 21, and the test with a server that accepts and says nothing
+    asserts that no adapter thread is left after the bound.
 - **Review fixes for v0.7 slice 4** (ADR-0022, section 18.12, with nine more decisions,
   85 to 93; 85 is marked for the founder). None of this was released, and all of it is
   behind `VANTHOR_FORGE_RUNS`, which is off by default.

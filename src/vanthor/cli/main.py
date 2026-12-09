@@ -22,6 +22,8 @@ Examples::
     vanthor usage --by model
     vanthor secrets map weather api_token WEATHER_TOKEN
     vanthor stop
+    vanthor status
+    vanthor inbox
     vanthor agents create reporter --tool calculator
     vanthor agents enqueue reporter "Calculate 25 multiplied by 17"
     vanthor agents run-due
@@ -34,6 +36,10 @@ Examples::
     vanthor forge export ID --to change.patch --sha256 HASH
     vanthor forge repo github sandbox --repo OWNER/REPO --token-env VANTHOR_SANDBOX_TOKEN
     vanthor forge push ID
+    vanthor chat
+    vanthor memory list
+    vanthor chat eval --cost-cap 0.25
+    vanthor policy providers local-only
 
 Progress lines go to stderr and the final answer goes to stdout, so
 ``vanthor run ... > answer.txt`` captures only the answer. The exit code is 0
@@ -100,15 +106,19 @@ from vanthor import __version__
 from vanthor.cli import agents as agents_cli
 from vanthor.cli import audit as audit_cli
 from vanthor.cli import budget as budget_cli
+from vanthor.cli import chat as chat_cli
+from vanthor.cli import endpoints as endpoints_cli
 from vanthor.cli import forge as forge_cli
 from vanthor.cli import knowledge as knowledge_cli
+from vanthor.cli import locality, security
+from vanthor.cli import memory as memory_cli
 from vanthor.cli import plugins as plugins_cli
 from vanthor.cli import policy as policy_cli
 from vanthor.cli import proposals as proposals_cli
 from vanthor.cli import runlog as runlog_cli
 from vanthor.cli import secrets as secrets_cli
-from vanthor.cli import security
 from vanthor.cli import sessions as sessions_cli
+from vanthor.cli import status as status_cli
 from vanthor.cli import stop as stop_cli
 from vanthor.cli.approval import ConsoleApprover
 from vanthor.cli.interrupt import EXIT_INTERRUPTED, InterruptHandler, handling_interrupts
@@ -118,7 +128,12 @@ from vanthor.config.settings import Settings
 from vanthor.context.builder import ContextBuilder
 from vanthor.core.errors import ConfigurationError, PluginError, StorageError
 from vanthor.gateway.accounting import PriceTable
-from vanthor.gateway.factory import DEFAULT_MOCK_MODEL, PROVIDER_NAMES, build_provider
+from vanthor.gateway.factory import (
+    DEFAULT_MOCK_MODEL,
+    PROVIDER_NAMES_SHOWN,
+    build_provider,
+    provider_name,
+)
 from vanthor.gateway.provider import ModelProvider
 from vanthor.gateway.streaming import StreamingModelProvider
 from vanthor.memory import AuditLog, Retriever, SessionStore, count_stored_documents
@@ -147,7 +162,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=sorted(SCENARIOS),
         help="replace the configured provider with a scripted failure scenario",
     )
-    run.add_argument("--provider", choices=PROVIDER_NAMES, help="override VANTHOR_PROVIDER")
+    run.add_argument(
+        "--provider",
+        type=provider_name,
+        metavar="PROVIDER",
+        help=f"override VANTHOR_PROVIDER: {PROVIDER_NAMES_SHOWN}",
+    )
     run.add_argument("--model", help="override VANTHOR_MODEL")
     run.add_argument(
         "--deny-tool",
@@ -217,6 +237,9 @@ def build_parser() -> argparse.ArgumentParser:
     stop_cli.add_parser(sub)
     agents_cli.add_parser(sub)
     forge_cli.add_parser(sub)
+    status_cli.add_parsers(sub)
+    chat_cli.add_parser(sub)
+    memory_cli.add_parser(sub)
     return parser
 
 
@@ -265,6 +288,34 @@ def _dispatch(
         return secrets_cli.run(args, settings, out, err, answers)
     if args.command == "stop":
         return stop_cli.run(args, settings, out, err)
+    if args.command in {"status", "inbox"}:
+        # The operator view only looks (ADR-0024, section 7). It is handed
+        # what waits at Forge's gates and among the proposals by the two
+        # commands that own those stores, and opens neither itself.
+        return status_cli.run(
+            args,
+            settings,
+            out,
+            err,
+            sources=(forge_cli.waiting, proposals_cli.waiting),
+            stopped=stop_cli.stop_check(settings.stop_file_path()),
+        )
+    if args.command == "chat":
+        # The assistant (ADR-0024, section 14). It is handed how a run's
+        # parts are opened, as the worker is, so that a turn meets the
+        # policy, the budget and the plugins through the same wiring.
+        return chat_cli.run(
+            args,
+            settings,
+            out,
+            err,
+            answers,
+            open_parts=_open_chat_run,
+            stop_reason=stop_cli.stop_check(settings.stop_file_path()),
+            sources=(forge_cli.waiting, proposals_cli.waiting),
+        )
+    if args.command == "memory":
+        return memory_cli.run(args, settings, out, err, answers)
     if args.command == "plugins":
         return plugins_cli.run(args, settings, out, err, answers)
     if args.command == "policy":
@@ -358,15 +409,31 @@ def _cmd_run(
         print(f"error: invalid option: {exc}", file=err)
         return EXIT_USAGE
 
+    try:
+        # A workspace marked local-only starts nothing with a model that is
+        # not on this machine (ADR-0024, section 9.4). Asked before a
+        # provider is built, and before a session, knowledge or a plugin is
+        # opened.
+        kept_local = locality.provider_refusal(settings, scripted=bool(args.scenario))
+    except StorageError as exc:
+        print(terminal_safe(f"error: {exc.message}"), file=err)
+        return EXIT_EXECUTION_FAILED
+    if kept_local:
+        print(terminal_safe(f"error: not started: {kept_local}"), file=err)
+        return EXIT_EXECUTION_FAILED
     provider: ModelProvider
+    endpoint_keys: frozenset[str] = frozenset()
     try:
         if args.scenario:
             # A scenario is a scripted mock, whatever provider is configured.
             provider = build_scenario(args.scenario)
             model = settings.model or DEFAULT_MOCK_MODEL
         else:
-            provider_config = settings.provider_config()
+            # A person typed this command: an endpoint's key may come from
+            # the one line of .env in this directory (ADR-0024, section 4.4).
+            provider_config = endpoints_cli.provider_config(settings, dot_env=True)
             provider, model = build_provider(provider_config), provider_config.resolved_model()
+            endpoint_keys = endpoints_cli.key_values(provider_config)
         prices = settings.prices()
     except ConfigurationError as exc:
         print(f"error: {exc.message}", file=err)
@@ -402,7 +469,8 @@ def _cmd_run(
         # answer they asked for is printed as the model wrote it.)
         events.add(
             runlog_cli.CleanedSink(
-                JsonlSink(args.events_file), secrets_cli.stored_text_secrets(settings, broker)
+                JsonlSink(args.events_file),
+                secrets_cli.stored_text_secrets(settings, broker, endpoint_keys),
             )
         )
 
@@ -548,7 +616,18 @@ def _open_background_run(
     """
     nothing = argparse.Namespace(approve=[], deny_tool=[], scenario=None, knowledge=None)
     try:
-        provider_config = settings.provider_config()
+        # The local-only mark holds for work nobody watches too, with the
+        # provider this run would really use (an agent's own, if it names
+        # one): asked before a provider is built (ADR-0024, section 9.4).
+        kept_local = locality.provider_refusal(settings)
+    except StorageError as exc:
+        raise RunUnavailable(exc.message) from exc
+    if kept_local:
+        raise RunUnavailable(kept_local)
+    try:
+        # Unattended work reads an endpoint's key from the environment only,
+        # never from .env (ADR-0022, decision 123; ADR-0024, section 4.4).
+        provider_config = endpoints_cli.provider_config(settings, dot_env=False)
         provider, model = build_provider(provider_config), provider_config.resolved_model()
         prices = settings.prices()
         retriever = _open_knowledge(nothing, settings, err, announce=announce)
@@ -582,7 +661,67 @@ def _open_background_run(
         broker=broker,
         spending=spending,
         knowledge=retriever,
-        stored_text_secrets=secrets_cli.stored_text_secrets(settings, broker),
+        stored_text_secrets=secrets_cli.stored_text_secrets(
+            settings, broker, endpoints_cli.key_values(provider_config)
+        ),
+    )
+
+
+def _open_chat_run(
+    settings: Settings,
+    err: TextIO,
+    *,
+    provider: ModelProvider | None = None,
+    announce: bool = True,
+) -> RunParts:
+    """What a turn of ``vanthor chat`` is made of (ADR-0024, section 14):
+    the chat provider and the workspace's controls, opened by the functions
+    ``run`` opens them with.
+
+    A person typed the command, so an endpoint's key may come from ``.env``
+    as for ``vanthor run``. The audit log is always on: the assistant has
+    two tools that store and queue after a yes, and the log is where a yes
+    is recorded. ``provider`` replaces the configured model (tests, and a
+    caller that built one already): its key values are then not known here.
+    """
+    nothing = argparse.Namespace(approve=[], deny_tool=[], scenario=None, knowledge=None)
+    try:
+        kept_local = "" if provider is not None else locality.provider_refusal(settings)
+        if kept_local:
+            raise RunUnavailable(kept_local)
+        endpoint_keys: frozenset[str] = frozenset()
+        if provider is None:
+            provider_config = endpoints_cli.provider_config(settings, dot_env=True)
+            provider, model = build_provider(provider_config), provider_config.resolved_model()
+            endpoint_keys = endpoints_cli.key_values(provider_config)
+        else:
+            model = settings.model or DEFAULT_MOCK_MODEL
+        prices = settings.prices()
+        retriever = _open_knowledge(nothing, settings, err, announce=announce)
+        registry, policy, audit, audit_key, broker = _open_security(
+            nothing, settings, err, announce=announce, always_audit=True
+        )
+        spending = _open_spending(
+            nothing, settings, prices, provider.name, model, err, announce=announce
+        )
+    except (ConfigurationError, StorageError) as exc:
+        raise RunUnavailable(exc.message) from exc
+    except _SessionUnavailable as exc:
+        raise RunUnavailable(str(exc)) from exc
+    if audit is None:  # pragma: no cover - always_audit opens it or raises
+        raise RunUnavailable("the audit log could not be opened")
+    return RunParts(
+        provider=provider,
+        model=model,
+        prices=prices,
+        registry=registry,
+        policy=policy,
+        audit=audit,
+        audit_key=audit_key,
+        broker=broker,
+        spending=spending,
+        knowledge=retriever,
+        stored_text_secrets=secrets_cli.stored_text_secrets(settings, broker, endpoint_keys),
     )
 
 
