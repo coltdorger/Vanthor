@@ -592,21 +592,32 @@ only look.** `cli/status.py` constructs no store, opens none that writes or migr
 calls nothing that changes an agent, a task, a budget, a proposal, an assignment or the
 stop file: every reader it uses opens the database with `read_only=True`, an older
 database is read at the version it has, and the file is the same bytes afterwards (tested
-per schema version). **It never gets an option or a sub-command that decides**: no
+per schema version). **`read_only=True` means SQLite opened the file for reading only**
+(`mode=ro` in a URI, decision 63), not a read-write connection with `PRAGMA query_only`:
+that one still rolls a crashed writer's journal back, checkpoints a write-ahead log and
+creates a missing file. Never open a database for a look in any other way, and that
+includes `has_agent_tables` and `has_forge_tables`. After a writer stopped mid-write a
+look fails and says so, and does not repair: `recover` in `memory/sqlite.py` does, and
+only the worker calls it, before its first look. A second caller is a command that
+writes anyway, never one that only looks. **It never gets an option or a sub-command that decides**: no
 `--yes`, no "approve all", no retry. The inbox names the command that shows a thing and
 the commands that answer it, and runs none. **It imports neither the Forge store nor the
 proposal store**: what waits at a gate is said by the command that owns the gate (a
 function `waiting` in `cli/forge.py` and in `cli/proposals.py`, handed over by
 `cli/main.py`), and a new gate does the same. It is handed the stop command's question
-the same way and never names the stop file's path. `memory/sqlite_overview.py` holds the
+the same way and never names the stop file's path: **neither in its source nor in what
+it prints**. The answer's words hold the path, so the view uses only whether there is an
+answer, and points to `vanthor stop --status` (decision 70). A command in an `answer:`
+line is put together only from an ID that matches `IDENTIFIER_PATTERN` (decision 71). `memory/sqlite_overview.py` holds the
 only statements in `memory/` scoped to a user and not to a workspace: they return
 workspace names for `--all-workspaces` and nothing else, and no other statement may join
 them without an ADR. **No text a model wrote is printed**: not
 an objective (a delegated task's is a model's), an answer, an error message, a plan or a
 proposal's text, only counts, IDs and what a person typed, through `terminal_safe`.
 **Nothing listens** (decision 7): no socket, no server, no page, and `--json` is the seam.
-The failover count (`read_chain_use`) is one more report of the route label and has one
-caller. What a later slice builds (the worker's last-seen mark, the last backup, approval
+The "routes used" count (`read_chain_use`) is one more report of the route label and has
+one caller. It is not called a failover count, because it misses runs that moved on
+(decisions 56 and 67). What a later slice builds (the worker's last-seen mark, the last backup, approval
 requests) is named on the screen under "not yet": take a line from there when you build
 it. `tests/security/test_status_gate.py` pins all of this.
 

@@ -10,8 +10,11 @@ command that shows it and the commands that answer it.
 by ``tests/security/test_status_gate.py``:
 
 * **Nothing is created, migrated or written.** Every store is opened for
-  reading only, the database is read at the schema version it has, and the
-  file is the same bytes afterwards. A missing database is an empty screen.
+  reading only, by SQLite itself (``mode=ro``, decision 63), the database is
+  read at the schema version it has, and the file is the same bytes
+  afterwards. A missing database is an empty screen. After a writer that
+  stopped mid-write, both commands fail with a sentence that says so: a
+  look does not repair.
 * **Nothing is decided.** There is no flag that approves, retries, releases
   or cancels, and no "approve all". Each gate keeps its own command and its
   own ``--sha256``: the inbox names that command and stops there.
@@ -118,8 +121,15 @@ class Waiting:
 # workspace, read without changing anything.
 Source = Callable[[Path, Scope], tuple[Waiting, ...]]
 # Why runs are stopped, or None: the stop command's own question. The view
-# is handed it, and never learns where the stop file is.
+# is handed it and uses only whether there is an answer. The answer's words
+# name the stop file's path, so they are not printed here and are not in the
+# JSON document (decision 70): `vanthor stop --status` is the command that
+# says where the file is and why it counts.
 Stopped = Callable[[], str | None]
+_RUNS_HELD = (
+    "SET: no run starts, and running ones end before their next step "
+    "(`vanthor stop --status` says why, `vanthor stop --clear` removes it)"
+)
 
 
 @dataclass(frozen=True)
@@ -131,7 +141,7 @@ class _Snapshot:
     database: Path
     size_bytes: int | None
     version: int | None
-    stop: str | None
+    stopped: bool
     queue: QueueOverview | None
     waiting: tuple[Waiting, ...]
     failed_total: int
@@ -278,6 +288,24 @@ def _agent_word(
     return f"{'/'.join(used_up)} budget used up (waits)" if used_up else "ok"
 
 
+def _known_version(path: Path) -> int | None:
+    """The database's schema version, or None when there is no file.
+
+    **A file a newer VANTHOR wrote is refused here, once, before anything is
+    read from it** (decision 64). Its tables may mean something this code
+    does not know. The agents' reader refuses such a file too, but only
+    where there are agents' tables, and the ledger's reader does not ask:
+    the refusal must not depend on which tables a file happens to have.
+    """
+    version = read_schema_version(path)
+    if version is not None and version > LATEST_VERSION:
+        raise StorageError(
+            f"the database at {path} has schema version {version}, and this VANTHOR "
+            f"only knows versions up to {LATEST_VERSION}: upgrade VANTHOR to use it"
+        )
+    return version
+
+
 def _look(
     settings: Settings, scope: Scope, sources: Sequence[Source], stopped: Stopped, *, limit: int
 ) -> _Snapshot:
@@ -287,7 +315,7 @@ def _look(
         size: int | None = path.stat().st_size if path.is_file() else None
     except OSError:
         size = None
-    version = read_schema_version(path)
+    version = _known_version(path)
     if version is not None and version < LATEST_VERSION:
         notes.append(
             f"the database is at schema version {version} and this VANTHOR writes "
@@ -311,7 +339,7 @@ def _look(
         database=path,
         size_bytes=size,
         version=version,
-        stop=stopped(),
+        stopped=stopped() is not None,
         queue=queue,
         waiting=_waiting(path, scope, sources, budget, limit),
         failed_total=0 if queue is None else queue.count("failed"),
@@ -362,8 +390,10 @@ _KIND_WORDS: tuple[tuple[str, str, str], ...] = (
     ("forge.fix", "Forge CI failure", "Forge CI failures"),
     ("forge.failed", "failed Forge assignment", "failed Forge assignments"),
     ("forge.invalid", "unreadable Forge assignment", "unreadable Forge assignments"),
+    ("forge.more", "Forge list cut at its limit", "Forge lists cut at their limit"),
     ("proposal", "knowledge proposal", "knowledge proposals"),
     ("proposal.unreadable", "unreadable knowledge proposal", "unreadable knowledge proposals"),
+    ("proposal.more", "proposal list cut at its limit", "proposal lists cut at their limit"),
     ("task.failed", "failed task", "failed tasks"),
     ("budget.release", "reservation to release", "reservations to release"),
 )
@@ -414,15 +444,20 @@ def _spending_lines(snapshot: _Snapshot) -> list[str]:
     lines: list[str] = []
     periods = [period for period in snapshot.budget.periods if period.period != "run"]
     if periods:
+        # One currency: one "held" at the end, of the widest period (a
+        # reservation of today is in the month's sum too), and the currency
+        # is the one just named. Two currencies: each period says its own,
+        # because a bare number after "50 EUR" would be read as EUR when it
+        # is the day budget's USD (decision 68).
+        one_currency = len({period.currency for period in periods}) == 1
         parts = [
             f"{'today' if period.period == 'day' else 'month'} {format_money(period.spent)} of "
             f"{format_money(period.amount)} {period.currency}"
+            + ("" if one_currency else f" (held {format_money(period.reserved)} {period.currency})")
             for period in periods
         ]
-        # The widest period says what is held: a reservation of today is in
-        # the month's sum too.
-        held = periods[-1].reserved
-        lines.append("   ".join(parts) + f"   held {format_money(held)}")
+        held = f"   held {format_money(periods[-1].reserved)}" if one_currency else ""
+        lines.append("   ".join(parts) + held)
         if any(period.other_currencies for period in periods):
             lines.append(
                 "runs were counted in another currency: nothing is admitted (`vanthor budget show`)"
@@ -451,8 +486,8 @@ def _spending_lines(snapshot: _Snapshot) -> list[str]:
             if route.unmetered
         ]
         lines.append(
-            f"failover: {chain.chain}: {chain.moved_on} of {chain.runs} run(s) today used more "
-            "than one route" + ("; " + ", ".join(unmetered) if unmetered else "")
+            f"routes used: {chain.chain}: {chain.moved_on} of {chain.runs} run(s) recorded "
+            "today used more than one route" + ("; " + ", ".join(unmetered) if unmetered else "")
         )
     return lines
 
@@ -475,7 +510,7 @@ def _lines(snapshot: _Snapshot) -> list[str]:
     lines = [
         f"VANTHOR status: {snapshot.scope}, {snapshot.now:%Y-%m-%d %H:%M:%S} UTC",
         row("worker", _worker_line(None if queue is None else queue.last_run, snapshot.now)),
-        row("stop file", "not set" if snapshot.stop is None else f"SET: {snapshot.stop}"),
+        row("stop file", _RUNS_HELD if snapshot.stopped else "not set"),
         row(
             "waiting",
             _waiting_words(snapshot)
@@ -553,7 +588,7 @@ def _json(snapshot: _Snapshot) -> dict[str, object]:
                 "outcome": last.outcome,
             },
         },
-        "stop_file": {"set": snapshot.stop is not None, "reason": snapshot.stop},
+        "stop_file": {"set": snapshot.stopped},
         "waiting": {
             "counts": dict(_counts(snapshot)),
             "items": [_waiting_json(item) for item in snapshot.waiting],
@@ -615,37 +650,64 @@ def _json(snapshot: _Snapshot) -> dict[str, object]:
 
 
 # ---------------------------------------------------------------- status
-def _scopes(args: argparse.Namespace, settings: Settings) -> list[Scope]:
+def _scopes(args: argparse.Namespace, settings: Settings) -> tuple[list[Scope], int]:
+    """The workspaces to draw, and how many stored names were left out.
+
+    A stored workspace name is whatever a row holds. One that is not a name
+    VANTHOR accepts (a row somebody edited, or a rule that got stricter) can
+    belong to no command, so it is counted and passed over: one such row
+    must not take the screen away from every other workspace (decision 65).
+    """
     own = settings.scope()
     if not args.all_workspaces:
-        return [own]
+        return [own], 0
     # This user's workspaces and no other user's. The one the command was
     # started in is shown also when nothing is stored for it.
     names = set(read_workspaces(settings.database_path(), own.user_id)) | {own.workspace_id}
-    return [Scope(user_id=own.user_id, workspace_id=name) for name in sorted(names)]
+    scopes: list[Scope] = []
+    for name in sorted(names):
+        try:
+            scopes.append(Scope(user_id=own.user_id, workspace_id=name))
+        except ValueError:
+            continue
+    return scopes, len(names) - len(scopes)
 
 
-def _draw(
+def _unreadable_words(count: int) -> str:
+    return (
+        f"{count} stored workspace name(s) are not names VANTHOR accepts and are not shown: "
+        "no command can be run in such a workspace"
+    )
+
+
+def _screen(
     args: argparse.Namespace,
     settings: Settings,
-    out: TextIO,
     sources: Sequence[Source],
     stopped: Stopped,
-) -> None:
+) -> list[str]:
+    """One draw, as lines. Everything is read before a line exists, so a
+    read that fails leaves nothing half drawn."""
+    scopes, unreadable = _scopes(args, settings)
     snapshots = [
-        _look(settings, scope, sources, stopped, limit=DEFAULT_INBOX_LIMIT)
-        for scope in _scopes(args, settings)
+        _look(settings, scope, sources, stopped, limit=DEFAULT_INBOX_LIMIT) for scope in scopes
     ]
     if args.json:
         documents = [_json(snapshot) for snapshot in snapshots]
-        shown: object = {"workspaces": documents} if args.all_workspaces else documents[0]
-        print(json.dumps(shown, indent=2), file=out)
-        return
+        shown: object = (
+            {"workspaces": documents, "unreadable_workspaces": unreadable}
+            if args.all_workspaces
+            else documents[0]
+        )
+        return [json.dumps(shown, indent=2)]
+    lines: list[str] = []
     for index, snapshot in enumerate(snapshots):
         if index:
-            print(file=out)
-        for line in _lines(snapshot):
-            print(terminal_safe(line), file=out)
+            lines.append("")
+        lines.extend(terminal_safe(line) for line in _lines(snapshot))
+    if unreadable:
+        lines.extend(("", f"{'note':<{_LABEL_WIDTH}}{_unreadable_words(unreadable)}"))
+    return lines
 
 
 def _status(
@@ -658,7 +720,8 @@ def _status(
     sleep: Callable[[float], None],
 ) -> int:
     if args.watch is None:
-        _draw(args, settings, out, sources, stopped)
+        for line in _screen(args, settings, sources, stopped):
+            print(line, file=out)
         return EXIT_OK
     if not 1 <= args.watch <= MAX_WATCH_SECONDS:
         print(f"error: --watch must be between 1 and {MAX_WATCH_SECONDS}", file=err)
@@ -668,23 +731,67 @@ def _status(
         # them is another format, and a reader can call the command again.
         print("error: --watch draws a screen: it does not go with --json", file=err)
         return EXIT_USAGE
-    terminal = out.isatty()
     try:
-        while True:
-            if terminal:
-                out.write(_CLEAR)
-            _draw(args, settings, out, sources, stopped)
-            print(
-                f"\nevery {args.watch} s, drawn again at "
-                f"{budget_cli.now() + timedelta(seconds=args.watch):%H:%M:%S} UTC. Ctrl-C ends.",
-                file=out,
-            )
-            out.flush()
-            sleep(args.watch)
+        return _watch(args, settings, out, sources, stopped, sleep)
     except KeyboardInterrupt:
         # Ctrl-C is how a watch ends: not an error.
         print(file=out)
         return EXIT_OK
+    except BrokenPipeError:
+        # Whatever read the screens went away (`| head`): the other way a
+        # watch ends. Closing the stream drops what could not be written, so
+        # that the interpreter does not try once more when it exits and end
+        # with a traceback.
+        try:
+            out.close()
+        except (OSError, ValueError):
+            return EXIT_OK
+        return EXIT_OK
+
+
+def _watch(
+    args: argparse.Namespace,
+    settings: Settings,
+    out: TextIO,
+    sources: Sequence[Source],
+    stopped: Stopped,
+    sleep: Callable[[float], None],
+) -> int:
+    """Draw, wait, draw again. Left only by an exception.
+
+    **The first draw must work.** If it fails, the error leaves here and the
+    command ends with exit 1, as it does without ``--watch``: most likely
+    nothing will ever be drawn (a newer database, a file that is no
+    database). **A later draw that fails is said on the screen and tried
+    again at the next tick** (decision 69): a watch runs beside a worker,
+    and "database is locked" for one tick is that worker writing, not a
+    reason to end a screen somebody left open.
+    """
+    terminal = out.isatty()
+    drawn = False
+    while True:
+        try:
+            lines = _screen(args, settings, sources, stopped)
+        except StorageError as exc:
+            if not drawn:
+                raise
+            lines = [
+                f"VANTHOR status: not drawn at {budget_cli.now():%Y-%m-%d %H:%M:%S} UTC",
+                terminal_safe(f"error: {exc.message}"),
+                "Nothing was changed. It is tried again at the next draw.",
+            ]
+        drawn = True
+        if terminal:
+            out.write(_CLEAR)
+        for line in lines:
+            print(line, file=out)
+        print(
+            f"\nevery {args.watch} s, drawn again at "
+            f"{budget_cli.now() + timedelta(seconds=args.watch):%H:%M:%S} UTC. Ctrl-C ends.",
+            file=out,
+        )
+        out.flush()
+        sleep(args.watch)
 
 
 # ---------------------------------------------------------------- inbox
@@ -700,6 +807,7 @@ def _inbox(
         return EXIT_USAGE
     path, scope = settings.database_path(), settings.scope()
     now = budget_cli.now()
+    _known_version(path)
     budget = read_status(path, scope, now=now)
     items = _waiting(path, scope, sources, budget, args.limit)
     failed_total = (

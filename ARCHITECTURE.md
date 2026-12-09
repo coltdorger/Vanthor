@@ -1148,14 +1148,18 @@ vanthor status | vanthor inbox          cli/status.py: constructs no store, writ
                                 and the stop command's question (one lstat)
 ```
 
-Every arrow is a database opened with `read_only=True` (`PRAGMA query_only`, no
-`prepare`): nothing is created or migrated, an older file is read at its version, and a
-test compares the file's bytes before and after for each schema version. The view decides
+Every arrow is a database opened with `read_only=True`: SQLite opens the file itself for
+reading only (`mode=ro` in a URI, with `PRAGMA query_only` on top, and no `prepare`;
+decision 63). Nothing is created or migrated, an older file is read at its version, and
+tests compare the file's bytes before and after for each schema version, beside a
+journal a crashed writer left and beside a write-ahead log. After a writer stopped
+mid-write a look fails and says so: `recover` in `memory/sqlite.py` repairs, and the
+worker calls it before its first look. The view decides
 nothing: the inbox names the command that shows a thing and the commands that answer it.
 It prints counts, IDs and what a person typed, never a model's text. Nothing listens
-(decision 7), and `--json` is what a later reader would read. The failover line counts
-runs that have usage lines of more than one route of a chain: a count of runs, and a
-lower bound (decision 56).
+(decision 7), and `--json` is what a later reader would read. The "routes used" line
+counts runs that have usage lines of more than one route of a chain: a count of runs, and
+a lower bound (decisions 56 and 67).
 
 ## 13. Deliberately not built yet
 

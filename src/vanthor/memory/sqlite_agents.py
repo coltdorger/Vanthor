@@ -1680,10 +1680,11 @@ class SQLiteAgentStore:
 
 def has_agent_tables(path: Path) -> bool:
     """Whether the database at ``path`` exists and has the agents' tables.
-    Changes nothing: a reader treats a missing or older database as empty."""
+    Changes nothing, and can't: the file is opened for reading only (ADR-0024,
+    decision 63). A reader treats a missing or older database as empty."""
     if not path.is_file():
         return False
-    database = SQLiteDatabase(path, label="agent database")
+    database = SQLiteDatabase(path, label="agent database", read_only=True)
     with database.transaction(write=False) as connection:
         return connection.execute(_SQL_TABLE_EXISTS, ("agent_tasks",)).fetchone() is not None
 

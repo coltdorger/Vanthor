@@ -2704,7 +2704,9 @@ it once per draw.
 This is decision 29's pattern for both commands. `budget show` still migrates the
 database it reads (issue #66), so the view does not call it: `read_status` is the same
 arithmetic (`_status`, now shared with the store's method) behind a database opened with
-`read_only=True`, which sets SQLite's `query_only` and never calls `prepare`. Its
+`read_only=True`, which sets SQLite's `query_only` and never calls `prepare`. (**That was
+not enough, and the review found it**: `query_only` on a read-write connection. Since
+decision 63 in section 18.1 the file itself is opened for reading only.) Its
 statements name only columns the ledger has had since migration 6. The queue's
 statements name only columns `agent_tasks` and `agent_runs` have had since migration 7.
 A table an older file lacks is a table with no rows. *Tested*: for schema versions 1, 5,
@@ -2728,7 +2730,9 @@ idle box from a dead one, and there is no exit code and no "older than a few min
 warning. The screen says so in words. When slice 5 adds the row, the line reads it and
 `worker.last_run` in the JSON document gets a sibling.
 
-**56. The failover count is of runs, per chain, and it is a lower bound.** The plan said
+**56. The failover count is of runs, per chain, and it is a lower bound.** (The line is
+called "routes used" since decision 67 in section 18.1, which also names two more things
+it misses.) The plan said
 "the count of calls that failed over". The ledger can't count calls: it has one line per
 run, provider and model (decision 26 kept that key), with the route as a label. So
 `read_chain_use` counts, for today and per chain, **the runs that have lines of more
@@ -2781,9 +2785,12 @@ Before each draw it writes two escape sequences (home, clear), a constant, **onl
 the output is a terminal**: redirected to a file or a pipe it writes the screens one
 after the other and no escape at all. N is 1 to 3600 seconds. With `--json` it is
 refused: one document is what a reader of `--json` is promised, and a stream of
-documents is another format that nobody has asked for. A storage error ends the watch
-with exit 1. Each draw opens and closes its own read transactions, so a watch holds no
-lock between draws.
+documents is another format that nobody has asked for. ~~A storage error ends the watch
+with exit 1.~~ **Changed by decision 69 in section 18.1**: only the first draw's error
+ends the watch (exit 1). A later draw's error is written on the screen and the draw is
+tried again at the next tick, and a reader that went away (`| head`) ends the watch
+quietly with exit 0. Each draw opens and closes its own read transactions, so a watch
+holds no lock between draws.
 
 **61. `--all-workspaces` shows this user's workspaces, found in four tables.** Agents,
 tasks, budgets and recorded runs. A workspace with only sessions or knowledge is not
@@ -2832,8 +2839,165 @@ lists, and decision 56 is the reason. Nothing was taken out of either list.
 - **`overview` reads the newest run with a sort**, and the agents' line opens one read
   transaction per agent that has a budget. Both are fine for the tens of agents and
   thousands of runs one box has, and would want an index and one statement beyond that.
-- **The database's size is the main file's.** No write-ahead log is used, so there is
-  no second file to add, and a rollback journal exists only while a writer is at work.
+- **The database's size is the main file's.** VANTHOR never turns the write-ahead log
+  on, so with a file only VANTHOR has touched there is no second file to add. (This line
+  first said "No write-ahead log is used", which is a statement about VANTHOR and not
+  about the file: the mode is stored in the file, and a person or another tool can
+  switch it. Such a file is still only looked at, and its log is not counted in the
+  size: decision 63.) A rollback journal exists while a writer is at work, and **after
+  a writer that stopped mid-write, until a command that writes has played it back**
+  (decision 63).
+
+#### 18.1 Review fixes (2026-12-09)
+
+An independent review of the slice found one thing of medium weight and eight small
+ones. All nine were reproduced before anything was changed, and all nine were real.
+Decisions 63 to 71 are what was done about them. Section 18 above is left as it was
+written, with a pointer where one of these changes it.
+
+**63. A look opens the file for reading only: `mode=ro`, not only `query_only`** (M1).
+*What was wrong.* `SQLiteDatabase(read_only=True)` opened an ordinary read-write
+connection and then set `PRAGMA query_only`. That pragma refuses statements that write.
+It does not stop what SQLite does on its own when a read-write connection touches a
+file: **it plays a crashed writer's rollback journal back into the file** (a "hot"
+journal), **it copies a write-ahead log into the main file and deletes it when it is the
+last to close**, and **it creates the file when there is none**. Reproduced, all three:
+`vanthor status` changed the main file's bytes next to a hot journal and next to a log,
+and the window between "is the file there?" and the open could leave an empty database
+behind. "Reads only, byte for byte" was true of every file the tests had tried and not
+of these.
+
+*What is done.* A read-only database is opened as
+`sqlite3.connect("file:///...?mode=ro", uri=True)`, with `query_only` still set on top
+(a second lock costs nothing). With `mode=ro` SQLite opens the file itself without
+write access: no rollback, no checkpoint, no creation, whatever statement is sent and
+also with `query_only` switched off again. This is the one place every look goes
+through: `status`, `inbox`, **`usage` (decision 29)**, `agents list` and the other
+`agents` looks, `forge` and `proposals` looks, and the two functions every command asks
+first, `has_agent_tables` and `has_forge_tables`, which until now opened read-write
+without even the pragma.
+
+*The path in the URI.* `Path.resolve().as_uri()` writes a Windows drive as
+`file:///C:/...` and percent-encodes what a URI gives a meaning to: `?` (where the
+options begin), `#`, `%`, a space, anything not ASCII. SQLite decodes it again. Tested
+on Linux with a directory named `what? #3 100%41 mode=rw &ré` and a file named
+`van thor?mode=rwc#.db`, and for Windows as a pure-path test of the string (CI has no
+Windows runner: **the Windows spelling is tested as text, not against a Windows
+SQLite**). **A network share (a UNC path) is refused, in words**: its URI carries the
+host where SQLite accepts only nothing or `localhost`, and the four-slash spelling that
+is said to get around that can't be tested on anything this project runs on. *Tradeoff*:
+a look at a database on a share, which worked, now says "map the share to a drive
+letter, or copy the file". I chose a refusal I can test over an open I can't. SQLite's
+own advice is not to keep a database on a share at all.
+
+*What it costs: after a crash, a look fails until a writer has run.* Next to a hot
+journal, SQLite refuses a read-only open's first read (`SQLITE_READONLY_ROLLBACK`): the
+main file holds half of a transaction, and showing that would be showing a state that
+never existed. The look says, with exit 1: "a writer stopped mid-write, and a command
+that only looks changes nothing, so it can't repair that. The next writing command
+recovers it: `vanthor agents run-due` does, also with nothing to run". *The alternative*
+was to let looks keep repairing the file. That is the bug: a command that promises to
+change nothing would decide, on a glance, to rewrite the database.
+
+*The consequence I had to follow.* Almost every command asks `has_agent_tables` before
+it writes, the worker included. Made read-only and left there, **no command would have
+repaired the file, and a box that lost power would have stayed stopped until a person
+noticed**: the opposite of slice 5's aim. So `memory/sqlite.py` has `recover(path)`:
+when a journal lies next to the file, open it read-write and read once, which is all
+SQLite needs to play the journal back. It creates nothing, does nothing without a
+journal, and leaves the journal of a writer that is still at work alone (SQLite checks
+the writer's lock). **The worker calls it first** (`agents run-due`, `agents work`),
+because it is the command that writes anyway and the one that runs with nobody there.
+Commands that open a writing store directly (`vanthor run`, `agents create`) repair the
+file as they always did. *Not done*: calling `recover` from every command that looks
+first and writes later. A person at the terminal gets the sentence above and runs one
+command, and fewer places that open read-write before a check is the direction of this
+decision.
+
+*A write-ahead log.* VANTHOR never turns it on. For a file somebody switched: the main
+file and the `-wal` file are byte for byte the same after every look, and what is only
+in the log is read. **The third file, `-shm`, is not the same bytes afterwards, and can
+be created by a look**: it is the index that connections share to find their way in
+the log, holds no data, is rebuilt from the log by SQLite, and a reader marks its place
+in it. So for a write-ahead-log file the promise is "the database and its log", not
+"every file in the directory". Opening with `immutable=1` would avoid that, and would
+read wrong data beside a live writer, so it is not used.
+
+*Tested*: a hot journal (all five forms of the two commands, `usage`, `agents list`,
+`forge assign list`: exit 1, the sentence, every file byte for byte, and then `run-due`
+repairs it), a log, the file that goes away after the check, the odd path, the three
+URI spellings, a write attempted through a read-only connection with `query_only` off,
+`recover` beside a live writer. And the gate test no longer only reads `read_only=True`
+in the source: it wraps `sqlite3.connect`, runs the commands, and tries a `CREATE TABLE`
+through every connection they open.
+
+**64. A database from a newer VANTHOR is refused by the view itself, once** (L2). The
+refusal came from the agents' reader, so a newer file without agents' tables was drawn
+as an ordinary screen. Both commands now ask the version first and refuse above the
+latest, before anything is read, whatever tables the file has.
+
+**65. A stored workspace name that is not a name is counted and passed over** (L1).
+`--all-workspaces` built a `Scope` from every stored name, and one row with a name the
+pattern refuses (edited by hand, or stored before a rule got stricter) ended the
+command with a traceback. Now it is left out and counted: "2 stored workspace name(s)
+are not names VANTHOR accepts and are not shown", and `unreadable_workspaces` in the
+JSON document. *The name itself is not printed*: no command can be run in such a
+workspace, and it is the one string on this screen nobody is known to have typed.
+
+**66. A list that was cut at its limit says so** (L3). The view is handed at most 1,000
+pending proposals and 1,000 assignments of each status, and "1000 knowledge proposals"
+read as the whole number. When the limit is reached there is one more line (kinds
+`proposal.more` and `forge.more`), with the command that lists them, and the status
+screen counts it ("1 proposal list cut at its limit"). *Not done*: a second statement
+that counts. It would be a new statement in each of the two stores that decide, for a
+number no single box will reach.
+
+**67. The line is called "routes used", not "failover"** (L4). I renamed it and did not
+only document it, because the word was the problem: "failover: 1 of 9" reads as "one
+run failed over, eight did not", and decision 56 already knew three ways a run moves on
+without being counted. The review added two: **a route that was skipped without a call
+leaves no line**, and **a run is counted on the UTC day it started, so one that began
+before midnight and moved on after it is in yesterday's number**. What the line can
+honestly say is what it counts: "1 of 9 run(s) recorded today used more than one
+route". The JSON keys (`chains`, `moved_on`) are unchanged.
+
+**68. What is held is said per budget when the budgets are in two currencies** (L5).
+One "held 0.25" after "month 0 of 40 EUR" was the day budget's USD read as EUR. With
+one currency the line is as it was. With two, each period carries its own: "today 0 of
+5 USD (held 0.25 USD)   month 0 of 40 EUR (held 0 EUR)".
+
+**69. `--watch` survives a draw that fails, and a reader that leaves** (L6, changes
+decision 60). A watch runs beside a worker, and "database is locked" for one tick is
+that worker writing. **A draw that fails after one that worked is written on the
+screen** ("not drawn at ...", the error, "It is tried again at the next draw") and the
+watch goes on. **The first draw must work**: if it fails the command ends with exit 1,
+as it does without `--watch`, because then it is most likely a newer database or a file
+that is no database, and a screen that repeats that forever helps nobody. Everything is
+read before a line is written, so a failed draw leaves no half screen. A
+`BrokenPipeError` (`vanthor status --watch 5 | head`) ends the watch with exit 0 and no
+traceback.
+
+**70. The screen says that runs are stopped, not where the stop file is** (L8).
+AGENTS.md said the view "never names the stop file's path", and the screen printed the
+stop command's whole sentence, path included. The rule is the better of the two, so the
+screen follows it: "SET: no run starts, and running ones end before their next step
+(`vanthor stop --status` says why, `vanthor stop --clear` removes it)", and
+`"stop_file": {"set": true}` in the JSON document. **`reason` is gone from the JSON
+document.** *What is lost*: "exists" and "can't be checked" look the same here. `stop
+--status` tells them apart, and is named.
+
+**71. No command is put together from a stored ID that is not a name** (L7). For an
+assignment that can't be read, the inbox printed `answer: vanthor forge assign cancel
+{id}` with whatever the row held as its ID. `terminal_safe` keeps that from moving the
+cursor, and does nothing about `; rm -rf ~` in a line a person is invited to copy into
+a shell. The command is offered only when the ID matches `IDENTIFIER_PATTERN`. If not,
+there is no `answer:` line and the ID is not shown: `forge assign list` is the look.
+
+**Tests, as part of the same review** (L8): the JSON test for model text now walks
+every key and every string of all three documents instead of searching for one word;
+the schema versions the read-as-it-is test runs against are all 21 and not 15 of them
+(2, 3, 4, 9 and 16 were missing; all five passed when added), with a test that the list
+is every migration there is.
 
 ## Alternatives considered
 

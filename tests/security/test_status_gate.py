@@ -1,22 +1,29 @@
 """The operator view only looks (ADR-0024, section 7, and decisions 53 to
-60): ``vanthor status`` and ``vanthor inbox`` open nothing that writes or
+71): ``vanthor status`` and ``vanthor inbox`` open nothing that writes or
 migrates, decide nothing, listen to nothing and send nothing.
 
-These read the source. That the database's bytes stay as they were, for the
-current schema and for every older one, is in ``tests/unit/test_status.py``.
+Most of these read the source. One watches every connection the commands
+open and tries to write through each (decision 63). That the database's
+bytes stay as they were, for the current schema and every older one, and
+beside a journal or a log a writer left, is in ``tests/unit/test_status.py``.
 """
 
 from __future__ import annotations
 
 import ast
 import inspect
+import io
+import sqlite3
 from pathlib import Path
+
+import pytest
 
 from vanthor.cli import forge as forge_cli
 from vanthor.cli import proposals as proposals_cli
-from vanthor.cli.main import build_parser
-from vanthor.memory import sqlite_overview, sqlite_usage
+from vanthor.cli.main import build_parser, main
+from vanthor.memory import sqlite_agents, sqlite_forge, sqlite_overview, sqlite_usage
 from vanthor.memory.sqlite_agents import SQLiteAgentStore
+from vanthor.memory.sqlite_forge import SQLiteForgeStore
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "vanthor"
 SOURCE = (SRC / "cli" / "status.py").read_text(encoding="utf-8")
@@ -162,8 +169,12 @@ def test_the_readers_the_view_added_open_the_database_for_reading_only():
     for function in (
         sqlite_usage.read_status,
         sqlite_usage.read_chain_use,
+        sqlite_usage.read_report,
         sqlite_overview.read_workspaces,
         sqlite_overview.read_schema_version,
+        # The two questions every look asks first (decision 63).
+        sqlite_agents.has_agent_tables,
+        sqlite_forge.has_forge_tables,
     ):
         source = inspect.getsource(function)
         assert "read_only=True" in source and "write=False" in source, function.__name__
@@ -177,6 +188,74 @@ def test_the_readers_the_view_added_open_the_database_for_reading_only():
         before, after = statement.split(table)
         assert (before, after) == ("SELECT DISTINCT workspace_id FROM ", " WHERE user_id = ?")
     assert "sqlite3" not in inspect.getsource(sqlite_overview).replace("sqlite3``", "")
+
+
+def test_every_connection_a_look_opens_can_not_write_whatever_it_is_told(tmp_path, monkeypatch):
+    """The test above reads ``read_only=True`` in the source. This one asks
+    SQLite: every connection that ``status``, ``inbox`` and ``usage`` open is
+    handed a statement that writes, before the command gets it and with
+    ``query_only`` off. A connection that takes it was not opened for
+    reading only, whatever the source says (review M1: a read-write
+    connection with ``PRAGMA query_only`` rolled a journal back)."""
+    path = tmp_path / "data" / "vanthor.db"
+    monkeypatch.setenv("VANTHOR_DB_PATH", str(path))
+    SQLiteAgentStore(path)
+    SQLiteForgeStore(path)
+    before = path.read_bytes()
+    real = sqlite3.connect
+    opened: list[tuple[object, object]] = []
+    took_a_write: list[object] = []
+    refusals: list[str] = []
+
+    def connect(database: object, *args: object, **named: object) -> sqlite3.Connection:
+        connection = real(database, *args, **named)  # type: ignore[call-overload]
+        opened.append((database, named.get("uri", False)))
+        connection.execute("PRAGMA query_only = OFF")
+        try:
+            connection.execute("CREATE TABLE written_by_a_look (x)")
+        except sqlite3.OperationalError as refused:
+            refusals.append(str(refused))
+        else:
+            took_a_write.append(database)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    looks = (
+        ("status",),
+        ("status", "--json"),
+        ("status", "--all-workspaces"),
+        ("inbox",),
+        ("inbox", "--json"),
+        ("usage",),
+        ("usage", "--by", "route"),
+    )
+    for argv in looks:
+        err = io.StringIO()
+        assert main(list(argv), stdout=io.StringIO(), stderr=err) == 0, (argv, err.getvalue())
+    monkeypatch.undo()
+
+    assert len(opened) >= 3 * len(looks)
+    assert took_a_write == []
+    assert set(refusals) == {"attempt to write a readonly database"}
+    for database, uri in opened:
+        assert uri is True and isinstance(database, str), database
+        assert database.startswith("file:///") and database.endswith("?mode=ro"), database
+    assert path.read_bytes() == before
+    assert sorted(each.name for each in path.parent.iterdir()) == [path.name]
+    # The probe is not a formality: the connection a writing store opens takes it.
+    writing = real(path)
+    writing.execute("CREATE TABLE written_by_a_look (x)")
+    writing.close()
+
+
+@pytest.mark.parametrize("has_tables", ["has_agent_tables", "has_forge_tables"])
+def test_asking_whether_a_stores_tables_exist_is_a_look_for_every_command(has_tables):
+    """The two functions are called by commands that write, too, before
+    their checks. They are still looks, and are written as one: a command
+    that writes opens its writing store afterwards."""
+    module = sqlite_agents if has_tables == "has_agent_tables" else sqlite_forge
+    source = inspect.getsource(getattr(module, has_tables))
+    assert source.count("SQLiteDatabase(") == 1 and "read_only=True" in source
 
 
 def test_the_route_label_is_read_by_reports_only():

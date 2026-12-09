@@ -153,6 +153,11 @@ def read_store(path: Path) -> SQLiteProposalStore | None:
     return SQLiteProposalStore(path, read_only=True) if has_agent_tables(path) else None
 
 
+# How many pending proposals the operator view is handed. One more line says
+# so when this many were found.
+WAITING_LIMIT = 1000
+
+
 def waiting(path: Path, scope: Scope) -> tuple[Waiting, ...]:
     """The proposals that wait for a person, for ``vanthor status`` and
     ``vanthor inbox`` (ADR-0024, section 7). A look: the store is opened for
@@ -161,7 +166,7 @@ def waiting(path: Path, scope: Scope) -> tuple[Waiting, ...]:
     store = read_store(path)
     if store is None:
         return ()
-    found, unreadable = store.list(scope, status="pending", limit=1000)
+    found, unreadable = store.list(scope, status="pending", limit=WAITING_LIMIT)
     lines = [
         Waiting(
             kind="proposal",
@@ -186,6 +191,17 @@ def waiting(path: Path, scope: Scope) -> tuple[Waiting, ...]:
                 id=f"{unreadable} row(s)",
                 what="Stored proposals that can't be read",
                 show="vanthor knowledge proposals list",
+            )
+        )
+    if len(found) + unreadable >= WAITING_LIMIT:
+        # Said, not left out: a count that stops at the limit would read as
+        # the whole number (ADR-0024, decision 66).
+        lines.append(
+            Waiting(
+                kind="proposal.more",
+                id="pending",
+                what=f"More proposals may wait than the {WAITING_LIMIT} listed, in status",
+                show=f"vanthor knowledge proposals list --status pending --limit {WAITING_LIMIT}",
             )
         )
     return tuple(lines)

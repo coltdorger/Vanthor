@@ -324,7 +324,7 @@ class RouteUse(_Frozen):
 
 class ChainUse(_Frozen):
     """How a named chain's routes were used (ADR-0024, sections 7 and 13.4):
-    the failover count ``vanthor status`` shows.
+    the "routes used" count ``vanthor status`` shows.
 
     The ledger has one line per run and model, so this counts **runs**: a
     run with lines of two routes of one chain moved on at least once. It

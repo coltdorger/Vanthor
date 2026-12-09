@@ -643,6 +643,11 @@ _WAITING: tuple[tuple[AssignmentStatus, str, str, str, tuple[str, ...]], ...] = 
 )
 
 
+# How many assignments of one status the operator view is handed. One more
+# line says so when this many were found.
+WAITING_LIMIT = 1000
+
+
 def waiting(path: Path, scope: Scope) -> tuple[Waiting, ...]:
     """The assignments that wait for a person, for ``vanthor status`` and
     ``vanthor inbox`` (ADR-0024, section 7). A look: the store is opened for
@@ -653,15 +658,21 @@ def waiting(path: Path, scope: Scope) -> tuple[Waiting, ...]:
         return ()
     found: list[Waiting] = []
     for status, kind, what, show, answers in _WAITING:
-        for row in store.list_assignments(scope, status=status, limit=1000):
+        rows = store.list_assignments(scope, status=status, limit=WAITING_LIMIT)
+        for row in rows:
             if isinstance(row, InvalidRow):
+                # The ID of a row that can't be read is whatever the row
+                # holds. A command is put together from it only when it is a
+                # name VANTHOR could have stored: a line that says "answer:"
+                # is one a person copies into a shell (decision 71).
+                named = re.fullmatch(IDENTIFIER_PATTERN, row.id) is not None
                 found.append(
                     Waiting(
                         kind="forge.invalid",
-                        id=row.id,
+                        id=row.id if named else "(its stored ID is not a name a command takes)",
                         what="Forge assignment that can't be read, and is never approved",
                         show="vanthor forge assign list",
-                        answers=(f"vanthor forge assign cancel {row.id}",),
+                        answers=(f"vanthor forge assign cancel {row.id}",) if named else (),
                     )
                 )
                 continue
@@ -674,6 +685,17 @@ def waiting(path: Path, scope: Scope) -> tuple[Waiting, ...]:
                     show=show.format(id=row.id),
                     answers=tuple(answer.format(id=row.id) for answer in answers),
                     since=row.created_at,
+                )
+            )
+        if len(rows) >= WAITING_LIMIT:
+            # Said, not left out: a count that stops at the limit would read
+            # as the whole number (decision 66).
+            found.append(
+                Waiting(
+                    kind="forge.more",
+                    id=status,
+                    what=f"More assignments may wait than the {WAITING_LIMIT} listed, in status",
+                    show=f"vanthor forge assign list --status {status} --limit {WAITING_LIMIT}",
                 )
             )
     return tuple(found)
