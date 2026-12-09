@@ -260,7 +260,9 @@ def test_what_a_background_run_must_never_store(monkeypatch):
     for name in RESERVED_VARIABLES:
         monkeypatch.delenv(name, raising=False)
     broker = SimpleNamespace(known_values=lambda: frozenset({"broker-secret-value"}))
-    settings = SimpleNamespace(anthropic_api_key=SecretStr("settings-key-value"))
+    settings = SimpleNamespace(
+        anthropic_api_key=SecretStr("settings-key-value"), bedrock_api_key=None
+    )
     values = stored_text_secrets(settings, broker)  # type: ignore[arg-type]
     assert values() == {"broker-secret-value", "settings-key-value"}
     # Asked each time: what is set later is known later, and a value too
@@ -268,8 +270,17 @@ def test_what_a_background_run_must_never_store(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "openai-key-value")
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "short")
     assert values() == {"broker-secret-value", "settings-key-value", "openai-key-value"}
-    bare = stored_text_secrets(SimpleNamespace(anthropic_api_key=None), None)  # type: ignore[arg-type]
+    nothing = SimpleNamespace(anthropic_api_key=None, bedrock_api_key=None)
+    bare = stored_text_secrets(nothing, None)  # type: ignore[arg-type]
     assert bare() == {"openai-key-value"}
+    # The Bedrock key (ADR-0023), from the settings and from the environment.
+    held = SimpleNamespace(anthropic_api_key=None, bedrock_api_key=SecretStr("bedrock-in-settings"))
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "bedrock-in-environment")
+    assert stored_text_secrets(held, None)() == {  # type: ignore[arg-type]
+        "openai-key-value",
+        "bedrock-in-settings",
+        "bedrock-in-environment",
+    }
 
 
 # ================================================================ the store

@@ -9,7 +9,7 @@
   4.6), routes by purpose (section 13) and a conversational assistant with memory
   (section 14) are now part of v0.8, the slices are numbered again, decision 13 is
   replaced and decisions 15 to 17 are new. Section 15 answers his question. It depends on ADR-0023 (the Amazon Bedrock adapter,
-  `docs/decisions/0023-bedrock-adapter.md` on that pull request's branch), which is **proposed in pull request #98 and not merged**: this
+  `docs/decisions/0023-bedrock-adapter.md` on that pull request's branch), which was **proposed in pull request #98 and not merged when this was written** (merged into main 2026-12-09, and into milestone/v0.8 after it: section 4.10): this
   plan refers to it by number, changes nothing of it, and says in section 4.10 what waits
   for it.
 - **Deciders:** claude (the plan), founder (everything under "Decisions for the founder")
@@ -603,6 +603,18 @@ through Bedrock. This plan needs it and does not touch it. Three things follow.
   written on `hmac` and `hashlib` with no dependency, as an ADR of its own). It is the
   founder's (decision 1), and it is one reason I recommend that the box's everyday model
   comes through an OpenAI-compatible host, with Bedrock used by hand at first.
+
+**As it went: PR #98 merged into main 2026-12-09; merged into milestone/v0.8 here**
+(the merge commit of `merge/v08-main-bedrock`). Slice 1 had gone first, so this merge
+was the rebase decision 14 names. What it kept: one `VANTHOR_MAX_OUTPUT_TOKENS`
+(decision 42: the two definitions were identical, the field is written once), both
+contract drivers, and `bedrock` as one more built-in word of the checked provider name
+(decisions 25 and 32), usable alone and as a route of a chain. It is hosted always
+(4.9): `provider_refusal` in `cli/forge_run.py` and the local-only mark needed no
+change, and tests now hold both for `bedrock`. The Bedrock key is removed from what a
+run stores, from the environment (`RESERVED_VARIABLES`) and from the settings
+(`stored_text_secrets`), like Anthropic's. The shared transport (4.5) and Bedrock
+streaming (slice 10) are still follow-ups.
 
 #### 4.11 Tests
 
@@ -3842,7 +3854,9 @@ today, and each wants its own ADR before any code.
     **Revert:** a documentation line.
 14. **Slice 1 waits for PR #98** (4.10). *As it went (2026-12-09)*: slice 1 was built
     first, on top of slice 3, and whichever of the two merges second rebases (section
-    17, decision 42, names the one setting both define). **Recommendation:** merge or decline #98 first.
+    17, decision 42, names the one setting both define). *PR #98 merged into main
+    2026-12-09; merged into milestone/v0.8 here* (4.10 says what the merge kept).
+    **Recommendation:** merge or decline #98 first.
     If it will wait more than a few days, say so and slice 1 goes first. **Revert:** a
     rebase, by whichever branch comes second.
 16. **What the assistant keeps, and for how long** (14.2, 14.6). **Recommendation:**

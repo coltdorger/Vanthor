@@ -433,8 +433,8 @@ def test_a_provider_that_is_no_provider_is_refused_where_it_is_typed(routes, mon
     refusal = capsys.readouterr().err
     assert "argument --provider: 'openai' is not a provider: expected one of" in refusal
     assert (
-        "anthropic, mock, ollama, router, compat_NAME for an endpoint, or route_NAME for a chain"
-        in refusal
+        "anthropic, bedrock, mock, ollama, router, compat_NAME for an endpoint, "
+        "or route_NAME for a chain" in refusal
     )
     assert "provider_name" not in refusal
     code, _, err = cli(*RUN, "--provider", "route_caht")

@@ -758,7 +758,7 @@ def test_l6_a_wrong_provider_on_a_command_line_is_answered_with_the_allowed_name
     with pytest.raises(argparse.ArgumentTypeError) as caught:
         provider_name("bogus")
     assert str(caught.value) == (
-        "'bogus' is not a provider: expected one of anthropic, mock, ollama, router, "
+        "'bogus' is not a provider: expected one of anthropic, bedrock, mock, ollama, router, "
         "compat_NAME for an endpoint, or route_NAME for a chain"
     )
 

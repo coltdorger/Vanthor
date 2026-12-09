@@ -6,6 +6,19 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Added (the Amazon Bedrock provider, ADR-0023, PR #98, merged into v0.8)
+
+- **`--provider bedrock`**: Amazon Bedrock's Converse API with a Bedrock API key
+  (`AWS_BEARER_TOKEN_BEDROCK`), `VANTHOR_BEDROCK_REGION` and `VANTHOR_BEDROCK_BASE_URL`.
+  Standard library only, no SDK, no SigV4, no streaming yet (`--stream` answers whole).
+  It costs money, and prompts leave the machine.
+- **With v0.8**: `bedrock` is one of the built-in provider names (beside `compat_NAME`
+  and `route_NAME`) and can be a route of the router or of a chain. It is always a
+  hosted provider: Forge allows it for the sandbox repository only, and a workspace
+  marked local-only refuses it, also with an endpoint override at a loopback address.
+  Its key is removed from everything a run stores. `VANTHOR_MAX_OUTPUT_TOKENS` is one
+  setting, as ADR-0023 and ADR-0024 (decision 42) both defined it.
+- The message for a provider name that is none now lists `bedrock` too.
 ### Security (Forge: a gate needs a person at a terminal)
 
 - **`forge assign approve`, `forge plan approve`, `forge push` and `forge fix` take no

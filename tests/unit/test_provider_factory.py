@@ -51,7 +51,8 @@ def test_builds_ollama_with_its_settings():
 
 def test_unknown_provider_is_a_clear_configuration_error():
     with pytest.raises(
-        ConfigurationError, match=r"unknown provider 'skynet'.*anthropic, mock, ollama, router"
+        ConfigurationError,
+        match=r"unknown provider 'skynet'.*anthropic, bedrock, mock, ollama, router",
     ):
         build_provider(ProviderConfig(provider="skynet"))
 
@@ -85,7 +86,11 @@ def test_every_listed_provider_can_be_built():
     routes = (RouteConfig(provider="mock"),)
     for name in PROVIDER_NAMES:
         config = ProviderConfig(
-            provider=name, model="m", routes=routes, anthropic_api_key=SecretStr(FAKE_KEY)
+            provider=name,
+            model="m",
+            routes=routes,
+            anthropic_api_key=SecretStr(FAKE_KEY),
+            bedrock_api_key=SecretStr(FAKE_KEY),
         )
         assert isinstance(build_provider(config), ModelProvider)
 
