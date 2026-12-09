@@ -425,6 +425,14 @@ class ContextBuilder:
         # the token in advance.
         self._nonce_factory = nonce_factory
 
+    @property
+    def extra_messages(self) -> int:
+        """How many messages of a request this builder adds besides the
+        conversation, the reference data and delegated results. None here.
+        The assistant's builder adds its memory (ADR-0024, section 14.2),
+        and the runtime takes this out when it counts what was trimmed."""
+        return 0
+
     def fit_knowledge(
         self, messages: Sequence[Message], retrieved: Sequence[RetrievedChunk]
     ) -> tuple[RetrievedChunk, ...]:

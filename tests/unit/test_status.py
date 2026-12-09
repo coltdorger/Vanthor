@@ -916,7 +916,7 @@ def test_every_schema_version_there_has_been_is_in_the_list_below():
     assert EVERY_VERSION[-1] == LATEST_VERSION
 
 
-EVERY_VERSION = list(range(1, 22))
+EVERY_VERSION = list(range(1, 24))
 
 
 @pytest.mark.parametrize("version", EVERY_VERSION)

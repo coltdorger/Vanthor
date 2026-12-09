@@ -29,7 +29,7 @@ from typing import Literal, Protocol, runtime_checkable
 from pydantic import BaseModel, ConfigDict, Field
 
 from vanthor.core.errors import EmbeddingError, StorageError
-from vanthor.memory.knowledge import DocumentRecord, KnowledgeStore
+from vanthor.memory.knowledge import Chunk, ChunkHit, ChunkVector, DocumentRecord
 from vanthor.memory.store import Scope
 
 DEFAULT_TOP_K = 5
@@ -78,6 +78,28 @@ class Embedder(Protocol):
     def model(self) -> str: ...
 
     def embed(self, texts: Sequence[str]) -> list[list[float]]: ...
+
+
+@runtime_checkable
+class Searchable(Protocol):
+    """What retrieval asks of a store: a search by words, the stored
+    vectors of one model, and the text and the origin of what was found.
+
+    :class:`~vanthor.memory.knowledge.KnowledgeStore` answers these four for
+    project knowledge. The assistant's memory answers the same four for its
+    own tables (:class:`vanthor.memory.recall.RecallView`, ADR-0024 section
+    14.3), so the ranking below exists once.
+    """
+
+    def search(
+        self, scope: Scope, terms: Sequence[str], *, limit: int = 20
+    ) -> tuple[ChunkHit, ...]: ...
+
+    def load_vectors(self, scope: Scope, *, model: str) -> tuple[ChunkVector, ...]: ...
+
+    def get_document(self, scope: Scope, document_id: str) -> DocumentRecord | None: ...
+
+    def get_chunk(self, scope: Scope, document_id: str, position: int) -> Chunk | None: ...
 
 
 class RetrievedChunk(_Frozen):
@@ -167,11 +189,11 @@ def reciprocal_rank_fusion(
 
 
 class KnowledgeRetriever:
-    """Lexical retrieval over a :class:`KnowledgeStore`, plus semantic if it can."""
+    """Lexical retrieval over a :class:`Searchable` store, plus semantic if it can."""
 
     def __init__(
         self,
-        store: KnowledgeStore,
+        store: Searchable,
         *,
         embedder: Embedder | None = None,
         limit: int = DEFAULT_TOP_K,
@@ -283,6 +305,7 @@ __all__ = [
     "RetrievalResult",
     "RetrievedChunk",
     "Retriever",
+    "Searchable",
     "cosine_similarity",
     "query_terms",
     "reciprocal_rank_fusion",

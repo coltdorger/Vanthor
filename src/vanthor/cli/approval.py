@@ -215,6 +215,94 @@ def discard_pending_input(stream: TextIO) -> None:
         termios.tcflush(descriptor, termios.TCIFLUSH)
 
 
+def input_waiting(stream: TextIO) -> bool:
+    """Whether a terminal already holds input nobody has read: something
+    was typed ahead, or more than one line was pasted. False for anything
+    that is not a terminal, and whenever it can't be told."""
+    try:
+        if not stream.isatty():
+            return False
+        descriptor = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return False
+    if sys.platform == "win32":  # pragma: no cover - exercised on Windows only
+        import msvcrt
+
+        return bool(msvcrt.kbhit())
+    try:
+        import select
+
+        return bool(select.select([descriptor], [], [], 0)[0])
+    except (ImportError, OSError, ValueError):  # pragma: no cover - cannot tell
+        return False
+
+
+class SharedInput:
+    """One reader for a stream that two places read: the prompt of
+    ``vanthor chat`` and the question of an approval inside a turn.
+
+    A read of a terminal can't be interrupted. When a turn ends while a
+    question is still waiting for its answer (the turn timed out, or was
+    cancelled), the thread that asked is left reading, and with two readers
+    on one stream it would take the next line a person types and drop it.
+    Here there is at most one read of the stream at a time, on a daemon
+    thread, and whoever asks next is handed that read's line: a line typed
+    after a question nobody waits for any more is the next line of the
+    conversation, not a lost one (ADR-0024, decision 98).
+
+    Portable: threads and ``readline``, nothing of a platform. Only
+    ``readline``, ``isatty`` and ``fileno`` of a stream are offered, which
+    is what this module and the chat ask of one.
+    """
+
+    def __init__(self, stream: TextIO) -> None:
+        self._stream = stream
+        self._lock = threading.Lock()
+        self._read: _Read | None = None
+
+    def isatty(self) -> bool:
+        return bool(self._stream.isatty())
+
+    def fileno(self) -> int:
+        return self._stream.fileno()
+
+    @property
+    def unanswered(self) -> bool:
+        """Whether a read is under way that nobody has collected: after a
+        turn, a question that was left without an answer."""
+        with self._lock:
+            return self._read is not None and not self._read.done.is_set()
+
+    def readline(self) -> str:
+        with self._lock:
+            read = self._read
+            if read is None:
+                read = self._read = _Read()
+                threading.Thread(
+                    target=self._fill, args=(read,), name="vanthor-input", daemon=True
+                ).start()
+        read.done.wait()
+        with self._lock:
+            if self._read is read:
+                self._read = None
+        return read.line
+
+    def _fill(self, read: _Read) -> None:
+        try:
+            read.line = self._stream.readline()
+        except (OSError, ValueError):
+            read.line = ""
+        read.done.set()
+
+
+class _Read:
+    """One read of a stream that is under way, or its line."""
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.line = ""
+
+
 async def _read_line(stream: TextIO) -> str:
     """One line from ``stream``, read without blocking the event loop.
 

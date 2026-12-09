@@ -1092,6 +1092,171 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 21",
         ),
     ),
+    # v0.8 slice 4 (ADR-0024, sections 14.9 and 19): what the assistant
+    # remembers, whom it may hand work to, what it handed on, and the mark
+    # that keeps a workspace's content on this machine (section 9.4).
+    #
+    # **Eight tables, and no existing table changes.** The ``assistant_*``
+    # tables are read and written only by ``memory/sqlite_assistant.py``,
+    # for ``vanthor chat`` and ``vanthor memory``: no worker, no
+    # ``vanthor run`` and nothing of Forge names one. ``workspace_marks``
+    # is ``memory/sqlite_marks.py``'s. A version 21 database is read as it
+    # is by a store that only looks: nothing such a store reads is in these
+    # tables, and a database without ``workspace_marks`` has no mark, which
+    # is true of it (sqlite_agents.READABLE_VERSIONS).
+    #
+    # The search over facts and recalled pieces is computed in the process
+    # (decision 82), so there is no full-text index here to keep in step:
+    # a row that is deleted is gone from every search with that one
+    # statement.
+    Migration(
+        version=22,
+        name="assistant: facts, summaries, recall, hand-offs, and the local-only mark",
+        statements=(
+            """
+            CREATE TABLE assistant_facts (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                id           TEXT NOT NULL,
+                text         TEXT NOT NULL,
+                pinned       INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+                origin       TEXT NOT NULL CHECK (origin IN ('person', 'model')),
+                created_at   TEXT NOT NULL,
+                updated_at   TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE TABLE assistant_summaries (
+                user_id        TEXT NOT NULL,
+                workspace_id   TEXT NOT NULL,
+                id             TEXT NOT NULL,
+                session_id     TEXT NOT NULL,
+                first_position INTEGER NOT NULL CHECK (first_position >= 0),
+                last_position  INTEGER NOT NULL CHECK (last_position >= first_position),
+                covers_from    TEXT NOT NULL,
+                covers_to      TEXT NOT NULL,
+                level          INTEGER NOT NULL DEFAULT 1 CHECK (level >= 1),
+                text           TEXT NOT NULL,
+                edited         INTEGER NOT NULL DEFAULT 0 CHECK (edited IN (0, 1)),
+                created_at     TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE INDEX assistant_summaries_by_session
+                ON assistant_summaries (user_id, workspace_id, session_id, first_position)
+            """,
+            """
+            CREATE TABLE assistant_pieces (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                id           TEXT NOT NULL,
+                session_id   TEXT NOT NULL,
+                position     INTEGER NOT NULL CHECK (position >= 0),
+                said_at      TEXT NOT NULL,
+                text         TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE INDEX assistant_pieces_by_session
+                ON assistant_pieces (user_id, workspace_id, session_id, position)
+            """,
+            """
+            CREATE TABLE assistant_progress (
+                user_id            TEXT NOT NULL,
+                workspace_id       TEXT NOT NULL,
+                session_id         TEXT NOT NULL,
+                summarised_through INTEGER NOT NULL CHECK (summarised_through >= 0),
+                PRIMARY KEY (user_id, workspace_id, session_id)
+            )
+            """,
+            """
+            CREATE TABLE assistant_vectors (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                kind         TEXT NOT NULL CHECK (kind IN ('fact', 'turn')),
+                ref_id       TEXT NOT NULL,
+                model        TEXT NOT NULL,
+                dimensions   INTEGER NOT NULL CHECK (dimensions > 0),
+                vector       BLOB NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, kind, ref_id, model)
+            )
+            """,
+            """
+            CREATE TABLE assistant_targets (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                name         TEXT NOT NULL,
+                kind         TEXT NOT NULL CHECK (kind IN ('agent', 'external')),
+                added_at     TEXT NOT NULL,
+                added_by     TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, name)
+            )
+            """,
+            """
+            CREATE TABLE assistant_handoffs (
+                user_id         TEXT NOT NULL,
+                workspace_id    TEXT NOT NULL,
+                id              TEXT NOT NULL,
+                session_id      TEXT NOT NULL,
+                kind            TEXT NOT NULL CHECK (kind IN ('agent', 'external')),
+                target          TEXT NOT NULL,
+                task_id         TEXT NOT NULL DEFAULT '',
+                objective       TEXT NOT NULL,
+                acknowledgement TEXT NOT NULL DEFAULT '',
+                created_at      TEXT NOT NULL,
+                created_by      TEXT NOT NULL,
+                reported_at     TEXT,
+                PRIMARY KEY (user_id, workspace_id, id)
+            )
+            """,
+            """
+            CREATE INDEX assistant_handoffs_by_session
+                ON assistant_handoffs (user_id, workspace_id, session_id, created_at)
+            """,
+            """
+            CREATE TABLE workspace_marks (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                local_only   INTEGER NOT NULL DEFAULT 0 CHECK (local_only IN (0, 1)),
+                updated_at   TEXT NOT NULL,
+                updated_by   TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id)
+            )
+            """,
+            "PRAGMA user_version = 22",
+        ),
+    ),
+    # v0.8 slice 4, review fixes (ADR-0024, section 19.10, decisions 95 and
+    # 102). Two columns, no table.
+    #
+    # ``assistant_progress.anchor`` says *which* session a mark belongs to:
+    # a digest of the identity (position, run, time; no text) of the last
+    # message a summary covers. A session that was deleted and begun again,
+    # or rewound and continued, has another message at that position, and
+    # its old summaries are then not used however long it grows. '' is a
+    # mark written before the column existed: it is held to the count alone.
+    #
+    # ``assistant_pieces.role`` says who wrote a recalled piece (``person``
+    # or ``assistant``), so that the harness can say it on the delimiter
+    # line instead of inside the text. '' is a piece stored before the
+    # column existed: a whole turn with its labels in the text.
+    #
+    # A version 22 database is read as it is by a store that only looks:
+    # no statement of a looking store names either column
+    # (sqlite_agents.READABLE_VERSIONS).
+    Migration(
+        version=23,
+        name="assistant: whose session a summary mark is, and who wrote a recalled piece",
+        statements=(
+            "ALTER TABLE assistant_progress ADD COLUMN anchor TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE assistant_pieces ADD COLUMN role TEXT NOT NULL DEFAULT '' "
+            "CHECK (role IN ('', 'person', 'assistant'))",
+            "PRAGMA user_version = 23",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 
