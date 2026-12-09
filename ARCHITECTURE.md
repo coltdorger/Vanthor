@@ -161,6 +161,33 @@ passes the same contract suite. Its rules are declared, not learned:
 The response's `provider` and `model` fields say who answered, and they appear in the
 `model.responded` event. A failed route is named in the `model.retry` event.
 
+**Named chains (ADR-0024, section 13 and 16).** A routes file may name several ordered lists
+under `"chains"`. Each is the same `RoutingProvider` with a name: the chain `chat` is the
+provider `route_chat`, built by the factory from that chain's routes, and usable wherever a
+provider is named (`VANTHOR_PROVIDER`, `--provider`, an agent's stored provider, and
+`VANTHOR_CHAT_PROVIDER` for the assistant of slice 4). A chain adds two things and no state:
+
+- **A label.** `ModelResponse.route` and `StreamStart.route` say `CHAIN/ROUTE`. The runtime
+  hands it to accounting, the usage ledger stores it (`usage_models.route`, migration 21), and
+  `vanthor usage --by route` reads it. Nothing that decides reads it. The line's key is still
+  provider and model: two routes with the same pair are one line, labelled `chat/*`.
+- **A bound on the first event of a stream** (`VANTHOR_FIRST_EVENT_SECONDS`). One timer around
+  the router's wait for the route's first event. Past it the route is left with a retryable,
+  unmetered `ProviderError`, and the runtime's next attempt is the next route. Not applied to a
+  route that can't stream, to the unnamed router, or to a provider called directly.
+
+A chain can't contain a chain, and it is judged hosted as a whole for decision 5 of ADR-0022.
+
+After the review (ADR-0024, section 16.1): the router always writes the label, also when it
+is none, and the runtime keeps a label only when the provider it calls is a chain and the label
+is that chain's (`AgentRuntime._own_route`), so no provider outside a chain can choose what the
+ledger files its answer under. A chain's call that was lost without saying who had been asked
+is filed under the route it went to: the runtime asks `RoutingProvider.asked(request)`, which
+can answer because selection keeps no state. The routes file is read with repeated keys refused
+and with every chain's route names checked. `vanthor usage` reads through `read_report`, which
+opens the database for reading only and migrates nothing. Attempts wrap around
+(`eligible[(attempt - 1) % len(eligible)]`): a chain of one route has no fallback.
+
 ### 4.2 Usage and cost accounting (ADR-0012)
 
 ```text

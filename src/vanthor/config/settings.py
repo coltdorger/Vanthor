@@ -38,8 +38,16 @@ from vanthor.gateway.adapter_support import normalize_base_url
 from vanthor.gateway.anthropic import DEFAULT_BASE_URL as DEFAULT_ANTHROPIC_BASE_URL
 from vanthor.gateway.anthropic import normalize_anthropic_base_url
 from vanthor.gateway.embeddings import DEFAULT_EMBEDDING_TIMEOUT_SECONDS
-from vanthor.gateway.factory import ProviderConfig, RouteConfig, load_routes
+from vanthor.gateway.factory import (
+    PROVIDER_NAMES_SHOWN,
+    ProviderConfig,
+    RouteConfig,
+    is_provider_name,
+    load_chain,
+    load_routes,
+)
 from vanthor.gateway.ollama import DEFAULT_BASE_URL, DEFAULT_TIMEOUT_SECONDS
+from vanthor.gateway.routing import ROUTER_NAME, chain_of
 from vanthor.memory.knowledge import (
     DEFAULT_CHUNK_CHARS,
     MAX_CHUNK_CHARS,
@@ -70,7 +78,11 @@ class Settings(BaseModel):
 
     environment: Literal["development", "test", "production"] = "development"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
-    provider: Literal["mock", "ollama", "anthropic", "router"] = "mock"
+    # One of the built-in words (mock, ollama, anthropic, router), or
+    # ``route_NAME`` for the chain NAME of the routes file (ADR-0024,
+    # section 13.2). The shape is checked here. Whether the file has the
+    # chain is checked when the file is read, which is before any run starts.
+    provider: str = "mock"
     # None means "the provider's default". Only the mock has one; a real
     # provider reports a clear error when the model is missing (see
     # ProviderConfig.resolved_model), at the point a run actually needs it.
@@ -93,8 +105,21 @@ class Settings(BaseModel):
     # How many times one model invocation may be retried after a retryable
     # provider error. With the router, each retry goes to the next route.
     max_provider_retries: int = Field(default=1, ge=0, le=5)
-    # A JSON file listing the router's routes. Read only when provider=router.
+    # A JSON file listing the router's routes and the named chains. Read only
+    # when the provider is the router or a chain.
     routes_file: Path | None = None
+    # --- Routes by purpose (ADR-0024, section 13).
+    # What the assistant (`vanthor chat`, slice 4) asks instead of
+    # VANTHOR_PROVIDER and VANTHOR_MODEL. Unset, it uses what `vanthor run`
+    # uses. Usually a chain: VANTHOR_CHAT_PROVIDER=route_chat.
+    chat_provider: str | None = None
+    chat_model: str | None = Field(default=None, min_length=1)
+    # How long a named chain waits for the first event of a streamed answer
+    # before it leaves that route for the next one. Only chains use it, only
+    # for a streamed request, and only until the first event: an answer that
+    # began is never cut by it. It is inside provider_timeout_seconds and
+    # never extends it. 10 is a starting guess, to be set from measurements.
+    first_event_seconds: float = Field(default=10.0, gt=0, le=600)
     # A JSON file of per-model prices. Without one, costs are reported as unknown.
     price_table: Path | None = None
     # Stop a run once its cost passes this amount, in the price table's currency.
@@ -190,6 +215,46 @@ class Settings(BaseModel):
             raise ValueError("VANTHOR_MAX_COST needs VANTHOR_PRICE_TABLE: no prices are known")
         return self
 
+    @field_validator("provider", "chat_provider")
+    @classmethod
+    def _check_provider(cls, value: str | None) -> str | None:
+        if value is not None and not is_provider_name(value):
+            raise ValueError(f"expected one of {PROVIDER_NAMES_SHOWN}")
+        return value
+
+    @model_validator(mode="after")
+    def _chain_needs_routes_file(self) -> Self:
+        for name in (self.provider, self.chat_provider):
+            if name is not None and chain_of(name) is not None and self.routes_file is None:
+                # A chain exists only in the routes file. Said now, like a
+                # cost limit without prices, instead of at the first call.
+                raise ValueError(
+                    f"the provider {name} needs VANTHOR_ROUTES_FILE: no chain is known"
+                )
+        return self
+
+    @model_validator(mode="after")
+    def _first_event_bound_is_inside_the_deadline(self) -> Self:
+        # The bound is one timer inside the request's own deadline. At or
+        # past that deadline it can never fire: the chain would leave a dead
+        # host only after the whole provider timeout, which is the wait the
+        # bound exists to shorten, and nothing would say so. Refused, and
+        # only where a chain is named: no other provider is handed the bound,
+        # so a short provider timeout without a chain stays valid (ADR-0024,
+        # decision 31).
+        uses_chain = any(
+            name is not None and chain_of(name) is not None
+            for name in (self.provider, self.chat_provider)
+        )
+        if uses_chain and self.first_event_seconds >= self.provider_timeout_seconds:
+            raise ValueError(
+                f"VANTHOR_FIRST_EVENT_SECONDS ({self.first_event_seconds:g}) must be less than "
+                f"VANTHOR_PROVIDER_TIMEOUT_SECONDS ({self.provider_timeout_seconds:g}): "
+                "a chain's wait for the first event is inside the request's deadline, "
+                "and at or past it the chain would never leave a silent route early"
+            )
+        return self
+
     @field_validator("plugin_modules")
     @classmethod
     def _check_plugin_modules(cls, value: tuple[str, ...]) -> tuple[str, ...]:
@@ -220,13 +285,44 @@ class Settings(BaseModel):
             anthropic_base_url=self.anthropic_base_url,
             timeout_seconds=self.provider_timeout_seconds,
             routes=self.routes(),
+            # Only a chain is handed the bound: the unnamed router and every
+            # provider called directly behave as before (decision 19).
+            first_event_seconds=(
+                self.first_event_seconds if chain_of(self.provider) is not None else None
+            ),
         )
 
     def routes(self) -> tuple[RouteConfig, ...]:
-        """The router's routes. Empty unless the router is the selected provider."""
-        if self.provider != "router" or self.routes_file is None:
+        """The routes of the selected provider: the router's, or one chain's.
+
+        Empty unless the router or a chain is the selected provider. Raises
+        :class:`ConfigurationError` when the routes file can't be read or
+        does not have the chain.
+        """
+        if self.routes_file is None:
             return ()
-        return load_routes(self.routes_file)
+        if self.provider == ROUTER_NAME:
+            return load_routes(self.routes_file)
+        chain = chain_of(self.provider)
+        if chain is not None:
+            return load_chain(self.routes_file, chain)
+        return ()
+
+    def for_chat(self) -> Settings:
+        """These settings as the assistant uses them (ADR-0024, section 13.2).
+
+        ``VANTHOR_CHAT_PROVIDER`` and ``VANTHOR_CHAT_MODEL`` replace the
+        provider and the model. With neither set this is ``self``: the
+        assistant asks what ``vanthor run`` asks. A chat provider without a
+        chat model does **not** inherit ``VANTHOR_MODEL``: that name belongs
+        to the other provider, and sending it to this one would fail late
+        with "model not found" or, worse, work with a model nobody chose.
+        """
+        if self.chat_provider is None and self.chat_model is None:
+            return self
+        if self.chat_provider is None:
+            return self.model_copy(update={"model": self.chat_model})
+        return self.model_copy(update={"provider": self.chat_provider, "model": self.chat_model})
 
     def prices(self) -> PriceTable:
         """The configured price table, or an empty one (every cost unknown)."""

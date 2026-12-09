@@ -186,6 +186,10 @@ class UsageLine(_Frozen):
     unmetered_calls: int = Field(default=0, ge=0)
     # None when it can't be computed (no price, or token counts missing).
     cost: Amount | None = None
+    # The route of a named chain these calls went to (``chat/fast``), or ""
+    # for a provider that was called directly (ADR-0024, section 13.4). A
+    # label for reports: no budget and no decision reads it.
+    route: str = Field(default="", max_length=MAX_NAME_CHARS)
 
 
 class RunUsage(_Frozen):
@@ -285,11 +289,14 @@ class BudgetStatus(_Frozen):
 
 
 class UsageRow(_Frozen):
-    """One line of a usage report: a day, or a day and a model."""
+    """One line of a usage report: a day, a day and a model, or a day and
+    a route."""
 
     day: str
     provider: str = ""
     model: str = ""
+    # Only in a report by route: the label, or "" for calls no chain made.
+    route: str = ""
     runs: int = Field(default=0, ge=0)
     calls: int = Field(default=0, ge=0)
     input_tokens: int = Field(default=0, ge=0)
@@ -437,7 +444,7 @@ class BudgetStore(Protocol):
     def status(self, scope: Scope) -> BudgetStatus: ...
 
     def report(
-        self, scope: Scope, *, by: Literal["day", "model"], since_day: str
+        self, scope: Scope, *, by: Literal["day", "model", "route"], since_day: str
     ) -> tuple[UsageRow, ...]:
         """Usage of the runs that started on or after ``since_day`` (UTC)."""
         ...

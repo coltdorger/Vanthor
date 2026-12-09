@@ -1,0 +1,29 @@
+{
+  "chains": {
+    "chat": [
+      {
+        "name": "fast",
+        "provider": "ollama",
+        "model": "A-FAST-CHAT-MODEL"
+      },
+      {
+        "name": "backup",
+        "provider": "mock"
+      }
+    ],
+    "work": [
+      {
+        "name": "main",
+        "provider": "ollama",
+        "model": "A-STRONG-CODING-MODEL"
+      }
+    ]
+  },
+  "routes": [
+    {
+      "name": "local",
+      "provider": "ollama",
+      "model": "llama3.2"
+    }
+  ]
+}

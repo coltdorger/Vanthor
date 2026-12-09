@@ -1,9 +1,8 @@
 import sys
-import typing
 from pathlib import Path
 
 import pytest
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
 from vanthor.config.settings import Settings
 from vanthor.core.errors import ConfigurationError
@@ -15,6 +14,7 @@ from vanthor.gateway.factory import (
     ProviderConfig,
     RouteConfig,
     build_provider,
+    is_provider_name,
     load_routes,
 )
 from vanthor.gateway.mock import ArithmeticMockProvider
@@ -68,10 +68,16 @@ def test_adapter_configuration_errors_surface_from_the_factory():
 
 
 def test_settings_and_factory_agree_on_provider_names():
-    # Settings validates VANTHOR_PROVIDER with a Literal (so mypy can check it),
-    # and the factory has its own table. They must list the same providers.
-    literal = Settings.model_fields["provider"].annotation
-    assert set(typing.get_args(literal)) == set(PROVIDER_NAMES)
+    # Until ADR-0024 slice 3 Settings held a Literal of the names. A chain's
+    # name (route_NAME) can't be in a Literal, so Settings asks the factory
+    # now. They must still agree: every name the factory builds is accepted,
+    # and a name it has no builder for is refused when settings are loaded.
+    for name in PROVIDER_NAMES:
+        assert Settings(provider=name).provider == name and is_provider_name(name)
+    for name in ("openai", "Mock", "", "route_", "route_Chat", "router_chat", "route_a b"):
+        assert not is_provider_name(name), name
+        with pytest.raises(ValidationError):
+            Settings(provider=name)
 
 
 def test_every_listed_provider_can_be_built():

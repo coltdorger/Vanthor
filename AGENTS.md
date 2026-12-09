@@ -83,7 +83,8 @@ uv run vanthor run "Calculate 25 multiplied by 17"   # smoke test
 src/vanthor/
   core/           messages, errors: shared primitives with no internal deps
   gateway/        provider interface, adapters (mock, Ollama, Anthropic; OpenAI later), the factory,
-                  streaming, model routing, usage and cost accounting, the embedding client
+                  streaming, model routing (the router, and named chains by purpose),
+                  usage and cost accounting, the embedding client
   tools/          Tool definition, registry, validation/execution, builtin/ tools
   security/       permission policies, per-workspace policy documents, approvals and the
                   secrets broker (Sentinel)
@@ -177,7 +178,8 @@ in: it does not import `security`. What a run writes outside the database
 its store with `read_only=True`: such a
 store migrates nothing and can't write, and a command that changes something opens the
 writing store only after its checks and its question. This is a rule of the `agents`
-commands: `budget show` still migrates the database it reads (issue #66). Only `cli/prune.py` prunes, and only
+commands: `budget show` still migrates the database it reads (issue #66), while `usage`
+reads through `read_report` and migrates nothing (ADR-0024, decision 29). Only `cli/prune.py` prunes, and only
 `memory/sqlite_retention.py` has a `DELETE` for a task, a run or a stored event: each repeats
 the finished statuses in its own `WHERE`, none names the audit log or the usage ledger, and the
 audit record is appended in the same transaction. The worker never prunes. An agent's budget
@@ -515,6 +517,27 @@ the client checks the token's shape itself; and **the worker never reads `.env` 
 `forge_remotes`** (decision 123). Migration 19 added `forge_remotes` and `forge_pushes`
 (no column for a token), and a version 18 database is read as it is by a store that only
 looks: whoever adds migration 20 decides again.
+
+Routes by purpose (ADR-0024, sections 13 and 16): a named chain of the routes file is
+the provider `route_NAME`, built only by `gateway/factory.py` as a `RoutingProvider`
+with a name. **The router keeps no state between calls**: no circuit breaker, no memory
+of which host failed, nothing assigned to `self` outside `__init__`
+(`tests/security/test_routes_gate.py`). It moves on only when the runtime retries, and
+the runtime retries only after a *retryable* `ProviderError`: never make a refusal, a
+wrong key or an answer that can't be mapped retryable to reach a second host. **A chain
+is hosted, whatever its routes are**: `provider_refusal` has no branch for a chain and
+must not get one, and a chain can't contain a chain. **The route label
+(`ModelResponse.route`, `usage_models.route`) is for reports**: only a chain's router
+stamps it, from the names in the file, and nothing that decides (a policy, a
+reservation, a limit, the queue, Forge) may read it. The router always writes it, also
+when it is none, and the runtime keeps one only from its own chain (`_own_route`, asked in
+`_account`): never hand a response's `route` to the ledger past that function (decision
+26). The ledger's key stays provider and model. The bound on a stream's first event (`VANTHOR_FIRST_EVENT_SECONDS`) is one
+timer in the router, for chains only, and a route left by it is **unmetered, never
+free**: changing that is decision 24 of ADR-0024, the founder's. An adapter that
+streams must yield `StreamStart` at the host's first sign of life (decision 18).
+Migration 21 added `usage_models.route`, and a version 20 database is read as it is by
+a store that only looks: whoever adds migration 22 decides again.
 
 Don't create empty packages for future subsystems (scheduler, …). Create them when
 the first real code for them lands.

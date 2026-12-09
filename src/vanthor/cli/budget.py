@@ -44,9 +44,15 @@ from vanthor.config.settings import Settings
 from vanthor.core.errors import ConfigurationError, StorageError
 from vanthor.gateway.accounting import PriceTable, format_money
 from vanthor.gateway.factory import DEFAULT_MOCK_MODEL
+from vanthor.gateway.routing import chain_of
 from vanthor.memory import Scope
 from vanthor.memory.audit import BUDGET_CHANGED, BUDGET_RELEASED, AuditEntry
-from vanthor.memory.sqlite_usage import SQLiteUsageStore, has_usage_tables, read_budgets
+from vanthor.memory.sqlite_usage import (
+    SQLiteUsageStore,
+    has_usage_tables,
+    read_budgets,
+    read_report,
+)
 from vanthor.memory.store import IDENTIFIER_PATTERN
 from vanthor.memory.usage import (
     Budget,
@@ -124,9 +130,10 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     usage = sub.add_parser("usage", help="what this workspace's recorded runs used and cost")
     usage.add_argument(
         "--by",
-        choices=("day", "model"),
+        choices=("day", "model", "route"),
         default="day",
-        help="one line per day, or per day and model",
+        help="one line per day, per day and model, or per day and route of a named chain "
+        "(chat/fast; '-' for calls no chain made)",
     )
     usage.add_argument(
         "--days", type=int, default=30, help="how many UTC days back, today included (default 30)"
@@ -159,7 +166,7 @@ def priced_models(
     """The provider and model pairs a run with these settings may be answered by."""
     if scenario:
         return [(provider_name, model)]
-    if settings.provider == "router":
+    if settings.provider == "router" or chain_of(settings.provider) is not None:
         return [
             (
                 route.provider,
@@ -543,6 +550,8 @@ def _row_json(row: UsageRow, by: str) -> dict[str, object]:
     shown: dict[str, object] = {"day": row.day}
     if by == "model":
         shown |= {"provider": row.provider, "model": row.model}
+    if by == "route":
+        shown |= {"route": row.route}
     return shown | {
         "runs": row.runs,
         "model_calls": row.calls,
@@ -561,9 +570,10 @@ def _usage(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextI
         return EXIT_USAGE
     path, scope = settings.database_path(), settings.scope()
     since = day_key(datetime.now(UTC) - timedelta(days=args.days - 1))
-    rows: tuple[UsageRow, ...] = ()
-    if has_usage_tables(path):
-        rows = open_store(path).report(scope, by=args.by, since_day=since)
+    # A report only looks: it is read from the database as it is, at the
+    # schema version it has, and nothing is migrated or created (ADR-0024,
+    # decision 29).
+    rows = read_report(path, scope, by=args.by, since_day=since)
     if args.json:
         shown = {
             "user_id": scope.user_id,
@@ -585,6 +595,9 @@ def _usage(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextI
         return EXIT_OK
     for row in rows:
         who = f"{row.provider}/{row.model}  " if args.by == "model" else ""
+        if args.by == "route":
+            # "-" for what no chain was asked for: a provider called directly.
+            who = f"{row.route or '-'}  "
         cost = f"{format_money(row.known_cost)} {row.currency}"
         if row.unknown:
             cost = f"at least {cost} ({row.unknown} with unknown cost)"

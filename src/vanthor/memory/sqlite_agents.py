@@ -265,7 +265,15 @@ OLDEST_READABLE_VERSION = 7
 # changed no column. A look at a version 19 database finds no CI result and
 # no fix round, which is true of it: nothing read one before the tables
 # existed.
-READABLE_VERSIONS: frozenset[int] = frozenset({7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20})
+# Version 20 is read as it is too (ADR-0024, slice 3, decision 23).
+# Migration 21 added one column, ``usage_models.route``, and no table. No
+# statement a looking store runs names it: the one reader is
+# ``vanthor usage --by route``, which asks for the version itself. A look at
+# a version 20 database finds no route on any usage line, which is true of
+# it: nothing labelled a call before the column existed.
+READABLE_VERSIONS: frozenset[int] = frozenset(
+    {7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21}
+)
 # The schema version from which a task can have been delegated.
 DELEGATION_VERSION = 11
 # The schema version from which a delegation can carry a deadline for

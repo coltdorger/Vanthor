@@ -25,9 +25,18 @@ from __future__ import annotations
 from collections.abc import Iterable
 from decimal import Context, Decimal, Inexact
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PlainSerializer,
+    SerializerFunctionWrapHandler,
+    ValidationError,
+    model_serializer,
+    model_validator,
+)
 
 from vanthor.core.errors import AccountingError, ConfigurationError
 from vanthor.core.messages import MAX_TOKEN_COUNT, Usage
@@ -78,10 +87,49 @@ class ModelUsage(_Frozen):
     # the cost of such a call can't be computed from the counts. A streamed
     # response that was cut off is counted here too (ADR-0013).
     unmetered_calls: int = Field(default=0, ge=0)
+    # Which route of a named chain these calls went to (``chat/fast``), or ""
+    # for a provider that was called directly and for the unnamed router
+    # (ADR-0024, section 13.4). See :func:`merged_route` for the one case
+    # where it is not a single route.
+    route: str = ""
+
+    @model_serializer(mode="wrap")
+    def _without_an_empty_route(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # A run that no chain answered is written down exactly as before
+        # there were chains: events and JSON output gain a key only when
+        # there is a route to name.
+        data: dict[str, Any] = handler(self)
+        if not data.get("route"):
+            data.pop("route", None)
+        return data
 
     @property
     def total_tokens(self) -> int:
         return self.input_tokens + self.output_tokens
+
+
+# What a ledger line says when its calls went to more than one route.
+MIXED_ROUTE = "*"
+
+
+def merged_route(current: str, new: str) -> str:
+    """The label of a ledger line that already has ``current`` and gets a
+    call labelled ``new``.
+
+    The ledger's key is provider and model, because that is what a price
+    belongs to. Two routes of one chain can name the same provider and
+    model (the same host asked twice), and their calls are then one line.
+    That line can't name one route, so it names the chain and says "more
+    than one": ``chat/*``. Calls with nothing in common are ``*``. The cost
+    per chain stays exact either way.
+    """
+    if current == new:
+        return current
+    chain, _, _ = current.partition("/")
+    other, _, _ = new.partition("/")
+    if chain and chain == other and "/" in current and "/" in new:
+        return f"{chain}/{MIXED_ROUTE}"
+    return MIXED_ROUTE
 
 
 class UsageLedger:
@@ -103,7 +151,13 @@ class UsageLedger:
         self._entries: dict[tuple[str, str], ModelUsage] = {}
 
     def record(
-        self, *, provider: str, model: str, usage: Usage, complete: bool = True
+        self,
+        *,
+        provider: str,
+        model: str,
+        usage: Usage,
+        complete: bool = True,
+        route: str | None = None,
     ) -> ModelUsage:
         """Add one model response's usage and return that model's running entry.
 
@@ -117,11 +171,18 @@ class UsageLedger:
         is not counted as a call, because no response was received. And it
         always counts as unmetered: the counts are a lower bound at best, so
         a cost computed from them would be too.
+
+        ``route`` is the label a named chain put on the call (``chat/fast``).
+        It is kept with the entry and is not part of its key.
         """
         # Names come from provider responses, so they are untrusted text that
         # ends up in events and console lines.
         key = (clip_detail(provider, MAX_NAME_CHARS), clip_detail(model, MAX_NAME_CHARS))
-        current = self._entries.get(key) or ModelUsage(provider=key[0], model=key[1])
+        # A label is text from a response too, like the names.
+        label = clip_detail(route, MAX_NAME_CHARS) if route else ""
+        current = self._entries.get(key)
+        if current is None:
+            current = ModelUsage(provider=key[0], model=key[1], route=label)
         total = self.total
         if (
             not 0 <= usage.input_tokens <= MAX_TOKEN_COUNT - total.input_tokens
@@ -138,6 +199,7 @@ class UsageLedger:
             input_tokens=current.input_tokens + usage.input_tokens,
             output_tokens=current.output_tokens + usage.output_tokens,
             unmetered_calls=current.unmetered_calls + (1 if unmetered else 0),
+            route=merged_route(current.route, label),
         )
         self._entries[key] = entry
         return entry
