@@ -98,7 +98,8 @@ src/vanthor/
   memory/         durable sessions, project knowledge, workspace policies, the audit log,
                   budgets and the usage ledger, registered agents, their task queue,
                   their schedules and triggers, the stored event log of their runs,
-                  retention (what a prune removes), delegations between agents,
+                  retention (what a prune removes), the two whole-file looks of the
+                  operator view (`sqlite_overview.py`), delegations between agents,
                   proposals of knowledge with the conflicts between answers, and
                   registered repositories with their assignments (ADR-0022):
                   the storage protocols, their SQLite adapters (sqlite.py is the only module
@@ -121,9 +122,10 @@ src/vanthor/
   runtime/        execution record, state machine, the agent loop (Core)
   observability/  structured events and sinks
   config/         validated settings from VANTHOR_* env vars
-  cli/            the `vanthor` command, and the worker that runs queued tasks and
+  cli/            the `vanthor` command, the worker that runs queued tasks and
                   queues what schedules owe (`vanthor agents run-due`, `agents work`,
-                  ADR-0020)
+                  ADR-0020), and the operator view that only looks (`vanthor status`,
+                  `vanthor inbox`, ADR-0024 section 18)
 tests/unit | integration | security | contract (every provider must pass tests/contract)
 ```
 
@@ -584,6 +586,29 @@ adapter checks the connected peer before it sends. **Every endpoint is hosted fo
 decision 5 of ADR-0022, also one at a loopback address**: `provider_refusal` has no
 branch for an endpoint and gets one only in a commit that names the founder's decision 6
 of ADR-0024.
+
+The operator view (ADR-0024, sections 7 and 18): **`vanthor status` and `vanthor inbox`
+only look.** `cli/status.py` constructs no store, opens none that writes or migrates, and
+calls nothing that changes an agent, a task, a budget, a proposal, an assignment or the
+stop file: every reader it uses opens the database with `read_only=True`, an older
+database is read at the version it has, and the file is the same bytes afterwards (tested
+per schema version). **It never gets an option or a sub-command that decides**: no
+`--yes`, no "approve all", no retry. The inbox names the command that shows a thing and
+the commands that answer it, and runs none. **It imports neither the Forge store nor the
+proposal store**: what waits at a gate is said by the command that owns the gate (a
+function `waiting` in `cli/forge.py` and in `cli/proposals.py`, handed over by
+`cli/main.py`), and a new gate does the same. It is handed the stop command's question
+the same way and never names the stop file's path. `memory/sqlite_overview.py` holds the
+only statements in `memory/` scoped to a user and not to a workspace: they return
+workspace names for `--all-workspaces` and nothing else, and no other statement may join
+them without an ADR. **No text a model wrote is printed**: not
+an objective (a delegated task's is a model's), an answer, an error message, a plan or a
+proposal's text, only counts, IDs and what a person typed, through `terminal_safe`.
+**Nothing listens** (decision 7): no socket, no server, no page, and `--json` is the seam.
+The failover count (`read_chain_use`) is one more report of the route label and has one
+caller. What a later slice builds (the worker's last-seen mark, the last backup, approval
+requests) is named on the screen under "not yet": take a line from there when you build
+it. `tests/security/test_status_gate.py` pins all of this.
 
 Don't create empty packages for future subsystems (scheduler, …). Create them when
 the first real code for them lands.

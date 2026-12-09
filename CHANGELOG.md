@@ -77,6 +77,21 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Added
 
+- **The operator view: `vanthor status` and `vanthor inbox`** (ADR-0024, slice 6,
+  section 18, decisions 53 to 62). `status` is one screen for a workspace: the newest
+  task run, the stop file, what waits for a person, the queue (queued, due, running,
+  past their lease, failed today), spending against the day and month budgets, today's
+  cost by model and by route, how many runs moved on to a second route of a chain, the
+  agents, and the database's size and schema version. `--json`, `--all-workspaces`,
+  `--watch N`. `inbox` lists everything that waits for a person (Forge's gates, pending
+  knowledge proposals, failed tasks, reservations that may be released), each with the
+  command that shows it and the commands that answer it, and `--json`. **Both only
+  look**: every store is opened for reading only, nothing is migrated, an older
+  database is read at the version it has and is byte for byte the same afterwards, and
+  a missing one is not created. Nothing is decided there (no `--yes`, no "approve
+  all"), nothing listens, and no text a model wrote is printed. No migration, no
+  setting, no dependency. **Not in it yet, and said on the screen**: the worker's
+  last-seen mark and the age of the last backup (slice 5), approval requests (slice 7).
 - **An endpoint's own output cap and deadline** (ADR-0024, decision 48):
   `"max_output_tokens"` and `"timeout_seconds"` in the endpoints file, used for that
   endpoint in place of `VANTHOR_MAX_OUTPUT_TOKENS` and `VANTHOR_PROVIDER_TIMEOUT_SECONDS`.

@@ -1136,6 +1136,27 @@ vanthor forge push ID       12.3, with one more commit: parent = the commit push
   the push. Their rows are written again, not added (ADR-0022, decision 134), which
   is why migration 20 only adds `forge_checks` and `forge_rounds`.
 
+### 12.5 The operator view (ADR-0024, sections 7 and 18)
+
+```text
+vanthor status | vanthor inbox          cli/status.py: constructs no store, writes nothing
+  ├─ cli/worker.read_store ─► SQLiteAgentStore(read_only).overview / list_agents / list_tasks
+  ├─ memory/sqlite_usage    ─► read_status, read_report, read_chain_use, read_agent_periods
+  ├─ memory/sqlite_overview ─► read_schema_version, read_workspaces (--all-workspaces)
+  └─ handed in by cli/main.py:  cli/forge.waiting, cli/proposals.waiting
+                                (each opens its own store for reading only),
+                                and the stop command's question (one lstat)
+```
+
+Every arrow is a database opened with `read_only=True` (`PRAGMA query_only`, no
+`prepare`): nothing is created or migrated, an older file is read at its version, and a
+test compares the file's bytes before and after for each schema version. The view decides
+nothing: the inbox names the command that shows a thing and the commands that answer it.
+It prints counts, IDs and what a person typed, never a model's text. Nothing listens
+(decision 7), and `--json` is what a later reader would read. The failover line counts
+runs that have usage lines of more than one route of a chain: a count of runs, and a
+lower bound (decision 56).
+
 ## 13. Deliberately not built yet
 
 More hosted providers (Bedrock is ADR-0023, on its own branch), extended thinking, prompt caching and image input for the Anthropic

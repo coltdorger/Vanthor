@@ -2649,6 +2649,192 @@ worst case are both counted, is kept in a new test in the order that still happe
   cost was already unknown has ended before any retry, so this is the same question
   today. It would differ only if a later change let a run continue with an unknown cost.
 
+### 18. Slice 6 as built (amendment, 2026-12-09)
+
+Section 7 was the plan. This is what was built from it on `feat/v08-status`, on top of
+slice 1 (PR #108), and the choices the plan left open or that turned out differently
+once the code was read. They continue this ADR's numbering (section 17 ends at 52). None
+blocks anything and each has a way back. **Decisions 55 and 56 are the ones I would look
+at first**: they are where the screen shows less than the example in 7.1 did.
+
+**What exists now.**
+
+- `vanthor status`: one screen for one workspace. The newest task run, the stop file,
+  what waits for a person (counts), the queue, spending against the day and month
+  budgets, today's cost by model and by route, the runs that moved on within a chain,
+  the agents, the database's size and schema version. `--json` for one document,
+  `--all-workspaces` for every workspace of this user that has something stored,
+  `--watch N` to draw it again every N seconds until Ctrl-C.
+- `vanthor inbox`: every thing that waits for a person, each with the command that shows
+  it (`look:`) and the commands that decide it (`answer:`). Forge's gates, pending
+  knowledge proposals, failed tasks, and the reservations `budget show` says may be
+  released. `--json`, and `--limit` for the failed tasks.
+- `cli/status.py` (both commands), four read-only functions (`read_status` and
+  `read_chain_use` in `memory/sqlite_usage.py`, `read_workspaces` and
+  `read_schema_version` in the new `memory/sqlite_overview.py`), one read-only method
+  (`SQLiteAgentStore.overview`), and a function `waiting` in each of `cli/forge.py` and
+  `cli/proposals.py`.
+- **No migration, no new table, no setting, no dependency, and nothing that listens.**
+  Both commands print through `terminal_safe`.
+
+**What the screen says is not built yet**, in its last three lines and under `not_built`
+in the JSON document, so that an absent line is not read as "nothing there": approval
+requests (slice 7), the worker's last-seen mark (slice 5), the age of the last backup
+(slice 5).
+
+**53. The view is handed what waits at a gate by the command that owns the gate.**
+`cli/status.py` imports neither the Forge store nor the proposal store. Two tests have
+held since v0.6 and v0.7 that each of those stores is imported by its own command and by
+nothing else, because they are the stores that can approve. So `cli/forge.py` and
+`cli/proposals.py` each got one function, `waiting(path, scope)`, which opens its store
+for reading only and returns lines (`Waiting`: a kind, an ID, the harness's words, a
+person's text, the command that shows, the commands that answer), and `cli/main.py`
+passes the two to the view. *What this buys*: the list of states that wait, and the
+command that answers each, is written next to that command and its parser, and the two
+import gates stay as they were, unchanged. A test parses every command the inbox can
+name with the real parser. *Tradeoff*: a new gate (slice 7's approvals) is one more
+function and one more entry in `main.py`, not a line in one table in `status.py`.
+*The alternative*, importing both stores into the view and widening the two tests'
+allowed lists, would have been less code and one more module that can reach `approve`.
+The same for the stop file: a test holds that only `cli/stop.py` and `cli/main.py` know
+where it is, so the view is handed the stop command's question (`stop_check`) and asks
+it once per draw.
+
+**54. Every store is opened for reading only, and an older database is read as it is.**
+This is decision 29's pattern for both commands. `budget show` still migrates the
+database it reads (issue #66), so the view does not call it: `read_status` is the same
+arithmetic (`_status`, now shared with the store's method) behind a database opened with
+`read_only=True`, which sets SQLite's `query_only` and never calls `prepare`. Its
+statements name only columns the ledger has had since migration 6. The queue's
+statements name only columns `agent_tasks` and `agent_runs` have had since migration 7.
+A table an older file lacks is a table with no rows. *Tested*: for schema versions 1, 5,
+6, 7, 8, 10 to 15 and 17 to 20, every form of both commands exits 0 and the data
+directory is compared byte for byte, file by file, afterwards; for a version 20 file
+with a queue, a failed task, a budget, a dead reservation, a draft and a proposal in it,
+the same with the output checked; and a file from a newer VANTHOR is refused with exit 1
+and left alone. A missing database is an empty screen, and neither the file nor its
+directory is created. The screen says when the file is older than this VANTHOR writes.
+*Tradeoff*: as with `usage`, a person who only ever looks stays on the old schema. Issue
+#66 is not fixed here: `read_status` is what a fix would call.
+
+**55. The worker's line is the newest task run, not a last-seen mark.** Section 7.1
+calls the last-seen row "the one new stored thing", written by `run-due` when it starts
+and ends. That writer is slice 5 (section 6), which is blocked on decisions 3 and 4, and
+a table with no writer would be a migration that shows an empty line. So this slice adds
+no migration, and the line shows what is stored today: the run that started last (when,
+which worker, how it ended, or "still running"). *What is lost until slice 5*: **a worker
+that woke, found nothing due and exited leaves no trace**, so this line can't tell an
+idle box from a dead one, and there is no exit code and no "older than a few minutes"
+warning. The screen says so in words. When slice 5 adds the row, the line reads it and
+`worker.last_run` in the JSON document gets a sibling.
+
+**56. The failover count is of runs, per chain, and it is a lower bound.** The plan said
+"the count of calls that failed over". The ledger can't count calls: it has one line per
+run, provider and model (decision 26 kept that key), with the route as a label. So
+`read_chain_use` counts, for today and per chain, **the runs that have lines of more
+than one of the chain's routes**, and beside it each route's calls and how many of them
+were unmetered (a host that never answered). The screen says "1 of 9 run(s) today used
+more than one route". *Three things it misses, stated*: a run that moved on several
+times counts once; two routes of a chain with the same provider and model share one
+line, so moving between them is invisible; and a route left after an error that is
+known not to have been billed leaves no line at all (the runtime records a lost call,
+not a refused one). *Not done*: reading the routes file to learn which route is first.
+The screen would then depend on a file that may have changed since the runs it counts.
+*The label is still for reports* (decision 26): `read_chain_use` has one caller, the
+view, and a test holds that.
+
+**57. The queue is counted, not explained.** The example shows "3 queued (1 held by its
+tree, 1 waiting for an answer)". Whether a task is passed over because of its tree is
+decided by the worker when it looks for work (ADR-0021, `skip_tasks`,
+`narrowed_by_tree`), under its lock, from several tables, and is stored nowhere. Working
+it out again here would be a second copy of a decision, on a screen that promises to
+decide nothing, and the two would drift. The line shows what one statement can count:
+queued, of which due now and waiting for their time; running, of which past their lease
+(the next worker takes those back); failed since the start of this UTC day. `agents
+tree` and `agents task` remain the commands that explain one task.
+
+**58. No objective is on the screen or in the inbox.** Section 7.1 says names and
+objectives were typed by a person. That is not true of every objective: a delegated
+task's objective is the request a model wrote (ADR-0021). So a failed task is shown by
+its ID, its agent's name and the harness's error code, and never by its objective, its
+answer or its error message (which may quote a provider). A Forge assignment's title is
+shown: only a person can type one. It is still printed through `terminal_safe`, on one
+line, cut at 60 characters. A proposal is shown by its ID, its agent, its task and its
+size. A source test holds that `cli/status.py` names none of `.objective`, `.result`,
+`.error_message`, `.text`, `.requirement`.
+
+**59. What the inbox lists, and what it leaves out.** Forge: `draft` (a requirement to
+approve), `plan_ready`, `ready` (push or export), `checks_failed` (a fix round or a
+cancel), the four of section 7.2, and one more, `failed`: a failed assignment holds its
+checkout until a person cancels it, and nothing else says so unasked. Not `pushed` and
+not `checks_passed`: what comes next there happens on GitHub. A stored assignment that
+can't be read is listed as that, with `cancel` as its answer. Failed tasks: every one,
+newest first, cut at `--limit` (20) with the number of the rest and the command that
+lists them; the count on the status screen is of all of them. Not cancelled tasks: a
+person cancelled those. *Tradeoff*: failed tasks stay in the inbox until they are
+retried or pruned, so an old failure nobody will retry is noise. I left that, because
+the alternative is an age limit that hides a real failure after a long weekend.
+`inbox` exits 0 whether or not something waits: `--json` has `count` for a script.
+
+**60. `--watch` draws plain text, refuses `--json`, and ends on Ctrl-C with exit 0.**
+Before each draw it writes two escape sequences (home, clear), a constant, **only when
+the output is a terminal**: redirected to a file or a pipe it writes the screens one
+after the other and no escape at all. N is 1 to 3600 seconds. With `--json` it is
+refused: one document is what a reader of `--json` is promised, and a stream of
+documents is another format that nobody has asked for. A storage error ends the watch
+with exit 1. Each draw opens and closes its own read transactions, so a watch holds no
+lock between draws.
+
+**61. `--all-workspaces` shows this user's workspaces, found in four tables.** Agents,
+tasks, budgets and recorded runs. A workspace with only sessions or knowledge is not
+found (it has nothing for this screen), and neither is one that holds nothing but the
+draft of a Forge assignment: two tests hold that the proposals' and the assignments'
+tables are named only by the stores a person decides with, and I left them so (a
+proposal can't exist without a task, so only the draft is missed). The workspace the
+command runs in is always shown, and another user's workspaces are never named.
+`inbox` has no such flag: every command it names acts in one workspace, and a list
+across workspaces would name commands that then act in the wrong one. Slice 8
+(workspaces as tenants) may want to revisit both. *Where the statement lives*: the four
+statements that find workspaces are scoped to a user and not to a workspace, the only
+ones in `memory/` that are. A test of v0.3 holds that every statement of
+`memory/sqlite.py` names both, so they are in a module of their own
+(`memory/sqlite_overview.py`), which says so at its top, returns workspace names and
+nothing else, and has a test that the four are exactly that shape.
+
+**62. An agent's word is a reading, not the rule.** "ok", "disabled", or "day budget
+used up (waits)" when `read_agent_periods` (what `agents show` prints) finds nothing
+left. What admits a run is the reservation, which also needs room for what the run may
+cost: an agent shown "ok" can still be refused. The view reads the price table for the
+budget's currency, as `agents show` does, and says "budget not read" if it can't.
+
+**Tests added.** `tests/unit/test_status.py` (37 with the schema versions counted one by one): an empty box, the screen's lines and
+the JSON document against a seeded queue, the hostile-text cases (an escape sequence and
+a forged second line in an objective, an answer, an error message, a proposal and a
+title), the stop file, spending by budget, model and route with the failover count, an
+agent over its budget, every kind of inbox line with its commands parsed by the real
+parser, the limit, an unreadable proposal and assignment, the workspaces, the watch on a
+terminal and into a pipe, and the read-only cases of decision 54.
+`tests/security/test_status_gate.py` (7): what the view imports, that it constructs no
+store and calls nothing that changes anything, that the four new readers open for
+reading only, the one caller of `read_chain_use`, that each `waiting` asks its store one
+looking method, that neither command has an option that decides, and that no field of
+model text is named. **One existing test changed**, in the way it asks for: the test
+that lists which files read a route label (`tests/security/test_routes_gate.py`) says a
+new reader "needs a reason in the ADR". `cli/status.py` (it prints the label) and the
+statement `_SQL_ROUTE_LINES_SINCE` (it counts labelled lines) were added to its two
+lists, and decision 56 is the reason. Nothing was taken out of either list.
+
+**Known limits.**
+
+- **The screen is several read transactions, not one.** A task that ends between two of
+  them can be counted as running in one line and as spent in another. It is a glance,
+  and the next draw is consistent again.
+- **`overview` reads the newest run with a sort**, and the agents' line opens one read
+  transaction per agent that has a budget. Both are fine for the tens of agents and
+  thousands of runs one box has, and would want an index and one statement beyond that.
+- **The database's size is the main file's.** No write-ahead log is used, so there is
+  no second file to add, and a rollback journal exists only while a writer is at work.
+
 ## Alternatives considered
 
 | Option | Why not |

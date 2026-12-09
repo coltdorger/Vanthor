@@ -42,6 +42,7 @@ from typing import TextIO, get_args
 
 from vanthor.cli import knowledge, security
 from vanthor.cli.approval import confirm
+from vanthor.cli.status import Waiting
 from vanthor.cli.worker import proposal_digest, read_delegations
 from vanthor.config.settings import Settings
 from vanthor.core.errors import StorageError
@@ -150,6 +151,44 @@ def read_store(path: Path) -> SQLiteProposalStore | None:
     """The store to look with, or None when there is nothing to read.
     Looking creates no database and migrates none."""
     return SQLiteProposalStore(path, read_only=True) if has_agent_tables(path) else None
+
+
+def waiting(path: Path, scope: Scope) -> tuple[Waiting, ...]:
+    """The proposals that wait for a person, for ``vanthor status`` and
+    ``vanthor inbox`` (ADR-0024, section 7). A look: the store is opened for
+    reading only. A proposal's text is a model's and is not in what is
+    returned: only its ID, the names of its agent and task, and its size."""
+    store = read_store(path)
+    if store is None:
+        return ()
+    found, unreadable = store.list(scope, status="pending", limit=1000)
+    lines = [
+        Waiting(
+            kind="proposal",
+            id=proposal.id,
+            what="Knowledge proposal to accept or reject",
+            detail=(
+                f"agent {proposal.agent_id}, task {proposal.task_id}, {proposal.char_count} char(s)"
+            ),
+            show=f"vanthor knowledge proposals show {proposal.id}",
+            answers=(
+                f"vanthor knowledge proposals accept {proposal.id}",
+                f"vanthor knowledge proposals reject {proposal.id}",
+            ),
+            since=proposal.created_at,
+        )
+        for proposal in found
+    ]
+    if unreadable:
+        lines.append(
+            Waiting(
+                kind="proposal.unreadable",
+                id=f"{unreadable} row(s)",
+                what="Stored proposals that can't be read",
+                show="vanthor knowledge proposals list",
+            )
+        )
+    return tuple(lines)
 
 
 def open_store(path: Path) -> SQLiteProposalStore:

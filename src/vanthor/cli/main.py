@@ -22,6 +22,8 @@ Examples::
     vanthor usage --by model
     vanthor secrets map weather api_token WEATHER_TOKEN
     vanthor stop
+    vanthor status
+    vanthor inbox
     vanthor agents create reporter --tool calculator
     vanthor agents enqueue reporter "Calculate 25 multiplied by 17"
     vanthor agents run-due
@@ -110,6 +112,7 @@ from vanthor.cli import runlog as runlog_cli
 from vanthor.cli import secrets as secrets_cli
 from vanthor.cli import security
 from vanthor.cli import sessions as sessions_cli
+from vanthor.cli import status as status_cli
 from vanthor.cli import stop as stop_cli
 from vanthor.cli.approval import ConsoleApprover
 from vanthor.cli.interrupt import EXIT_INTERRUPTED, InterruptHandler, handling_interrupts
@@ -228,6 +231,7 @@ def build_parser() -> argparse.ArgumentParser:
     stop_cli.add_parser(sub)
     agents_cli.add_parser(sub)
     forge_cli.add_parser(sub)
+    status_cli.add_parsers(sub)
     return parser
 
 
@@ -276,6 +280,18 @@ def _dispatch(
         return secrets_cli.run(args, settings, out, err, answers)
     if args.command == "stop":
         return stop_cli.run(args, settings, out, err)
+    if args.command in {"status", "inbox"}:
+        # The operator view only looks (ADR-0024, section 7). It is handed
+        # what waits at Forge's gates and among the proposals by the two
+        # commands that own those stores, and opens neither itself.
+        return status_cli.run(
+            args,
+            settings,
+            out,
+            err,
+            sources=(forge_cli.waiting, proposals_cli.waiting),
+            stopped=stop_cli.stop_check(settings.stop_file_path()),
+        )
     if args.command == "plugins":
         return plugins_cli.run(args, settings, out, err, answers)
     if args.command == "policy":
