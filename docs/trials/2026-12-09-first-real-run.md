@@ -87,3 +87,49 @@ token at the full price. That errs on the safe side for a budget. Finding, not f
 4. **VANTHOR's cost estimate is about 1.7 times OpenRouter's** (cache pricing, above).
 5. **The key's limit at OpenRouter is USD 100, not 10.** The runbook's rule 2 asks for 10.
 6. `vanthor budget set` needs `--yes` without a terminal (said in the runbook now).
+
+## Cheaper models, same harness (04:40 to 04:50 UTC)
+
+Asked by the founder after part A: which cheaper model could be the everyday one. Each
+model got five runs through `compat_openrouter`: the one-call objective twice (A), a
+three-call objective twice ("What is (25 multiplied by 17) plus (1200 divided by 8)? Use
+the calculator for each step.", B) and B once streamed (S). Prices are OpenRouter's list
+prices per million tokens on this day; cost is VANTHOR's estimate (full input price).
+Time is the whole process, about 0.4 s of it start-up.
+
+| Model | In / out price | 5 of 5 correct | Tool calls valid | A time | B time | Cost of B |
+|---|---|---|---|---|---|---|
+| `qwen/qwen4-35b-a3b` | 0.024 / 0.144 | yes | 4 of 5 runs (see below) | 1.5 to 2.5 s | 2.8 to 5.5 s | 0.00009 |
+| `deepseek/deepseek-v4.1-flash-1017` | 0.02 / 0.20 | yes | yes | 1.8 s | 3.2 to 4.1 s | 0.00010 |
+| `z-ai/glm-5.3-flash` | 0.042 / 0.184 | yes | yes | 1.7 s | 3.1 to 3.8 s | 0.00011 |
+| `openai/gpt-6-luna` | 0.10 / 0.50 | yes | yes | 1.9 s | 3.0 to 3.6 s | 0.00016 |
+| `deepseek/deepseek-v4.1-flash` | 0.12 / 0.48 | yes | yes | 1.6 s | 2.7 to 2.9 s | 0.00041 |
+| `anthropic/claude-haiku-5.5` | 0.10 / 0.50 | yes | yes | 1.7 to 1.9 s | 3.2 to 3.4 s | 0.00048 |
+| `minimax/minimax-m3.1-flash` | 0.15 / 0.60 | yes | yes | 1.8 to 5.7 s | 2.2 to 4.6 s | 0.00052 |
+| `amazon/ergo-1.0` | 1.00 / 3.00 | yes | yes | 2.0 to 3.0 s | 5.3 to 7.1 s | 0.0029 |
+| `qwen/qwen3.8-flash` | 0.113 / 0.382 | **no, 0 of 5** | **no** | 9 to 10 s | 17 to 20 s | 0.0015 |
+
+- **Seven cheaper models did what Ergo did, at a tenth to a thirtieth of the cost and
+  about twice as fast.** Every stream reported usage.
+- **`qwen/qwen3.8-flash` sent every number as text** (`"a": "25"`). VANTHOR refused each
+  call (arguments are never repaired, ADR-0005), the model retried up to the iteration
+  limit and then answered from its head, saying the calculator "appears to be
+  malfunctioning". The harness did the right thing; the model is not usable here as is.
+- **`qwen/qwen4-35b-a3b` did the same once** (the streamed run: two calls with text
+  numbers, refused, then correct ones). It recovered, at the cost of two more model calls.
+- **Five runs of two arithmetic tasks say that a model can call a tool through this
+  adapter, not that it is good at an assistant's work.** That needs the trial of slice 4.
+
+Total spent on this section: about USD 0.024 by VANTHOR's estimate. Budget after it:
+`0.0348 spent` of the day's 5.
+
+## A key in a test failure (found during this session)
+
+The full test suite, run on this machine with `VANTHOR_OPENROUTER_API_KEY` and the trial's
+settings in the environment, failed 7 tests, and one failure **printed the real key**: a
+test of what a background run must never store collects the keys of the environment and
+compared the set, and pytest shows both sides. The output went to a local file (deleted)
+and to the agent's session, nowhere else; the founder was told to rotate the key. Fix: an
+autouse fixture in `tests/conftest.py` removes every `VANTHOR_` variable and the two other
+provider keys from the environment of every test. With the same environment the suite
+now passes (5,517).
