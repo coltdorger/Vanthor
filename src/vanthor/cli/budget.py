@@ -47,7 +47,12 @@ from vanthor.gateway.factory import DEFAULT_MOCK_MODEL
 from vanthor.gateway.routing import chain_of
 from vanthor.memory import Scope
 from vanthor.memory.audit import BUDGET_CHANGED, BUDGET_RELEASED, AuditEntry
-from vanthor.memory.sqlite_usage import SQLiteUsageStore, has_usage_tables, read_budgets
+from vanthor.memory.sqlite_usage import (
+    SQLiteUsageStore,
+    has_usage_tables,
+    read_budgets,
+    read_report,
+)
 from vanthor.memory.store import IDENTIFIER_PATTERN
 from vanthor.memory.usage import (
     Budget,
@@ -565,9 +570,10 @@ def _usage(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextI
         return EXIT_USAGE
     path, scope = settings.database_path(), settings.scope()
     since = day_key(datetime.now(UTC) - timedelta(days=args.days - 1))
-    rows: tuple[UsageRow, ...] = ()
-    if has_usage_tables(path):
-        rows = open_store(path).report(scope, by=args.by, since_day=since)
+    # A report only looks: it is read from the database as it is, at the
+    # schema version it has, and nothing is migrated or created (ADR-0024,
+    # decision 29).
+    rows = read_report(path, scope, by=args.by, since_day=since)
     if args.json:
         shown = {
             "user_id": scope.user_id,

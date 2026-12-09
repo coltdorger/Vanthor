@@ -7,13 +7,16 @@ chain returns, and a bound on the wait for the first event of a stream.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
+import threading
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from tests.conftest import run
 from tests.contract.fake_http import Reply, ScriptedHttpServer
@@ -21,7 +24,13 @@ from tests.contract.fake_ollama import text_stream
 from vanthor.config.settings import Settings, env_name
 from vanthor.core.errors import ConfigurationError, ProviderError
 from vanthor.core.messages import Message, Usage
-from vanthor.gateway.accounting import MIXED_ROUTE, ModelUsage, UsageLedger, merged_route
+from vanthor.gateway.accounting import (
+    MIXED_ROUTE,
+    ModelUsage,
+    UsageLedger,
+    load_price_table,
+    merged_route,
+)
 from vanthor.gateway.factory import (
     MAX_CHAINS,
     ROUTER_MODEL_LABEL,
@@ -36,7 +45,7 @@ from vanthor.gateway.factory import (
 )
 from vanthor.gateway.mock import ScriptedMockProvider, ScriptedStream, final
 from vanthor.gateway.ollama import OllamaProvider
-from vanthor.gateway.provider import ModelRequest, ModelResponse, StopReason
+from vanthor.gateway.provider import ModelRequest, ModelResponse, StopReason, ToolSpec
 from vanthor.gateway.routing import (
     CHAIN_PREFIX,
     Route,
@@ -44,6 +53,7 @@ from vanthor.gateway.routing import (
     candidate_models,
     chain_of,
     is_chain_name,
+    why_not_route_names,
 )
 from vanthor.gateway.streaming import (
     StreamEvent,
@@ -266,7 +276,7 @@ def test_a_chain_is_the_provider_route_and_its_name():
     assert is_chain_name("a" * 26) and not is_chain_name("a" * 27)
     assert is_provider_name("route_chat") and not is_provider_name("route_" + "a" * 27)
     assert provider_name("route_work") == "route_work" and provider_name("mock") == "mock"
-    with pytest.raises(ValueError, match="route_NAME for a chain"):
+    with pytest.raises(argparse.ArgumentTypeError, match="route_NAME for a chain"):
         provider_name("openai")
     with pytest.raises(ConfigurationError, match="invalid chain name"):
         RoutingProvider([Route("a", Named("a"), "m")], chain="Chat")
@@ -538,6 +548,17 @@ def test_a_server_that_accepts_and_says_nothing_is_left_at_the_bound_not_at_the_
         response = run(collect_stream(chain.stream(request(attempt=2)), "auto"))
         assert response.message.text == "hello from the backup"
         assert (response.route, response.provider) == ("chat/backup", "ollama")
+        # Leaving the route released it: the adapter's worker thread ended
+        # when its connection was closed, long before the request's own
+        # 30-second deadline. (The server is still holding its side open.)
+        deadline = time.monotonic() + 5.0
+        while _ollama_workers() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert _ollama_workers() == []
+
+
+def _ollama_workers() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name == "vanthor-ollama-http"]
 
 
 # ================================================================ the ledger's label
@@ -590,3 +611,188 @@ def test_the_example_file_in_the_docs_is_a_valid_routes_file():
             Settings(provider=f"route_{chain}", routes_file=example).provider_config()
         )
         assert isinstance(built, RoutingProvider) and built.chain == chain
+
+
+# ================================================================ review fixes
+# What the independent review of this slice found (ADR-0024, section 16,
+# decisions 26 to 31). Each test names the finding it closes.
+def test_m1_the_unnamed_router_erases_a_label_a_provider_chose():
+    """M1. Outside a chain there is no label, also when a provider's
+    response or the first event of its stream names one."""
+    forged_whole = final("x").model_copy(update={"route": "chat/fast"})
+    forged_stream = ScriptedStream(
+        (
+            StreamStart(model="m", route="chat/fast"),
+            TextDelta(text="x"),
+            StreamStop(stop_reason=StopReason.END_TURN),
+        )
+    )
+    router = RoutingProvider([Route("fast", Named("hosta", forged_whole, forged_stream), "m")])
+    whole = run(router.complete(request()))
+    assert (whole.route, whole.provider) == (None, "hosta")
+    (start, *_) = run(_collected(router.stream(request())))
+    assert isinstance(start, StreamStart) and (start.route, start.provider) == (None, "hosta")
+    assert run(collect_stream(router.stream(request()), "auto")).route is None
+
+
+RAW_DUPLICATES = [
+    # The whole "chains" object twice: the second would replace the first.
+    '{"chains": {"chat": [{"provider": "mock"}]}, "chains": {"work": [{"provider": "mock"}]}}',
+    # One chain twice.
+    '{"chains": {"chat": [{"provider": "mock"}], "chat": [{"provider": "ollama", "model": "m"}]}}',
+    # A key of one route twice, three levels down.
+    '{"chains": {"chat": [{"provider": "mock", "provider": "ollama", "model": "m"}]}}',
+    '{"routes": [{"provider": "mock"}], "routes": [{"provider": "ollama", "model": "m"}]}',
+]
+
+
+@pytest.mark.parametrize("raw", RAW_DUPLICATES)
+def test_m2_a_key_written_twice_in_a_routes_file_is_refused(tmp_path, raw):
+    """M2. ``json.loads`` keeps the last of two equal keys and says nothing:
+    a chain a person wrote would silently not be there."""
+    path = tmp_path / "routes.json"
+    path.write_text(raw, encoding="utf-8")
+    with pytest.raises(ConfigurationError, match="more than once") as caught:
+        load_routes_file(path)
+    assert "routes file" in caught.value.message
+    with pytest.raises(ConfigurationError, match="more than once"):
+        Settings(provider="route_chat", routes_file=path).provider_config()
+
+
+def test_m2_a_key_written_twice_in_a_price_table_is_refused_too(tmp_path):
+    # The price table is read by the same function: two prices for one
+    # question is the same mistake.
+    path = tmp_path / "prices.json"
+    path.write_text('{"currency": "USD", "prices": [], "currency": "EUR"}', encoding="utf-8")
+    with pytest.raises(ConfigurationError, match="has the key 'currency' more than once"):
+        load_price_table(path)
+    path.write_text('{"currency": "USD", "prices": []}', encoding="utf-8")
+    assert load_price_table(path).currency == "USD"
+
+
+@pytest.mark.parametrize(
+    ("broken", "problem"),
+    [
+        (
+            [{"name": "a", "provider": "mock"}, {"name": "a", "provider": "mock", "model": "m2"}],
+            "chain 'work': route name 'a' is used more than once",
+        ),
+        # Without a name a route is named after its provider.
+        (
+            [{"provider": "mock"}, {"provider": "mock", "model": "m2"}],
+            "chain 'work': route name 'mock' is used more than once",
+        ),
+        ([{"name": "has space", "provider": "mock"}], "chain 'work': invalid route name"),
+        ([{"name": "a/b", "provider": "mock"}], "chain 'work': invalid route name"),
+    ],
+)
+def test_m2_every_chain_s_route_names_are_checked_when_the_file_is_read(tmp_path, broken, problem):
+    """M2. A broken ``work`` chain is found by the first run of ``route_chat``,
+    not later by whoever first asks ``route_work``."""
+    path = write(tmp_path, {"chains": {"chat": [{"provider": "mock"}], "work": broken}})
+    with pytest.raises(ConfigurationError, match="invalid routes file") as caught:
+        load_chain(path, "chat")
+    assert problem in caught.value.message
+    with pytest.raises(ConfigurationError, match="invalid routes file"):
+        build_provider(Settings(provider="route_chat", routes_file=path).provider_config())
+    # The unnamed router's list is held to the same rule, by the same function.
+    unnamed = write(tmp_path, {"routes": broken, "chains": {"chat": [{"provider": "mock"}]}})
+    with pytest.raises(ConfigurationError, match="'routes': ") as caught:
+        load_chain(unnamed, "chat")
+    assert problem.removeprefix("chain 'work': ") in caught.value.message
+
+
+def test_m2_the_file_and_the_router_ask_one_rule_about_route_names():
+    assert why_not_route_names(["fast", "backup", "a.b-c_d"]) is None
+    assert why_not_route_names(["fast", "fast"]) == "route name 'fast' is used more than once"
+    assert "invalid route name" in (why_not_route_names(["x" * 65]) or "")
+    with pytest.raises(ConfigurationError, match="route name 'a' is used more than once"):
+        RoutingProvider([Route("a", Named("h"), "m"), Route("a", Named("h"), "m")])
+    with pytest.raises(ConfigurationError, match="invalid route name"):
+        RoutingProvider([Route("a b", Named("h"), "m")], chain="chat")
+
+
+def test_l1_a_chain_says_who_a_request_is_sent_to_without_being_called():
+    """L1. Selection keeps no state, so the chain can say afterwards which
+    route an attempt went to. The runtime asks it for a call that ended
+    without saying so."""
+    fast, backup = Named("hosta"), Named("hostb")
+    no_tools = Route("fast", fast, "m1", supports_tools=False)
+    chain = chat_chain(no_tools, Route("backup", backup, "m2"))
+    assert chain.asked(request()) == ("hosta", "m1", "chat/fast")
+    assert chain.asked(request(attempt=2)) == ("hostb", "m2", "chat/backup")
+    assert fast.requests == [] and backup.requests == []
+    assert RoutingProvider([no_tools]).asked(request()) == ("hosta", "m1", None)
+    # No route can serve a request that offers tools here: nobody was asked.
+    tools = (ToolSpec(name="t", description="d", input_schema={"type": "object"}),)
+    with_tools = request().model_copy(update={"tools": tools})
+    assert chat_chain(no_tools).asked(with_tools) is None
+
+
+def test_l1_an_unclassified_failure_of_a_route_is_unmetered_and_names_the_route():
+    """L1. Nobody knows whether a route had done work before an exception
+    nobody classified. It is counted as the runtime counts the same
+    exception from a provider it called directly: unknown, never zero."""
+    chain = chat_chain(Route("fast", Named("hosta", RuntimeError("bug")), "m1"))
+    for call in (chain.complete(request()), _collected(chain.stream(request()))):
+        with pytest.raises(ProviderError) as caught:
+            run(call)
+        error = caught.value
+        assert error.retryable is False and error.unmetered is True
+        assert (error.provider, error.model, error.route) == ("hosta", "m1", "chat/fast")
+        assert "RuntimeError" in error.message and "bug" not in error.message
+
+
+def test_l5_attempts_wrap_around_so_a_chain_of_one_route_asks_it_again():
+    """L5. ``eligible[(attempt - 1) % len(eligible)]``: after the last route
+    the next attempt is the first again. A chain of one route has no
+    fallback, and a retry re-asks the route that just failed."""
+    only = chat_chain(Route("fast", Named("hosta"), "m1"))
+    assert [only.select(request(attempt=n)).name for n in (1, 2, 3)] == ["fast"] * 3
+    two = chat_chain(Route("fast", Named("hosta"), "m1"), Route("backup", Named("hostb"), "m2"))
+    assert [two.select(request(attempt=n)).name for n in (1, 2, 3)] == ["fast", "backup", "fast"]
+
+
+def test_l6_a_wrong_provider_on_a_command_line_is_answered_with_the_allowed_names():
+    assert provider_name("route_chat") == "route_chat" and provider_name("mock") == "mock"
+    with pytest.raises(argparse.ArgumentTypeError) as caught:
+        provider_name("bogus")
+    assert str(caught.value) == (
+        "'bogus' is not a provider: expected one of anthropic, mock, ollama, router, "
+        "or route_NAME for a chain"
+    )
+
+
+def test_l7_a_first_event_bound_at_or_past_the_deadline_is_refused_for_a_chain(tmp_path):
+    """L7. At or past the request's own deadline the bound can never fire,
+    and nothing would say that the chain leaves a dead host only after the
+    whole provider timeout."""
+    path = write(tmp_path, BOTH)
+    for bound, deadline in ((60.0, 60.0), (90.0, 60.0), (10.0, 5.0)):
+        for chained in ({"provider": "route_chat"}, {"chat_provider": "route_chat"}):
+            with pytest.raises(ValidationError, match="must be less than") as caught:
+                Settings(
+                    routes_file=path,
+                    first_event_seconds=bound,
+                    provider_timeout_seconds=deadline,
+                    **chained,
+                )
+            assert "VANTHOR_FIRST_EVENT_SECONDS" in str(caught.value)
+            assert "VANTHOR_PROVIDER_TIMEOUT_SECONDS" in str(caught.value)
+        # Nothing else is handed the bound, so nothing else is refused: a
+        # short provider timeout without a chain is as valid as it was.
+        for plain in ("mock", "ollama", "router"):
+            settings = Settings(
+                provider=plain,
+                routes_file=path,
+                first_event_seconds=bound,
+                provider_timeout_seconds=deadline,
+            )
+            assert settings.provider_config().first_event_seconds is None
+    inside = Settings(
+        provider="route_chat",
+        routes_file=path,
+        first_event_seconds=4.9,
+        provider_timeout_seconds=5.0,
+    )
+    assert inside.provider_config().first_event_seconds == 4.9

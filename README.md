@@ -174,6 +174,13 @@ A route left that way is counted as "usage unknown", so under a cost limit a pai
 stops the run instead of falling back (decision 24 of the ADR says why, and what could change).
 A chain counts as a hosted provider whatever its routes are.
 
+Three things to know before you write the file. Attempts wrap around: after the last route the
+next attempt is the first again, so **a chain of one route has no fallback** and a retry asks
+the same route a second time. A key written twice (two `"chat"` chains) is refused, and so is
+a chain with two routes of one name, in every chain of the file, when the file is read.
+And `VANTHOR_FIRST_EVENT_SECONDS` must be less than `VANTHOR_PROVIDER_TIMEOUT_SECONDS` when a
+chain is the provider: at or past it the wait could never end early.
+
 ### Streaming
 
 `--stream` asks the provider for a streamed response and shows the text while it is being

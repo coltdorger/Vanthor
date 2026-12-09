@@ -233,6 +233,28 @@ class Settings(BaseModel):
                 )
         return self
 
+    @model_validator(mode="after")
+    def _first_event_bound_is_inside_the_deadline(self) -> Self:
+        # The bound is one timer inside the request's own deadline. At or
+        # past that deadline it can never fire: the chain would leave a dead
+        # host only after the whole provider timeout, which is the wait the
+        # bound exists to shorten, and nothing would say so. Refused, and
+        # only where a chain is named: no other provider is handed the bound,
+        # so a short provider timeout without a chain stays valid (ADR-0024,
+        # decision 31).
+        uses_chain = any(
+            name is not None and chain_of(name) is not None
+            for name in (self.provider, self.chat_provider)
+        )
+        if uses_chain and self.first_event_seconds >= self.provider_timeout_seconds:
+            raise ValueError(
+                f"VANTHOR_FIRST_EVENT_SECONDS ({self.first_event_seconds:g}) must be less than "
+                f"VANTHOR_PROVIDER_TIMEOUT_SECONDS ({self.provider_timeout_seconds:g}): "
+                "a chain's wait for the first event is inside the request's deadline, "
+                "and at or past it the chain would never leave a silent route early"
+            )
+        return self
+
     @field_validator("plugin_modules")
     @classmethod
     def _check_plugin_modules(cls, value: tuple[str, ...]) -> tuple[str, ...]:

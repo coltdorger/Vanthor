@@ -46,7 +46,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -67,6 +67,23 @@ ROUTER_NAME = "router"
 CHAIN_PREFIX = "route_"
 _CHAIN_NAME = re.compile(r"^[a-z0-9][a-z0-9_]{0,25}$")
 _ROUTE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+
+def why_not_route_names(names: Iterable[str]) -> str | None:
+    """Why ``names`` can't be the route names of one router, or None.
+
+    One rule for the two places that ask: the router when it is built, and
+    the routes file when it is read, which asks for every chain in the file
+    and not only for the one a run is about to use (ADR-0024, decision 27).
+    """
+    seen: set[str] = set()
+    for name in names:
+        if not _ROUTE_NAME.fullmatch(name):
+            return f"invalid route name {name!r}: use letters, digits, '.', '_' or '-'"
+        if name in seen:
+            return f"route name '{name}' is used more than once"
+        seen.add(name)
+    return None
 
 
 def is_chain_name(name: str) -> bool:
@@ -117,17 +134,12 @@ class RoutingProvider:
             raise ConfigurationError("the wait for a stream's first event must be more than 0")
         self._chain = chain
         self._first_event_seconds = first_event_seconds
-        seen: set[str] = set()
+        problem = why_not_route_names(route.name for route in routes)
+        if problem is not None:
+            raise ConfigurationError(problem)
         for route in routes:
-            if not _ROUTE_NAME.fullmatch(route.name):
-                raise ConfigurationError(
-                    f"invalid route name {route.name!r}: use letters, digits, '.', '_' or '-'"
-                )
-            if route.name in seen:
-                raise ConfigurationError(f"route name '{route.name}' is used more than once")
             if not route.model.strip():
                 raise ConfigurationError(f"route '{route.name}' needs a model")
-            seen.add(route.name)
         self._routes = tuple(routes)
 
     @property
@@ -169,6 +181,23 @@ class RoutingProvider:
                 "no route supports tool calling, and this request offers tools", retryable=False
             )
         return eligible[(request.attempt - 1) % len(eligible)]
+
+    def asked(self, request: ModelRequest) -> tuple[str, str, str | None] | None:
+        """Who a call with ``request`` is sent to: the route's provider, its
+        model and its label. None when no route can serve the request.
+
+        Selection keeps no state, so this is the same answer :meth:`complete`
+        and :meth:`stream` acted on. The runtime asks it when a call ended
+        without saying who had been asked (an answer that could not be
+        mapped, a run stopped before a stream's first event), so that the
+        call is still filed under the route it went to (ADR-0024, decision
+        28).
+        """
+        try:
+            route = self.select(request)
+        except ProviderError:
+            return None
+        return route.provider.name, route.model, self.label(route)
 
     async def complete(self, request: ModelRequest) -> ModelResponse:
         route = self.select(request)
@@ -249,14 +278,13 @@ async def _first_event(events: AsyncIterator[StreamEvent], seconds: float) -> St
 
 def _stamped_start(event: StreamStart, route: Route, label: str | None) -> StreamStart:
     """``event`` saying who answers: the provider, and the route of a chain."""
-    update: dict[str, object] = {}
+    # The label is always written, also when it is None: the chain's own, or
+    # none at all for the unnamed router. A provider can't choose what the
+    # ledger files its answer under, inside a chain or outside one.
+    update: dict[str, object] = {"route": label}
     if event.provider is None:
         update["provider"] = route.provider.name
-    if label is not None:
-        # Always the chain's own label. A provider can't choose what the
-        # ledger files its answer under.
-        update["route"] = label
-    return event.model_copy(update=update) if update else event
+    return event.model_copy(update=update)
 
 
 def candidate_models(provider: ModelProvider, model: str) -> tuple[tuple[str, str], ...]:
@@ -295,20 +323,29 @@ def _route_errors(route: Route, label: str | None = None) -> Iterator[None]:
         raise InvalidModelResponse(f"{route.describe()}: {exc.message}") from exc
     except Exception as exc:
         # The contract (ADR-0011): no raw exception leaves a provider.
+        # Nobody classified this failure, so nobody knows whether the route
+        # had done work before it: the call is unmetered ("unknown is never
+        # zero", ADR-0012), exactly as the runtime counts the same exception
+        # from a provider it called directly, and it is filed under the
+        # route that was asked.
         raise ProviderError(
-            f"{route.describe()} raised an unexpected {type(exc).__name__}", retryable=False
+            f"{route.describe()} raised an unexpected {type(exc).__name__}",
+            retryable=False,
+            unmetered=True,
+            provider=route.provider.name,
+            model=route.model,
+            route=label,
         ) from exc
 
 
 def _checked(route: Route, response: object, label: str | None = None) -> ModelResponse:
     if not isinstance(response, ModelResponse):
         raise InvalidModelResponse("returned a non-ModelResponse")
-    update: dict[str, object] = {}
+    # The label is always written, also when it is None: the chain's own, or
+    # none at all for the unnamed router. A provider can't choose what the
+    # ledger files its answer under, inside a chain or outside one.
+    update: dict[str, object] = {"route": label}
     if response.provider is None:
         # Stamp who actually answered. A nested router has already done so.
         update["provider"] = route.provider.name
-    if label is not None:
-        # Always the chain's own label. A provider can't choose what the
-        # ledger files its answer under.
-        update["route"] = label
-    return response.model_copy(update=update) if update else response
+    return response.model_copy(update=update)

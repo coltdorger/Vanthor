@@ -204,6 +204,44 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Fixed
 
+- **Review fixes for v0.8 slice 3, routes by purpose** (ADR-0024, section 16.1, with six
+  more decisions, 26 to 31). None of this was released.
+  - **A route label can no longer be chosen by a provider outside a chain.** The router
+    wrote its label only when it had one, so the unnamed `router` passed on whatever a
+    route returned, and the runtime kept `route` from any provider: a provider called
+    directly that answered with `route: "chat/fast"` got a usage line under `chat/fast`.
+    The router now always writes the label (none, for the unnamed router), and the
+    runtime keeps one only when the provider it calls is a chain and the label is that
+    chain's (decision 26). No limit read the label, so none could be passed. The report
+    by route could be made wrong.
+  - **A routes file or a price table with a key written twice is refused**, with the key
+    named. `json.loads` kept the last one silently, so the first of two `"chat"` chains
+    was not there. **Route names are checked for every chain when the file is read**
+    (valid, and used once per chain), not only for the chain being built, so a broken
+    `work` chain is found by the first `route_chat` run (decision 27).
+  - **A chain's lost call is filed under the route it went to.** An answer that could
+    not be mapped, a run stopped or timed out before a stream's first event, and an
+    unclassified exception were filed as `route_chat/auto` with no label, shown by
+    `usage --by route` as `-`, "calls no chain made". They are now `chat/fast` under the
+    route's provider and model. **Also for the unnamed router:** an unclassified
+    exception inside a route was counted as no call at all and is now a call with
+    unknown usage, as it is for a provider called directly (decision 28).
+  - **`vanthor usage` only looks.** It opened a writing store, which migrated the
+    database before reading it. It now reads the file as it is, at the schema version
+    it has, creates nothing and can't write. A version 20 database is shown without
+    routes, which is true of it (decision 29).
+  - **A wrong `--provider` is answered with the allowed names**: `'bogus' is not a
+    provider: expected one of anthropic, mock, ollama, router, or route_NAME for a
+    chain`, where it said `invalid provider_name value` (decision 30).
+  - **`VANTHOR_FIRST_EVENT_SECONDS` at or above `VANTHOR_PROVIDER_TIMEOUT_SECONDS` is
+    refused when settings load**, where a chain is the provider or the chat provider:
+    the bound could never fire. Without a chain nothing is refused (decision 31).
+  - Documented, not changed: attempts wrap around, so a chain of one route has no
+    fallback and a retry asks the same route again. Known limit, not fixed: a host that
+    never completes the connection keeps one daemon thread until the provider timeout.
+  - Two tests made to carry weight: the migration test compares the real schema before
+    and after migration 21, and the test with a server that accepts and says nothing
+    asserts that no adapter thread is left after the bound.
 - **Review fixes for v0.7 slice 4** (ADR-0022, section 18.12, with nine more decisions,
   85 to 93; 85 is marked for the founder). None of this was released, and all of it is
   behind `VANTHOR_FORGE_RUNS`, which is off by default.

@@ -1921,7 +1921,8 @@ dead host. That is Bedrock's case until slice 10. **Way back:** hand the setting
 **20. Only a chain labels, and the label is the chain's own.** `route` is
 `CHAIN/ROUTE`, worked out by the router from the names in the file. A response or a
 stream that arrives already naming a route is overwritten, so a provider can't choose
-what the ledger files its answer under. The unnamed router stamps nothing: a label
+what the ledger files its answer under (and decision 26 closes the same door outside
+a chain). The unnamed router stamps nothing: a label
 `router/NAME` would have been easy, and it would have added a key to events and JSON
 output of setups that have no chain. A usage entry without a route is serialised
 without the key for the same reason. **Way back:** give the unnamed router a label.
@@ -1955,6 +1956,8 @@ is next when each is built. If another branch of v0.8 also adds a migration 21, 
 second one to merge renumbers: one version number and the tests that pin it. No statement of a
 looking store names the new column, and `usage --by route` asks for the schema version
 itself and shows a version 20 database's lines without a route, which is true of them.
+(As first built this last sentence was true only in a test: `vanthor usage` opened a
+writing store, which migrated before it read. Decision 29 makes it true of the command.)
 
 **24. A route left at the bound is counted as unmetered, not as free. With a cost limit
 and a paid first route, the turn then stops instead of falling back.** This is the one
@@ -2003,6 +2006,155 @@ starts and names the chains the file does have. I did not read the file inside t
 settings check: the worker validates settings for every task it claims, and a check
 that reads a file is a check that can fail for a reason that has nothing to do with
 the value. Section 4.8's `compat_NAME` joins the same function in slice 1.
+
+#### 16.1 After the independent review (2026-12-09)
+
+A reviewer read the slice and found two things of medium weight and seven small ones.
+Each was checked against the code before anything was changed, and each was real. Six
+decisions came of it. They continue the numbering.
+
+**26. A route label is kept only when the run's own chain can have written it (M1).**
+Decision 20 said a provider can't choose its label, and that held inside a chain. Outside
+one it did not: the router wrote the label only when it had one, so the unnamed `router`
+passed on whatever its route's provider returned, and the runtime handed
+`response.route` to the ledger from any provider. A provider called directly that
+answered with `route: "chat/fast"` got a ledger line under `chat/fast`. Nothing decides
+by the label, so no limit could be passed this way, but `usage --by route` is the report
+a person reads to see what each chain cost, and it could be made to lie. Two locks now:
+
+- The router always writes the label, also when it is none: `_checked` and
+  `_stamped_start` set `route` to the chain's own label or to `None`.
+- The runtime keeps a label only if the provider it calls is a `RoutingProvider` with a
+  chain name and the label begins with that chain's name and a slash
+  (`AgentRuntime._own_route`, asked in `_account`, the one place a label reaches the
+  ledger). A direct provider, the unnamed router, a chain of another name and an object
+  that merely calls itself `route_chat` all label nothing.
+
+*Tradeoff*: the second lock makes the runtime name `RoutingProvider`, which it already
+imported for `candidate_models`. One lock would do today. Two means a later adapter or a
+nested router can't reopen this by accident. **Way back:** none wanted.
+
+**27. A routes file with a key written twice is refused, and every chain's route names
+are checked when the file is read (M2).** `json.loads` keeps the last of two equal keys
+and says nothing. Two `"chat"` chains in one file meant the first was silently gone, and
+which hosts read a conversation is exactly what that file decides. `read_json_object`
+now refuses a repeated key in any object at any depth, with the key named. I did not
+reuse `strict_json_loads`: it is the definition of "valid JSON from a model" for the
+adapters, and tightening it would change what every adapter accepts from a provider,
+which is another decision. The hook is in the reader of files a person wrote.
+**It applies to the price table too**, which is read by the same function: two prices
+for one question is the same mistake, and I would rather refuse it than keep a second
+reader that is laxer. Separately, `RoutesFile` now asks the router's own rule
+(`why_not_route_names`, one function for both) about `routes` and every chain, with the
+name a route gets when it has none (its provider's). Before, only the chain being built
+was checked, so a `work` chain with two routes named `backup` was found by the worker
+weeks after `route_chat` had been running from the same file. *Tradeoff*: a file that
+"worked" with a duplicate key or a broken unused chain is now refused at start. That is
+the point, and the message names the file and the key or the chain. *Not checked at
+load*: that each route's provider exists and can be built (a key may be missing for a
+chain this process never asks). That is still found when that chain is built.
+
+**28. A chain's lost call is filed under the route it went to (L1).** Three ways to lose
+a call ended on a ledger line `route_chat/auto` with no label, which `usage --by route`
+prints as `-`, "calls no chain made". False: the chain made them. They were an answer
+that could not be mapped (`InvalidModelResponse`), a run stopped or timed out before the
+first event of a stream, and an exception nobody classified. For the first two the error
+carries nothing, and the runtime now asks the chain: `RoutingProvider.asked(request)`
+returns the provider, model and label of the route this attempt was sent to. This is
+possible only because selection keeps no state (same request, same attempt, same route),
+which is ADR-0012's design paying off: no field had to be threaded through two exception
+types and a cancellation. The line is then `hosta/small`, labelled `chat/fast`, and
+priced as that model. Only a named chain is asked. The unnamed router files these two as
+it always did (`router/auto`): "with no chain nothing changes".
+
+The third case changed for both. `_route_errors` wrapped an unexpected exception into a
+`ProviderError` that was not `unmetered`, and the runtime skips such an error as "nothing
+can have happened". So an adapter bug inside a router was counted as **no call at all**,
+while the same exception from a provider called directly is counted as a call with
+unknown usage. The router now says `unmetered=True` and names the route's provider,
+model and label. *Tradeoff, stated because it touches the unnamed router*: a run with a
+cost limit whose route raises an unclassified exception now reports an unknown cost where
+it reported none. The run had already failed (the error is not retryable), so no
+fallback is lost, and it is ADR-0012's own rule: unknown is never zero.
+
+**29. `vanthor usage` only looks: it reads the database as it is and migrates nothing
+(L2).** Of the two ways out, this is the one the store supported cleanly. The three
+reports name only columns `usage_runs` and `usage_models` have had since migration 6
+created them, plus the route, so a read-only function (`read_report`, beside
+`read_budgets` and `read_agent_periods`) can serve every schema version with one branch:
+below version 21 the route is asked as `''`. That branch is the "unlabelled" statement of
+decision 23, which is now reached by a real command on a real version 20 file, tested
+without patching the code under test, and the file is compared byte for byte afterwards.
+A missing database is "no recorded runs" and creates nothing. *Tradeoff*: `usage` no
+longer upgrades a database as a side effect, so a person who only ever runs `usage`
+stays on the old schema until a command that writes runs. That is what a command that
+only looks should do (ADR-0020, section 11.7). `budget show` still migrates: issue #66,
+unchanged here.
+
+**30. A wrong `--provider` is answered with the allowed names (L6).** `provider_name`
+raised `ValueError`, which argparse reports as "invalid provider_name value: 'bogus'":
+the name of a function, and no hint. It raises `argparse.ArgumentTypeError` now, whose
+message a parser prints as written: `'bogus' is not a provider: expected one of
+anthropic, mock, ollama, router, or route_NAME for a chain`. *Tradeoff*: `gateway/factory.py`
+imports `argparse` (standard library) for one exception class. The function exists only
+to be a parser's `type=`, and the alternative was a wrapper in each of the two commands.
+
+**31. A first-event bound at or past the provider timeout is refused when settings load,
+but only where a chain is named (L7).** With `VANTHOR_FIRST_EVENT_SECONDS` not below
+`VANTHOR_PROVIDER_TIMEOUT_SECONDS` the bound can never fire: the route's own deadline
+comes first, and the chain leaves a dead host only after the whole timeout, the wait
+the bound exists to shorten. Nothing is unsafe then, the configuration just does not do
+what it says. Warn or refuse? Settings have nowhere to warn: the runtime never prints,
+and the worker loads settings for every task it claims, so a warning would be either
+lost or repeated forever. Refusing is how this file already treats a setting that can't
+mean anything (`VANTHOR_MAX_COST` without a price table). It is refused only when
+`VANTHOR_PROVIDER` or `VANTHOR_CHAT_PROVIDER` is a chain, because nothing else is handed
+the bound: a setup with a 5-second provider timeout and no chain stays valid. *Tradeoff*:
+someone who lowers the provider timeout below 10 on a chain must also set the bound.
+Not covered: an agent whose *stored* provider is a chain while the environment names
+none. The bound is then inert for that agent, as before. **Way back:** delete the
+validator.
+
+**Wrapping around (L5), said here because the code does it and no document did.** The
+route of attempt *n* is `eligible[(n - 1) % len(eligible)]`. After the last route the
+next attempt is the first route again. So:
+
+- **A chain of one route has no fallback, and a retry asks the same route again.** With
+  the default `max_provider_retries` of 1, a silent single route is waited for twice,
+  one bound each, before the run fails.
+- With two routes and `max_provider_retries` at 2, the third attempt goes back to the
+  first route, not to a third host.
+- A request that offers tools counts only the routes that support tools, so a chain of
+  two where one can't use tools is a chain of one for such a request.
+
+This is ADR-0012's rule and unchanged. A test pins it for a chain.
+
+**Tests made to carry weight (L3).** `test_migration_21_adds_one_column_and_nothing_else`
+compared the migration's statements with a copy of themselves. It now builds a real
+database at version 20, records every object and every table's columns, migrates to 21
+and compares: no object appeared or went away, one table changed, its old columns are
+unchanged and in place, the one new column is `route TEXT NOT NULL DEFAULT ''`, and the
+key is still run, provider and model. The test with a server that accepts and says
+nothing now also asserts that no `vanthor-ollama-http` thread is left after the bound.
+
+**Known limits of this slice.**
+
+- **A host that never completes the connection keeps one daemon thread until the
+  provider timeout (L4, the reviewer's finding, not fixed here).** The bound cancels the wait and closes the
+  adapter's connection, which ends the worker thread at once when the host had accepted
+  the connection (the test above). When the host is black-holed and `connect()` itself
+  is still blocking, there is no socket yet to close: the chain moves on at the bound
+  as it should, and the thread stays in `connect()` until `VANTHOR_PROVIDER_TIMEOUT_SECONDS`
+  ends it. It is a daemon thread, holds no lock, and its result is discarded. While a
+  black-holed host is first in a chain, each turn adds one such thread for up to the
+  timeout: with the defaults, at most six alive at once at one turn per 10 seconds. The
+  fix is a connect timeout of its own in the adapter (`min(bound, deadline)` for the
+  connect phase), which belongs with slice 1's adapter, where the same question arises.
+- **A stream that names no model is filed under the label the runtime asked with.** A
+  route's `StreamStart` without a model falls back to `auto` through a router. The
+  shipped adapters name the model they were asked for. Slice 1's adapter must too (with decision 18's
+  duty), or the router should stamp the route's model as it stamps the provider.
+- **Whether every chain's providers can be built is not checked at load** (decision 27).
 
 **Not built here, and where it belongs.** A chain refused by a local-only workspace:
 the mark is slice 4's (section 9.4), and so is its test. `/cost` in the assistant:

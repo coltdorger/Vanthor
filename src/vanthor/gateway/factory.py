@@ -11,6 +11,7 @@ must not (AGENTS.md §5).
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Callable
 from pathlib import Path
 from typing import Self
@@ -18,6 +19,7 @@ from typing import Self
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
 from vanthor.core.errors import ConfigurationError
+from vanthor.gateway.adapter_support import clip_detail
 from vanthor.gateway.anthropic import DEFAULT_BASE_URL as DEFAULT_ANTHROPIC_BASE_URL
 from vanthor.gateway.anthropic import AnthropicProvider
 from vanthor.gateway.config_files import describe_validation_error, read_json_object
@@ -31,6 +33,7 @@ from vanthor.gateway.routing import (
     RoutingProvider,
     chain_of,
     is_chain_name,
+    why_not_route_names,
 )
 
 DEFAULT_MOCK_MODEL = "mock-arithmetic-1"
@@ -81,6 +84,16 @@ class RoutesFile(BaseModel):
                 )
             if not routes:
                 raise ValueError(f"chain '{name}' needs at least one route")
+        # Every list is checked when the file is read, not only the one a run
+        # is about to build: a `work` chain with two routes of one name is
+        # found by the first `route_chat` run, not weeks later by the worker
+        # (ADR-0024, decision 27). The rule is the router's own.
+        lists = [("'routes'", self.routes)]
+        lists += [(f"chain '{name}'", routes) for name, routes in self.chains.items()]
+        for what, listed in lists:
+            problem = why_not_route_names(route.name or route.provider for route in listed)
+            if problem is not None:
+                raise ValueError(f"{what}: {problem}")
         return self
 
 
@@ -237,11 +250,16 @@ def is_provider_name(name: str) -> bool:
 def provider_name(value: str) -> str:
     """``value`` if it can name a provider, for a command line's ``type=``.
 
-    Raises :class:`ValueError` otherwise, which a parser reports as an
-    invalid value of the option, with exit code 2 like a wrong choice.
+    Raises :class:`argparse.ArgumentTypeError` otherwise. A parser prints
+    that message as it is, so a wrong ``--provider`` is answered with the
+    names that are allowed, with exit code 2 like a wrong choice. (A
+    ``ValueError`` would be reported as "invalid provider_name value", which
+    names a function and no provider.)
     """
     if not is_provider_name(value):
-        raise ValueError(f"expected one of {PROVIDER_NAMES_SHOWN}")
+        raise argparse.ArgumentTypeError(
+            f"'{clip_detail(value, 64)}' is not a provider: expected one of {PROVIDER_NAMES_SHOWN}"
+        )
     return value
 
 

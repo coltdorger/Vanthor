@@ -178,7 +178,8 @@ in: it does not import `security`. What a run writes outside the database
 its store with `read_only=True`: such a
 store migrates nothing and can't write, and a command that changes something opens the
 writing store only after its checks and its question. This is a rule of the `agents`
-commands: `budget show` still migrates the database it reads (issue #66). Only `cli/prune.py` prunes, and only
+commands: `budget show` still migrates the database it reads (issue #66), while `usage`
+reads through `read_report` and migrates nothing (ADR-0024, decision 29). Only `cli/prune.py` prunes, and only
 `memory/sqlite_retention.py` has a `DELETE` for a task, a run or a stored event: each repeats
 the finished statuses in its own `WHERE`, none names the audit log or the usage ledger, and the
 audit record is appended in the same transaction. The worker never prunes. An agent's budget
@@ -528,8 +529,10 @@ is hosted, whatever its routes are**: `provider_refusal` has no branch for a cha
 must not get one, and a chain can't contain a chain. **The route label
 (`ModelResponse.route`, `usage_models.route`) is for reports**: only a chain's router
 stamps it, from the names in the file, and nothing that decides (a policy, a
-reservation, a limit, the queue, Forge) may read it. The ledger's key stays provider
-and model. The bound on a stream's first event (`VANTHOR_FIRST_EVENT_SECONDS`) is one
+reservation, a limit, the queue, Forge) may read it. The router always writes it, also
+when it is none, and the runtime keeps one only from its own chain (`_own_route`, asked in
+`_account`): never hand a response's `route` to the ledger past that function (decision
+26). The ledger's key stays provider and model. The bound on a stream's first event (`VANTHOR_FIRST_EVENT_SECONDS`) is one
 timer in the router, for chains only, and a route left by it is **unmetered, never
 free**: changing that is decision 24 of ADR-0024, the founder's. An adapter that
 streams must yield `StreamStart` at the host's first sign of life (decision 18).

@@ -17,7 +17,7 @@ import pytest
 
 from tests.conftest import Harness
 from vanthor.cli.main import EXIT_OK, EXIT_USAGE, main
-from vanthor.core.errors import ProviderError
+from vanthor.core.errors import InvalidModelResponse, ProviderError
 from vanthor.core.messages import Message, Usage
 from vanthor.gateway.accounting import ModelPrice, PriceTable
 from vanthor.gateway.mock import ScriptedMockProvider
@@ -179,6 +179,163 @@ def test_under_a_cost_limit_a_silent_paid_route_makes_the_cost_unknown_and_stops
     assert ex.succeeded and ex.cost.total == Decimal("0.00012")
 
 
+# ================================================================ review fixes
+# What the independent review found (ADR-0024, decisions 26 and 28).
+def labelled(text: str, model: str, route: str) -> ModelResponse:
+    return answer(text, model).model_copy(update={"route": route})
+
+
+class CallsItselfAChain(Named):
+    """Not a router: a provider that only has a chain's name."""
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_m1_a_label_from_anything_but_the_run_s_own_chain_is_not_kept(tmp_path, stream):
+    """M1. A provider called directly and the unnamed router return a
+    response (or a stream's first event) that names a route. The ledger
+    files the call under no route: only a chain labels, and only as itself."""
+    forged = labelled("hi", "small", "chat/fast")
+    cases = {
+        "direct": Named("hosta", forged),
+        "router": RoutingProvider([Route("fast", Named("hosta", forged), "small")]),
+        "named_like_a_chain": CallsItselfAChain("route_chat", forged),
+    }
+    for case, provider in cases.items():
+        store = SQLiteUsageStore(tmp_path / f"{case}.db")
+        ex = Harness(provider, stream=stream, prices=prices(small="1"), spending=store).run("hello")
+        assert ex.succeeded, case
+        (entry,) = ex.ledger.by_model()
+        assert (entry.model, entry.route, entry.calls) == ("small", "", 1), case
+        assert "route" not in entry.model_dump(), case
+        (row,) = store.report(SCOPE, by="route", since_day="2000-01-01")
+        assert (row.route, row.calls) == ("", 1), case
+
+
+class Forging(Named):
+    """A route's provider whose lost stream had named another chain."""
+
+    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        yield StreamStart(model="small", route="work/ergo")
+        raise ProviderError("connection lost", retryable=False, unmetered=True)
+
+
+def test_m1_a_lost_stream_is_filed_under_the_chain_s_label_not_the_provider_s():
+    chain = RoutingProvider(
+        [Route("fast", Forging("hosta", answer("never", "small")), "small")], chain="chat"
+    )
+    ex = Harness(chain, stream=True).run("x")
+    assert ex.state is S.FAILED
+    assert [(m.provider, m.model, m.route, m.unmetered_calls) for m in ex.ledger.by_model()] == [
+        ("hosta", "small", "chat/fast", 1)
+    ]
+    # The same stream with no chain around it: no label at all.
+    ex = Harness(Forging("hosta", answer("never", "small")), stream=True).run("x")
+    assert [(m.provider, m.route, m.unmetered_calls) for m in ex.ledger.by_model()] == [
+        ("hosta", "", 1)
+    ]
+
+
+class Fails:
+    """A route's provider that fails every call in one scripted way."""
+
+    name = "hosta"
+
+    def __init__(self, how: object) -> None:
+        self._how = how
+
+    async def _fail(self) -> ModelResponse:
+        if self._how == "hang":
+            await asyncio.Event().wait()
+        if isinstance(self._how, Exception):
+            raise self._how
+        return self._how  # type: ignore[return-value]  # not a ModelResponse, on purpose
+
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        return await self._fail()
+
+    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        await self._fail()
+        yield StreamStart()  # pragma: no cover - never reached
+
+
+LOST = {
+    "an answer that could not be mapped": (InvalidModelResponse("garbage"), S.FAILED),
+    "an exception nobody classified": (RuntimeError("bug"), S.FAILED),
+    "stopped before the first event": ("hang", S.TIMED_OUT),
+}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("case", sorted(LOST))
+def test_l1_a_chain_s_call_that_was_lost_is_filed_under_the_route_it_went_to(
+    tmp_path, case, stream
+):
+    """L1. These three were filed as ``route_chat/auto`` with no label, which
+    ``usage --by route`` shows as "-", a call no chain made. That was false:
+    the chain made it, and it knows which route it sent it to."""
+    how, state = LOST[case]
+    limits = ExecutionLimits(timeout_seconds=0.2) if how == "hang" else None
+    chain = RoutingProvider(
+        [
+            Route("fast", Fails(how), "small"),
+            Route("backup", Named("hostb", answer("b", "big")), "big"),
+        ],
+        chain="chat",
+    )
+    store = SQLiteUsageStore(tmp_path / "usage.db")
+    ex = Harness(chain, stream=stream, limits=limits, spending=store).run("x")
+    assert ex.state is state
+    assert [
+        (m.provider, m.model, m.route, m.calls, m.unmetered_calls) for m in ex.ledger.by_model()
+    ] == [("hosta", "small", "chat/fast", 0, 1)]
+    (row,) = store.report(SCOPE, by="route", since_day="2000-01-01")
+    assert row.route == "chat/fast"
+
+
+def test_l1_a_non_response_from_a_route_is_filed_under_the_route_too(tmp_path):
+    chain = RoutingProvider([Route("fast", Fails("not a response"), "small")], chain="chat")
+    ex = Harness(chain).run("x")
+    assert ex.state is S.FAILED and ex.error_code == "invalid_model_response"
+    assert [(m.provider, m.model, m.route, m.unmetered_calls) for m in ex.ledger.by_model()] == [
+        ("hosta", "small", "chat/fast", 1)
+    ]
+
+
+def test_l1_the_second_attempt_s_lost_call_is_filed_under_the_second_route():
+    down = Named("hosta", ProviderError("refused", retryable=True))
+    chain = RoutingProvider(
+        [Route("fast", down, "small"), Route("backup", Fails(InvalidModelResponse("x")), "big")],
+        chain="chat",
+    )
+    ex = Harness(chain).run("x")
+    assert ex.state is S.FAILED and ex.error_code == "invalid_model_response"
+    # The first route refused the connection: nothing can have happened
+    # there, and nothing is filed. The second is the one that was lost.
+    assert [(m.provider, m.model, m.route, m.unmetered_calls) for m in ex.ledger.by_model()] == [
+        ("hosta", "big", "chat/backup", 1)
+    ]
+
+
+def test_l1_the_unnamed_router_files_a_lost_call_as_before_and_an_unclassified_one_as_unknown():
+    """With no chain nothing is relabelled. One thing did change for the
+    unnamed router, in the cautious direction: an exception nobody
+    classified was filed as nothing at all, and is now a call with unknown
+    usage, under the route's provider and model (decision 28)."""
+    garbage = RoutingProvider([Route("fast", Fails(InvalidModelResponse("garbage")), "small")])
+    ex = Harness(garbage).run("x")
+    assert [(m.provider, m.model, m.route, m.unmetered_calls) for m in ex.ledger.by_model()] == [
+        ("router", "default", "", 1)
+    ]
+    bug = RoutingProvider([Route("fast", Fails(RuntimeError("bug")), "small")])
+    for stream in (False, True):
+        ex = Harness(bug, stream=stream, prices=prices(small="1")).run("x")
+        assert ex.state is S.FAILED and ex.error_code == "provider_error"
+        assert [
+            (m.provider, m.model, m.route, m.unmetered_calls) for m in ex.ledger.by_model()
+        ] == [("hosta", "small", "", 1)]
+        assert ex.cost.total is None  # unknown, never zero
+
+
 # ================================================================ the command line
 def cli(*argv: str):
     out, err = io.StringIO(), io.StringIO()
@@ -267,11 +424,16 @@ def test_a_run_says_which_chain_it_asked_and_a_plain_run_says_nothing_new(routes
     assert all("route" not in m for m in json.loads(out)["usage"]["by_model"])
 
 
-def test_a_provider_that_is_no_provider_is_refused_where_it_is_typed(routes, monkeypatch):
+def test_a_provider_that_is_no_provider_is_refused_where_it_is_typed(routes, monkeypatch, capsys):
     # A parser's own refusal, with exit code 2, as for a wrong choice before.
     with pytest.raises(SystemExit) as stopped:
         cli(*RUN, "--provider", "openai")
     assert stopped.value.code == EXIT_USAGE
+    # L6: and the refusal names what is allowed, like a wrong choice did.
+    refusal = capsys.readouterr().err
+    assert "argument --provider: 'openai' is not a provider: expected one of" in refusal
+    assert "anthropic, mock, ollama, router, or route_NAME for a chain" in refusal
+    assert "provider_name" not in refusal
     code, _, err = cli(*RUN, "--provider", "route_caht")
     assert code != EXIT_OK and "no chain 'caht' (it has chat, work)" in err
     monkeypatch.delenv("VANTHOR_ROUTES_FILE")
@@ -279,7 +441,7 @@ def test_a_provider_that_is_no_provider_is_refused_where_it_is_typed(routes, mon
     assert code != EXIT_OK and "route_chat needs VANTHOR_ROUTES_FILE" in err
 
 
-def test_an_agent_can_be_stored_with_a_chain_as_its_provider(routes):
+def test_an_agent_can_be_stored_with_a_chain_as_its_provider(routes, capsys):
     code, _, err = cli("agents", "create", "coder", "--provider", "route_work", "--yes")
     assert code == EXIT_OK, err
     code, out, _ = cli("agents", "show", "coder", "--json")
@@ -287,3 +449,4 @@ def test_an_agent_can_be_stored_with_a_chain_as_its_provider(routes):
     with pytest.raises(SystemExit) as stopped:
         cli("agents", "create", "other", "--provider", "route_Work", "--yes")
     assert stopped.value.code == EXIT_USAGE
+    assert "'route_Work' is not a provider: expected one of" in capsys.readouterr().err

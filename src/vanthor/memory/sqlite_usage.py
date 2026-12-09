@@ -557,17 +557,45 @@ class SQLiteUsageStore:
     def report(
         self, scope: Scope, *, by: Literal["day", "model", "route"], since_day: str
     ) -> tuple[UsageRow, ...]:
-        key = (scope.user_id, scope.workspace_id, since_day)
         with self._database.transaction(write=False) as connection:
-            if by == "day":
-                return _report_by_day(_runs(connection.execute(_SQL_RUNS_SINCE, key).fetchall()))
-            if by == "route":
-                if schema_version(connection) >= _ROUTE_COLUMN_VERSION:
-                    return _report_by_route(connection.execute(_SQL_ROUTES_SINCE, key).fetchall())
-                return _report_by_route(
-                    connection.execute(_SQL_ROUTES_SINCE_UNLABELLED, key).fetchall()
-                )
-            return _report_by_model(connection.execute(_SQL_MODELS_SINCE, key).fetchall())
+            return _report(connection, scope, by, since_day)
+
+
+def _report(
+    connection: Connection, scope: Scope, by: Literal["day", "model", "route"], since_day: str
+) -> tuple[UsageRow, ...]:
+    key = (scope.user_id, scope.workspace_id, since_day)
+    if by == "day":
+        return _report_by_day(_runs(connection.execute(_SQL_RUNS_SINCE, key).fetchall()))
+    if by == "route":
+        # A database from before the column (a look at one that was not
+        # migrated, :func:`read_report`): no line has a route, which is
+        # true of it.
+        if schema_version(connection) >= _ROUTE_COLUMN_VERSION:
+            return _report_by_route(connection.execute(_SQL_ROUTES_SINCE, key).fetchall())
+        return _report_by_route(connection.execute(_SQL_ROUTES_SINCE_UNLABELLED, key).fetchall())
+    return _report_by_model(connection.execute(_SQL_MODELS_SINCE, key).fetchall())
+
+
+def read_report(
+    path: Path, scope: Scope, *, by: Literal["day", "model", "route"], since_day: str
+) -> tuple[UsageRow, ...]:
+    """What :meth:`SQLiteUsageStore.report` says, for a command that only
+    looks: it creates no file, runs no migration and can't write.
+
+    ``vanthor usage`` reads through this (ADR-0024, decision 29). Every
+    statement of the three reports names only columns the two tables have
+    had since they were created, except the route, and a database from
+    before that column is asked without it. A database with no ledger has
+    recorded nothing.
+    """
+    if not path.is_file():
+        return ()
+    database = SQLiteDatabase(path, label="usage database", read_only=True)
+    with database.transaction(write=False) as connection:
+        if connection.execute(_SQL_TABLE_EXISTS, ("usage_runs",)).fetchone() is None:
+            return ()
+        return _report(connection, scope, by, since_day)
 
 
 def has_usage_tables(path: Path) -> bool:
