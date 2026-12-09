@@ -1,8 +1,9 @@
 """What the OpenAI-compatible adapter must never become (ADR-0024, section 4, slice 1).
 
-* **It follows no redirect and uses no proxy**: it is written on
+* **It follows no redirect and reads no proxy variable**: it is written on
   ``http.client``, and neither ``urllib.request`` nor a provider's SDK is
-  imported by it or by its transport.
+  imported by it or by its transport. The one proxy it uses is one an
+  endpoint of the endpoints file names (decision 72).
 * **Every endpoint is hosted for decision 5 of ADR-0022**, also one at a
   loopback address: ``provider_refusal`` was not touched, and an unknown
   provider name is hosted because it is not one of the two that are local.
@@ -94,8 +95,13 @@ def test_the_adapter_imports_no_urllib_request_and_no_sdk():
         assert not tops & {"openai", "httpx", "requests", "aiohttp", "urllib3", "anthropic"}
         assert not tops & {"subprocess", "pickle", "os", "shutil", "importlib"}, relative
         source = (SRC / relative).read_text(encoding="utf-8")
-        for word in ("urlopen", "getproxies", "set_tunnel", "eval(", "exec("):
+        for word in ("urlopen", "getproxies", "eval(", "exec("):
             assert word not in source, (relative, word)
+        # A tunnel is opened in one place: through the proxy an endpoint of
+        # the endpoints file names (ADR-0024, decision 72), never one taken
+        # from a variable. Anywhere else it is a proxy nobody chose.
+        expected = 1 if relative == "gateway/openai_compat.py" else 0
+        assert source.count("set_tunnel(") == expected, (relative, "set_tunnel")
     # Not vacuous: http.client is what it is written on, and urlsplit is the
     # one thing taken from urllib (it parses, it opens nothing).
     assert "http.client" in imports_of("gateway/openai_compat.py")
@@ -269,7 +275,8 @@ def test_an_endpoints_file_with_a_key_in_it_is_refused_and_the_key_is_not_shown(
             settings.provider_config()
         assert KEY not in caught.value.message
     # The model of an endpoint has no field a key could be stored in: four
-    # that name or switch something, and two numbers (decision 48).
+    # that name or switch something, two numbers (decision 48), and a proxy
+    # that is http://HOST:PORT with no user name or password (decision 72).
     assert set(Endpoint.model_fields) == set(openai_compat.ENDPOINT_FIELDS)
     assert set(Endpoint.model_fields) == {
         "name",
@@ -278,9 +285,16 @@ def test_an_endpoints_file_with_a_key_in_it_is_refused_and_the_key_is_not_shown(
         "stream",
         "max_output_tokens",
         "timeout_seconds",
+        "proxy",
     }
-    for field in ("max_output_tokens", "timeout_seconds"):
-        entry = {"name": "x", "base_url": "https://example.test/v1", field: KEY}
+    for field, value in (
+        ("max_output_tokens", KEY),
+        ("timeout_seconds", KEY),
+        ("proxy", KEY),
+        ("proxy", f"http://user:{KEY}@proxy.example.test:3128"),
+        ("proxy", f"http://proxy.example.test:3128/{KEY}"),
+    ):
+        entry = {"name": "x", "base_url": "https://example.test/v1", field: value}
         path.write_text(json.dumps({"endpoints": [entry]}), encoding="utf-8")
         with pytest.raises(ConfigurationError) as caught:
             load_endpoints(path)

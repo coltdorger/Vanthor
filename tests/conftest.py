@@ -19,6 +19,27 @@ from vanthor.tools.builtin import builtin_registry
 from vanthor.tools.registry import ToolRegistry
 
 
+@pytest.fixture(autouse=True)
+def no_real_key_or_setting_reaches_a_test(monkeypatch):
+    """No test sees a real provider key from the machine it runs on.
+
+    A test that collects the keys of the environment (``stored_text_secrets``
+    and friends) would otherwise find a real one, and an assertion that
+    fails prints what it compared: the first real run, on a machine with
+    ``VANTHOR_OPENROUTER_API_KEY`` set, printed the key in a test failure.
+    Tests that need a key set a fake one themselves. Every other VANTHOR_
+    setting of the machine goes too (a workspace or a price table set for a
+    trial changed what the CLI tests saw): a test sets what it needs.
+    """
+    import os
+    import re
+
+    secret = re.compile(r"^VANTHOR_|^ANTHROPIC_API_KEY$|^AWS_BEARER_TOKEN_BEDROCK$")
+    for name in list(os.environ):
+        if secret.match(name):
+            monkeypatch.delenv(name)
+
+
 @pytest.fixture
 def plugin_factory(tmp_path, monkeypatch):
     """Throwaway plugin packages in a directory that is on ``sys.path``."""
