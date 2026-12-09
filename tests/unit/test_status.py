@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -1106,9 +1107,11 @@ def test_a_file_that_goes_away_between_the_check_and_the_open_is_not_created(db,
 def test_both_commands_read_a_database_whose_path_a_uri_would_misread(tmp_path, monkeypatch):
     """A read-only open goes through a URI, where ``?`` begins the options,
     ``#`` ends the path and ``%41`` is an A. The path is encoded, so the
-    file that is opened is the one that was named."""
-    directory = tmp_path / "what? #3 100%41 mode=rw &ré"
-    path = directory / "van thor?mode=rwc#.db"
+    file that is opened is the one that was named. Windows forbids ``?`` in
+    a file name, so there the test keeps every other character a URI reads."""
+    question = "" if os.name == "nt" else "?"
+    directory = tmp_path / f"what{question} #3 100%41 mode=rw &ré"
+    path = directory / f"van thor{question}mode=rwc#.db"
     monkeypatch.setenv("VANTHOR_DB_PATH", str(path))
     monkeypatch.setenv("VANTHOR_USER_ID", SCOPE.user_id)
     monkeypatch.setenv("VANTHOR_WORKSPACE_ID", SCOPE.workspace_id)
