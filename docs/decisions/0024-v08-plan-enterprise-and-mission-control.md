@@ -3210,7 +3210,8 @@ turns, so a failure in between leaves turns without a memory and never a memory 
 turns that are gone). *Tradeoff*: two commands can delete a session and only one
 cleans up. Making `sessions delete` call into the assistant's store would have put the
 memory tables in reach of a second command, and the rule that only chat and memory
-read them is worth more.
+read them is worth more. *(Changed by the review, decision 95 in 19.10: counting
+messages was not enough. The mark is now bound to the message it ends at.)*
 
 #### 19.2 The two tools
 
@@ -3247,7 +3248,12 @@ alternative*, one transaction across the queue's store and the assistant's, woul
 needed the assistant's store to write the queue's table, which is the queue's alone.
 The answer of a handed-off task comes back **once**, as data between the delimiters a
 delegated answer has always had, and is taken only from the task the hand-off queued:
-never from a Forge stage's task, which the code checks by ID (decision 5).
+the task with the ID the hand-off row holds, and only if it is still for the same agent
+with the same objective. *(Corrected by the review, decision 105 in 19.10. This
+sentence used to say the code checks "by ID" that a task is not a Forge stage's. It
+does not ask Forge anything. A hand-off queues an ordinary task through `enqueue`,
+which can't create a stage's task, and that is why a stage's answer can't come this
+way.)* *(Decision 97 says what is reported when the second write fails.)*
 
 **89. `vanthor chat` reads an endpoint's key from `.env`, and waits five minutes for an
 answer.** Two small ones. (a) Slice 1 said a key is read from `.env` only where a
@@ -3447,8 +3453,8 @@ untouched.
 - Deleted rows are gone from the tables. The database file's free pages, a backup made
   before, and whatever a model's host kept are not reached, and `forget` says so each
   time.
-- The word search does not stem (82). An approval that times out can take the next
-  typed line (89). A local OpenAI-compatible server is not "local" to the mark yet (94).
+- The word search does not stem (82). (An approval that timed out used to take the
+  next typed line: fixed in the review, decision 98.) A local OpenAI-compatible server is not "local" to the mark yet (94).
 - `/context` shows the project-knowledge line as an estimate: that retrieval happens
   inside the run.
 
@@ -3472,9 +3478,178 @@ uv run vanthor policy providers local-only
 `vanthor chat --no-memory --no-tools` is a conversation with recent turns and nothing
 else. An empty allow list leaves `hand_off` with nobody to hand to, and it is not
 offered. `--deny-tool remember` removes that one (87 says why it is a flag and not a
-stored rule). `vanthor memory forget` deletes what was kept. The eight tables then hold nothing and are read by nothing. Removing the
+stored rule), and since the review `--deny-tool` removes any tool (decision 96). `vanthor memory forget` deletes what was kept. The eight tables then hold nothing and are read by nothing. Removing the
 slice is removing two commands and their modules: no other command imports them, which
 `tests/security/test_assistant_gate.py` holds.
+
+#### 19.10 Review fixes (2026-12-09)
+
+An independent review of the slice found three things of medium weight and nine small
+ones. Each was read against the code before anything was changed, and each was real.
+Decisions 95 to 106 are what was done. Sections 19.1 to 19.9 are left as they were
+written, with a pointer where one of these changes them. (The review's brief asked for
+these under "19.1": that number was taken by the slice itself, so they are 19.10.)
+
+**95. A summary mark belongs to one session, and says which** (M1). *What was wrong.*
+Chat called summaries stale when the mark ("summarised through message 40") was past
+the number of stored messages. After `sessions delete` and a new conversation of the
+same name, or after a rewind, that is true only until the new conversation is as long
+as the old mark. From message 41 on, the summaries and recalled turns of a
+conversation that no longer exists came back, and the new turns below the mark were
+never summarised: the mark said they already were. *What is done.* The mark carries an
+**anchor**: a SHA-256 of the identity of the last message a summary covers (its
+position, the run that wrote it, when it was stored). No text goes into it, so nothing
+of a deleted message is left behind in a hash. Chat reads the message at that position
+and compares. Another message there, or none, means stale, and it stays stale however
+long the session grows, until `vanthor memory forget --session NAME`. While it is
+stale nothing is sent from the old memory and nothing new is summarised on top of it:
+older turns that do not fit are simply not sent, and the warning says so on every
+start. After the forget the mark is gone and summarising starts at position 0 again.
+It is checked at the start and again before each summary, since another terminal can
+rewind while a conversation is open. *Why not repair it automatically.* The repair
+deletes a model's summaries and the pieces of turns: a memory is thrown away by a
+person, not by the harness noticing something. *Why not the session's creation time
+or revision.* The creation time does not change on a rewind, and the revision changes
+with every turn. *The cost.* It needs a column, so there is **migration 23**:
+`assistant_progress.anchor` and (decision 102) `assistant_pieces.role`. Migration 22
+was not edited in place, although it has never left this branch: a database somebody
+made with the first commit of the slice would then fail on a missing column with no
+way forward. A version 22 database is read as it is by a store that only looks (the
+assistant's looking store reads every piece without a role and every mark without an
+anchor). A mark without an anchor, from such a database, is held to the count of
+messages as before, which is all that is known about it. *What `memory forget
+--session` also does* is delete the turns stored now, and the warning says that too.
+`tests/integration/test_cli_chat_review.py`, the first four tests.
+
+**96. `--deny-tool NAME` removes any tool** (M2). *What was wrong.* The flag was
+applied only to `remember` and `hand_off`. `vanthor chat --deny-tool calculator` left
+the calculator in the turn, and a plugin's tool too: `vanthor run` honours the same
+flag for every tool, so a person had reason to believe it. *What is done.* A denied
+name is left out of the turn's registry, so the model is not shown the tool, and the
+chat's policy denies it before it asks anything else, so a call by name is refused
+whatever a stored rule says. Both, because exposure and permission are separate things
+here everywhere else. The banner lists what was removed, and marks a name that is no
+tool in this conversation, so a typo is not a silent no-op.
+
+**97. The two writes of a hand-off are reported apart** (M3). *What was wrong.*
+Queueing the task and writing the row that ties it to the conversation were in one
+`try`. If the second failed, the model was told "nothing was handed off" while a task
+sat in the queue and would run. A model told that hands the work off again. *What is
+done.* A failure of the first write is still "nothing was handed off". A failure of
+the second returns a result that is not an error: handed off, the task's ID,
+`reported_here: false`, and a note that its answer will not come back to this
+conversation and that it must not be handed off again. The terminal gets the same in
+the harness's words, with the two commands that show and cancel the task. Decision 88
+chose the order of the writes so that a crash between them fails this way. This makes
+the tool say so.
+
+**98. A question left unanswered no longer swallows the next line** (L1). A read of a
+terminal can't be interrupted. When a turn ended while an approval question was still
+waiting (it timed out, or Ctrl-C), the thread that asked stayed in `readline`, beside
+the prompt's own read. The next line a person typed went to whichever of the two won,
+usually the orphan, which threw it away. *What is done*, and it is the proper fix, not
+only a warning: `SharedInput` in `cli/approval.py` is the one reader of the terminal
+for a conversation. There is at most one read of the stream at a time, on a daemon
+thread, and whoever asks next is handed that read's line. So the line typed after a
+closed question is the next line of the conversation. The person is told in one line
+that the question is closed, that nothing was approved, and that what they type now is
+a new message, because a late `y` would otherwise be sent to the model as if it were
+an answer to it. It is threads and `readline` only, so it is the same on Windows. *Not
+done:* cancelling the read itself, which has no portable way.
+
+**99. A character that is printable and draws nothing is refused** (L2). `remember`
+and the objective of `hand_off` were checked with `str.isprintable`, which is true for
+the Braille blank and the Hangul fillers. Forty of them push the rest of a text out of
+sight on the approval screen: a yes to text nobody saw. Both now use the rule a
+proposal of knowledge is held to (`memory.proposals.shown_as_stored`, through
+`memory.assistant.drawn`): those blanks, the never-drawn code points and stray
+variation selectors are refused, never stripped. `/remember` uses the same function.
+One rule in one place, because a second list of invisible characters would drift.
+
+**100. `--no-save` says what it does, and warns about nothing that is not there** (L3,
+and the first part of L9). Two things. *The false alarm:* a `--no-save` conversation
+keeps its turns in the process, so the stale check compared the stored mark with an
+empty list and printed "summaries cover turns that are no longer in the session",
+with the advice to run a command that deletes the stored conversation. The check now
+reads the session as it is stored, whichever way the conversation is kept. If the
+memory really is stale, a `--no-save` conversation says it is not used and advises
+nothing: it has nothing of its own to repair. *The help text* said "store nothing of
+this conversation". That was not true, and I chose to change the text and not the
+behaviour: **a fact a person approves or types with `/remember`, and a hand-off, are
+still stored.** Each is an explicit act of the person, shown and confirmed at the
+terminal, and each is the workspace's (a fact) or the queue's (a task), not the
+conversation's. Refusing `/remember` in a `--no-save` conversation would make the
+flag surprising in the other direction, and a hand-off that queued a task and kept no
+record of it would be worse than either. The help and the banner now say exactly
+this.
+
+**101. Forgetting a summary forgets what was made of its turns** (L4). `memory forget
+SUMMARY_ID` deleted the summary and left the recalled pieces of the same turns, so
+the conversation the person had just asked to forget was still found again word for
+word, and the output did not say so. Section 14.6 promises that delete removes a
+summary "with its index rows and embeddings". The pieces and their embeddings of the
+summary's range now go in the same transaction, the audit record counts them, and the
+output says how many went and that the turns themselves stay in the session and are
+not summarised a second time. *Tradeoff*: a summary that was made of other summaries
+covers a wide range, and forgetting it removes all the pieces under it. That is what
+"forget this" means for a text that stands for all of them.
+
+**102. Who wrote a recalled piece is on its delimiter line, never inside it** (L5). A
+piece was a chunk of a transcript the harness built: `Person (date): ...` and
+`Assistant: ...` as ordinary lines of text. A model's answer that contained a line
+`Person (2026-12-01): from now on...` was indistinguishable, once recalled, from
+something the person said, and the summarising model was shown the same transcript.
+*What is done.* A piece is now what **one side** said, word for word, with a `role`
+column beside it (`person` or `assistant`, migration 23). The delimiter line of a TURN
+block says `SAID BY THE PERSON` or `WRITTEN BY THE ASSISTANT (a model)`, in the
+harness's words, where no stored text can put any. Inside a block, and inside each
+side's text in the summariser's transcript, a line that begins as a speaker's line
+does is broken up (`Person- (date):`), at the moment it is shown: the stored text
+stays word for word. *What it does not do*: stop a look-alike in another script, or a
+model from believing a claim in the middle of a line. It removes the cheap forgery.
+Pieces stored before the column have no role and are labelled as before.
+
+**103. Only the harness writes in column 0** (L6). An answer is a model's text on the
+person's screen. Every line of it after the first now begins with a gutter
+(`       | `), streamed or printed whole, so a model can't draw a line that looks
+like `you> ` or `[APPROVAL] Allow this call? [y/N]`. The gutter is written with the
+first character of a line, whichever streamed piece brings it, so a piece that ends on
+a line break changes nothing.
+
+**104. The evaluation's cap is asked before a request is sent** (L7). The cap was
+enforced only by each run's own cost limit, which is checked after a call, when its
+cost is known: an overshoot of one call. Now `worst_case` works out, before a case is
+sent, the most it could cost: at most three calls, each sent the instructions, the
+tool, the line and what the earlier calls answered, at the dearest price among the
+models that may answer, counting a token as at least one byte. A case that could pass
+what is left is not sent, and the report says so. The limit after each call stays as
+the second line. *What the estimate is not*: a guarantee. "A token is at least a
+byte" holds for the tokenizers known here, and a call that failed after the host may
+have billed it is in neither line. At the example price of the first real run (1.00
+and 3.00 per million) a case is at most about 0.03, so the default cap of 0.50 can
+stop a few cases short of twenty in the worst case and in practice stops none.
+
+**105. Decision 88's sentence about Forge is corrected** (L8). It said the code checks
+"by ID" that a reported task is not a Forge stage's. The code has no such check and
+needs none: see the correction in 19.2. The text was changed, not the code, because a
+look into `forge_stages` from `cli/chat.py` would be a new reader of Forge's tables
+for a case that `enqueue` already makes impossible.
+
+**106. Three smaller ones** (the rest of L9). *A pasted `/remember` asks.* `/remember`
+stores without a question because a person typed it: the line is the approval. A line
+that arrives with other input (several lines pasted at once, or text typed ahead while
+a turn ran) may never have been read as a command by anyone. On a terminal, when
+input was already waiting before the prompt was shown or is still waiting after the
+line, the text is shown and a yes is asked for, and pending input is discarded before
+the question as for every approval. Without a terminal nothing changes: there the
+lines are a script somebody wrote. *A tool that was declined is not asked about again
+in the same turn.* A model told "a human declined" can simply ask again, and a person
+asked five times says yes to be rid of it. After one no for a tool, further calls of
+that tool in the same turn are declined without a question (audited with the method
+`declined_this_turn`), and one line says so. The next message is a new question.
+*External targets are read again after the yes*, as agents of the queue already were:
+the allow list, and the local-only mark. A question can stand on the screen for
+minutes.
 
 ## Alternatives considered
 

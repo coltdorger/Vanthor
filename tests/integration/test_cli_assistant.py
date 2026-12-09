@@ -11,6 +11,7 @@ import io
 import json
 import os
 import sqlite3
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -411,26 +412,74 @@ def prices(tmp_path: Path, per_million: str) -> str:
 
 
 def test_the_cost_cap_stops_the_evaluation_and_the_rest_is_not_run(db, monkeypatch, tmp_path):
+    """The second line: what a request really cost, checked after it. (The
+    first line, the estimate before a request is sent, is the next test:
+    it is left out here by calling ``evaluate`` without one, since the mock
+    counts far fewer tokens than the estimate must allow for.)"""
     # 1000 per million tokens: a hand-off and its report cost 0.035.
     monkeypatch.setenv("VANTHOR_PRICE_TABLE", prices(tmp_path, "1000"))
     provider = Dispatcher()
-    code, out, _err = evaluation("--cost-cap", "0.10", "--json", provider=provider)
-    assert code != EXIT_OK
-    report = json.loads(out)
-    assert report["cost_cap"] == "0.1" or report["cost_cap"] == "0.10"
-    assert report["stopped"] != "" and 0 < report["ran"] < 20
-    states = [case["state"] for case in report["cases"]]
+    settings = Settings.from_env()
+    parts = main_cli._open_chat_run(settings, io.StringIO(), provider=provider, announce=False)
+    results, spent, stopped = chat_eval.evaluate(
+        chat_eval.CASES,
+        settings=settings,
+        parts=parts,
+        cost_cap=Decimal("0.10"),
+        stop_check=lambda: None,
+        err=io.StringIO(),
+    )
+    ran = sum(1 for result in results if result.ran)
+    assert stopped != "" and 0 < ran < 20
+    states = [result.state for result in results]
     assert "not_run" in states and states.index("not_run") <= 5
     assert all(state == "not_run" for state in states[states.index("not_run") :])
     # A request never starts with nothing left, so the overshoot is at most
     # the one model call that crossed the line.
-    spent = float(report["spent"])
-    assert 0.10 <= spent <= 0.10 + 0.02
-    sent = len(provider.requests)
-    # A cap that covers everything changes nothing.
+    assert Decimal("0.10") <= spent <= Decimal("0.12")
+    assert len(provider.requests) < 10
+    # A cap that covers everything changes nothing (at a price where the
+    # estimate before each request fits too).
+    monkeypatch.setenv("VANTHOR_PRICE_TABLE", prices(tmp_path, "1"))
     code, out, _err = evaluation("--cost-cap", "5", "--json", provider=Dispatcher())
     assert code == EXIT_OK and json.loads(out)["ran"] == 20
-    assert sent < 10
+
+
+def test_a_request_that_could_pass_what_is_left_of_the_cap_is_not_sent(db, monkeypatch, tmp_path):
+    """Decision 104 (review finding L7): the cap is asked before a request
+    is sent, with what the request could cost at worst."""
+    monkeypatch.setenv("VANTHOR_PRICE_TABLE", prices(tmp_path, "1000"))
+    settings = Settings.from_env()
+    worst = chat_eval.worst_case(
+        chat_eval.CASES[0], settings=settings, prices=[(Decimal(1000), Decimal(1000))]
+    )
+    # Three calls, each with the instructions, the tool and the line: far
+    # more than the 0.035 the mock reports, and far more than this cap.
+    assert worst > Decimal(5)
+    provider = Dispatcher()
+    code, out, _err = evaluation("--cost-cap", "0.10", "--json", provider=provider)
+    assert code != EXIT_OK
+    report = json.loads(out)
+    assert provider.requests == [] and report["ran"] == 0 and report["spent"] == "0"
+    assert "could cost up to" in report["stopped"] and "not sent" in report["stopped"]
+    assert {case["state"] for case in report["cases"]} == {"not_run"}
+    # The estimate grows with the price and with what a call may answer.
+    cheap = chat_eval.worst_case(
+        chat_eval.CASES[0], settings=settings, prices=[(Decimal(1), Decimal(3))]
+    )
+    assert Decimal(0) < cheap < Decimal("0.10") and cheap * 300 < worst
+    # It stops in the middle too: the first requests fit, a later one would not.
+    monkeypatch.setenv("VANTHOR_PRICE_TABLE", prices(tmp_path, "1"))
+    per_case = chat_eval.worst_case(
+        chat_eval.CASES[0], settings=settings, prices=[(Decimal(1), Decimal(1))]
+    )
+    provider = Dispatcher()
+    code, out, _err = evaluation("--cost-cap", str(per_case), "--json", provider=provider)
+    report = json.loads(out)
+    # The first fits exactly. After it something is spent, and the second
+    # could pass what is left.
+    assert code != EXIT_OK and report["ran"] == 1 and "not sent" in report["stopped"]
+    assert Decimal(report["spent"]) <= per_case
 
 
 def test_a_cost_cap_must_be_a_sensible_number(db):

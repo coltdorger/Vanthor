@@ -5,7 +5,9 @@ workspace's policy as in ``vanthor run``, except the assistant's own
 (``remember`` and ``hand_off``), which get one answer whatever is stored:
 **ask a person, this time**. A stored rule can't make one of them run
 without a question, because there is no path here that returns "allow" for
-them. ``denied`` (``--deny-tool``) takes one away for a conversation.
+them. ``denied`` (``--deny-tool``) takes a tool away for a conversation:
+any tool, the assistant's own, a built-in one or a plugin's, and before
+anything else is asked (decision 96).
 
 Why they need no stored rule of their own: they exist only in a command a
 person typed and stays in front of, and each call is a question to that
@@ -38,10 +40,10 @@ class AssistantPolicy:
 
     def evaluate(self, request: PolicyRequest) -> PolicyDecision:
         name = request.tool.name
+        if name in self._denied:
+            return PolicyDecision(Decision.DENY, f"tool {name!r} is denied for this conversation")
         if name not in self._asking or request.tool.plugin is not None:
             return self._inner.evaluate(request)
         if (request.user_id, request.workspace_id) != (self._user_id, self._workspace_id):
             return PolicyDecision(Decision.DENY, "this policy belongs to another workspace")
-        if name in self._denied:
-            return PolicyDecision(Decision.DENY, f"tool {name!r} is denied for this conversation")
         return PolicyDecision(Decision.REQUIRE_APPROVAL, f"tool {name!r} asks a person every time")

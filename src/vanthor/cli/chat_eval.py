@@ -25,10 +25,17 @@ tool and one scripted line. Nothing is stored except what any run records
 (the audit log's decisions, the usage ledger).
 
 **It has a cost cap.** The whole evaluation may spend at most
-``--cost-cap`` (default 0.50, in the price table's currency). Each request
-runs with what is left as its own limit and the evaluation stops when
-nothing is left. A model without a price can't be capped, so it is refused
-unless it runs on this machine. The workspace's budget, if it has one, and
+``--cost-cap`` (default 0.50, in the price table's currency). **Before a
+request is sent**, what it could cost at worst is worked out from its size
+and the price (:func:`worst_case`), and a request that could pass what is
+left is not sent. Each request that is sent runs with what is left as its
+own limit, and the evaluation stops when nothing is left. The estimate
+counts a token as at least one byte of text, which holds for the
+tokenizers known here and is not a guarantee: the limit of each request is
+the second line, and it is checked after a call, when its cost is known. A
+call that failed after the host may have billed it is in neither. A model
+without a price can't be capped, so it is refused unless it runs on this
+machine. The workspace's budget, if it has one, and
 the stop file apply as to every run.
 """
 
@@ -42,14 +49,14 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Literal, TextIO
 
-from vanthor.agents.assistant import HandOffTarget, hand_off_tool
+from vanthor.agents.assistant import HandOffTarget, Queued, hand_off_tool
 from vanthor.agents.external import EXTERNAL_ROLES, DispatchRequest, simulated_bridges
 from vanthor.cli import budget as budget_cli
 from vanthor.cli import locality
 from vanthor.cli.interrupt import InterruptHandler, handling_interrupts
 from vanthor.cli.worker import RunParts
 from vanthor.config.settings import Settings
-from vanthor.context.assistant import ChatContextBuilder, ChatLayers
+from vanthor.context.assistant import CHAT_SYSTEM_PROMPT, ChatContextBuilder, ChatLayers
 from vanthor.core.errors import ConfigurationError
 from vanthor.gateway.accounting import format_money
 from vanthor.gateway.provider import ModelProvider
@@ -262,7 +269,7 @@ def run_case(
     watch = _Watch()
     tool = hand_off_tool(
         targets(),
-        enqueue=lambda _agent, _objective: "",
+        enqueue=lambda _agent, _objective: Queued(""),
         bridges=simulated_bridges(watch.record),
         open_count=lambda: 0,
         clean=lambda text: text,
@@ -331,6 +338,49 @@ def scores(results: Sequence[CaseResult]) -> dict[str, dict[str, int]]:
     }
 
 
+# What one tool result of a case can add to the next request, in tokens: a
+# receipt or a refusal, each a few short fields.
+RESULT_TOKENS = 1_000
+# What a request carries besides its texts (roles, names, JSON), in tokens.
+FRAME_TOKENS = 1_000
+
+
+def worst_case(
+    case: Case, *, settings: Settings, prices: Sequence[tuple[Decimal, Decimal]]
+) -> Decimal:
+    """The most one case can cost, from its size and the dearest price in
+    ``prices`` (input and output, per million tokens).
+
+    A case is at most ``max_iterations`` model calls. Each is sent the
+    instructions, the tool and the line, and what the calls before it
+    answered and were answered. A token is counted as at least one byte of
+    text. An upper estimate to decide *before* sending: what a request
+    really cost is still checked after it.
+    """
+    tool = hand_off_tool(
+        targets(),
+        enqueue=lambda _agent, _objective: Queued(""),
+        bridges={},
+        open_count=lambda: 0,
+        clean=lambda text: text,
+    )
+    fixed = FRAME_TOKENS + sum(
+        len(text.encode())
+        for text in (
+            CHAT_SYSTEM_PROMPT,
+            tool.description,
+            json.dumps(tool.args_model.model_json_schema()),
+            case.line,
+        )
+    )
+    output = settings.max_output_tokens
+    calls = int(CASE_LIMITS["max_iterations"])
+    sent = sum(fixed + before * (output + RESULT_TOKENS) for before in range(calls))
+    dearest_in = max((price[0] for price in prices), default=Decimal(0))
+    dearest_out = max((price[1] for price in prices), default=Decimal(0))
+    return (Decimal(sent) * dearest_in + Decimal(calls * output) * dearest_out) / Decimal(1_000_000)
+
+
 def evaluate(
     cases: Sequence[Case],
     *,
@@ -340,10 +390,13 @@ def evaluate(
     stop_check: Callable[[], str | None],
     err: TextIO,
     progress: Callable[[CaseResult], None] = lambda _result: None,
+    worst: Callable[[Case], Decimal] | None = None,
 ) -> tuple[list[CaseResult], Decimal, str]:
     """Run ``cases`` in order under ``cost_cap`` (None: not applied).
     Returns the results, what was spent as far as it is known, and why the
-    evaluation stopped early ("" when it did not)."""
+    evaluation stopped early ("" when it did not). ``worst``: what a case
+    could cost at worst. A case that could pass what is left of the cap is
+    not sent (decision 104)."""
     results: list[CaseResult] = []
     spent = Decimal(0)
     stopped = ""
@@ -354,6 +407,13 @@ def evaluate(
         remaining = None if cost_cap is None else cost_cap - spent
         if remaining is not None and remaining <= 0:
             stopped = "the cost cap is used up"
+            results.append(CaseResult(case=case))
+            continue
+        if remaining is not None and worst is not None and worst(case) > remaining:
+            stopped = (
+                f"the next request could cost up to {format_money(worst(case))} and "
+                f"{format_money(remaining)} of the cost cap is left: it was not sent"
+            )
             results.append(CaseResult(case=case))
             continue
         result = run_case(
@@ -468,6 +528,15 @@ def run(
         settings=settings,
         parts=parts,
         cost_cap=cap,
+        worst=lambda case: worst_case(
+            case,
+            settings=settings,
+            prices=[
+                (price.input_per_million, price.output_per_million)
+                for provider_name, model in models
+                if (price := parts.prices.price_for(provider_name, model)) is not None
+            ],
+        ),
         stop_check=stop_reason,
         err=err,
         progress=progress,

@@ -50,6 +50,40 @@ model was used: every test runs on the mock or a scripted provider.**
   is by a store that only looks.
 - `docs/development/assistant.md`: how to run all of it.
 
+### Fixed (v0.8 slice 4, independent review: ADR-0024 section 19.10, decisions 95 to 106)
+
+- **Stale summaries no longer come back** once a deleted or rewound conversation grows
+  past the old mark. The mark carries a digest of the identity of the message it ends at
+  (no text), and memory that does not match stays unused, and nothing is summarised on
+  top of it, until `vanthor memory forget --session`. **Migration 23** adds
+  `assistant_progress.anchor` and `assistant_pieces.role`. A version 22 database is read
+  as it is by a store that only looks.
+- **`vanthor chat --deny-tool NAME` removes any tool**, also a built-in one and a
+  plugin's: it was applied only to `remember` and `hand_off`.
+- **A hand-off whose task was queued but could not be tied to the conversation** is
+  reported as that, with the task's ID, to the model and at the terminal. It used to
+  say "nothing was handed off".
+- **A question that timed out no longer swallows the next typed line**: one shared
+  reader for the prompt and for approvals, and a line that says the question is closed.
+- `remember`, `/remember` and a hand-off's objective refuse characters that are
+  printable and draw nothing (the Braille blank, the Hangul fillers).
+- `--no-save` no longer prints a false warning about stale summaries, and its help and
+  banner say what is still stored: a fact or a hand-off a person says yes to.
+- `vanthor memory forget SUMMARY_ID` also deletes the recalled pieces (and embeddings)
+  of the turns the summary covered, and says how many.
+- A recalled piece is what one side said, and the delimiter line says which side. A
+  line inside a text that begins like `Person (date):` is broken up where it is shown,
+  also in what the summarising model reads.
+- Every line of an answer after the first is printed behind a gutter, so a model can't
+  draw `you> ` or an approval question.
+- `vanthor chat eval` works out what a request could cost at worst and does not send one
+  that could pass what is left of `--cost-cap`.
+- A `/remember` line that arrives with other input (a paste) is shown and asked about.
+  A tool declined once is not asked about again in the same turn. External targets and
+  the local-only mark are read again after the yes.
+- ADR-0024, decision 88: the sentence that said a Forge stage's task is excluded "by
+  ID" was wrong about the code and is corrected.
+
 ### Changed (v0.8 slice 4)
 
 - **SECURITY.md**: "an agent has no memory" now says *a background agent*, with the

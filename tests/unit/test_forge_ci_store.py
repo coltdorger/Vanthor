@@ -73,7 +73,7 @@ def kinds(db) -> list[str]:  # noqa: F811
 
 # ================================================================ migration 20
 def test_migration_20_adds_two_tables_and_changes_none():
-    assert LATEST_VERSION == 22 and CHECKS_VERSION == 20 and {19, 20} <= READABLE_VERSIONS
+    assert LATEST_VERSION == 23 and CHECKS_VERSION == 20 and {19, 20} <= READABLE_VERSIONS
     migration = MIGRATIONS[19]
     statements = [" ".join(s.split()) for s in migration.statements]
     assert migration.version == 20 and statements[-1] == "PRAGMA user_version = 20"

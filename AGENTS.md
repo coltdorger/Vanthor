@@ -553,7 +553,10 @@ streams must yield `StreamStart` at the host's first sign of life (decision 18).
 Migration 21 added `usage_models.route`, and a version 20 database is read as it is by
 a store that only looks. Migration 22 added the assistant's tables and
 `workspace_marks` and changed no column, so a version 21 database is read as it is too
-(decision 83): whoever adds migration 23 decides again.
+(decision 83). Migration 23 added two columns to the assistant's tables (the anchor of a
+summary mark, the role of a recalled piece), and a version 22 database is read as it is
+(decision 95: the assistant's looking store reads it without them): whoever adds
+migration 24 decides again.
 
 The OpenAI-compatible adapter (ADR-0024, sections 4 and 17): an endpoint of the
 endpoints file (`VANTHOR_ENDPOINTS_FILE`) is the provider `compat_NAME`, built only by
@@ -661,7 +664,17 @@ edits, pins or deletes a memory**: only `vanthor memory`, typed by a person.
 module and `agents/assistant.py` import nothing that starts a process, opens a
 connection or opens a file. **A real bridge is a founder decision that has not been
 made** (decision 91): don't build one, don't add a second place that starts a process,
-and don't let a fake's receipt be worded as if something ran. The same for a worker on a
+and don't let a fake's receipt be worded as if something ran.
+**Since the review (section 19.10):** a summary mark is this session's only while the
+message it ends at is still there (`message_anchor`, decision 95): never go back to
+counting messages, and never clear stale memory without a person's `memory forget`.
+`--deny-tool` removes any tool, from the registry and in the policy (96). A recalled
+piece's speaker is its `role` column and its delimiter line, never text inside it, and
+a transcript line the harness did not write is broken up with `unlabelled` (102).
+Every line of an answer after the first goes behind `ANSWER_GUTTER`: only the harness
+writes in column 0 (103). A conversation reads its terminal through one `SharedInput`
+(98): don't add a second reader of stdin. What a person approves is checked with
+`as_shown`, which refuses printable blanks (99). The same for a worker on a
 second machine (decision 92). `vanthor chat eval` (section 19.4) sends its twenty
 requests only to fakes that record into a list: add a case, don't edit one, and never
 let it run without a cost cap against a hosted model.

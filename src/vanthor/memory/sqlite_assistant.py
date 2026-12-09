@@ -78,6 +78,10 @@ from vanthor.memory.store import Scope
 
 # The schema version from which the assistant's tables exist.
 ASSISTANT_VERSION = 22
+# The schema version from which a summary mark has an anchor and a recalled
+# piece a role (migration 23, ADR-0024 section 19.10). A store that only
+# looks reads a version 22 database as it is: every piece without a role.
+ANCHOR_VERSION = 23
 _FLOAT_BYTES = 4
 _TABLE_EXISTS = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?"
 _SCOPE = "user_id = ? AND workspace_id = ?"
@@ -120,18 +124,30 @@ _SQL_DELETE_SUMMARY = f"DELETE FROM assistant_summaries WHERE {_SCOPE} AND id = 
 _SQL_DELETE_SESSION_SUMMARIES = f"DELETE FROM assistant_summaries WHERE {_SCOPE} AND session_id = ?"  # noqa: S608
 
 # Every statement that reads a recalled piece names its session.
-_PIECE_COLUMNS = "id, session_id, position, said_at, text"
+_PIECE_COLUMNS = "id, session_id, position, said_at, text, role"
+_PIECE_COLUMNS_22 = "id, session_id, position, said_at, text, '' AS role"
 _SQL_SESSION_PIECES = (
-    f"SELECT {_PIECE_COLUMNS} FROM assistant_pieces "  # noqa: S608 - constants only
+    "SELECT {columns} FROM assistant_pieces "  # noqa: S608 - the two constants above
     f"WHERE {_SCOPE} AND session_id = ? ORDER BY position DESC, id LIMIT ?"
 )
 _SQL_PIECE = (
-    f"SELECT {_PIECE_COLUMNS} FROM assistant_pieces "  # noqa: S608 - constants only
+    "SELECT {columns} FROM assistant_pieces "  # noqa: S608 - the two constants above
     f"WHERE {_SCOPE} AND session_id = ? AND id = ?"
 )
 _SQL_INSERT_PIECE = (
     "INSERT INTO assistant_pieces (user_id, workspace_id, id, session_id, position, said_at, "
-    "text) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    "text, role) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+)
+# The recalled pieces of the turns one summary covered: for a person who
+# forgets that summary (decision 101). Their embeddings first.
+_SQL_DELETE_RANGE_PIECE_VECTORS = (
+    f"DELETE FROM assistant_vectors WHERE {_SCOPE} AND kind = 'turn' AND ref_id IN "  # noqa: S608
+    f"(SELECT id FROM assistant_pieces WHERE {_SCOPE} AND session_id = ? "
+    "AND position BETWEEN ? AND ?)"
+)
+_SQL_DELETE_RANGE_PIECES = (
+    f"DELETE FROM assistant_pieces WHERE {_SCOPE} AND session_id = ? "  # noqa: S608
+    "AND position BETWEEN ? AND ?"
 )
 _SQL_COUNT_PIECES = f"SELECT COUNT(*) FROM assistant_pieces WHERE {_SCOPE} AND session_id = ?"  # noqa: S608
 _SQL_DELETE_SESSION_PIECES = f"DELETE FROM assistant_pieces WHERE {_SCOPE} AND session_id = ?"  # noqa: S608
@@ -141,12 +157,16 @@ _SQL_DELETE_SESSION_PIECE_VECTORS = (
 )
 
 _SQL_PROGRESS = (
-    f"SELECT summarised_through FROM assistant_progress WHERE {_SCOPE} AND session_id = ?"  # noqa: S608
+    f"SELECT summarised_through, anchor FROM assistant_progress WHERE {_SCOPE} AND session_id = ?"  # noqa: S608
+)
+_SQL_PROGRESS_22 = (
+    "SELECT summarised_through, '' AS anchor FROM assistant_progress "  # noqa: S608
+    f"WHERE {_SCOPE} AND session_id = ?"
 )
 _SQL_SET_PROGRESS = (
-    "INSERT INTO assistant_progress (user_id, workspace_id, session_id, summarised_through) "
-    "VALUES (?, ?, ?, ?) ON CONFLICT (user_id, workspace_id, session_id) "
-    "DO UPDATE SET summarised_through = excluded.summarised_through"
+    "INSERT INTO assistant_progress (user_id, workspace_id, session_id, summarised_through, "
+    "anchor) VALUES (?, ?, ?, ?, ?) ON CONFLICT (user_id, workspace_id, session_id) "
+    "DO UPDATE SET summarised_through = excluded.summarised_through, anchor = excluded.anchor"
 )
 _SQL_PROGRESS_SESSIONS = (
     f"SELECT session_id FROM assistant_progress WHERE {_SCOPE} ORDER BY session_id"  # noqa: S608
@@ -252,8 +272,19 @@ class SQLiteAssistantStore:
             read_only=read_only,
         )
         self._digest = digest
+        # A store that only looks may be shown a version 22 database: its
+        # pieces have no role and its marks no anchor (ANCHOR_VERSION).
+        current = True
         if not read_only:
             self._database.prepare()
+        else:
+            with self._database.transaction(write=False) as connection:
+                (version,) = connection.execute("PRAGMA user_version").fetchone()
+            current = int(version) >= ANCHOR_VERSION
+        columns = _PIECE_COLUMNS if current else _PIECE_COLUMNS_22
+        self._sql_session_pieces = _SQL_SESSION_PIECES.format(columns=columns)
+        self._sql_piece = _SQL_PIECE.format(columns=columns)
+        self._sql_progress = _SQL_PROGRESS if current else _SQL_PROGRESS_22
 
     @property
     def path(self) -> Path:
@@ -403,11 +434,19 @@ class SQLiteAssistantStore:
     def summarised_through(self, scope: Scope, session_id: str) -> int:
         """The position after the last message a summary of this session
         covers: 0 when nothing was summarised."""
+        return self.summary_mark(scope, session_id)[0]
+
+    def summary_mark(self, scope: Scope, session_id: str) -> tuple[int, str]:
+        """How far this session is summarised, and the anchor that was
+        stored with it: what the caller said identifies the last message a
+        summary covers (decision 95). ``(0, "")`` when nothing was
+        summarised, and an empty anchor for a mark written before anchors
+        existed."""
         with self._database.transaction(write=False) as connection:
             row = connection.execute(
-                _SQL_PROGRESS, (scope.user_id, scope.workspace_id, session_id)
+                self._sql_progress, (scope.user_id, scope.workspace_id, session_id)
             ).fetchone()
-        return 0 if row is None else int(row[0])
+        return (0, "") if row is None else (int(row[0]), str(row[1]))
 
     def store_summary(
         self,
@@ -421,9 +460,14 @@ class SQLiteAssistantStore:
         covers_to: datetime,
         pieces: Sequence[NewPiece],
         actor: str,
+        anchor: str = "",
     ) -> tuple[Summary, tuple[Piece, ...]]:
         """One summary of a range of turns, the recalled pieces of the same
         turns, and how far the session is summarised now: all or none.
+
+        ``anchor`` is stored with the mark and handed back by
+        :meth:`summary_mark`: the caller's digest of the identity of the
+        message at ``last_position``. This store only keeps it.
 
         ``text`` was written by a model and cleaned of secrets by the
         caller. It is cut here to its bound, never extended.
@@ -460,6 +504,7 @@ class SQLiteAssistantStore:
                         piece.position,
                         _stamp(piece.said_at),
                         piece.text,
+                        piece.role,
                     ),
                 )
                 stored.append(
@@ -469,9 +514,12 @@ class SQLiteAssistantStore:
                         position=piece.position,
                         said_at=piece.said_at,
                         text=piece.text,
+                        role=piece.role,
                     )
                 )
-            connection.execute(_SQL_SET_PROGRESS, (*key, session_id, last_position + 1))
+            connection.execute(
+                _SQL_SET_PROGRESS, (*key, session_id, last_position + 1, anchor[:128])
+            )
             self._audit(
                 connection,
                 scope,
@@ -579,15 +627,23 @@ class SQLiteAssistantStore:
             )
         return True
 
-    def forget_summary(self, scope: Scope, summary_id: str, *, actor: str) -> bool:
-        """Delete one summary. The turns it covered stay summarised: they
-        are not summarised a second time, and their recalled pieces stay
-        (``forget_session`` removes those)."""
+    def forget_summary(self, scope: Scope, summary_id: str, *, actor: str) -> int | None:
+        """Delete one summary, and the recalled pieces (with their
+        embeddings) of the turns it covered: everything the assistant made
+        of that range is gone in one transaction (decision 101). Returns how
+        many pieces went, or None when there is no such summary.
+
+        The turns themselves are the session store's and stay, and they
+        stay summarised: they are not summarised a second time."""
         key, now = (scope.user_id, scope.workspace_id), _now()
         with self._database.transaction(write=True) as connection:
             row = connection.execute(_SQL_SUMMARY, (*key, summary_id)).fetchone()
             if row is None:
-                return False
+                return None
+            found = _summary(row)
+            covered = (found.session_id, found.first_position, found.last_position)
+            connection.execute(_SQL_DELETE_RANGE_PIECE_VECTORS, (*key, *key, *covered))
+            pieces = connection.execute(_SQL_DELETE_RANGE_PIECES, (*key, *covered)).rowcount
             connection.execute(_SQL_DELETE_SUMMARY, (*key, summary_id))
             self._audit(
                 connection,
@@ -595,11 +651,12 @@ class SQLiteAssistantStore:
                 ASSISTANT_MEMORY_FORGOTTEN,
                 actor,
                 now,
-                text=str(row[7]),
+                text=found.text,
                 kind="summary",
                 id=summary_id,
+                pieces=pieces,
             )
-        return True
+        return int(pieces)
 
     def forget_session(self, scope: Scope, session_id: str, *, actor: str) -> dict[str, int]:
         """Delete everything remembered *of one session*: its summaries, its
@@ -641,7 +698,7 @@ class SQLiteAssistantStore:
     ) -> tuple[Piece, ...]:
         with self._database.transaction(write=False) as connection:
             rows = connection.execute(
-                _SQL_SESSION_PIECES, (scope.user_id, scope.workspace_id, session_id, limit)
+                self._sql_session_pieces, (scope.user_id, scope.workspace_id, session_id, limit)
             ).fetchall()
         return tuple(_piece(row) for row in rows)
 
@@ -679,6 +736,7 @@ class SQLiteAssistantStore:
                         when=piece.said_at,
                         score=score,
                         lexical_rank=rank,
+                        role=piece.role,
                     )
                 )
         return tuple(found)
@@ -689,7 +747,7 @@ class SQLiteAssistantStore:
         with self._database.transaction(write=False) as connection:
             fact = connection.execute(_SQL_FACT, (*key, ref_id)).fetchone()
             piece = (
-                connection.execute(_SQL_PIECE, (*key, session_id, ref_id)).fetchone()
+                connection.execute(self._sql_piece, (*key, session_id, ref_id)).fetchone()
                 if fact is None
                 else None
             )
@@ -698,7 +756,9 @@ class SQLiteAssistantStore:
             return Found(kind="fact", id=made.id, text=made.text, when=made.created_at, score=0.0)
         if piece is not None:
             old = _piece(piece)
-            return Found(kind="turn", id=old.id, text=old.text, when=old.said_at, score=0.0)
+            return Found(
+                kind="turn", id=old.id, text=old.text, when=old.said_at, score=0.0, role=old.role
+            )
         return None
 
     def put_vector(
@@ -963,6 +1023,7 @@ def _piece(row: tuple[object, ...]) -> Piece:
             position=int(str(row[2])),
             said_at=_moment(row[3]),
             text=str(row[4]),
+            role="person" if row[5] == "person" else "assistant" if row[5] == "assistant" else "",
         )
     except (ValidationError, ValueError) as exc:
         raise StorageError("a recalled piece can't be read: it is not as it was written") from exc

@@ -25,6 +25,7 @@ from vanthor.memory.recall import RecallView
 from vanthor.memory.sqlite import LATEST_VERSION, MIGRATIONS
 from vanthor.memory.sqlite_agents import READABLE_VERSIONS
 from vanthor.memory.sqlite_assistant import (
+    ANCHOR_VERSION,
     ASSISTANT_VERSION,
     SQLiteAssistantStore,
     has_assistant_tables,
@@ -82,8 +83,9 @@ def summarise(store: SQLiteAssistantStore, scope: Scope, session: str, word: str
 
 # ------------------------------------------------------------------ migration
 def test_migration_22_adds_the_assistants_tables_and_changes_no_other(db, monkeypatch):
-    assert MIGRATIONS[21].version == 22 == ASSISTANT_VERSION == LATEST_VERSION
-    assert {21, 22} <= READABLE_VERSIONS
+    assert MIGRATIONS[21].version == 22 == ASSISTANT_VERSION
+    assert MIGRATIONS[22].version == 23 == ANCHOR_VERSION == LATEST_VERSION
+    assert {21, 22, 23} <= READABLE_VERSIONS
     with monkeypatch.context() as older:
         older.setattr("vanthor.memory.sqlite.MIGRATIONS", MIGRATIONS[:21])
         older.setattr("vanthor.memory.sqlite.LATEST_VERSION", 21)
@@ -97,13 +99,111 @@ def test_migration_22_adds_the_assistants_tables_and_changes_no_other(db, monkey
     assert raw(db, "PRAGMA user_version") == [(21,)]
 
     SQLiteAssistantStore(db)
-    assert raw(db, "PRAGMA user_version") == [(22,)]
+    assert raw(db, "PRAGMA user_version") == [(23,)]
     after = dict(raw(db, "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
     assert {name: sql for name, sql in after.items() if name in before} == before
     added = {name for name in after if name not in before}
     assert {name for name in added if name in tables(db)} == ASSISTANT_TABLES
     assert all(name.startswith(("assistant_", "workspace_marks", "idx_")) for name in added)
     assert has_assistant_tables(db) is True
+
+
+def test_migration_23_adds_two_columns_and_a_version_22_database_is_read_as_it_is(db, monkeypatch):
+    """ADR-0024, decision 95: the anchor of a summary mark and the role of a
+    recalled piece. What a version 22 database holds keeps its meaning."""
+    with monkeypatch.context() as older:
+        older.setattr("vanthor.memory.sqlite.MIGRATIONS", MIGRATIONS[:22])
+        older.setattr("vanthor.memory.sqlite.LATEST_VERSION", 22)
+        SQLiteAssistantStore(db)
+    assert raw(db, "PRAGMA user_version") == [(22,)]
+    key = ("ada", "home")
+    raw(
+        db,
+        "INSERT INTO assistant_pieces (user_id, workspace_id, id, session_id, position, "
+        "said_at, text) VALUES (?, ?, 'trn_old', 'assistant', 0, ?, 'Tell me about zebras')",
+        *key,
+        WHEN.isoformat(),
+    )
+    raw(
+        db,
+        "INSERT INTO assistant_progress (user_id, workspace_id, session_id, "
+        "summarised_through) VALUES (?, ?, 'assistant', 2)",
+        *key,
+    )
+    # A store that only looks reads it as it is, and migrates nothing.
+    reader = SQLiteAssistantStore(db, read_only=True)
+    (piece,) = reader.pieces(ME, "assistant")
+    assert (piece.id, piece.role) == ("trn_old", "")
+    (found,) = reader.search(ME, "assistant", ["zebras"])
+    assert found.role == "" and reader.get_found(ME, "assistant", "trn_old").role == ""
+    assert reader.summary_mark(ME, "assistant") == (2, "")
+    assert raw(db, "PRAGMA user_version") == [(22,)]
+    before = dict(raw(db, "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
+
+    store = SQLiteAssistantStore(db)
+    assert raw(db, "PRAGMA user_version") == [(23,)]
+    after = dict(raw(db, "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
+    assert after.keys() == before.keys()
+    assert {name for name in after if after[name] != before[name]} == {
+        "assistant_pieces",
+        "assistant_progress",
+    }
+    # The old rows are as they were: no role, no anchor.
+    assert store.pieces(ME, "assistant")[0].role == ""
+    assert store.summary_mark(ME, "assistant") == (2, "")
+    with pytest.raises(sqlite3.IntegrityError):
+        raw(db, "UPDATE assistant_pieces SET role = 'system'")
+
+
+def test_a_mark_keeps_the_anchor_it_was_given_and_a_piece_its_role(db):
+    store = SQLiteAssistantStore(db)
+    assert store.summary_mark(ME, "assistant") == (0, "")
+    _summary, pieces = store.store_summary(
+        ME,
+        "assistant",
+        text="They talked about zebras.",
+        first_position=0,
+        last_position=3,
+        covers_from=WHEN,
+        covers_to=WHEN,
+        pieces=[
+            NewPiece(position=0, said_at=WHEN, text="Tell me about zebras", role="person"),
+            NewPiece(position=0, said_at=WHEN, text="Zebras have stripes", role="assistant"),
+        ],
+        actor="assistant",
+        anchor="a" * 64,
+    )
+    assert [piece.role for piece in pieces] == ["person", "assistant"]
+    assert store.summary_mark(ME, "assistant") == (4, "a" * 64)
+    assert store.summarised_through(ME, "assistant") == 4
+    assert store.summary_mark(OTHER, "assistant") == (0, "")
+    found = {item.role: item for item in store.search(ME, "assistant", ["zebras"])}
+    assert set(found) == {"person", "assistant"}
+    view = RecallView(store, "assistant")
+    assert "SAID BY THE PERSON" in view.get_document(ME, found["person"].id).title
+    assert "WRITTEN BY THE ASSISTANT" in view.get_document(ME, found["assistant"].id).title
+
+
+def test_forgetting_a_summary_removes_the_pieces_and_embeddings_of_its_range_only(db):
+    """ADR-0024, decision 101 (review finding L4)."""
+    store = SQLiteAssistantStore(db, digest=lambda text: "digest")
+    first, first_pieces = summarise(store, ME, "assistant", "zebras", at=0)
+    second, second_pieces = summarise(store, ME, "assistant", "quokkas", at=2)
+    _elsewhere, other_pieces = summarise(store, ME, "other", "zebras", at=0)
+    for piece in (*first_pieces, *second_pieces, *other_pieces):
+        store.put_vector(ME, "turn", piece.id, model="m", vector=[1.0, 0.0])
+    assert store.forget_summary(ME, "sum_missing", actor="u") is None
+    assert store.forget_summary(OTHER, first.id, actor="u") is None
+    assert store.forget_summary(ME, first.id, actor="u") == len(first_pieces) == 1
+    assert [piece.id for piece in store.pieces(ME, "assistant")] == [second_pieces[0].id]
+    assert [piece.id for piece in store.pieces(ME, "other")] == [other_pieces[0].id]
+    kept = {row[0] for row in raw(db, "SELECT ref_id FROM assistant_vectors")}
+    assert kept == {second_pieces[0].id, other_pieces[0].id}
+    assert [item.id for item in store.list_summaries(ME, "assistant")] == [second.id]
+    # The turns stay summarised: the mark does not move back.
+    assert store.summarised_through(ME, "assistant") == 4
+    (data,) = raw(db, "SELECT data FROM audit_log ORDER BY sequence DESC LIMIT 1")[0]
+    assert '"pieces":1' in data and "zebras" not in data
 
 
 def test_a_store_that_only_looks_creates_nothing_and_writes_nothing(db):

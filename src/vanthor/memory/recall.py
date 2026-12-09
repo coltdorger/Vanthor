@@ -33,8 +33,17 @@ class _Store(Protocol):
 
 
 def title_of(found: Found) -> str:
-    """How a found text is attributed: what it is, its ID and its date."""
-    what = "fact a person approved" if found.kind == "fact" else "earlier turn of this conversation"
+    """How a found text is attributed: what it is, who wrote it, its ID and
+    its date. The harness's own words: they go on a delimiter line, where
+    no stored text can put any (ADR-0024, decision 102)."""
+    if found.kind == "fact":
+        what = "fact a person approved"
+    elif found.role == "person":
+        what = "earlier turn of this conversation, SAID BY THE PERSON"
+    elif found.role == "assistant":
+        what = "earlier turn of this conversation, WRITTEN BY THE ASSISTANT (a model)"
+    else:
+        what = "earlier turn of this conversation"
     return f"{what}, {found.id}, {found.when:%Y-%m-%d}"
 
 

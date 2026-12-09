@@ -278,8 +278,14 @@ OLDEST_READABLE_VERSION = 7
 # of the operator view names one of them. A look at a version 21 database
 # finds no fact, no summary, no hand-off and no local-only mark, which is
 # true of it: nothing could store one before the tables existed.
+# Version 22 is read as it is too (ADR-0024, slice 4, decision 95).
+# Migration 23 added two columns (the anchor of a summary mark, the role of
+# a recalled piece: both in the assistant's tables) and no table. The statements that name them
+# are run only by ``vanthor chat``, whose store migrates before it reads. A
+# look at a version 22 database finds every recalled piece without a role
+# and every summary mark without an anchor, which is true of it.
 READABLE_VERSIONS: frozenset[int] = frozenset(
-    {7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22}
+    {7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23}
 )
 # The schema version from which a task can have been delegated.
 DELEGATION_VERSION = 11

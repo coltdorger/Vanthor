@@ -70,7 +70,9 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
         pin = actions.add_parser(name, help=text)
         pin.add_argument("id", metavar="ID")
     forget = actions.add_parser(
-        "forget", help="delete one fact or summary, or everything of one conversation"
+        "forget",
+        help="delete one fact, or one summary with the recalled pieces of its turns, or "
+        "everything of one conversation",
     )
     forget.add_argument("id", metavar="ID", nargs="?")
     forget.add_argument(
@@ -351,9 +353,21 @@ def _forget(
         store = open_assistant(settings)
         if is_fact:
             store.forget_fact(scope, args.id, actor=security.actor())
+            print(terminal_safe(f"Deleted {args.id}. The rows are gone."), file=out)
         else:
-            store.forget_summary(scope, args.id, actor=security.actor())
-        print(terminal_safe(f"Deleted {args.id}. The rows are gone."), file=out)
+            # What the assistant made of those turns goes together: a
+            # summary that is deleted while the same turns can still be
+            # found word for word would not be forgotten (decision 101).
+            pieces = store.forget_summary(scope, args.id, actor=security.actor()) or 0
+            print(
+                terminal_safe(
+                    f"Deleted {args.id} and the {pieces} recalled piece(s) of the turns it "
+                    "covered, with their embeddings. The rows are gone. The turns themselves "
+                    "stay in the conversation and are not summarised again: `vanthor memory "
+                    "forget --session NAME` deletes a conversation."
+                ),
+                file=out,
+            )
         print(CANT_REACH, file=out)
         return EXIT_OK
     session: str = args.session

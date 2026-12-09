@@ -21,10 +21,10 @@ is one stored session called `assistant`, and the next `vanthor chat` continues 
 |---|---|
 | `--session NAME` | Another conversation, with its own turns and its own recall. Facts are shared by the workspace |
 | `--new` | Start a new conversation under a generated name (not with `--session`). The old one is untouched |
-| `--no-save` | Nothing of this conversation is stored: no turn, no summary. It lives in the process |
+| `--no-save` | No turn, summary or recall of this conversation is stored: it lives in the process. A fact you approve or type with `/remember`, and a hand-off, are still stored |
 | `--no-memory` | Send only the recent turns that fit: no notes, no summaries, nothing found again |
 | `--no-tools` | The assistant only talks |
-| `--deny-tool NAME` | Take away `remember` or `hand_off` for this conversation |
+| `--deny-tool NAME` | Take away a tool for this conversation: `remember`, `hand_off`, a built-in tool or a plugin's |
 | `--context-chars N` | The most one turn sends (default 48,000, or `VANTHOR_CHAT_CONTEXT_CHARS`) |
 | `--no-stream` | Print each answer when it is complete |
 | `--provider`, `--model` | Override `VANTHOR_CHAT_PROVIDER` and `VANTHOR_CHAT_MODEL` for this conversation |
@@ -82,7 +82,7 @@ uv run vanthor memory search "the dentist"     # what a line would bring back, a
 uv run vanthor memory edit ID --from FILE      # replace a fact or a summary with your text
 uv run vanthor memory pin ID                   # send a fact with every turn
 uv run vanthor memory unpin ID
-uv run vanthor memory forget ID                # delete one fact or summary
+uv run vanthor memory forget ID                # delete one fact, or one summary with the recalled pieces of its turns
 uv run vanthor memory forget --session NAME    # delete a conversation and all made from it
 uv run vanthor memory export --to FILE         # everything, as JSON, to a new file
 ```
@@ -92,8 +92,10 @@ the database file's free pages, or whatever a model's host kept of turns it was 
 sent. The command says so each time.
 
 If you delete or rewind the session with `vanthor sessions` instead, the summaries stay
-behind. Chat notices, says so and does not send them. `memory forget --session` removes
-them.
+behind. Chat notices (it remembers which message its summaries end at, not only how
+many there were), says so at every start, sends none of them and makes no new summary
+until you remove them. `memory forget --session` removes them, and it also deletes the
+turns stored at that moment.
 
 ## Handing work to an agent
 

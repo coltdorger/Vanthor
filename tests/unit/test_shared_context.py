@@ -1086,7 +1086,7 @@ def test_the_outcome_takes_a_digest_and_nothing_that_is_not_one():
 def test_a_look_at_a_version_13_database_reads_it_as_it_is_and_changes_nothing(
     db, monkeypatch, clock
 ):
-    assert LATEST_VERSION == 22 and 13 in READABLE_VERSIONS
+    assert LATEST_VERSION == 23 and 13 in READABLE_VERSIONS
     with monkeypatch.context() as patch:
         patch.setattr("vanthor.memory.sqlite.MIGRATIONS", MIGRATIONS[:13])
         patch.setattr("vanthor.memory.sqlite.LATEST_VERSION", 13)

@@ -36,6 +36,7 @@ nothing runs.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import uuid
@@ -49,6 +50,7 @@ from typing import Protocol, TextIO
 from vanthor.agents.assistant import (
     HandOffRefused,
     HandOffTarget,
+    Queued,
     as_shown,
     hand_off_tool,
     remember_tool,
@@ -60,7 +62,15 @@ from vanthor.agents.external import (
 )
 from vanthor.cli import chat_eval, locality, security
 from vanthor.cli import sessions as sessions_cli
-from vanthor.cli.approval import ConsoleApprover, confirm, is_interactive
+from vanthor.cli.approval import (
+    ConsoleApprover,
+    SharedInput,
+    confirm,
+    discard_pending_input,
+    input_waiting,
+    is_interactive,
+    is_yes,
+)
 from vanthor.cli.interrupt import InterruptHandler, handling_interrupts
 from vanthor.cli.knowledge import build_embedder
 from vanthor.cli.worker import RunParts, RunUnavailable, open_store, read_store
@@ -73,6 +83,7 @@ from vanthor.context.assistant import (
     SummaryContextBuilder,
     fit_layers,
     summary_objective,
+    unlabelled,
 )
 from vanthor.context.budget import ContextBudget, fit_to_budget
 from vanthor.core.errors import ConfigurationError, StorageError, VanthorError
@@ -97,6 +108,7 @@ from vanthor.memory.assistant import (
     Inventory,
     LayerCaps,
     NewPiece,
+    PieceRole,
     Summary,
     caps_for,
 )
@@ -119,7 +131,7 @@ from vanthor.observability.events import Event, EventBus, EventType, render, ter
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import CancellationToken, Execution, ExecutionLimits
 from vanthor.security.assistant import AssistantPolicy
-from vanthor.security.policy import Approver
+from vanthor.security.policy import ApprovalRequest, ApprovalResponse, Approver
 from vanthor.security.secrets import redactor
 from vanthor.tools.base import Tool
 from vanthor.tools.registry import ToolRegistry
@@ -133,6 +145,14 @@ MIN_TURN_SECONDS = 300.0
 RECALL_TOP_K = 8
 MAX_STATUS_WAITING = 8
 ANSWER_TAG = "VANTHOR: "
+# In front of every line of an answer after its first. An answer is a
+# model's text on the person's screen: without this, a line of it could be
+# drawn in column 0 as the harness's own lines are (`you> `, an approval
+# question), and only the harness writes there (decision 103).
+ANSWER_GUTTER = "       | "
+# How often one tool may be declined in one turn before the harness stops
+# asking the person about it for that turn (decision 106).
+MAX_DECLINES_PER_TOOL = 1
 HELP = """\
   /help            this list
   /context [LINE]  what the next turn would send: each layer, its size, where each piece is from
@@ -183,8 +203,9 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     chat.add_argument(
         "--no-save",
         action="store_true",
-        help="store nothing of this conversation: no turn, no summary, no recall. It is "
-        "still sent to the model",
+        help="store no turn, no summary and no recall of this conversation. It is still "
+        "sent to the model, and what you say yes to is still stored: a fact you approve "
+        "or type with /remember, and a hand-off (its task and its record)",
     )
     chat.add_argument(
         "--no-memory",
@@ -198,7 +219,8 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
         action="append",
         default=[],
         metavar="NAME",
-        help="remove a tool for this conversation (repeatable)",
+        help="remove a tool for this conversation: remember, hand_off, a built-in tool or "
+        "a plugin's (repeatable)",
     )
     chat.add_argument(
         "--provider",
@@ -539,6 +561,7 @@ class ChatSink:
         self._live = live
         self._text = ""
         self._open = False
+        self._new_line = False
 
     def handle(self, event: Event) -> None:
         if event.type is EventType.MODEL_INVOKED:
@@ -564,14 +587,27 @@ class ChatSink:
         if not self._open:
             self._out.write(ANSWER_TAG)
             self._open = True
+            self._new_line = False
         self._text += text
-        self._out.write(terminal_safe(text, keep="\n\t"))
+        # Piece by piece, and a piece may end anywhere: the gutter of a
+        # line is written with the line's first character, whichever piece
+        # brings it.
+        for index, part in enumerate(terminal_safe(text, keep="\n\t").split("\n")):
+            if index:
+                self._out.write("\n")
+                self._new_line = True
+            if part:
+                if self._new_line:
+                    self._out.write(ANSWER_GUTTER)
+                    self._new_line = False
+                self._out.write(part)
         self._out.flush()
 
     def _close(self) -> None:
         if self._open:
             print(file=self._out)
             self._open = False
+            self._new_line = False
 
     def shown(self, execution: Execution) -> None:
         """Print the outcome, unless the answer is already on the screen."""
@@ -579,10 +615,7 @@ class ChatSink:
         self._close()
         if execution.succeeded:
             if not streamed:
-                print(
-                    f"{ANSWER_TAG}{terminal_safe(execution.result or '', keep='\n\t')}",
-                    file=self._out,
-                )
+                print(f"{ANSWER_TAG}{guttered(execution.result or '')}", file=self._out)
             return
         print(
             terminal_safe(
@@ -591,6 +624,55 @@ class ChatSink:
             ),
             file=self._err,
         )
+
+
+def guttered(text: str) -> str:
+    """A model's text as an answer is printed: made safe for a terminal,
+    and every line after the first behind :data:`ANSWER_GUTTER`."""
+    first, *rest = terminal_safe(text, keep="\n\t").split("\n")
+    return "\n".join([first, *(f"{ANSWER_GUTTER}{line}" if line else "" for line in rest)])
+
+
+class TurnApprover:
+    """The approver of one turn: the conversation's, and a memory of what
+    was declined in this turn.
+
+    A model that is told "a human declined this tool call" may simply ask
+    again, and a person asked the same thing five times says yes to be rid
+    of it. After :data:`MAX_DECLINES_PER_TOOL` no for a tool in one turn,
+    a further call of that tool is declined without a question, and the
+    person is told so in one line (ADR-0024, decision 106).
+    """
+
+    def __init__(self, inner: Approver, say: Callable[[str], None]) -> None:
+        self._inner = inner
+        self._say = say
+        self._declined: dict[str, int] = {}
+
+    async def request(self, request: ApprovalRequest) -> ApprovalResponse:
+        name = request.tool_name
+        if self._declined.get(name, 0) >= MAX_DECLINES_PER_TOOL:
+            self._say(
+                f"[APPROVAL] The model asked for {name} again. You already said no to it "
+                "for this message: declined without asking."
+            )
+            return ApprovalResponse(approved=False, method="declined_this_turn")
+        answer = await self._inner.request(request)
+        if isinstance(answer, bool):
+            answer = ApprovalResponse(approved=answer)
+        if not answer.approved:
+            self._declined[name] = self._declined.get(name, 0) + 1
+        return answer
+
+
+def message_anchor(item: StoredMessage) -> str:
+    """What identifies one stored message of a session: a digest of its
+    position, the run that wrote it and when. No text of it. Two sessions
+    of one name (one deleted, one begun later) and a session before and
+    after a rewind have different messages at a position, and so different
+    anchors (ADR-0024, decision 95)."""
+    identity = f"{item.position}\n{item.execution_id}\n{item.created_at.isoformat()}"
+    return hashlib.sha256(identity.encode()).hexdigest()
 
 
 @dataclass
@@ -622,6 +704,7 @@ class Conversation:
         parts: RunParts,
         session_id: str,
         sessions: SessionStore | EphemeralSessions,
+        stored_sessions: SessionStore | None = None,
         store: SQLiteAssistantStore,
         save: bool,
         memory: bool,
@@ -640,6 +723,9 @@ class Conversation:
         self.parts = parts
         self.session_id = session_id
         self.sessions = sessions
+        # The session as it is stored: what summaries and recalled pieces
+        # were made of. The same store, except in a --no-save conversation.
+        self.stored_sessions: SessionStore | EphemeralSessions = stored_sessions or sessions
         self.store = store
         self.save = save
         self.memory = memory
@@ -686,7 +772,8 @@ class Conversation:
         saving = (
             f"turns are stored in {self._path()}"
             if self.save
-            else "--no-save: no turn, summary or recall of this conversation is stored"
+            else "--no-save: no turn, summary or recall of this conversation is stored. A "
+            "fact or a hand-off you say yes to still is"
         )
         self.say(f"[CHAT] Conversation {self.session_id} for {self.scope}: {saving}.")
         self.say(
@@ -701,6 +788,16 @@ class Conversation:
             self.say(f"[MEMORY] {self.inventory_line()}")
         if self.stream and not isinstance(self.parts.provider, StreamingModelProvider):
             self.say(f"[CHAT] Provider {provider} can't stream: answers arrive whole.")
+        if self.denied:
+            known = set(self.parts.registry.names()) | (CHAT_TOOLS if self.tools else set())
+            self.say(
+                "[CHAT] --deny-tool: not in this conversation: "
+                + ", ".join(
+                    name if name in known else f"{name} (no tool of that name here)"
+                    for name in sorted(self.denied)
+                )
+                + "."
+            )
         names = self._tool_names()
         if names:
             targets = self._targets()
@@ -731,21 +828,54 @@ class Conversation:
             f"summary(ies){covering}, {found.pieces} piece(s) of older turns searchable {how}"
         )
 
+    def _mark_is_stale(self) -> bool:
+        """Whether what was summarised is not what is stored any more.
+
+        The mark of a session says how far it is summarised and carries the
+        anchor of the last message a summary covers. It is this session's
+        only while that very message is still at that position. A session
+        that was deleted and begun again, or rewound and continued, has
+        another message there (or none), and then every summary and
+        recalled piece describes a conversation that no longer exists,
+        however long the new one has grown since. Counting messages can't
+        tell that: the count passes the old mark again (decision 95)."""
+        through, anchor = self.store.summary_mark(self.scope, self.session_id)
+        if through == 0:
+            return False
+        stored = self.stored_sessions.load_messages(self.scope, self.session_id)
+        last = next((item for item in stored if item.position == through - 1), None)
+        if last is None:
+            return True
+        # A mark without an anchor was written before anchors existed: it
+        # is held to the count alone, which is what there is.
+        return bool(anchor) and message_anchor(last) != anchor
+
     def check_stale(self) -> None:
         """Summaries of turns that are not in the session any more (it was
         deleted or rewound with ``vanthor sessions``) describe a
-        conversation that no longer exists: they are not sent."""
-        if not self.memory:
+        conversation that no longer exists: they are not sent, and nothing
+        is summarised on top of them. It stays so until a person removes
+        them: the harness never decides by itself that a memory is to be
+        thrown away."""
+        if not self.memory or not self._mark_is_stale():
             return
-        through = self.store.summarised_through(self.scope, self.session_id)
-        count = len(self.sessions.load_messages(self.scope, self.session_id))
-        if through > count:
-            self._stale = True
+        self._stale = True
+        if not self.save:
+            # Nothing of this conversation is stored, so nothing here is
+            # to be repaired, and the command that repairs deletes turns.
             self.say(
-                f"[MEMORY] Summaries and recalled turns of {self.session_id} cover turns "
-                "that are no longer in the session. They are not used. `vanthor memory "
-                f"forget --session {self.session_id}` removes them."
+                f"[MEMORY] The summaries and recalled turns of {self.session_id} do not "
+                "match the stored conversation. They are not used here."
             )
+            return
+        self.say(
+            f"[MEMORY] The summaries and recalled turns of {self.session_id} were made of "
+            "turns that are no longer in the session (it was deleted or rewound). They are "
+            "not used, and no new summary is made, until they are removed: older turns "
+            "that no longer fit are simply not sent. `vanthor memory forget --session "
+            f"{self.session_id}` removes them, and it also deletes the turns that are "
+            "stored now."
+        )
 
     # ---------------------------------------------------------------- tools
     def _tool_names(self) -> set[str]:
@@ -773,9 +903,16 @@ class Conversation:
                 targets[target.name] = HandOffTarget(target.name, role=agent.config.description)
         return targets
 
-    def _enqueue(self, agent: str, objective: str) -> str:
+    def _enqueue(self, agent: str, objective: str) -> Queued:
         """Queue one ordinary task for ``agent``, after a person's yes.
-        Everything is read again now: the list, and the agent."""
+        Everything is read again now: the list, and the agent.
+
+        Two writes, in two stores: the task, then the row that ties it to
+        this conversation. They fail apart. When the first fails nothing
+        was handed off. When only the second fails a task *is* queued, and
+        saying "nothing was handed off" would be false and would invite a
+        second one: the person and the model are told the task's ID and
+        that its answer will not come back here (decision 97)."""
         scope, actor = self.scope, security.actor()
         if all(t.name != agent or t.kind != "agent" for t in self.store.list_targets(scope)):
             raise HandOffRefused(f"nothing was handed off: {agent} is no longer allowed")
@@ -787,6 +924,9 @@ class Conversation:
                     f"nothing was handed off: agent {agent} is gone or switched off"
                 )
             task = queue.enqueue(scope, agent, objective, actor=actor)
+        except StorageError as exc:
+            raise HandOffRefused(f"nothing was handed off: {exc.message}") from exc
+        try:
             self.store.record_handoff(
                 scope,
                 self.session_id,
@@ -796,10 +936,30 @@ class Conversation:
                 actor=actor,
             )
         except StorageError as exc:
-            raise HandOffRefused(f"nothing was handed off: {exc.message}") from exc
-        return task.id
+            self.say(
+                f"[HANDOFF] Queued as {task.id} for {agent}, but not tied to this "
+                f"conversation ({exc.message}): its answer will not be reported here. "
+                f"`vanthor agents task {task.id}` shows it, `vanthor agents cancel "
+                f"{task.id}` takes it out of the queue."
+            )
+            return Queued(task.id, tied=False)
+        return Queued(task.id)
 
     def _record_dispatch(self, request: DispatchRequest, note: str) -> str:
+        # After the person's yes, everything is read again, as for an agent
+        # of the queue: the list, and the mark that keeps a workspace's
+        # content on this machine. A question can stay on the screen for
+        # minutes, and `chat disallow` may have been typed meanwhile.
+        if all(
+            target.name != request.kind or target.kind != "external"
+            for target in self.store.list_targets(self.scope)
+        ):
+            raise HandOffRefused(f"nothing was handed off: {request.kind} is no longer allowed")
+        if locality.is_local_only(self.settings):
+            raise HandOffRefused(
+                "nothing was handed off: this workspace is marked local-only, and an "
+                "external agent is not on this machine"
+            )
         recorded = self.store.record_dispatch(
             self.scope,
             self.session_id,
@@ -837,7 +997,9 @@ class Conversation:
         registry = ToolRegistry()
         for name in self.parts.registry.names():
             tool = self.parts.registry.get(name)
-            if tool is not None:
+            # --deny-tool takes any tool out of the turn: the model is not
+            # shown it, and the policy denies it too (decision 96).
+            if tool is not None and name not in self.denied:
                 registry.register(tool)
         names = self._tool_names()
         built: list[Tool] = []
@@ -1011,7 +1173,7 @@ class Conversation:
             provider=self.parts.provider,
             registry=registry,
             policy=policy,
-            approver=self.approver,
+            approver=TurnApprover(self.approver, self.say),
             audit=self.parts.audit,
             audit_key=self.parts.audit_key,
             model=self.parts.model,
@@ -1071,6 +1233,11 @@ class Conversation:
         that no longer fit, when there are enough of them."""
         self._embed_facts()
         if not (self.memory and self.save) or self._stale or self._summary_failed:
+            return
+        if self._mark_is_stale():
+            # Another command rewound or deleted the session while this
+            # conversation was open.
+            self.check_stale()
             return
         try:
             self._summarise()
@@ -1158,30 +1325,39 @@ class Conversation:
         out_of_view = stored[: len(stored) - len(kept)]
         through = self.store.summarised_through(self.scope, self.session_id)
         turns = _turns([item for item in out_of_view if item.position >= through])
-        waiting = sum(len(text) for _first, _last, text in turns)
+        waiting = sum(len(turn.text) for turn in turns)
         if not turns or waiting < max(room // 4, 1_000):
             return
-        taken: list[tuple[StoredMessage, StoredMessage, str]] = []
+        taken: list[_Turn] = []
         size = 0
         for turn in turns:
-            if taken and size + len(turn[2]) > MAX_SUMMARY_INPUT_CHARS:
+            if taken and size + len(turn.text) > MAX_SUMMARY_INPUT_CHARS:
                 break
             taken.append(turn)
-            size += len(turn[2])
-        first, last = taken[0][0], taken[-1][1]
+            size += len(turn.text)
+        first, last = taken[0].first, taken[-1].last
         self.say(
             f"[MEMORY] Summarising {len(taken)} older turn(s) "
             f"({first.created_at:%Y-%m-%d} to {last.created_at:%Y-%m-%d}) with the chat "
             "model. The turns themselves stay stored."
         )
-        transcript = "\n\n".join(text for _first, _last, text in taken)[:MAX_SUMMARY_INPUT_CHARS]
+        transcript = "\n\n".join(turn.text for turn in taken)[:MAX_SUMMARY_INPUT_CHARS]
         text = self._ask_summary(transcript, "an earlier part of a conversation")
         if not text:
             raise StorageError("the model returned nothing usable")
+        # A piece is what one side said, word for word, and which side is
+        # a column beside it: no label is written into the text, so no text
+        # can carry a forged one (decision 102).
         pieces = [
-            NewPiece(position=start.position, said_at=start.created_at, text=piece)
-            for start, _end, turn_text in taken
-            for piece in chunk_text(turn_text, max_chars=MAX_PIECE_CHARS)
+            NewPiece(
+                position=turn.first.position,
+                said_at=turn.first.created_at,
+                text=piece,
+                role=role,
+            )
+            for turn in taken
+            for role, said in turn.said
+            for piece in chunk_text(said, max_chars=MAX_PIECE_CHARS)
         ]
         _summary, kept_pieces = self.store.store_summary(
             self.scope,
@@ -1193,6 +1369,7 @@ class Conversation:
             covers_to=last.created_at,
             pieces=pieces,
             actor="assistant",
+            anchor=message_anchor(last),
         )
         self._embed("turn", [(piece.id, piece.text) for piece in kept_pieces])
         self._roll_up()
@@ -1214,8 +1391,10 @@ class Conversation:
             self.store.merge_summaries(self.scope, oldest, text=text, actor="assistant")
 
     # ---------------------------------------------------------------- commands
-    def command(self, line: str) -> bool:
-        """Carry out a ``/`` command. Returns False to leave."""
+    def command(self, line: str, *, pasted: bool = False, stdin: TextIO | None = None) -> bool:
+        """Carry out a ``/`` command. Returns False to leave. ``pasted``:
+        the line did not arrive alone (other input was waiting with it), so
+        it may not be a line the person typed as a command."""
         word, _, rest = line.partition(" ")
         rest = rest.strip()
         if word in {"/quit", "/exit"}:
@@ -1231,7 +1410,7 @@ class Conversation:
             else:
                 self._show_request(self.last, "")
         elif word == "/remember":
-            self._remember(rest)
+            self._remember(rest, pasted=pasted, stdin=stdin)
         elif word == "/memory":
             self.say(f"[MEMORY] {self.inventory_line()}")
             self.say("[MEMORY] `vanthor memory list` shows each, `vanthor memory forget` deletes.")
@@ -1281,7 +1460,12 @@ class Conversation:
             f"(at least {max(caps.total - used - caps.retrieved // 2, 0)} characters)"
         )
 
-    def _remember(self, text: str) -> None:
+    def _remember(self, text: str, *, pasted: bool = False, stdin: TextIO | None = None) -> None:
+        """``/remember`` stores without a question because a person typed
+        it: the line is the approval. A line that came in with other input
+        (a paste of several lines, text typed ahead while a turn ran) was
+        perhaps never read as a command by anyone, so it is shown and asked
+        about like a model's ``remember`` (decision 106)."""
         if not text:
             self.say("[MEMORY] /remember TEXT stores TEXT. Nothing was stored.")
             return
@@ -1291,6 +1475,26 @@ class Conversation:
                 "plain characters."
             )
             return
+        if pasted:
+            self.say(
+                "[MEMORY] This /remember arrived together with other input, as a paste "
+                "does. It would store this as a fact:"
+            )
+            self.say(f"  | {text}")
+            if stdin is None:
+                self.say("[MEMORY] Nothing was stored: type the command on a line of its own.")
+                return
+            # A yes counts only if it was typed after the question: the
+            # rest of what came in with the line is thrown away.
+            discard_pending_input(stdin)
+            print("[MEMORY] Store it? [y/N] ", end="", file=self.err, flush=True)
+            try:
+                answer = stdin.readline()
+            except (OSError, ValueError):
+                answer = ""
+            if not is_yes(answer):
+                self.say("[MEMORY] Nothing was stored.")
+                return
         fact = self.store.add_fact(self.scope, text, origin="person", actor=security.actor())
         self._new_facts.append(fact.id)
         self._embed_facts()
@@ -1362,28 +1566,48 @@ def _covers(summary: Summary) -> str:
     )
 
 
-def _turns(stored: Sequence[StoredMessage]) -> list[tuple[StoredMessage, StoredMessage, str]]:
-    """``stored`` as turns: the first and the last message of each, and its
-    text as it is summarised and recalled: the person's line and the
-    assistant's words, not tool calls and not tool results."""
+@dataclass(frozen=True)
+class _Turn:
+    """One turn of a session on its way into memory. ``text`` is the turn
+    as the summarising model is shown it, with a label the harness wrote in
+    front of what each side said. ``said`` is what each side said, word for
+    word, for the recalled pieces."""
+
+    first: StoredMessage
+    last: StoredMessage
+    text: str
+    said: tuple[tuple[PieceRole, str], ...]
+
+
+def _turns(stored: Sequence[StoredMessage]) -> list[_Turn]:
+    """``stored`` as turns: the person's line and the assistant's words,
+    not tool calls and not tool results.
+
+    In the transcript the only lines that begin as a speaker's line are the
+    ones written here: such a beginning inside what somebody said is broken
+    up (:func:`unlabelled`), so an answer can't carry a line that reads as
+    the person's (decision 102)."""
     turns: list[list[StoredMessage]] = []
     for item in stored:
         if item.message.role is Role.USER or not turns:
             turns.append([])
         turns[-1].append(item)
-    found: list[tuple[StoredMessage, StoredMessage, str]] = []
+    found: list[_Turn] = []
     for turn in turns:
         lines: list[str] = []
+        said: list[tuple[PieceRole, str]] = []
         for item in turn:
             text = (item.message.text or "").strip()
             if not text:
                 continue
             if item.message.role is Role.USER:
-                lines.append(f"Person ({item.created_at:%Y-%m-%d}): {text}")
+                lines.append(f"Person ({item.created_at:%Y-%m-%d}): {unlabelled(text)}")
+                said.append(("person", text))
             elif item.message.role is Role.ASSISTANT:
-                lines.append(f"Assistant: {text}")
+                lines.append(f"Assistant: {unlabelled(text)}")
+                said.append(("assistant", text))
         if lines:
-            found.append((turn[0], turn[-1], "\n".join(lines)))
+            found.append(_Turn(turn[0], turn[-1], "\n".join(lines), tuple(said)))
     return found
 
 
@@ -1423,21 +1647,24 @@ def _converse(
     parts = open_parts(settings, err, provider=provider)
     store = open_assistant(settings)
     save = not args.no_save
-    sessions: SessionStore | EphemeralSessions = (
-        sessions_cli.open_store(settings.database_path()) if save else EphemeralSessions()
-    )
+    stored_sessions = sessions_cli.open_store(settings.database_path())
+    sessions: SessionStore | EphemeralSessions = stored_sessions if save else EphemeralSessions()
+    # One reader for the prompt and for a question inside a turn, so that a
+    # question left unanswered does not swallow the next line.
+    typed = SharedInput(stdin)
     conversation = Conversation(
         settings=settings,
         parts=parts,
         session_id=session_id,
         sessions=sessions,
+        stored_sessions=stored_sessions,
         store=store,
         save=save,
         memory=memory,
         tools=not args.no_tools,
         denied=args.deny_tool,
         stream=not args.no_stream,
-        approver=approver or ConsoleApprover(stdin=stdin, err=err),
+        approver=approver or ConsoleApprover(stdin=typed, err=err),  # type: ignore[arg-type]
         stop_check=stop_reason,
         sources=sources,
         embedder=embedder,
@@ -1450,14 +1677,15 @@ def _converse(
     interactive = is_interactive(stdin, err)
     failed = False
     while True:
+        # Input that is already there before the prompt is shown was typed
+        # ahead or pasted: nobody answered this prompt with it.
+        ahead = interactive and input_waiting(stdin)
         if interactive:
             print("you> ", end="", file=err, flush=True)
-        try:
-            raw = stdin.readline()
-        except (OSError, ValueError):
-            raw = ""
+        raw = typed.readline()
         if raw == "":
             break
+        pasted = ahead or (interactive and input_waiting(stdin))
         line = raw.strip()
         if not line:
             # An empty line is enough to hear about handed-off work.
@@ -1466,10 +1694,23 @@ def _converse(
                 conversation.say("[HANDOFF] Your next line shows the assistant these answers.")
             continue
         if line.startswith("/"):
-            if not conversation.command(line):
+            if not conversation.command(
+                line,
+                pasted=pasted,
+                stdin=typed,  # type: ignore[arg-type]
+            ):
                 break
             continue
         execution = conversation.turn(line)
+        if typed.unanswered:
+            # The turn ended while a question was still on the screen (it
+            # timed out or was cancelled). Its answer is not waited for any
+            # more, and what is typed now is not lost: it is the next line.
+            conversation.say(
+                "[CHAT] The question above was not answered before the turn ended, and it "
+                "is closed: nothing was approved. What you type now is a new line to the "
+                "assistant, not an answer to it."
+            )
         failed = not execution.succeeded
         if execution.error_code == "session_conflict":
             conversation.say(

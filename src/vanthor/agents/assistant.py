@@ -42,6 +42,7 @@ from vanthor.memory.assistant import (
     MAX_HANDOFFS_PER_TURN,
     MAX_OPEN_HANDOFFS,
     REMEMBER_TOOL,
+    drawn,
 )
 from vanthor.memory.store import IDENTIFIER_PATTERN
 from vanthor.tools.base import RiskLevel, Tool, ToolContext
@@ -88,10 +89,24 @@ class HandOffArguments(BaseModel):
     )
 
 
-def as_shown(text: str) -> bool:
+def as_shown(text: str, *, lines: bool = False) -> bool:
     """Whether a terminal draws every character of ``text``: what a person
-    approved on a screen is then exactly what is stored."""
-    return all(ch.isprintable() for ch in text)
+    approved on a screen is then exactly what is stored. A character that
+    is printable and draws nothing (the Braille blank, a Hangul filler, a
+    variation selector) is refused like a control character: a run of them
+    is text a person said yes to without seeing it (decision 99).
+    ``lines``: line feed and tab are allowed, as in an objective."""
+    return drawn(text, lines=lines)
+
+
+@dataclass(frozen=True, slots=True)
+class Queued:
+    """What queueing a hand-off came to. ``tied`` False: the task is in the
+    queue and will run, and the row that ties it to this conversation could
+    not be written, so its answer will not be reported here."""
+
+    task_id: str
+    tied: bool = True
 
 
 def remember_tool(store: Callable[[str], str], *, clean: Callable[[str], str]) -> Tool:
@@ -157,7 +172,7 @@ def _description(targets: Mapping[str, HandOffTarget]) -> str:
 def hand_off_tool(
     targets: Mapping[str, HandOffTarget],
     *,
-    enqueue: Callable[[str, str], str],
+    enqueue: Callable[[str, str], Queued],
     bridges: Mapping[str, ExternalAgentBridge],
     open_count: Callable[[], int],
     clean: Callable[[str], str],
@@ -167,7 +182,8 @@ def hand_off_tool(
     ``targets`` is the list a person allowed, as it is stored now.
     ``enqueue`` queues one ordinary task for a stored agent (the function
     ``agents enqueue`` uses, with the account of the person at the
-    terminal) and returns its ID. ``bridges`` is how an external kind is
+    terminal) and returns its ID, and whether it is tied to the
+    conversation. ``bridges`` is how an external kind is
     reached: in v0.8, fakes. ``open_count`` is how many handed-off tasks of
     this session are not over.
     """
@@ -186,7 +202,7 @@ def hand_off_tool(
                 f"nothing was handed off: at most {MAX_HANDOFFS_PER_TURN} hand-off per message"
             )
         objective = arguments.objective
-        if not objective.strip() or not all(ch.isprintable() or ch in "\n\t" for ch in objective):
+        if not objective.strip() or not as_shown(objective, lines=True):
             raise HandOffRefused(
                 "nothing was handed off: the objective is empty or has a character a "
                 "terminal does not show"
@@ -217,11 +233,26 @@ def hand_off_tool(
                 "conversation are not over yet"
             )
         handed += 1
-        task_id = enqueue(target.name, objective)
+        queued = enqueue(target.name, objective)
+        if not queued.tied:
+            # The truth, whichever half failed: a model told "nothing was
+            # handed off" would hand the same work off a second time.
+            return {
+                "handed_off": True,
+                "agent": target.name,
+                "task": queued.task_id,
+                "reported_here": False,
+                "note": (
+                    f"The task is queued as {queued.task_id} and will run, but it could "
+                    "not be tied to this conversation: its answer will NOT be reported "
+                    "here. Do not hand it off again. Tell the person the task's ID and "
+                    "that `vanthor agents task ID` shows how it stands."
+                ),
+            }
         return {
             "handed_off": True,
             "agent": target.name,
-            "task": task_id,
+            "task": queued.task_id,
             "note": (
                 "The task is queued. The worker runs it later, and its answer is reported "
                 "in a later turn of this conversation: it is not available now."

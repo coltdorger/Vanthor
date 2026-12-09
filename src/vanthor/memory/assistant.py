@@ -37,6 +37,7 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from vanthor.memory.proposals import shown_as_stored
 from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
 
 # The session ``vanthor chat`` opens when it is given no other: one
@@ -92,6 +93,9 @@ CHAT_TOOLS: frozenset[str] = frozenset({REMEMBER_TOOL, HAND_OFF_TOOL})
 EXTERNAL_KINDS: tuple[str, ...] = ("claude_code", "cursor", "grok")
 
 FactOrigin = Literal["person", "model"]
+# Who wrote a recalled piece. "": a piece stored before pieces had a role
+# (a whole turn, with its labels inside the text).
+PieceRole = Literal["", "person", "assistant"]
 TargetKind = Literal["agent", "external"]
 
 _WORD = re.compile(r"\w+", re.UNICODE)
@@ -139,7 +143,10 @@ class Summary(_Frozen):
 
 
 class Piece(_Frozen):
-    """An old turn of one session (or a part of one), word for word."""
+    """What one side said in an old turn of one session (or a part of it),
+    word for word. ``role`` is who: the harness's own fact, kept beside the
+    text and never inside it, so nothing in a text can claim another
+    speaker (decision 102)."""
 
     id: str = Field(pattern=IDENTIFIER_PATTERN)
     session_id: str = Field(pattern=IDENTIFIER_PATTERN)
@@ -147,12 +154,14 @@ class Piece(_Frozen):
     position: int = Field(ge=0)
     said_at: datetime
     text: str = Field(min_length=1, max_length=MAX_PIECE_CHARS)
+    role: PieceRole = ""
 
 
 class NewPiece(_Frozen):
     position: int = Field(ge=0)
     said_at: datetime
     text: str = Field(min_length=1, max_length=MAX_PIECE_CHARS)
+    role: PieceRole = ""
 
 
 class Found(_Frozen):
@@ -165,6 +174,9 @@ class Found(_Frozen):
     score: float
     lexical_rank: int | None = None
     semantic_rank: int | None = None
+    # Of a recalled piece: who wrote it ("" for a fact, and for a piece
+    # stored before pieces had a role).
+    role: PieceRole = ""
 
 
 class Target(_Frozen):
@@ -240,6 +252,21 @@ def caps_for(total: int) -> LayerCaps:
         reports=math.floor(REPORTS_CAP * share),
         status=math.floor(STATUS_CAP * share),
     )
+
+
+def drawn(text: str, *, lines: bool = False) -> bool:
+    """Whether a terminal draws every character of ``text``, so that what a
+    person approved on a screen is exactly what is stored or handed on.
+
+    The rule a proposal of knowledge is held to
+    (:func:`vanthor.memory.proposals.shown_as_stored`): nothing Python does
+    not call printable, none of the printable blanks (the Braille blank,
+    the Hangul fillers), nothing that is never drawn. ``lines``: line feed
+    and tab are allowed, as in an objective. A fact is one line.
+    """
+    if not lines and ("\n" in text or "\t" in text):
+        return False
+    return shown_as_stored(text)
 
 
 def words_of(text: str) -> list[str]:
@@ -335,9 +362,11 @@ __all__ = [
     "LayerCaps",
     "NewPiece",
     "Piece",
+    "PieceRole",
     "Summary",
     "Target",
     "caps_for",
+    "drawn",
     "rank_by_words",
     "words_of",
 ]
