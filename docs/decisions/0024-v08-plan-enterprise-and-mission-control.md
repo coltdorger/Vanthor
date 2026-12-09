@@ -2695,6 +2695,29 @@ not of VANTHOR, and the same for every program on it: the person who chose that 
 chose that. The certificate check itself is unchanged (`ssl.create_default_context()`,
 which honours `SSL_CERT_FILE`).
 
+*After the independent review (same day).* Two medium findings, both real and fixed:
+
+- **The proxy's validation quoted what was written.** `urlsplit` was outside the `try`,
+  and its own errors quote the address ("netloc '...' contains invalid characters",
+  "'...' does not appear to be an IPv4 or IPv6 address"); the provider chained them with
+  `from exc`. Now parsed and read like `normalize_base_url`: one fixed message, raised
+  after the `except`, nothing chained. The port must be 1 to 65535, and the host an IP
+  address or plain ASCII labels.
+- **Through a proxy the connect bound (decision 39) did not hold.** `connect()` also reads
+  the answer to `CONNECT` and does the TLS handshake, and the response class bound to the
+  *whole* deadline set the socket's timeout for both: a silent proxy held a worker for up
+  to the full timeout, and the message said "within 0.5s". Until connected, the class is
+  now bound to the connect bound. A test with a silent proxy and one that answers then
+  says nothing holds it.
+
+And three small ones: a 5xx (or 429) answer to `CONNECT` is retryable like the same
+status from a host, 407 says the proxy wants a login VANTHOR does not send; every failure
+before the tunnel exists names the proxy and says nothing was sent; and the tests now
+check that no failure has anything chained, a streamed call through the tunnel, and that
+a named proxy wins over `HTTPS_PROXY`. *Left as it is*: a call abandoned while the tunnel
+is being opened still holds its worker thread until the connect bound, because the socket
+is registered only once connected; the bound is short.
+
 *What else the first try found.* OpenRouter's answer to a key whose account has no credit
 is `HTTP 402` ("Insufficient credits"). The adapter reported it with the host's text and
 did not retry it; nothing in `_status_error` names 402, and nothing needs to.

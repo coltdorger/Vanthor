@@ -259,15 +259,21 @@ def normalize_proxy_url(url: str) -> str:
     secret in a file that holds none), no path, query or fragment, and a
     port is required: a proxy has no usual one to guess.
     """
-    parts = urlsplit(url.strip())
     try:
-        port = parts.port
-    except ValueError as exc:
-        raise ValueError("proxy must be written http://HOST:PORT") from exc
+        parts = urlsplit(url.strip())
+        port = parts.port  # reading .port is what validates it
+    except ValueError:
+        port = None
+        parts = None
+    # Raised out here and without the parser's own words: those quote part
+    # of what was written (decision 50), and what was written can be a key.
+    if parts is None or port is None:
+        raise ValueError("proxy must be written http://HOST:PORT")
+    host = parts.hostname or ""
     if (
         parts.scheme != "http"
-        or not parts.hostname
-        or port is None
+        or not 1 <= port <= 65535
+        or not _proxy_host_ok(host)
         or parts.username is not None
         or parts.password is not None
         or parts.path not in ("", "/")
@@ -277,8 +283,23 @@ def normalize_proxy_url(url: str) -> str:
         raise ValueError(
             "proxy must be written http://HOST:PORT, with no user name, password or path"
         )
-    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
-    return f"{parts.scheme}://{host}:{port}"
+    shown = f"[{host}]" if ":" in host else host
+    return f"{parts.scheme}://{shown}:{port}"
+
+
+_HOST_LABEL = re.compile(r"(?!-)[a-z0-9-]{1,63}(?<!-)")
+
+
+def _proxy_host_ok(host: str) -> bool:
+    """An IP address, or a host name of plain ASCII labels."""
+    try:
+        ipaddress.ip_address(host.split("%")[0])
+    except ValueError:
+        pass
+    else:
+        return True
+    labels = host.split(".")
+    return len(host) <= 253 and all(_HOST_LABEL.fullmatch(label) for label in labels)
 
 
 def endpoint_of(provider: str) -> str | None:
@@ -410,8 +431,14 @@ class OpenAICompatProvider:
         if proxy is not None:
             try:
                 proxy_parts = urlsplit(normalize_proxy_url(proxy))
-            except ValueError as exc:
-                raise ConfigurationError(f"invalid proxy for {self._name}: {exc}") from exc
+            except ValueError:
+                proxy_parts = None
+            if proxy_parts is None:
+                # Out here, so that nothing is chained to it (decision 52).
+                raise ConfigurationError(
+                    f"invalid proxy for {self._name}: it must be written http://HOST:PORT, "
+                    "with no user name, password or path"
+                )
             if self._local or parts.scheme != "https":
                 raise ConfigurationError(
                     f"a proxy is only used for an https:// endpoint on another machine "
@@ -512,7 +539,13 @@ class OpenAICompatProvider:
             )
         else:
             connection = http.client.HTTPConnection(self._host, self._port, timeout=connecting)
-        connection.response_class = timed_response_class(deadline)
+        # Through a proxy, connect() also reads the answer to CONNECT and
+        # does the TLS handshake, with this class and the timeout it leaves
+        # on the socket: so until connected it is bound to the connect bound,
+        # not to the whole deadline (decision 39).
+        connection.response_class = timed_response_class(
+            min(deadline, time.monotonic() + connecting)
+        )
         headers = {
             "Content-Type": "application/json",
             "Accept": accept,
@@ -530,6 +563,7 @@ class OpenAICompatProvider:
         try:
             connection.connect()
             connected = True
+            connection.response_class = timed_response_class(deadline)
             if not call.attach(connection.sock):
                 raise ProviderError(f"the {self._name} call was abandoned before it was sent")
             if self._local and not _is_loopback(_peer_address(connection.sock)):
@@ -673,6 +707,42 @@ class OpenAICompatProvider:
                 f"{self._name} TLS certificate verification failed for {self._base_url}",
                 retryable=False,
             )
+        if self._proxy is not None and not connected:
+            # http.client says "Tunnel connection failed: 403 Forbidden" when
+            # the proxy answers CONNECT with anything but 200. Only the
+            # status number is quoted: the rest is the proxy's own text.
+            refused = re.match(r"Tunnel connection failed: (\d{3})", str(exc))
+            if refused is not None:
+                status = int(refused.group(1))
+                why = (
+                    "the proxy could not reach the host, or gave up waiting"
+                    if status >= 500
+                    else "the proxy asks for a login, which VANTHOR does not send"
+                    if status == 407
+                    else "check that the proxy allows this host"
+                )
+                return ProviderError(
+                    f"the proxy of {self._name} refused the tunnel to {self._host} "
+                    f"(HTTP {status}): nothing was sent to the host ({why})",
+                    retryable=is_retryable_status(status),
+                )
+            if isinstance(exc, TimeoutError):
+                waited = connect_seconds(self._connect_timeout, self._timeout)
+                return ProviderError(
+                    f"no tunnel to {self._host} through the proxy of {self._name} within "
+                    f"{waited:g}s: nothing was sent to the host",
+                    retryable=True,
+                )
+            reason = (
+                "connection refused"
+                if isinstance(exc, ConnectionRefusedError)
+                else type(exc).__name__
+            )
+            return ProviderError(
+                f"cannot reach {self._host} through the proxy of {self._name} ({reason}): "
+                "nothing was sent to the host",
+                retryable=True,
+            )
         if isinstance(exc, http.client.IncompleteRead):
             return self._cut()
         if isinstance(exc, TimeoutError):
@@ -688,24 +758,6 @@ class OpenAICompatProvider:
                 retryable=True,
                 unmetered=sent,
             )
-        if self._proxy is not None and not connected:
-            # http.client says "Tunnel connection failed: 403 Forbidden" when
-            # the proxy answers CONNECT with anything but 200. Only the
-            # status number is quoted: the rest is the proxy's own text.
-            refused = re.match(r"Tunnel connection failed: (\d{3})", str(exc))
-            if refused is not None:
-                return ProviderError(
-                    f"the proxy of {self._name} refused the tunnel to {self._host} "
-                    f"(HTTP {refused.group(1)}): nothing was sent to the host. Check that "
-                    "the proxy allows this host",
-                    retryable=False,
-                )
-            if isinstance(exc, ConnectionRefusedError):
-                return ProviderError(
-                    f"cannot connect to the proxy of {self._name} (connection refused): "
-                    "nothing was sent to the host",
-                    retryable=True,
-                )
         if isinstance(exc, ConnectionRefusedError):
             return ProviderError(
                 f"cannot connect to {self._name} at {self._base_url} (connection refused)",
