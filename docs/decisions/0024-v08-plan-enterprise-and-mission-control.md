@@ -2649,6 +2649,81 @@ worst case are both counted, is kept in a new test in the order that still happe
   cost was already unknown has ended before any retry, so this is the same question
   today. It would differ only if a later change let a run continue with an unknown cost.
 
+#### 17.2 Decision 72: a proxy an endpoint names (amendment, 2026-12-09)
+
+**What happened.** The founder chose to keep the OpenRouter key in the Claude cloud
+environment and to do the first real run (part A of section 5) there, not on a laptop.
+That container reaches the internet only through an HTTP proxy (`HTTPS_PROXY`), with the
+proxy's certificate authority in `SSL_CERT_FILE`. The adapter reads no proxy variable,
+on purpose (section 17, and `tests/security/test_compat_gate.py` forbade `set_tunnel`
+outright), so the first real call failed at name lookup (`gaierror`) before anything was
+sent. Nothing was spent.
+
+**72. An endpoint may name a proxy: `"proxy": "http://HOST:PORT"`. It is never taken
+from a variable.** The adapter opens TCP to the proxy, sends `CONNECT host:443`, and
+only then starts TLS, with the host's name: `http.client`'s `set_tunnel` does exactly
+this, so the certificate and the name checked are the host's, and the proxy sees one
+`CONNECT` line and a `Host` header, never `Authorization` or the body.
+
+The rules, each held by a test (`tests/unit/test_openai_compat_proxy.py`, and the gate):
+
+- **`http://HOST:PORT` and nothing else.** No user name or password (they would be a
+  secret in a file that holds none), no path or query, and a port is required. A TLS
+  (`https://`) or SOCKS proxy is refused: not needed today. A refusal quotes nothing the
+  file's author wrote (decision 50), and a proxy that contains the endpoint's key is
+  refused without quoting it.
+- **Only for an `https://` endpoint on another machine.** A tunnel to a plain-http
+  endpoint would hand the proxy the key in the clear, and a local endpoint has no reason
+  to leave the machine (its peer check of decision 38 would see the proxy, not itself).
+- **`HTTPS_PROXY` and friends still change nothing.** A test sets all of them to a fake
+  proxy and checks it is never contacted.
+- **A refused tunnel is its own error**: "the proxy of compat_NAME refused the tunnel to
+  HOST (HTTP 403): nothing was sent to the host", not retried. It quotes only the status
+  number, not the proxy's text and not its address. A proxy that is not there is a
+  retryable connection failure that also says nothing was sent.
+- **The gate allows `set_tunnel(` exactly once**, in `gateway/openai_compat.py`, and in
+  no other adapter file.
+
+*Why a field and not the variable.* A proxy is a second party on the path of the key. A
+variable can be set by anything that starts VANTHOR (a shell profile, a service manager,
+a container image) without the person who wrote the endpoints file knowing; a field in
+that file is a choice someone made for this one endpoint. *Tradeoff*: a person behind a
+corporate proxy must write it twice, once for their tools and once here. *What it does
+not change*: a TLS-intercepting proxy, like the cloud container's, can read the traffic
+because the machine trusts its certificate authority. That is a property of the machine,
+not of VANTHOR, and the same for every program on it: the person who chose that machine
+chose that. The certificate check itself is unchanged (`ssl.create_default_context()`,
+which honours `SSL_CERT_FILE`).
+
+*After the independent review (same day).* Two medium findings, both real and fixed:
+
+- **The proxy's validation quoted what was written.** `urlsplit` was outside the `try`,
+  and its own errors quote the address ("netloc '...' contains invalid characters",
+  "'...' does not appear to be an IPv4 or IPv6 address"); the provider chained them with
+  `from exc`. Now parsed and read like `normalize_base_url`: one fixed message, raised
+  after the `except`, nothing chained. The port must be 1 to 65535, and the host an IP
+  address or plain ASCII labels.
+- **Through a proxy the connect bound (decision 39) did not hold.** `connect()` also reads
+  the answer to `CONNECT` and does the TLS handshake, and the response class bound to the
+  *whole* deadline set the socket's timeout for both: a silent proxy held a worker for up
+  to the full timeout, and the message said "within 0.5s". Until connected, the class is
+  now bound to the connect bound. A test with a silent proxy and one that answers then
+  says nothing holds it.
+
+And three small ones: a 5xx (or 429) answer to `CONNECT` is retryable like the same
+status from a host, 407 says the proxy wants a login VANTHOR does not send; every failure
+before the tunnel exists names the proxy and says nothing was sent; and the tests now
+check that no failure has anything chained, a streamed call through the tunnel, and that
+a named proxy wins over `HTTPS_PROXY`. *Left as it is*: a call abandoned while the tunnel
+is being opened still holds its worker thread until the connect bound, because the socket
+is registered only once connected; the bound is short.
+
+*What else the first try found.* OpenRouter's answer to a key whose account has no credit
+is `HTTP 402` ("Insufficient credits"). The adapter reported it with the host's text and
+did not retry it; nothing in `_status_error` names 402, and nothing needs to.
+`vanthor budget set` without a terminal (a script, an agent) changes nothing unless given
+`--yes`: correct, and now said in the runbook.
+
 ## Alternatives considered
 
 | Option | Why not |
