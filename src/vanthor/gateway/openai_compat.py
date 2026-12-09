@@ -121,7 +121,15 @@ MAX_OUTPUT_TOKENS = 131_072
 MAX_TIMEOUT_SECONDS = 600.0
 # The fields an endpoint has. A message about the file may name these and no
 # other key of it: a key the file's author invented can be a pasted secret.
-ENDPOINT_FIELDS = ("name", "base_url", "key_env", "stream", "max_output_tokens", "timeout_seconds")
+ENDPOINT_FIELDS = (
+    "name",
+    "base_url",
+    "key_env",
+    "stream",
+    "max_output_tokens",
+    "timeout_seconds",
+    "proxy",
+)
 DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 # One line of a stream. A piece of text is a few bytes, and a whole tool call
 # in one event is a few kilobytes.
@@ -179,11 +187,32 @@ class Endpoint(BaseModel):
     timeout_seconds: float | None = Field(
         default=None, gt=0, le=MAX_TIMEOUT_SECONDS, allow_inf_nan=False
     )
+    # An HTTP proxy to tunnel THIS endpoint's requests through, written
+    # ``http://HOST:PORT`` (ADR-0024, decision 72). For a machine that can
+    # reach the internet only through one, such as a cloud container. It is
+    # never taken from HTTPS_PROXY or any other variable: a proxy is a
+    # second party on the path of the key, so it is named here or not used.
+    # The request goes through a CONNECT tunnel, so the TLS session, and the
+    # certificate check, are still with the endpoint's own host.
+    proxy: str | None = None
 
     @field_validator("base_url")
     @classmethod
     def _check_base_url(cls, value: str) -> str:
         return normalize_endpoint_url(value)
+
+    @field_validator("proxy")
+    @classmethod
+    def _check_proxy(cls, value: str | None) -> str | None:
+        return None if value is None else normalize_proxy_url(value)
+
+    @model_validator(mode="after")
+    def _proxy_only_for_https(self) -> Self:
+        # A tunnel to a plain-http endpoint would hand the proxy the key in
+        # the clear, and a local endpoint has no reason to leave the machine.
+        if self.proxy is not None and (self.local or urlsplit(self.base_url).scheme != "https"):
+            raise ValueError("a proxy is only used for an https:// endpoint on another machine")
+        return self
 
     @property
     def provider(self) -> str:
@@ -221,6 +250,35 @@ def normalize_endpoint_url(url: str) -> str:
     if parts.scheme != "https" and (parts.hostname or "").lower() not in LOOPBACK_HOSTS:
         raise ValueError("base URL must use https:// (http:// is only allowed for a local host)")
     return normalized
+
+
+def normalize_proxy_url(url: str) -> str:
+    """Validate an endpoint's proxy: ``http://HOST:PORT`` and nothing else.
+
+    Raises :class:`ValueError`. No user name or password (they would be a
+    secret in a file that holds none), no path, query or fragment, and a
+    port is required: a proxy has no usual one to guess.
+    """
+    parts = urlsplit(url.strip())
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError("proxy must be written http://HOST:PORT") from exc
+    if (
+        parts.scheme != "http"
+        or not parts.hostname
+        or port is None
+        or parts.username is not None
+        or parts.password is not None
+        or parts.path not in ("", "/")
+        or parts.query
+        or parts.fragment
+    ):
+        raise ValueError(
+            "proxy must be written http://HOST:PORT, with no user name, password or path"
+        )
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    return f"{parts.scheme}://{host}:{port}"
 
 
 def endpoint_of(provider: str) -> str | None:
@@ -312,6 +370,7 @@ class OpenAICompatProvider:
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
         max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
         max_output_tokens: int | None = None,
+        proxy: str | None = None,
         id_factory: Callable[[], str] = new_tool_call_id,
     ) -> None:
         if _ENDPOINT_NAME.fullmatch(name) is None:
@@ -344,6 +403,28 @@ class OpenAICompatProvider:
         parts = urlsplit(f"{self._base_url}/chat/completions")
         self._host, self._port, self._path = parts.hostname or "", parts.port, parts.path
         self._local = self._host.lower() in LOOPBACK_HOSTS
+        # The proxy, if this endpoint names one (decision 72): connect to it
+        # and open a CONNECT tunnel to the host. Only for https, and never
+        # for a local address (the Endpoint model refuses both too).
+        self._proxy: tuple[str, int] | None = None
+        if proxy is not None:
+            try:
+                proxy_parts = urlsplit(normalize_proxy_url(proxy))
+            except ValueError as exc:
+                raise ConfigurationError(f"invalid proxy for {self._name}: {exc}") from exc
+            if self._local or parts.scheme != "https":
+                raise ConfigurationError(
+                    f"a proxy is only used for an https:// endpoint on another machine "
+                    f"({self._name})"
+                )
+            if api_key is not None and api_key.get_secret_value() in proxy:
+                # A key pasted as the proxy's host would go out in a name
+                # lookup and a CONNECT line. Not quoted.
+                raise ConfigurationError(
+                    f"the proxy of {self._name} holds the endpoint's key: a proxy is "
+                    "http://HOST:PORT. If a real key was written there, revoke it"
+                )
+            self._proxy = (proxy_parts.hostname or "", proxy_parts.port or 0)
         # Certificates are verified against the system trust store.
         self._tls = ssl.create_default_context() if parts.scheme == "https" else None
         self._api_key = api_key
@@ -416,7 +497,16 @@ class OpenAICompatProvider:
         deadline = time.monotonic() + self._timeout
         connecting = connect_seconds(self._connect_timeout, self._timeout)
         connection: http.client.HTTPConnection
-        if self._tls is not None:
+        if self._proxy is not None and self._tls is not None:
+            # TCP to the proxy, CONNECT to the host, then TLS with the host:
+            # http.client checks the host's certificate and name, not the
+            # proxy's. Nothing but the CONNECT line is sent to the proxy in
+            # the clear, and no header of ours goes with it.
+            connection = http.client.HTTPSConnection(
+                self._proxy[0], self._proxy[1], timeout=connecting, context=self._tls
+            )
+            connection.set_tunnel(self._host, self._port or 443)
+        elif self._tls is not None:
             connection = http.client.HTTPSConnection(
                 self._host, self._port, timeout=connecting, context=self._tls
             )
@@ -598,6 +688,24 @@ class OpenAICompatProvider:
                 retryable=True,
                 unmetered=sent,
             )
+        if self._proxy is not None and not connected:
+            # http.client says "Tunnel connection failed: 403 Forbidden" when
+            # the proxy answers CONNECT with anything but 200. Only the
+            # status number is quoted: the rest is the proxy's own text.
+            refused = re.match(r"Tunnel connection failed: (\d{3})", str(exc))
+            if refused is not None:
+                return ProviderError(
+                    f"the proxy of {self._name} refused the tunnel to {self._host} "
+                    f"(HTTP {refused.group(1)}): nothing was sent to the host. Check that "
+                    "the proxy allows this host",
+                    retryable=False,
+                )
+            if isinstance(exc, ConnectionRefusedError):
+                return ProviderError(
+                    f"cannot connect to the proxy of {self._name} (connection refused): "
+                    "nothing was sent to the host",
+                    retryable=True,
+                )
         if isinstance(exc, ConnectionRefusedError):
             return ProviderError(
                 f"cannot connect to {self._name} at {self._base_url} (connection refused)",
@@ -1259,4 +1367,5 @@ def build_endpoint_provider(
         ),
         connect_timeout_seconds=connect_timeout_seconds,
         max_output_tokens=endpoint.max_output_tokens,
+        proxy=endpoint.proxy,
     )
