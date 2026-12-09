@@ -37,6 +37,8 @@ from vanthor.gateway.accounting import PriceTable, load_price_table
 from vanthor.gateway.adapter_support import normalize_base_url
 from vanthor.gateway.anthropic import DEFAULT_BASE_URL as DEFAULT_ANTHROPIC_BASE_URL
 from vanthor.gateway.anthropic import normalize_anthropic_base_url
+from vanthor.gateway.bedrock import DEFAULT_REGION as DEFAULT_BEDROCK_REGION
+from vanthor.gateway.bedrock import check_region, normalize_bedrock_base_url
 from vanthor.gateway.embeddings import DEFAULT_EMBEDDING_TIMEOUT_SECONDS
 from vanthor.gateway.factory import (
     PROVIDER_NAMES_SHOWN,
@@ -66,7 +68,11 @@ PLUGIN_MODULE_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 # Settings that are read from a variable without the VANTHOR_ prefix. A
 # provider's API key keeps the name the provider's own tools and docs use, so
 # there is one variable to set and one to rotate (ADR-0014).
-UNPREFIXED_ENV = {"anthropic_api_key": "ANTHROPIC_API_KEY"}
+UNPREFIXED_ENV = {
+    "anthropic_api_key": "ANTHROPIC_API_KEY",
+    # The name AWS's own tools and docs use for a Bedrock API key.
+    "bedrock_api_key": "AWS_BEARER_TOKEN_BEDROCK",
+}
 
 
 def env_name(field_name: str) -> str:
@@ -79,7 +85,7 @@ class Settings(BaseModel):
 
     environment: Literal["development", "test", "production"] = "development"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
-    # One of the built-in words (mock, ollama, anthropic, router),
+    # One of the built-in words (mock, ollama, anthropic, bedrock, router),
     # ``compat_NAME`` for the endpoint NAME of the endpoints file (ADR-0024,
     # section 4.3), or ``route_NAME`` for the chain NAME of the routes file
     # (section 13.2). The shape is checked here. Whether the file has the
@@ -98,13 +104,22 @@ class Settings(BaseModel):
     # The override exists for tests and gateways. It must be https, except for
     # a local host, because every request carries the key.
     anthropic_base_url: str = DEFAULT_ANTHROPIC_BASE_URL
+    # Read from AWS_BEARER_TOKEN_BEDROCK: a Bedrock API key (ADR-0023). A
+    # SecretStr like the Anthropic key, with no default.
+    bedrock_api_key: SecretStr | None = None
+    # The AWS region whose Bedrock endpoint is called. A short-term key only
+    # works in the region it was made in.
+    bedrock_region: str = DEFAULT_BEDROCK_REGION
+    # Overrides the endpoint the region implies. For tests and gateways.
+    bedrock_base_url: str | None = None
     # The OpenAI-compatible endpoints: a JSON file of names and addresses,
     # and for each the NAME of the variable that holds its key. Never a key.
     # Read only when a provider or a route may name one of them.
     endpoints_file: Path | None = None
     # The most output tokens one model call may produce (``max_tokens`` on
-    # the wire). The same name, default and bounds as ADR-0023 gives it for
-    # Bedrock: one setting, defined on two branches until both are merged.
+    # the wire). One setting for every provider (ADR-0023 and ADR-0024,
+    # decision 42, defined it identically). Models whose reasoning is
+    # always on (Amazon's Ergo) spend part of it thinking.
     max_output_tokens: int = Field(default=1024, ge=1, le=131_072)
     # How long one model call may take. The execution-wide timeout_seconds
     # below still bounds the whole run.
@@ -306,6 +321,16 @@ class Settings(BaseModel):
     def _check_anthropic_base_url(cls, value: str) -> str:
         return normalize_anthropic_base_url(value)
 
+    @field_validator("bedrock_region")
+    @classmethod
+    def _check_bedrock_region(cls, value: str) -> str:
+        return check_region(value)
+
+    @field_validator("bedrock_base_url")
+    @classmethod
+    def _check_bedrock_base_url(cls, value: str | None) -> str | None:
+        return None if value is None else normalize_bedrock_base_url(value)
+
     def provider_config(self) -> ProviderConfig:
         return ProviderConfig(
             provider=self.provider,
@@ -313,6 +338,9 @@ class Settings(BaseModel):
             ollama_base_url=self.ollama_base_url,
             anthropic_api_key=self.anthropic_api_key,
             anthropic_base_url=self.anthropic_base_url,
+            bedrock_api_key=self.bedrock_api_key,
+            bedrock_region=self.bedrock_region,
+            bedrock_base_url=self.bedrock_base_url,
             timeout_seconds=self.provider_timeout_seconds,
             routes=self.routes(),
             endpoints=self.endpoints(),

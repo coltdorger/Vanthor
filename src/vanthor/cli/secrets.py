@@ -92,8 +92,12 @@ def stored_text_secrets(
         # (ADR-0024, section 4.4): one of them may have come from .env and
         # not be in the environment at all.
         found |= endpoint_keys
-        if settings.anthropic_api_key is not None:
-            found.add(settings.anthropic_api_key.get_secret_value())
+        # A provider's own key as the settings hold it, which need not be
+        # what this process's environment says now (Anthropic's, and since
+        # ADR-0023 Bedrock's).
+        for key in (settings.anthropic_api_key, settings.bedrock_api_key):
+            if key is not None:
+                found.add(key.get_secret_value())
         return frozenset(value for value in found if len(value) >= MIN_SECRET_CHARS)
 
     return values

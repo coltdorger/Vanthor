@@ -38,11 +38,12 @@ from typing import ClassVar, Self
 
 from pydantic import SecretStr
 
-from tests.contract import fake_anthropic, fake_ollama, fake_openai
+from tests.contract import fake_anthropic, fake_bedrock, fake_ollama, fake_openai
 from tests.contract.fake_http import Reply, ScriptedHttpServer, json_reply, unused_local_url
 from vanthor.core.errors import ProviderError
 from vanthor.core.messages import ToolCall
 from vanthor.gateway.anthropic import AnthropicProvider
+from vanthor.gateway.bedrock import BedrockProvider
 from vanthor.gateway.mock import (
     ArithmeticMockProvider,
     ScriptedMockProvider,
@@ -651,6 +652,101 @@ class _TextOnlyProvider:
         raise AssertionError("a request with tools was routed to a route without tool support")
 
 
+# ------------------------------------------------------------- Bedrock driver
+class BedrockDriver(ProviderDriver):
+    """The Bedrock adapter against a fake Converse API on 127.0.0.1."""
+
+    id = "bedrock"
+    failures = frozenset(Failure)
+    malformations = frozenset(Malformation)
+
+    _STATUS: ClassVar[dict[Failure, tuple[int, str]]] = {
+        Failure.RATE_LIMITED: (429, "ThrottlingException"),
+        Failure.SERVER_ERROR: (503, "ServiceUnavailableException"),
+        Failure.UNAUTHORIZED: (403, "AccessDeniedException"),
+        Failure.BAD_REQUEST: (400, "ValidationException"),
+    }
+
+    def __init__(self) -> None:
+        self._server = ScriptedHttpServer()
+        self._provider: BedrockProvider | None = None
+        self._calls = 0
+
+    def _build(self, base_url: str, timeout_seconds: float = 5) -> BedrockProvider:
+        return BedrockProvider(
+            api_key=SecretStr(fake_bedrock.FAKE_API_KEY),
+            base_url=base_url,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def __enter__(self) -> Self:
+        self._server.__enter__()
+        self._provider = self._build(self._server.url)
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self._server.__exit__(exc_type, exc, tb)
+
+    @property
+    def provider(self) -> ModelProvider:
+        assert self._provider is not None, "use the driver as a context manager"
+        return self._provider
+
+    def prime_text_answer(self) -> str:
+        self._server.enqueue(fake_bedrock.text_reply("Hello from the fake Converse API."))
+        return "Say hello."
+
+    def prime_tool_call(self) -> str:
+        self._calls += 1
+        call_id = f"tooluse_test_{self._calls:04d}"
+        self._server.enqueue(
+            fake_bedrock.tool_call_reply(
+                fake_bedrock.tool_use_block(TOOL_NAME, TOOL_ARGUMENTS, call_id)
+            )
+        )
+        return OBJECTIVE
+
+    def prime_answer_after_tool(self) -> None:
+        self._server.enqueue(fake_bedrock.text_reply(FINAL_ANSWER))
+
+    def tool_results_seen(self) -> list[str]:
+        # Tool results travel as toolResult blocks inside a user message.
+        return [
+            text["text"]
+            for message in self._server.last_request.json()["messages"]
+            for block in message["content"]
+            if "toolResult" in block
+            for text in block["toolResult"]["content"]
+        ]
+
+    def prime_failure(self, failure: Failure) -> None:
+        if failure is Failure.CONNECTION_REFUSED:
+            self._provider = self._build(unused_local_url())
+        elif failure is Failure.TIMEOUT:
+            self._provider = self._build(self._server.url, timeout_seconds=0.3)
+            self._server.enqueue(Reply(hang=True))
+        else:
+            status, error_type = self._STATUS[failure]
+            self._server.enqueue(fake_bedrock.error_reply(status, error_type))
+
+    def prime_malformed(self, malformation: Malformation) -> None:
+        if malformation is Malformation.NOT_JSON:
+            self._server.enqueue(Reply(body=b"<html>not json</html>"))
+        elif malformation is Malformation.WRONG_SHAPE:
+            self._server.enqueue(json_reply({"unexpected": ["shape"]}))
+        else:
+            self._server.enqueue(
+                fake_bedrock.tool_call_reply(
+                    fake_bedrock.tool_use_block(TOOL_NAME, [1, 2, 3], "tooluse_bad")
+                )
+            )
+
+
 class RouterOverMockDriver(ScriptedMockDriver):
     """The router with a preferred text-only route and a tool-capable one.
 
@@ -710,6 +806,7 @@ DRIVERS: tuple[type[ProviderDriver], ...] = (
     OllamaDriver,
     AnthropicDriver,
     OpenAICompatDriver,
+    BedrockDriver,
     RouterOverMockDriver,
     RouterOverOllamaDriver,
     RouterOverAnthropicDriver,

@@ -82,8 +82,8 @@ uv run vanthor run "Calculate 25 multiplied by 17"   # smoke test
 ```
 src/vanthor/
   core/           messages, errors: shared primitives with no internal deps
-  gateway/        provider interface, adapters (mock, Ollama, Anthropic, and the
-                  OpenAI-compatible one for named endpoints), the factory, the transport
+  gateway/        provider interface, adapters (mock, Ollama, Anthropic, Bedrock,
+                  and the OpenAI-compatible one for named endpoints), the factory, the transport
                   with one deadline per request,
                   streaming, model routing (the router, and named chains by purpose),
                   usage and cost accounting, the embedding client
