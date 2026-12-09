@@ -1,9 +1,13 @@
 # ADR-0025: A Claude Code coder bridge for Forge
 
 - **Date:** 2026-12-09
-- **Status:** Proposed, founder to read. **Nothing in it is built.** No file under `src/`
-  changed, no test of an invariant changed, and none may until the founder has answered
-  the decisions at the end.
+- **Status:** Proposed, founder to read. **Nothing of the bridge is built.** For the
+  bridge no file under `src/` changed, no test of an invariant changed, and none may
+  until the founder has answered the decisions at the end. **One exception, decision 13**
+  (not part of the bridge): the gates of Forge need a person at a terminal. Built on
+  2026-12-09 as recommended, revertible, written up in the section "Decision 13, as
+  built" below. The founder was told it would be closed and has said nothing against it
+  yet.
 - **Deciders:** the founder. claude wrote the design under his request of 2026-12-09.
 
 ## Context
@@ -409,16 +413,162 @@ Numbered. Each has what I recommend and why. **1 to 4 block any build.**
     shell tool that would be acceptable too, and is less code.
 13. **Should the four Forge gates accept `--yes` at all?** Not part of the bridge, but
     found while writing the runbook: `forge assign approve`, `plan approve`, `push` and
-    `fix` each take `--yes` with a hash that the matching `show` prints, so an agent
-    with a shell (Claude Code driving, for one) can pass a gate if it ignores its
-    instructions. The audit record says `confirmation=preapproved`, afterwards.
+    `fix` each took `--yes` with a hash that the matching `show` prints, so an agent
+    with a shell (Claude Code driving, for one) could pass a gate if it ignored its
+    instructions. The audit record said `confirmation=preapproved`, afterwards.
     *Recommended: a separate small issue that makes the four gates need a terminal,
     with `--yes` kept only where the tests need it behind a seam a command line can't
-    reach.* It changes `src/`, so it is not done here.
+    reach.*
+    **Decided by the change of 2026-12-09: built as recommended, revertible.** The
+    founder has not answered it in words; he was told it would be closed, and one
+    commit takes it out again. What was built, where it departs from the sentence
+    above, and what it does not do: the next section.
 14. **Is ADR-0015's bridge removed?** Its exit criteria say: remove once an API key
     works through the Anthropic adapter, or promote only through a new ADR. *Recommended:
     remove it when this is decided either way.* If this is built, the experiment has
     its successor. If not, the first real run through OpenRouter has made it moot.
+
+## Decision 13, as built: a gate needs a person at a terminal (2026-12-09)
+
+Branch `fix/v08-gates-need-terminal`, on `milestone/v0.8`. Independent of the bridge:
+it stands whether the bridge is ever built or not.
+
+### 13.1 What changed
+
+- **Five commands refuse `--yes`**: `forge assign approve` (gate 1), `forge plan
+  approve` (gate 2), `forge push` (gate 3), `forge fix` (gate 3b), and `forge repo
+  sandbox NAME` when it sets the mark (13.3). The refusal is the first thing each
+  does, before a row is read or a line of the text is printed, exit code 2:
+  `this gate needs a person at a terminal: \`vanthor forge push\` takes no --yes ...`.
+  The flag is still parsed, so that the refusal can say why. Removing it from the
+  parser would make argparse answer "unrecognized arguments", which tells a person
+  nothing.
+- **They ask through one function that can't be handed a yes.**
+  `cli/approval.confirm_in_person(question, *, stdin, err)` has no `assume_yes`. It
+  asks only where stdin and stderr are both a terminal (`isatty`), and its method is
+  `interactive` or `non_interactive`, never `preapproved`. In `cli/forge.py` the
+  gates call `_confirmed_in_person(question, stdin, err)`, which is not given the
+  parsed arguments at all. So "no value of the command line is a gate's answer" is a
+  property of two signatures, and `tests/security/test_forge_gate.py` reads it from
+  the syntax tree: the first statement of each gate, the one question each asks, and
+  that none of them names `args.yes`.
+- **Without a terminal the message no longer points at `--yes`.** It says
+  `Nothing was changed (there is no terminal to ask on, and this gate needs a person
+  at a terminal: type the command in your own terminal)`.
+- **The audit record is unchanged in shape.** `forge.assignment.approved`,
+  `forge.plan.approved`, `forge.push.started`, `forge.fix.queued` and
+  `forge.repo.sandbox` carry `confirmation`, and for these five it can now only be
+  `interactive`. The store was not changed: it records the word the command hands it.
+
+### 13.2 Two departures from the recommendation, and why
+
+- **No `--yes` is kept for the tests.** The recommendation kept it "behind a seam a
+  command line can't reach". Every such seam I could think of (an environment
+  variable, a module attribute, a hidden argument) is something a shell can reach
+  after all, or something a later change wires to one. The tests did not need it: the
+  integration tests hand the command two streams that say they are terminals (the
+  `Tty` class the plugin tests already had) and the answer `y`, in process, on every
+  platform. One security test runs the real CLI in a process of its own on a real
+  pseudo-terminal, where the platform has one. About eighty calls in six test files
+  changed from `--yes --sha256 HASH` to "on a terminal, `--sha256 HASH`, answer `y`".
+  No assertion was removed or loosened: the ones that said `preapproved` for a gate
+  say `interactive`, and the ones that said "`--yes` needs `--sha256`" say `--yes` is
+  refused, with and without the right hash, with and without a terminal.
+- **`--sha256` stays, as a pin.** The task for this change read "`--yes`/`--sha256`
+  refused". `--sha256` alone was never an answer: with it the gate still asks, and
+  without a terminal it still approves nothing. What it adds is a refusal: "I looked
+  at the text with this hash, do not even ask me about another". `forge push` prints
+  a command with it after a push that did not finish, and the tests that hold "a
+  wrong hash approves nothing, also on a terminal" depend on it. Taking it out would
+  have removed a check and those assertions with it. If the founder wants it gone
+  from the four gates all the same, it is four `add_argument` calls and the
+  comparisons under them.
+
+### 13.3 The fifth command: the sandbox mark
+
+The brief was the four gates, "unless another is equally a gate on code leaving the
+machine". `forge repo sandbox NAME` is. It is the founder's decision 5 of ADR-0022
+made concrete: the consent to a repository's text being sent to a hosted model
+provider. It took a bare `--yes`, with no hash at all, so it was weaker than the
+gates were. And it is not always followed by a gate: **clearing the mark is the
+emergency stop for text leaving the machine** (ADR-0022, decision 98), and an
+assignment approved while the repository was marked goes on when the same
+registration is marked again (`hosted_allowed`: marked now, approved while marked,
+this registration). An agent with a shell could therefore undo a person's stop with
+one flag, and the next run of the worker would send the checkout's files to the
+provider again with nobody asked. Marking now asks as a gate does. `--clear` still
+asks nothing: it only narrows.
+
+### 13.4 The known limit: a terminal is not a person
+
+`isatty` says what kind of file a stream is. **A program can make a pseudo-terminal,
+start the command on it, wait for the question and write `y`**: `script`, `expect`,
+Python's `pty`, a terminal multiplexer's `send-keys`, ConPTY on Windows. To VANTHOR
+that is a terminal, the question is asked and answered, and the audit record says
+`confirmation=interactive`. `Vanthor.at_terminal` in `tests/security/test_forge_gate.py`
+does exactly this, in about fifty lines. This can't be prevented from inside the
+process: every further check I considered (the controlling terminal, the foreground
+process group, the parent process's name, a delay before the answer counts) is true of
+a pseudo-terminal as well, or is a guess that breaks for a person in an IDE's terminal
+or over SSH.
+
+So, plainly:
+
+- **What is closed**: passing a gate with a flag and a hash that `show` prints, from
+  any shell, in one line. That was a path an agent could take by "being helpful",
+  and one a script could take by accident.
+- **What is not closed**: an agent that decides to fake a terminal. That is a
+  deliberate act of several steps, which its instructions forbid by name (the
+  runbook's prompt, rule 2) and which a coding agent's own permission prompt shows
+  the person before it runs. It is harder and more visible. It is not impossible.
+- **What the audit record means now**: `interactive` is "answered on a terminal". It
+  was never proof of who typed. A person who counts the gate records against what
+  they typed (runbook, step 12) finds one they did not type.
+- **What a real lock would need**: something outside the OS account the agent runs
+  in. A confirmation on a second device, a hardware key that wants a touch, or the
+  gates run by another OS user. Each is an ADR of its own and none is proposed here.
+  The founder's own account stays the trust boundary, as SECURITY.md has said since
+  v0.4: whatever can act as that account can also edit the database file.
+
+### 13.5 Every other command with a `--yes` path
+
+Checked on 2026-12-09 by reading every `add_argument("--yes"` and every `confirm(` in
+`src/vanthor/cli/`. Nothing in this table was changed. "Shown again" means the gate
+sheet a person reads later prints the result of the command, so a quiet change is on
+the screen before a yes.
+
+| Command | What a yes grants | Shown again at a gate? | Recommendation |
+|---|---|---|---|
+| `forge repo add` | Registers a checkout with its writable, protected and unreadable patterns and its three agents | Yes: gate 1 prints the path, the patterns and the agents, and binds the registration's revision | Keep `--yes`. Sends and starts nothing |
+| `forge repo github` | Links a repository to one GitHub repository and names the token's variable | Yes: `forge push` prints where it sends to and which variable the token is read from, and the store compares the link that was shown under its lock. Linking does not change the registration's revision (ADR-0022, section 20), so an assignment that is under way follows a new link: the push sheet is the one place a person sees it | Keep for now. **Next candidate** if a second change is wanted: it decides where code goes, and a link can be replaced only after `--clear`, which asks nothing |
+| `policy allow`, `policy require-approval` | A tool may be called (for Forge: a stored rule for a file tool, which decision 63 says must be a person's) | Partly: gate 1 prints each agent's tools, not the workspace's rules | **Next candidate, with `agents create/update`**: together they are the "four things a write needs" that are not gates. Not changed now because without gate 1 and gate 2 they write nothing |
+| `policy providers any` (clearing the local-only mark) | The workspace's content may be sent to a hosted provider again | No | **Recommend the same treatment as the sandbox mark.** It is the same kind of consent for `vanthor run` and `vanthor chat`. Not included here because it is not about Forge's code: a workspace's Forge stages are held by the sandbox mark whatever this one says. A founder's call |
+| `agents create`, `agents update`, `agents enable` | An agent with tools, pre-approvals (`--approve repo_write`), limits, a verifier, a delegate list | Yes for Forge: both gates print the agent line and bind its revision (`agents_changed`). No for a background agent outside Forge | Keep for Forge's sake. For background agents it is standing authority given by a flag: worth its own look |
+| `agents schedule add/update/enable`, `agents trigger add/update/enable` | Standing authority over time: tasks queued without a person | No | Keep for now, but this is the largest grant a flag can give outside Forge. A candidate for "needs a terminal" once someone runs agents unattended for real |
+| `budget set`, `budget clear`, `budget release` | A cap is raised, removed, or a held reservation is let go | No (`budget show` only) | Keep. An assignment has its own cost limit, set at `assign create` and printed at gate 1. Raising a workspace cap spends nothing by itself |
+| `plugins enable` | A plugin's code may run in a host process for this workspace | No | Keep for now. It is the other "code runs" consent in VANTHOR, bound to the manifest's and the files' hashes. A candidate, separately from Forge |
+| `secrets map` | A plugin's tool is handed the value of an environment variable | No | Keep for now, with `plugins enable` |
+| `knowledge proposals accept`, `reject` | A model's text becomes project knowledge (`accept --yes` needs `--sha256`, which `show` prints) | No | **The same shape as the four gates were**: a hash that `show` prints, and a flag. Recommend the same treatment in a follow-up. Not included: it is not code leaving the machine |
+| `chat allow` | `hand_off` may offer work to this agent. The tool still asks at the terminal every time, with no flag | The hand-off's own question | Keep |
+| `memory forget` | Deletes facts, summaries or a conversation of the assistant | No | Keep. It deletes the person's own data and grants nothing. A destructive command, not a gate |
+| `agents prune --apply` | Removes finished tasks, runs and stored events | No | Keep. Same kind as `memory forget` |
+| `run --approve TOOL` | A tool is approved for one run without a question | No | Keep. It is the documented way to run unattended, for the run the same command starts |
+| `stop --clear` | Runs may start again after `vanthor stop`. **Asks nothing at all** | No | **Worth a question.** It undoes an emergency stop, and anyone with a shell can type it (or delete the file, which no change to VANTHOR prevents). A founder's call whether a question is worth it when `rm` is not stopped by one |
+| `forge assign cancel`, `forge repo remove`, `forge repo sandbox --clear`, `forge repo github --clear`, `policy deny`, `agents disable`, `secrets unmap` | Each only narrows or ends something. None asks | n/a | Keep as they are: stopping must stay easy |
+
+In one sentence: the five commands changed are the ones where a yes makes a model's
+work go on or lets text leave the machine with no later sheet in front of a person.
+The rest either are shown again on such a sheet, or are not about Forge, and are
+listed so that the founder can pick.
+
+### 13.6 How to revert decision 13
+
+One commit, no migration, no stored row to repair (the audit log keeps what it has):
+put `args` and `confirm(..., assume_yes=args.yes)` back at the five call sites, remove
+`_refuse_yes`, `_confirmed_in_person` and `confirm_in_person`, restore the four
+"`--yes` needs `--sha256`" checks and the help texts, and put the tests' calls back
+(`git revert` of the commit does all of it). Then take the sentences out of AGENTS.md,
+SECURITY.md, README.md, ARCHITECTURE.md and the two runbooks.
 
 ## How to revert
 

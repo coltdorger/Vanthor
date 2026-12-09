@@ -920,7 +920,8 @@ vanthor forge assign approve ID                                a person         
         cli/forge.py   reads the rows with a store that can't write
                        reads the commit from DIR/.git      (forge/checkout.py)
                        prints the requirement as data, the repository, the commit,
-                       the agents, the bounds. Asks (or --yes with --sha256)
+                       the agents, the bounds. Asks a person at a terminal
+                       (--yes is refused: ADR-0025, decision 13)
                        reads the commit again
         memory/sqlite_forge.py, one write transaction:
                        compares the text's hash, the registration's revision,
@@ -1110,7 +1111,7 @@ vanthor forge sync ID [--logs]                              a person, each time
                        + forge.checks.read   (or fail_sync: + forge.sync.failed, one word)
 
 vanthor forge fix ID                                        a person: gate 3b
-        cli/forge.py   shows the stored failure text, asks (--yes needs its --sha256)
+        cli/forge.py   shows the stored failure text, asks at a terminal (--yes refused)
         memory/sqlite_forge.py   start_fix: checks_failed -> working, forge_rounds,
                        the coder's task (fix_objective)   + forge.fix.queued
 vanthor agents run-due      the coder, then the reviewer: 12.2, unchanged

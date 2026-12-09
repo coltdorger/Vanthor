@@ -10,6 +10,12 @@ Two rules for everything here:
   the command line (``run --approve TOOL``, ``plugins enable --yes``). A flag
   is something a person typed or put in a script. It is not something a model
   can produce: the model's output never becomes an argument of this process.
+* **A gate needs a person, not a flag.** An agent with a shell beside
+  VANTHOR (a coding assistant driving it, for one) can type a flag as well
+  as a person can. The four gates of Forge and its sandbox mark therefore
+  ask through :func:`confirm_in_person`, which takes no yes from the command line at
+  all (ADR-0025, decision 13). What this can't tell is a person at a
+  terminal from a program that made itself a terminal (a pty): see there.
 
 What is shown comes from two kinds of source and is kept visibly apart. The
 tool's name, plugin and risk are the harness's own facts. The arguments were
@@ -82,6 +88,23 @@ def confirm(question: str, *, stdin: TextIO, err: TextIO, assume_yes: bool) -> t
     except (OSError, ValueError):
         line = ""
     return is_yes(line), INTERACTIVE
+
+
+def confirm_in_person(question: str, *, stdin: TextIO, err: TextIO) -> tuple[bool, str]:
+    """Ask a yes/no question that only a person at a terminal can answer.
+
+    For a gate (ADR-0025, decision 13). There is deliberately no
+    ``assume_yes`` here and no other way to hand in an answer: nothing a
+    command line says reaches this function as a yes. With no terminal on
+    both ``stdin`` and ``err`` the answer is no, and nothing is asked. The
+    method is never ``preapproved``: an audit record of a gate says
+    ``interactive`` or there is no record of an approval.
+
+    **Known limit:** "a terminal" is what the operating system says of the
+    two streams. A program that runs this command inside a pseudo-terminal
+    it made, and types the ``y`` there, is a terminal to this check.
+    """
+    return confirm(question, stdin=stdin, err=err, assume_yes=False)
 
 
 class ConsoleApprover:

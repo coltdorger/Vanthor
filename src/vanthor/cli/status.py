@@ -17,7 +17,8 @@ by ``tests/security/test_status_gate.py``:
   look does not repair.
 * **Nothing is decided.** There is no flag that approves, retries, releases
   or cancels, and no "approve all". Each gate keeps its own command and its
-  own ``--sha256``: the inbox names that command and stops there.
+  own question, which only a person at a terminal answers (ADR-0025,
+  decision 13): the inbox names that command and stops there.
 * **Nothing listens and nothing is sent.** No socket, no server, no web page
   (decision 7). ``--json`` is the seam for whatever reads this later.
 * **No text a model wrote is on the screen.** The screen has counts, IDs and
