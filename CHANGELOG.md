@@ -77,6 +77,52 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Added
 
+- **The operator view: `vanthor status` and `vanthor inbox`** (ADR-0024, slice 6,
+  section 18, decisions 53 to 62). `status` is one screen for a workspace: the newest
+  task run, the stop file, what waits for a person, the queue (queued, due, running,
+  past their lease, failed today), spending against the day and month budgets, today's
+  cost by model and by route, how many runs moved on to a second route of a chain, the
+  agents, and the database's size and schema version. `--json`, `--all-workspaces`,
+  `--watch N`. `inbox` lists everything that waits for a person (Forge's gates, pending
+  knowledge proposals, failed tasks, reservations that may be released), each with the
+  command that shows it and the commands that answer it, and `--json`. **Both only
+  look**: every store is opened for reading only, nothing is migrated, an older
+  database is read at the version it has and is byte for byte the same afterwards, and
+  a missing one is not created. Nothing is decided there (no `--yes`, no "approve
+  all"), nothing listens, and no text a model wrote is printed. No migration, no
+  setting, no dependency. **Not in it yet, and said on the screen**: the worker's
+  last-seen mark and the age of the last backup (slice 5), approval requests (slice 7).
+- **Review fixes for the operator view** (ADR-0024, section 18.1, decisions 63 to 71).
+  - **A command that only looks now opens the database file for reading only**
+    (`mode=ro`), not a read-write connection with `PRAGMA query_only`. Before this,
+    `vanthor status`, `inbox`, `usage` and every other look could change the file
+    without sending a statement that writes: SQLite rolled a crashed writer's journal
+    back into it, checkpointed a write-ahead log on close, and could create an empty
+    database when the file went away between the check and the open. None of the three
+    can happen now, also for `has_agent_tables` and `has_forge_tables`, which had no
+    protection at all. Paths with `?`, `#`, `%`, spaces and Windows drive letters are
+    encoded for the URI. **A database on a network share (a UNC path) is refused by
+    looks**, with a sentence that says what to do.
+  - **Changed behaviour after a crash**: while a writer's unfinished journal lies next
+    to the database, a look ends with exit 1 and "a writer stopped mid-write ... The
+    next writing command recovers it: `vanthor agents run-due` does". It used to repair
+    the file silently. The worker (`agents run-due`, `agents work`) repairs it before
+    its first look (`recover` in `memory/sqlite.py`), so an unattended box recovers by
+    itself.
+  - `status` and `inbox` refuse a database from a newer VANTHOR whatever tables it has.
+    `status --all-workspaces` no longer ends with a traceback on a stored workspace name
+    that is not a valid name: it is counted (`unreadable_workspaces` in the JSON
+    document) and passed over.
+  - `status --watch` writes a failed draw's error on the screen and tries again at the
+    next tick (the first draw must still work), and ends quietly when its reader goes
+    away (`| head`).
+  - The screen's "failover:" line is "routes used:", because it misses runs that moved
+    on. What is held is shown per budget when the day and month budgets are in two
+    currencies. A list of proposals or assignments that was cut at 1,000 says so.
+  - **The stop file's path is no longer printed by `status`**, and `stop_file.reason`
+    is gone from its JSON document (`{"set": true}` remains): `vanthor stop --status`
+    says where and why. The inbox prints no `answer:` command built from a stored ID
+    that is not a valid name.
 - **An endpoint may name a proxy** (`"proxy": "http://HOST:PORT"` in the endpoints file,
   ADR-0024 decision 72), for a machine that reaches the internet only through one, such
   as a cloud container. The request goes through a `CONNECT` tunnel, so TLS and the

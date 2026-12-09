@@ -105,6 +105,7 @@ from vanthor.cli import security
 from vanthor.cli.approval import confirm
 from vanthor.cli.forge_run import LOCAL_ONLY, RUNS_OFF, SWITCH, provider_refusal
 from vanthor.cli.secrets import stored_text_secrets
+from vanthor.cli.status import Waiting
 from vanthor.cli.worker import read_store as read_agents
 from vanthor.config.envfile import EnvFileError, read_variable
 from vanthor.config.settings import Settings, env_name
@@ -169,7 +170,7 @@ from vanthor.memory.knowledge import content_hash
 from vanthor.memory.sqlite_agents import has_agent_tables
 from vanthor.memory.sqlite_forge import SQLiteForgeStore, has_forge_tables
 from vanthor.memory.sqlite_usage import limit_reached, read_assignment_usage
-from vanthor.memory.store import IDENTIFIER_PATTERN
+from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
 from vanthor.memory.usage import AssignmentUsage
 from vanthor.observability.events import terminal_safe
 from vanthor.security.secrets import redactor
@@ -597,6 +598,107 @@ def read_store(path: Path) -> SQLiteForgeStore | None:
     """The store to look with, or None when there is nothing to read.
     Looking creates no database and migrates none."""
     return SQLiteForgeStore(path, read_only=True) if has_forge_tables(path) else None
+
+
+# The states in which an assignment waits for a person, with the command
+# that shows what is to be decided and the commands that decide it
+# (ADR-0024, section 7.2). ``pushed`` and ``checks_passed`` are not here:
+# what comes next there happens on GitHub (CI, a merge), not in VANTHOR.
+_WAITING: tuple[tuple[AssignmentStatus, str, str, str, tuple[str, ...]], ...] = (
+    (
+        "draft",
+        "forge.requirement",
+        "Forge requirement to approve",
+        "vanthor forge assign show {id}",
+        ("vanthor forge assign approve {id}", "vanthor forge assign cancel {id}"),
+    ),
+    (
+        "plan_ready",
+        "forge.plan",
+        "Forge plan to approve",
+        "vanthor forge plan show {id}",
+        ("vanthor forge plan approve {id}", "vanthor forge assign cancel {id}"),
+    ),
+    (
+        "ready",
+        "forge.push",
+        "Forge change set to push or export",
+        "vanthor forge show {id}",
+        ("vanthor forge push {id}", "vanthor forge export {id} --to FILE --sha256 HASH"),
+    ),
+    (
+        "checks_failed",
+        "forge.fix",
+        "Forge CI failed: a fix round, or cancel",
+        "vanthor forge show {id}",
+        ("vanthor forge fix {id}", "vanthor forge assign cancel {id}"),
+    ),
+    (
+        "failed",
+        "forge.failed",
+        "Forge assignment failed and holds its checkout",
+        "vanthor forge assign show {id}",
+        ("vanthor forge assign cancel {id}",),
+    ),
+)
+
+
+# How many assignments of one status the operator view is handed. One more
+# line says so when this many were found.
+WAITING_LIMIT = 1000
+
+
+def waiting(path: Path, scope: Scope) -> tuple[Waiting, ...]:
+    """The assignments that wait for a person, for ``vanthor status`` and
+    ``vanthor inbox`` (ADR-0024, section 7). A look: the store is opened for
+    reading only, and what is returned names commands and runs none. The
+    title is a person's text, and no requirement, plan or diff is in it."""
+    store = read_store(path)
+    if store is None:
+        return ()
+    found: list[Waiting] = []
+    for status, kind, what, show, answers in _WAITING:
+        rows = store.list_assignments(scope, status=status, limit=WAITING_LIMIT)
+        for row in rows:
+            if isinstance(row, InvalidRow):
+                # The ID of a row that can't be read is whatever the row
+                # holds. A command is put together from it only when it is a
+                # name VANTHOR could have stored: a line that says "answer:"
+                # is one a person copies into a shell (decision 71).
+                named = re.fullmatch(IDENTIFIER_PATTERN, row.id) is not None
+                found.append(
+                    Waiting(
+                        kind="forge.invalid",
+                        id=row.id if named else "(its stored ID is not a name a command takes)",
+                        what="Forge assignment that can't be read, and is never approved",
+                        show="vanthor forge assign list",
+                        answers=(f"vanthor forge assign cancel {row.id}",) if named else (),
+                    )
+                )
+                continue
+            found.append(
+                Waiting(
+                    kind=kind,
+                    id=row.id,
+                    what=what,
+                    detail=f"{row.repo}: {row.title}",
+                    show=show.format(id=row.id),
+                    answers=tuple(answer.format(id=row.id) for answer in answers),
+                    since=row.created_at,
+                )
+            )
+        if len(rows) >= WAITING_LIMIT:
+            # Said, not left out: a count that stops at the limit would read
+            # as the whole number (decision 66).
+            found.append(
+                Waiting(
+                    kind="forge.more",
+                    id=status,
+                    what=f"More assignments may wait than the {WAITING_LIMIT} listed, in status",
+                    show=f"vanthor forge assign list --status {status} --limit {WAITING_LIMIT}",
+                )
+            )
+    return tuple(found)
 
 
 def open_store(path: Path) -> SQLiteForgeStore:

@@ -310,6 +310,35 @@ class UsageRow(_Frozen):
     unknown: int = Field(default=0, ge=0)
 
 
+class RouteUse(_Frozen):
+    """What one route of a named chain was asked, over the days of a look."""
+
+    # The label a usage line carries: the chain and the route (``chat/fast``).
+    route: str
+    runs: int = Field(default=0, ge=0)
+    calls: int = Field(default=0, ge=0)
+    # Calls whose usage was never reported: a host that did not answer, a
+    # connection that closed. They are in ``calls`` too.
+    unmetered: int = Field(default=0, ge=0)
+
+
+class ChainUse(_Frozen):
+    """How a named chain's routes were used (ADR-0024, sections 7 and 13.4):
+    the "routes used" count ``vanthor status`` shows.
+
+    The ledger has one line per run and model, so this counts **runs**: a
+    run with lines of two routes of one chain moved on at least once. It
+    can't say how many calls of that run did.
+    """
+
+    chain: str
+    # Runs with at least one line of this chain.
+    runs: int = Field(default=0, ge=0)
+    # Of those, runs with lines of more than one of its routes.
+    moved_on: int = Field(default=0, ge=0)
+    routes: tuple[RouteUse, ...] = ()
+
+
 @runtime_checkable
 class SpendingLedger(Protocol):
     """What a run needs from the ledger: admission and settlement. Nothing

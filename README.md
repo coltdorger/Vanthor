@@ -366,6 +366,8 @@ vanthor usage --by model --days 7
 
 vanthor stop                               # no run starts, running ones end at their next step
 vanthor stop --clear
+vanthor status                             # one screen: last run, what waits, queue, spending
+vanthor inbox                              # what waits for you, each with its command. Reads only
 
 vanthor secrets map weather api_token WEATHER_TOKEN   # the NAME of a variable, never a value
 vanthor secrets list                                  # names, and whether each is set

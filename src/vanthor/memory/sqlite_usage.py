@@ -72,8 +72,10 @@ from vanthor.memory.usage import (
     Budget,
     BudgetPeriod,
     BudgetStatus,
+    ChainUse,
     PeriodStatus,
     Reservation,
+    RouteUse,
     RunRecord,
     RunUsage,
     UsageRow,
@@ -196,6 +198,15 @@ _SQL_ROUTES_SINCE = (
 )
 _SQL_ROUTES_SINCE_UNLABELLED = _SQL_ROUTES_SINCE.replace("m.route", "''")
 
+# The labelled lines alone, for the count of runs that moved on within a
+# chain (ADR-0024, section 7). No amount is read: this is a count of lines.
+_SQL_ROUTE_LINES_SINCE = (
+    "SELECT m.execution_id, m.route, m.calls, m.unmetered_calls FROM usage_models AS m "
+    "JOIN usage_runs AS r ON r.user_id = m.user_id AND r.workspace_id = m.workspace_id "
+    "AND r.execution_id = m.execution_id "
+    "WHERE m.user_id = ? AND m.workspace_id = ? AND r.day >= ? AND m.route != '' "
+    "ORDER BY m.route, m.execution_id"
+)
 _ZERO = Decimal(0)
 # The schema version from which a ledger row names its agent.
 _AGENT_COLUMN_VERSION = 10
@@ -537,28 +548,108 @@ class SQLiteUsageStore:
 
     # ================================================================ reading
     def status(self, scope: Scope) -> BudgetStatus:
-        key = (scope.user_id, scope.workspace_id)
         with self._database.transaction(write=False) as connection:
-            now = self._clock()
-            budgets = _budgets(connection, scope)
-            month = _runs(connection.execute(_SQL_RUNS_OF_MONTH, (*key, month_key(now))).fetchall())
-            open_runs = _runs(connection.execute(_SQL_OPEN_RUNS, key).fetchall())
-        periods = tuple(_period_status(budget, month, now) for budget in budgets)
-        return BudgetStatus(
-            scope=scope,
-            now=now,
-            periods=periods,
-            open_runs=tuple(run for run, _day in open_runs),
-            estimates=tuple(
-                run for run, _day in month if run.status != "open" and run.is_estimate(now)
-            ),
-        )
+            return _status(connection, scope, self._clock())
 
     def report(
         self, scope: Scope, *, by: Literal["day", "model", "route"], since_day: str
     ) -> tuple[UsageRow, ...]:
         with self._database.transaction(write=False) as connection:
             return _report(connection, scope, by, since_day)
+
+
+def _status(connection: Connection, scope: Scope, now: datetime) -> BudgetStatus:
+    key = (scope.user_id, scope.workspace_id)
+    budgets = _budgets(connection, scope)
+    month = _runs(connection.execute(_SQL_RUNS_OF_MONTH, (*key, month_key(now))).fetchall())
+    open_runs = _runs(connection.execute(_SQL_OPEN_RUNS, key).fetchall())
+    periods = tuple(_period_status(budget, month, now) for budget in budgets)
+    return BudgetStatus(
+        scope=scope,
+        now=now,
+        periods=periods,
+        open_runs=tuple(run for run, _day in open_runs),
+        estimates=tuple(
+            run for run, _day in month if run.status != "open" and run.is_estimate(now)
+        ),
+    )
+
+
+def read_status(path: Path, scope: Scope, *, now: datetime) -> BudgetStatus:
+    """What :meth:`SQLiteUsageStore.status` says, for a command that only
+    looks: it creates no file, runs no migration and can't write.
+
+    ``vanthor status`` and ``vanthor inbox`` read through this (ADR-0024,
+    section 7). Every statement names only columns the ledger's tables have
+    had since migration 6 created them, so one function serves every schema
+    version. A database with no ledger has no budget and no run.
+    """
+    if not path.is_file():
+        return BudgetStatus(scope=scope, now=now)
+    database = SQLiteDatabase(path, label="usage database", read_only=True)
+    with database.transaction(write=False) as connection:
+        if connection.execute(_SQL_TABLE_EXISTS, ("usage_runs",)).fetchone() is None:
+            return BudgetStatus(scope=scope, now=now)
+        return _status(connection, scope, now)
+
+
+def read_chain_use(path: Path, scope: Scope, *, since_day: str) -> tuple[ChainUse, ...]:
+    """How each named chain's routes were used since ``since_day``, for a
+    command that only looks: see :func:`read_report`.
+
+    It reads the route labels of settled runs and counts. A database from
+    before the column (migration 21) has no label on any line, so no chain
+    is reported for it, which is true of it. The label is for reports
+    (decision 26): this is one, and nothing that decides may call it.
+    """
+    if not path.is_file():
+        return ()
+    database = SQLiteDatabase(path, label="usage database", read_only=True)
+    with database.transaction(write=False) as connection:
+        if (
+            schema_version(connection) < _ROUTE_COLUMN_VERSION
+            or connection.execute(_SQL_TABLE_EXISTS, ("usage_models",)).fetchone() is None
+        ):
+            return ()
+        rows = connection.execute(
+            _SQL_ROUTE_LINES_SINCE, (scope.user_id, scope.workspace_id, since_day)
+        ).fetchall()
+    return _chain_use(rows)
+
+
+def _chain_use(rows: list[tuple[object, ...]]) -> tuple[ChainUse, ...]:
+    # chain -> run -> the routes that run has a line of, and
+    # label -> [runs, calls, unmetered].
+    routes_of_run: dict[str, dict[str, set[str]]] = {}
+    totals: dict[str, tuple[set[str], list[int]]] = {}
+    for run, label, calls, unmetered in rows:
+        route = str(label)
+        chain = route.split("/", 1)[0]
+        routes_of_run.setdefault(chain, {}).setdefault(str(run), set()).add(route)
+        runs, counts = totals.setdefault(route, (set(), [0, 0]))
+        runs.add(str(run))
+        try:
+            counts[0] += int(str(calls))
+            counts[1] += int(str(unmetered))
+        except ValueError as exc:
+            raise StorageError(f"the usage record of run {run} is not valid") from exc
+    return tuple(
+        ChainUse(
+            chain=chain,
+            runs=len(by_run),
+            moved_on=sum(1 for used in by_run.values() if len(used) > 1),
+            routes=tuple(
+                RouteUse(
+                    route=route,
+                    runs=len(totals[route][0]),
+                    calls=totals[route][1][0],
+                    unmetered=totals[route][1][1],
+                )
+                for route in sorted({route for used in by_run.values() for route in used})
+            ),
+        )
+        for chain, by_run in sorted(routes_of_run.items())
+    )
 
 
 def _report(

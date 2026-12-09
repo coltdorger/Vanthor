@@ -157,10 +157,14 @@ def test_the_route_label_is_read_only_where_usage_is_counted_and_shown():
         "runtime/agent.py",  # handed to accounting, and to the usage line
         "memory/sqlite_usage.py",  # stored, and read for the report
         "cli/budget.py",  # printed by `vanthor usage --by route`
+        "cli/status.py",  # printed by `vanthor status` (ADR-0024, decision 56)
     }
     # In the store it is in one INSERT and one report, and in no statement
     # that reserves, settles a run's charge or reads a budget.
     usage = (SRC / "memory" / "sqlite_usage.py").read_text(encoding="utf-8")
     statements = re.findall(r"^(_SQL_[A-Z_]+) = \(\n((?:    .*\n)+?)\)", usage, flags=re.M)
     naming = sorted(name for name, body in statements if "route" in body)
-    assert naming == ["_SQL_INSERT_MODEL", "_SQL_ROUTES_SINCE"]
+    # Since slice 6 one more report: the labelled lines, counted for the
+    # runs that moved on within a chain (decision 56). A SELECT of counts.
+    assert naming == ["_SQL_INSERT_MODEL", "_SQL_ROUTES_SINCE", "_SQL_ROUTE_LINES_SINCE"]
+    assert usage.count("_SQL_ROUTE_LINES_SINCE") == 2  # defined, and read once

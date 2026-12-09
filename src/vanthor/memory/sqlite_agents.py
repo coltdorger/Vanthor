@@ -85,6 +85,7 @@ from vanthor.memory.agents import (
     Enqueued,
     Finished,
     Fired,
+    QueueOverview,
     Recovered,
     RunRecord,
     TaskOutcome,
@@ -594,6 +595,22 @@ _SQL_LIST_RUNS = (
     "WHERE user_id = ? AND workspace_id = ? AND (? IS NULL OR agent_id = ?) "
     "AND (? IS NULL OR task_id = ?) ORDER BY rowid DESC LIMIT ?"
 )
+# For a look at the whole queue (ADR-0024, section 7). Every column named
+# here has been in the two tables since migration 7 created them, so one
+# statement serves every readable version. The stamps are text of one width
+# (:func:`_stamp`), so they compare as time does.
+_SQL_OVERVIEW_TASKS = (
+    "SELECT status, COUNT(*), "
+    "COALESCE(SUM(available_at <= ?), 0), "
+    "COALESCE(SUM(lease_expires_at IS NOT NULL AND lease_expires_at <= ?), 0), "
+    "COALESCE(SUM(COALESCE(finished_at, updated_at) >= ?), 0) "
+    "FROM agent_tasks WHERE user_id = ? AND workspace_id = ? GROUP BY status"
+)
+_SQL_LAST_RUN = (
+    f"SELECT {_SQL_RUN_COLUMNS} FROM agent_runs "  # noqa: S608 - constants only
+    "WHERE user_id = ? AND workspace_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1"
+)
+_SQL_OLDEST_RUN = "SELECT MIN(started_at) FROM agent_runs WHERE user_id = ? AND workspace_id = ?"
 _SQL_ALL_RUNS = (
     f"SELECT {_SQL_RUN_COLUMNS} FROM agent_runs "  # noqa: S608 - constants only
     "WHERE user_id = ? AND workspace_id = ? AND (? IS NULL OR agent_id = ?) "
@@ -1581,6 +1598,33 @@ class SQLiteAgentStore:
             for name in agents
         )
 
+    def overview(self, scope: Scope, *, now: datetime | None = None) -> QueueOverview:
+        """The queue as counts, and the run that started last: what
+        ``vanthor status`` shows. Reads only, and decides nothing. ``now``
+        is the moment the caller's whole screen is drawn for."""
+        key = (scope.user_id, scope.workspace_id)
+        now = self._clock() if now is None else now
+        moment = _stamp(now)
+        today = _stamp(now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0))
+        with self._database.transaction(write=False) as connection:
+            readable_version(self._database, connection)
+            counted = connection.execute(
+                _SQL_OVERVIEW_TASKS, (moment, moment, today, *key)
+            ).fetchall()
+            last = connection.execute(_SQL_LAST_RUN, key).fetchone()
+            (oldest,) = connection.execute(_SQL_OLDEST_RUN, key).fetchone()
+        by_status = {str(row[0]): tuple(int(value) for value in row[1:]) for row in counted}
+        return QueueOverview(
+            tasks=tuple(
+                (status, by_status[status][0]) for status in TASK_STATUSES if status in by_status
+            ),
+            due=by_status.get("queued", (0, 0, 0, 0))[1],
+            lease_expired=by_status.get("running", (0, 0, 0, 0))[2],
+            failed_today=by_status.get("failed", (0, 0, 0, 0))[3],
+            last_run=None if last is None else _run_record(last),
+            oldest_run_at=_optional_moment(oldest, "the start of the oldest stored run"),
+        )
+
     def trends(
         self,
         scope: Scope,
@@ -1636,10 +1680,11 @@ class SQLiteAgentStore:
 
 def has_agent_tables(path: Path) -> bool:
     """Whether the database at ``path`` exists and has the agents' tables.
-    Changes nothing: a reader treats a missing or older database as empty."""
+    Changes nothing, and can't: the file is opened for reading only (ADR-0024,
+    decision 63). A reader treats a missing or older database as empty."""
     if not path.is_file():
         return False
-    database = SQLiteDatabase(path, label="agent database")
+    database = SQLiteDatabase(path, label="agent database", read_only=True)
     with database.transaction(write=False) as connection:
         return connection.execute(_SQL_TABLE_EXISTS, ("agent_tasks",)).fetchone() is not None
 

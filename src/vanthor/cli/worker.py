@@ -111,6 +111,7 @@ from vanthor.memory.delegation import (
 )
 from vanthor.memory.proposals import proposal_text
 from vanthor.memory.schedules import ScheduleStore
+from vanthor.memory.sqlite import recover
 from vanthor.memory.sqlite_agents import SQLiteAgentStore, has_agent_tables
 from vanthor.memory.sqlite_delegation import SQLiteDelegationStore
 from vanthor.memory.sqlite_schedules import SQLiteScheduleStore
@@ -541,6 +542,9 @@ def _usable(args: argparse.Namespace, settings: Settings, err: TextIO) -> bool:
         return False
     if args.agent is not None:
         path, scope = settings.database_path(), settings.scope()
+        # The worker writes, so it repairs what a writer that stopped
+        # mid-write left, before its first look (ADR-0024, decision 63).
+        recover(path)
         # A look: a mistyped name must not bring an older database up to date.
         queue = read_store(path) if has_agent_tables(path) else None
         if queue is None or queue.get_agent(scope, args.agent) is None:
@@ -707,6 +711,12 @@ def _start(
 ) -> None:
     """One start of the worker: everything ``run-due`` does before its summary."""
     path, scope = settings.database_path(), settings.scope()
+    # A writer that stopped mid-write (a crash, a power cut) left a journal
+    # that a look can't play back, since a look opens the file for reading
+    # only (ADR-0024, decision 63). The worker is a command that writes, and
+    # the one that runs with nobody there, so it lets SQLite repair the file
+    # before it looks. It creates nothing: without a journal it does nothing.
+    recover(path)
     # Looking for work must not create a database: with none there is no
     # agent, so there is nothing to do.
     if not has_agent_tables(path):

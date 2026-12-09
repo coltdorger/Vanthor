@@ -629,6 +629,30 @@ class RunRecord(_Frozen):
         return max(0.0, (self.finished_at - self.started_at).total_seconds())
 
 
+class QueueOverview(_Frozen):
+    """The queue of one workspace at one moment, as counts (ADR-0024,
+    section 7): what ``vanthor status`` shows. Nothing here is a decision:
+    which task a worker takes next is asked by the worker, under its lock.
+    """
+
+    # Tasks by status, as ``(status, count)`` in the order of TASK_STATUSES.
+    tasks: tuple[tuple[str, int], ...] = ()
+    # Queued tasks whose time has come. The rest wait for their time (a
+    # backoff, a schedule, an answer they wait for).
+    due: int = Field(default=0, ge=0)
+    # Running tasks whose lease has run out: the next worker takes them back.
+    lease_expired: int = Field(default=0, ge=0)
+    # Tasks that failed since the start of this UTC day.
+    failed_today: int = Field(default=0, ge=0)
+    # The run that started last, whoever's it was, and the start of the
+    # oldest run still stored (a prune removes runs).
+    last_run: RunRecord | None = None
+    oldest_run_at: datetime | None = None
+
+    def count(self, status: str) -> int:
+        return dict(self.tasks).get(status, 0)
+
+
 class Recovered(_Frozen):
     """A task taken back from a worker whose lease ran out."""
 
