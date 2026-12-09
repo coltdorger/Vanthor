@@ -111,6 +111,39 @@ model was used: every test runs on the mock or a scripted provider.**
 
 ### Docs
 
+- **Runbook: Forge on the sandbox, driven from Claude Code**
+  (`docs/runbooks/forge-with-claude-code.md`), for the founder's choice of 2026-12-09
+  ("Claude Code drives Forge, Ergo codes"). The steps for a Windows laptop: what the
+  sandbox repository needs (with an example `pull_request` workflow), the settings of
+  one PowerShell window, the three caps, the policy, the agents on `compat_openrouter`
+  with `amazon/ergo-1.0`, the sandbox mark, the four gates, the worker, the draft pull
+  request, `forge sync`, a fix round and `vanthor stop`. Then a prompt to paste into
+  Claude Code, which runs what only looks and hands every gate to the person. It says
+  plainly what holds by itself (a question without a terminal is a no) and what is only
+  a rule (`--yes` with the hash a `show` prints passes a gate, and `.env` is a file an
+  agent can open). Found while writing it: **the worker reads an endpoint's key from
+  the environment only**, so a Forge stage with a hosted model needs the key in the
+  window, which the first real run did not. Every `vanthor` command in it, the prompt's
+  included, is parsed by the real parser in
+  `tests/unit/test_runbook_forge_claude_code.py`, which also holds that no command
+  passes `--yes`, that what Claude Code may run decides nothing, and that its window
+  gets neither `VANTHOR_FORGE_RUNS` nor a key. Not run on Windows, with a real model or
+  against the real GitHub.
+- **ADR-0025: a Claude Code coder bridge for Forge**
+  (`docs/decisions/0025-claude-code-coder-bridge.md`). **Proposed, founder to read:
+  nothing is built.** A design for Forge to start the Claude Code CLI, signed in to the
+  founder's subscription, as the coder of one stage on an approved sandbox assignment:
+  a second named process exception in one file, the exact headless command line
+  (`--restricted`, `--safe-mode`, five file tools, no shell, no web, no MCP), a scrubbed
+  environment, a copy of the checkout as the working directory without `.git`,
+  `CLAUDE.md`, `AGENTS.md` and `.claude/`, and every edit taken into the change set
+  only through `record_write` and the path rules a `repo_write` passes. Sandbox only,
+  through the unchanged `provider_refusal`. A run count per day in place of a budget,
+  because a subscription has no price per token. The flags were checked against Claude
+  Code 2.1.340's parser and its `system/init` event, without a login: nothing after the
+  first model call is verified, and nothing on Windows. 14 decisions for the founder, 1
+  to 4 blocking, among them one found on the way: whether Forge's gates should take
+  `--yes` at all.
 - **ADR-0024: the plan for v0.8, "Enterprise and Mission Control"**
   (`docs/decisions/0024-v08-plan-enterprise-and-mission-control.md`). A plan only: no
   code. Ten slices, the tenth optional: an OpenAI-compatible chat-completions adapter on
