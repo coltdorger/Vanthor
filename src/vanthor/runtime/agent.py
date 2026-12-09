@@ -110,7 +110,7 @@ from vanthor.core.errors import (
 from vanthor.core.messages import Message, ToolCall, ToolResult, Usage
 from vanthor.gateway.accounting import CostReport, ModelUsage, PriceTable, format_money
 from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse, StopReason
-from vanthor.gateway.routing import RoutingProvider, candidate_models
+from vanthor.gateway.routing import RoutingProvider, candidate_models, output_token_cap
 from vanthor.gateway.streaming import StreamAccumulator, StreamingModelProvider, TextDelta
 from vanthor.memory.audit import (
     APPROVAL_DECLINED,
@@ -471,16 +471,26 @@ class AgentRuntime:
             self._check_cancel(execution, cancel)
 
             calls = response.message.tool_calls
+            if response.stop_reason is StopReason.MAX_TOKENS:
+                # A cut-off answer is not a finished answer: never report it
+                # as COMPLETED. And a tool call in a cut-off answer is not a
+                # finished request: what arrived of it can be valid and
+                # still not be what the model was writing (arguments that
+                # lost their last fields, or "{}"). So no tool of such an
+                # answer reaches the policy or runs, whichever provider sent
+                # it (ADR-0024, decision 46).
+                detail = (
+                    f": {len(calls)} tool call(s) in the cut-off answer were not run"
+                    if calls
+                    else ""
+                )
+                raise _Terminate(
+                    _S.FAILED,
+                    "output_truncated",
+                    f"the model hit its output token limit before finishing{detail}",
+                )
             if not calls:
                 text = (response.message.text or "").strip()
-                if response.stop_reason is StopReason.MAX_TOKENS:
-                    # A cut-off answer is not a finished answer: never report it
-                    # as COMPLETED.
-                    raise _Terminate(
-                        _S.FAILED,
-                        "output_truncated",
-                        "the model hit its output token limit before finishing",
-                    )
                 if not text:
                     raise _Terminate(
                         _S.FAILED, InvalidModelResponse.code, "model returned no text and no tools"
@@ -579,7 +589,9 @@ class AgentRuntime:
         """The most one model call can have cost, or None if that can't be said.
 
         The output is bounded by the request's ``max_output_tokens``, which
-        every adapter sends as the provider's own limit. The input is bounded
+        every adapter sends as the provider's own limit, or by the cap an
+        endpoint sends in its place (``output_token_cap``: the larger, where
+        a router may have asked either). The input is bounded
         by the size of the request: a token is at least one byte of it, and
         the serialized request is longer than what is sent. Both at the
         highest price among the models that may have answered, and the model
@@ -602,7 +614,7 @@ class AgentRuntime:
                 provider=provider,
                 model=model,
                 input_tokens=size + LOST_CALL_TOKEN_ALLOWANCE,
-                output_tokens=request.max_output_tokens,
+                output_tokens=output_token_cap(self._provider, request.max_output_tokens),
             )
             if not prices or any(known is None for known in prices):
                 return None
@@ -913,6 +925,7 @@ class AgentRuntime:
                 raise  # cancelled between two stream events
             except ProviderError as exc:
                 if exc.retryable and attempt < attempts:
+                    self._refuse_blind_retry(execution, exc)
                     self._emit(execution, EventType.MODEL_RETRY, error=exc.message, attempt=attempt)
                     continue
                 raise _Terminate(_S.FAILED, exc.code, exc.message) from exc
@@ -972,6 +985,39 @@ class AgentRuntime:
                 )
             return response
         raise AssertionError("unreachable")  # pragma: no cover
+
+    def _refuse_blind_retry(self, execution: Execution, error: ProviderError) -> None:
+        """End the run instead of retrying, when a spending limit applies and
+        the failed call may already have cost something nobody can state.
+
+        A call that failed after it was sent (a timeout while waiting, a cut
+        connection, a chain's silent route) is recorded as unmetered: the
+        host may have generated, and billed, an answer nobody received. With
+        a limit on the run (its own ``max_cost``, or what a budget's
+        reservation left it) the cost is then unknown, and the limit can no
+        longer be evaluated. Retrying first and checking afterwards would
+        send a second billed call under a limit that had already stopped
+        counting. So the check comes before the retry (ADR-0024, decision
+        47). Without a limit, and for a failure that can't have cost
+        anything (a refused connection, an error status, a model priced at
+        0), the retry goes ahead as before.
+        """
+        if execution.limits.max_cost is None or execution.cost.total is not None:
+            # No limit to protect, or the cost is still known. A known cost
+            # over the limit is the loop's own check, after the call.
+            return
+        unknown = ", ".join(
+            f"{entry.provider}/{entry.model} ({entry.unknown_reason})"
+            for entry in execution.cost.unknown
+        )
+        self._limit(execution, "max_cost", f"cost unknown: {unknown}")
+        raise _Terminate(
+            _S.BUDGET_EXHAUSTED,
+            "cost_unknown",
+            "max_cost is set, and a model call failed after it may have been billed, so it "
+            f"was not retried ({error.message}): the cost of this run "
+            f"can't be computed: {unknown}",
+        ) from error
 
     async def _consume_stream(
         self,

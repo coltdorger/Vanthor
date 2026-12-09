@@ -24,7 +24,7 @@ from pathlib import Path
 import pytest
 from pydantic import SecretStr
 
-from tests.conftest import Harness
+from tests.conftest import Harness, run
 from tests.contract import fake_openai as wire
 from tests.contract.fake_http import Reply, ScriptedHttpServer, json_reply
 from tests.forge_helpers import FORGE_SCOPE
@@ -32,7 +32,8 @@ from tests.security.test_forge_run_gate import _claimed_planner, _marked, settin
 from vanthor.cli import forge_run
 from vanthor.cli import secrets as secrets_cli
 from vanthor.config.settings import Settings
-from vanthor.core.errors import ConfigurationError
+from vanthor.core.errors import ConfigurationError, VanthorError
+from vanthor.core.messages import Message
 from vanthor.gateway import anthropic as anthropic_adapter
 from vanthor.gateway import openai_compat
 from vanthor.gateway.factory import ProviderConfig
@@ -42,12 +43,15 @@ from vanthor.gateway.openai_compat import (
     StreamingOpenAICompatProvider,
     load_endpoints,
 )
+from vanthor.gateway.provider import ModelRequest
+from vanthor.gateway.streaming import collect_stream
 from vanthor.runtime.state import ExecutionState
 from vanthor.security.secrets import harness_tokens, redactor, reserved_variable
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "vanthor"
 KEY = wire.FAKE_API_KEY
 ADAPTER = ("gateway/openai_compat.py", "gateway/transport.py")
+REQUEST = ModelRequest(model="some/model-1", messages=(Message.user("hi"),))
 
 
 @pytest.fixture
@@ -204,6 +208,11 @@ def test_the_key_appears_in_no_output_of_a_failing_call(server, stream):
         json_reply({"error": {"message": f"upstream said {KEY}", "code": "x"}}),
         wire.sse_reply(wire.chunk({"content": "a"}), {"error": {"message": f"died {KEY}"}}),
         wire.text_reply("x", finish_reason=f"reason-{KEY}"),
+        # A body that can't be read at all, and one that can't be mapped.
+        Reply(status=200, body=f"<html>{KEY}</html>".encode(), content_type="application/json"),
+        wire.tool_call_reply(wire.tool_call("calculator", f"{{not json {KEY}")),
+        wire.sse_reply(wire.chunk({"content": "a"}), f"{{not json {KEY}"),
+        Reply(status=400, body=f"<html>{KEY}</html>".encode(), content_type="text/html"),
     ]
     for reply in echoes:
         server._server.replies.clear()
@@ -218,6 +227,20 @@ def test_the_key_appears_in_no_output_of_a_failing_call(server, stream):
             *(event.model_dump_json() for event in harness.sink.events),
         ]
         assert harness.sink.events and all(KEY not in text for text in shown)
+        # The exception itself, and everything chained to it: its cause and
+        # its context are what a traceback prints, and a JSONDecodeError or
+        # an http.client error holds the text it was raised about.
+        server._server.replies.clear()
+        server.enqueue(reply)
+        asked = (
+            collect_stream(provider_for(server).stream(REQUEST), REQUEST.model)
+            if stream
+            else provider_for(server).complete(REQUEST)
+        )
+        with pytest.raises(VanthorError) as caught:
+            run(asked)
+        assert KEY not in wire.everything_in(caught.value)
+        assert all(isinstance(each, VanthorError) for each in wire.chain_of(caught.value))
     built = provider_for(server)
     assert KEY not in repr(built) and KEY not in str(built.__dict__)
     config = ProviderConfig(provider="compat_fake", endpoint_keys={"fake": SecretStr(KEY)})
@@ -245,8 +268,59 @@ def test_an_endpoints_file_with_a_key_in_it_is_refused_and_the_key_is_not_shown(
         with pytest.raises(ConfigurationError) as caught:
             settings.provider_config()
         assert KEY not in caught.value.message
-    # The model of an endpoint has no field a key could be stored in.
-    assert set(Endpoint.model_fields) == {"name", "base_url", "key_env", "stream"}
+    # The model of an endpoint has no field a key could be stored in: four
+    # that name or switch something, and two numbers (decision 48).
+    assert set(Endpoint.model_fields) == set(openai_compat.ENDPOINT_FIELDS)
+    assert set(Endpoint.model_fields) == {
+        "name",
+        "base_url",
+        "key_env",
+        "stream",
+        "max_output_tokens",
+        "timeout_seconds",
+    }
+    for field in ("max_output_tokens", "timeout_seconds"):
+        entry = {"name": "x", "base_url": "https://example.test/v1", field: KEY}
+        path.write_text(json.dumps({"endpoints": [entry]}), encoding="utf-8")
+        with pytest.raises(ConfigurationError) as caught:
+            load_endpoints(path)
+        assert KEY not in wire.everything_in(caught.value)
+
+
+def test_no_refusal_of_an_endpoints_file_quotes_anything_its_author_wrote(tmp_path):
+    """Decision 50. The first version could still show a value: through the
+    address parser's own words (a key where a port or an IPv6 address
+    belongs), and as the name of an unknown field."""
+    path = tmp_path / "endpoints.json"
+    one = {"name": "x", "base_url": "https://example.test/v1"}
+    files: list[object] = [
+        {"endpoints": [{"name": "x", "base_url": f"https://example.test:{KEY}/v1"}]},
+        {"endpoints": [{"name": "x", "base_url": f"https://[{KEY}]/v1"}]},
+        {"endpoints": [{"name": "x", "base_url": f"https://[::1/{KEY}"}]},
+        {"endpoints": [{"name": "x", "base_url": f"{KEY}://example.test/v1"}]},
+        {"endpoints": [{**one, KEY: "value"}]},
+        {"endpoints": [{**one, "nested": {KEY: KEY}}]},
+        {"endpoints": [one], KEY: KEY},
+        {"endpoints": [{**one, "name": KEY}]},
+        {"endpoints": [{**one, "stream": KEY}]},
+        {"endpoints": KEY},
+        {"endpoints": [KEY]},
+        f'{{"endpoints": [], "{KEY}": 1, "{KEY}": 2}}',
+        f'{{"endpoints": [{{"{KEY}": 1, "{KEY}": 2}}]}}',
+        f'{{"endpoints": [{{"name": "{KEY}" oops',
+        f'"{KEY}"',
+    ]
+    for data in files:
+        path.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
+        with pytest.raises(ConfigurationError) as caught:
+            load_endpoints(path)
+        assert KEY not in wire.everything_in(caught.value), caught.value.message
+        settings = Settings.from_env(
+            {"VANTHOR_PROVIDER": "compat_x", "VANTHOR_ENDPOINTS_FILE": str(path)}
+        )
+        with pytest.raises(ConfigurationError) as caught:
+            settings.provider_config()
+        assert KEY not in wire.everything_in(caught.value), caught.value.message
 
 
 def test_a_key_variable_is_reserved_and_its_value_is_removed_from_what_a_run_stores(monkeypatch):

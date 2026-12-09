@@ -295,6 +295,16 @@ variable read.
   without `stream()`, and the runtime and the router fall back by themselves.
 - **Hosted, always, for an engineering assignment** (section 12.2): also an endpoint on
   this machine, until decision 6 of ADR-0024 is confirmed.
+- **An endpoint may have its own output cap and deadline** (`max_output_tokens`,
+  `timeout_seconds` in the endpoints file), for a model that reasons before it answers.
+  The adapter says which cap it sent, and the runtime counts a lost call's worst case
+  with that number (`gateway.routing.output_token_cap`).
+- **Review fixes that are rules now** (ADR-0024, section 17.1). No tool of an answer cut
+  at the output limit runs: the adapter refuses `length` with a tool call, and the
+  runtime ends every `MAX_TOKENS` response as `output_truncated`, for all providers.
+  Under a spending limit, a call that failed after it was sent is not retried: it may
+  have been billed, and the run ends as `cost_unknown` before a second request. An error
+  of the adapter chains no other exception, because those keep the text they refused.
 
 ## 5. Security model (summary; see [SECURITY.md](SECURITY.md) and ADR-0008)
 

@@ -48,6 +48,7 @@ from vanthor.gateway.streaming import StreamingModelProvider
 from vanthor.tools.builtin.calculator import calculator_tool
 
 KEY = wire.FAKE_API_KEY
+chain_of, everything_in = wire.chain_of, wire.everything_in
 CALC = {"operation": "multiply", "a": 25, "b": 17}
 REQUEST = ModelRequest(
     model="some/model-1",
@@ -891,3 +892,237 @@ def test_only_the_keys_the_selected_provider_can_reach_are_read(tmp_path, monkey
         ("fast", "compat_together", "m1"),
         ("backup", "compat_box", "m2"),
     ]
+
+
+# ============================================== review fixes (ADR-0024, 17.1)
+def test_a_tool_call_in_an_answer_cut_at_the_token_limit_is_refused(server):
+    """Decision 46: ``length`` with a tool call is a call the model did not
+    finish writing. Its arguments can still be valid JSON."""
+    for arguments in ("{}", json.dumps(CALC), '{"operation": "multiply"}'):
+        message = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [wire.tool_call("calculator", arguments)],
+        }
+        reply = json_reply(wire.chat_body(message, "length"))
+        error = refused(server, reply)
+        assert "output token limit" in error.message and "max_output_tokens" in error.message
+    # Text alone that was cut is still the token-limit stop reason, which the
+    # runtime ends as output_truncated.
+    server.enqueue(wire.text_reply("cut off he", finish_reason="length"))
+    assert complete(server).stop_reason is StopReason.MAX_TOKENS
+
+
+def test_a_403_says_it_may_be_the_key_or_the_hosts_refusal(server):
+    error = failed(server, wire.error_reply(403, "flagged"))
+    assert error.retryable is False
+    assert "check the key" in error.message and "moderation" in error.message
+    error = failed(server, wire.error_reply(401, "no"))
+    assert "check the key" in error.message and "moderation" not in error.message
+
+
+def test_a_400_is_one_clear_error_that_is_not_retried(server):
+    """Decision 51: what a host answers when a conversation lacks something
+    it wants back (reasoning details on a tool turn) is a 400. It must read
+    as "the request was refused as written", and never be asked twice."""
+    error = failed(server, wire.error_reply(400, "reasoning_details must be passed back"))
+    assert error.retryable is False and error.unmetered is False
+    assert "HTTP 400" in error.message and "reasoning_details must be passed back" in error.message
+    assert "not retried" in error.message
+    assert len(server.requests) == 1
+    # The same refusal inside a 200 body, as an aggregator passes it on.
+    inside = json_reply({"error": {"message": "bad request upstream", "code": 400}})
+    assert failed(server, inside).retryable is False
+
+
+def test_an_endpoint_may_have_its_own_output_cap_and_deadline(tmp_path, server):
+    """Decision 48: the two values a reasoning model needs more of are
+    settable for the endpoint that serves it, and for no other."""
+    data = {
+        "endpoints": [
+            {
+                "name": "slow",
+                "base_url": f"{server.url}/v1",
+                "max_output_tokens": 8192,
+                "timeout_seconds": 300,
+            },
+            {"name": "plain", "base_url": f"{server.url}/v1"},
+        ]
+    }
+    slow, plain = load_endpoints(write(tmp_path, data))
+    assert (slow.max_output_tokens, slow.timeout_seconds) == (8192, 300.0)
+    assert (plain.max_output_tokens, plain.timeout_seconds) == (None, None)
+
+    built = build_endpoint_provider(slow, api_key=None, timeout_seconds=60)
+    assert isinstance(built, OpenAICompatProvider)
+    assert built.max_output_tokens == 8192 and built._timeout == 300.0
+    other = build_endpoint_provider(plain, api_key=None, timeout_seconds=60)
+    assert isinstance(other, OpenAICompatProvider)
+    assert other.max_output_tokens is None and other._timeout == 60.0
+
+    # The endpoint's cap is what goes on the wire, whole and streamed. The
+    # other endpoint still sends what the request carries.
+    server.enqueue(wire.text_reply("a"), wire.text_stream("a"), wire.text_reply("a"))
+    run(built.complete(REQUEST))
+    assert server.last_request.json()["max_tokens"] == 8192
+    assert isinstance(built, StreamingOpenAICompatProvider)
+
+    async def drain() -> None:
+        async for _ in built.stream(REQUEST):
+            pass
+
+    run(drain())
+    assert server.last_request.json()["max_tokens"] == 8192
+    run(other.complete(REQUEST))
+    assert server.last_request.json()["max_tokens"] == REQUEST.max_output_tokens
+
+
+def test_an_endpoints_cap_and_deadline_have_the_bounds_of_the_settings(tmp_path):
+    fields = Settings.model_fields
+    assert openai_compat.MAX_OUTPUT_TOKENS == 131_072
+    assert openai_compat.MAX_TIMEOUT_SECONDS == 600
+    for bad in ("0", str(openai_compat.MAX_OUTPUT_TOKENS + 1)):
+        with pytest.raises(ConfigurationError):
+            Settings.from_env({"VANTHOR_MAX_OUTPUT_TOKENS": bad})
+    with pytest.raises(ConfigurationError):
+        Settings.from_env({"VANTHOR_PROVIDER_TIMEOUT_SECONDS": "601"})
+    assert "max_output_tokens" in fields and "provider_timeout_seconds" in fields
+    one = {"name": "x", "base_url": "https://example.test/v1"}
+    for extra in (
+        {"max_output_tokens": 0},
+        {"max_output_tokens": 131_073},
+        {"max_output_tokens": "8192"},
+        {"max_output_tokens": True},
+        {"max_output_tokens": 8192.5},
+        {"timeout_seconds": 0},
+        {"timeout_seconds": -1},
+        {"timeout_seconds": 601},
+        {"timeout_seconds": "long"},
+    ):
+        with pytest.raises(ConfigurationError):
+            load_endpoints(write(tmp_path, {"endpoints": [{**one, **extra}]}))
+    with pytest.raises(ConfigurationError):
+        OpenAICompatProvider(name="x", base_url="https://example.test/v1", max_output_tokens=0)
+
+
+def test_the_worst_case_of_a_lost_call_uses_the_cap_that_was_sent():
+    """The runtime bounds a call whose usage is unknown by the output cap.
+    An endpoint that sends its own cap must be counted with that one."""
+    from vanthor.gateway.mock import ScriptedMockProvider, final
+    from vanthor.gateway.routing import Route, output_token_cap
+
+    capped = OpenAICompatProvider(
+        name="a", base_url="https://example.test/v1", max_output_tokens=8192
+    )
+    lower = OpenAICompatProvider(name="b", base_url="https://example.test/v1", max_output_tokens=64)
+    plain = OpenAICompatProvider(name="c", base_url="https://example.test/v1")
+    mock = ScriptedMockProvider([final("x")])
+    assert output_token_cap(capped, 1024) == 8192
+    assert output_token_cap(lower, 1024) == 64
+    assert output_token_cap(plain, 1024) == 1024 and output_token_cap(mock, 1024) == 1024
+    router = RoutingProvider(
+        [
+            Route(name="one", provider=lower, model="m"),
+            Route(name="two", provider=capped, model="m"),
+            Route(name="three", provider=mock, model="m"),
+        ]
+    )
+    # Any route may have been asked: the largest of them and of the request.
+    assert output_token_cap(router, 1024) == 8192
+    assert output_token_cap(RoutingProvider([Route(name="o", provider=lower, model="m")]), 9) == 64
+    assert (
+        output_token_cap(RoutingProvider([Route(name="o", provider=lower, model="m")]), 1024)
+        == 1024
+    )
+
+
+def test_the_examples_for_the_first_real_run_load_and_agree(tmp_path):
+    endpoints = {each.name: each for each in load_endpoints(EXAMPLES / "endpoints.json")}
+    openrouter = endpoints["openrouter"]
+    assert openrouter.base_url == "https://openrouter.ai/api/v1"
+    assert openrouter.key_env == "VANTHOR_OPENROUTER_API_KEY"
+    assert (openrouter.max_output_tokens, openrouter.timeout_seconds) == (8192, 300.0)
+    assert endpoints["box"].max_output_tokens is None
+
+    from decimal import Decimal
+
+    from vanthor.gateway.accounting import load_price_table
+    from vanthor.gateway.factory import load_routes_file
+
+    table = load_price_table(EXAMPLES / "price-table-openrouter.json")
+    price = table.price_for("compat_openrouter", "amazon/ergo-1.0")
+    assert table.currency == "USD" and price is not None
+    assert (price.input_per_million, price.output_per_million) == (Decimal("1.00"), Decimal("3.00"))
+    # Priced for that provider only: the same model name elsewhere is unknown.
+    assert table.price_for("mock", "amazon/ergo-1.0") is None
+    text = (EXAMPLES / "price-table-openrouter.json").read_text(encoding="utf-8")
+    assert "sk-" not in text
+
+    chains = load_routes_file(EXAMPLES / "routes-openrouter.json").chains
+    (route,) = chains["work"]
+    assert (route.name, route.provider, route.model) == (
+        "ergo",
+        "compat_openrouter",
+        "amazon/ergo-1.0",
+    )
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        f"https://example.test:{KEY}/v1",  # a key where the port belongs
+        f"https://[{KEY}]/v1",  # ... and inside the brackets of an IPv6 address
+        f"https://[::1/{KEY}",
+        f"https://example.test:99999999{KEY}/v1",
+    ],
+)
+def test_an_address_the_parser_refuses_is_not_quoted_by_the_refusal(tmp_path, base_url):
+    """urlsplit's own messages quote the part they could not read."""
+    data = {"endpoints": [{"name": "x", "base_url": base_url}]}
+    with pytest.raises(ConfigurationError) as caught:
+        load_endpoints(write(tmp_path, data))
+    assert "base URL" in caught.value.message
+    assert KEY not in everything_in(caught.value)
+    with pytest.raises(ConfigurationError) as built:
+        OpenAICompatProvider(name="x", base_url=base_url)
+    assert KEY not in everything_in(built.value)
+
+
+def test_a_key_written_as_a_field_name_is_not_printed(tmp_path):
+    """An unknown field is refused without its name: a key pasted where a
+    field's name belongs would otherwise be the "place" of the problem."""
+    one = {"name": "x", "base_url": "https://example.test/v1"}
+    for data in (
+        {"endpoints": [{**one, KEY: "x"}]},
+        {"endpoints": [{**one, KEY: {"nested": True}}]},
+        {"endpoints": [one], KEY: 1},
+        '{"endpoints": [{"name": "x", "base_url": "https://example.test/v1", '
+        f'"{KEY}": 1, "{KEY}": 2}}]}}',
+        f'{{"endpoints": [], "{KEY}": 1, "{KEY}": 2}}',
+        f'{{"endpoints": [{{"name": "x", "{KEY}" }}]}}',  # not JSON at all
+    ):
+        with pytest.raises(ConfigurationError) as caught:
+            load_endpoints(write(tmp_path, data))
+        assert KEY not in everything_in(caught.value), caught.value.message
+    with pytest.raises(ConfigurationError) as caught:
+        load_endpoints(write(tmp_path, {"endpoints": [{**one, "model": "m"}]}))
+    # The message still says what is allowed, so the mistake can be fixed.
+    assert "not one of" in caught.value.message and "max_output_tokens" in caught.value.message
+    assert "model" not in caught.value.message.split("not one of")[0]
+
+
+def test_an_unreadable_answer_keeps_its_text_nowhere_on_the_error(server):
+    """A JSONDecodeError holds the whole text it could not read. Chained to
+    the adapter's error it would carry a host's body, with whatever the host
+    echoed in it, to wherever the error goes."""
+    bodies = [
+        Reply(status=200, body=f"not json {KEY}".encode(), content_type="application/json"),
+        wire.tool_call_reply(wire.tool_call("calculator", f"{{broken {KEY}")),
+        wire.tool_call_reply(wire.tool_call("calculator", f'["{KEY}"]')),
+        json_reply(wire.chat_body({"role": "assistant", "content": {"oops": KEY}})),
+        wire.tool_call_reply(wire.tool_call(f"bad name {KEY} " + "x" * 300, CALC)),
+    ]
+    for reply in bodies:
+        error = refused(server, reply)
+        assert KEY not in everything_in(error), error.message
+        assert len(chain_of(error)) == 1  # nothing is chained at all

@@ -300,6 +300,25 @@ def candidate_models(provider: ModelProvider, model: str) -> tuple[tuple[str, st
     return ((provider.name, model),)
 
 
+def output_token_cap(provider: ModelProvider, requested: int) -> int:
+    """The most output tokens one call to ``provider`` can have been allowed.
+
+    ``requested`` is what the request carries. An adapter may send a cap of
+    its own in its place (an endpoint of the endpoints file with
+    ``max_output_tokens``, ADR-0024 decision 48) and says so with an
+    attribute of that name. For a router it is the largest among its routes
+    and ``requested``, because a lost call may have gone to any of them. The
+    runtime uses it for the worst case of a call whose usage is unknown:
+    that bound must never be lower than what was sent.
+    """
+    if isinstance(provider, RoutingProvider):
+        return max([requested, *(output_token_cap(r.provider, requested) for r in provider.routes)])
+    own = getattr(provider, "max_output_tokens", None)
+    if isinstance(own, int) and not isinstance(own, bool) and own > 0:
+        return own
+    return requested
+
+
 @contextmanager
 def _route_errors(route: Route, label: str | None = None) -> Iterator[None]:
     """Re-raise a route's failure with the route named, classification unchanged."""

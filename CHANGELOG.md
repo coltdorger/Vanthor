@@ -46,8 +46,47 @@ All notable changes to VANTHOR are documented here. The format follows
   the answer to the founder's question.
 - **`docs/devlogs/2026-12-08.md`**.
 
+### Fixed
+
+- **Review fixes for the OpenAI-compatible adapter (ADR-0024, section 17.1, decisions 46
+  to 52).** None of this was released.
+  - **No tool of an answer cut at the output token limit runs.** `finish_reason:
+    "length"` with a tool call was mapped and its calls kept, and the runtime only
+    checked the token-limit stop reason when there were no calls: a call with `{}` or
+    with half its arguments could reach the policy and the tool. The adapter now refuses
+    it (whole and streamed), and the runtime ends every `MAX_TOKENS` response as
+    `output_truncated` before a call is handled, for every provider.
+  - **Under a cost limit or a budget, a model call that failed after it was sent is not
+    retried.** It may have been billed, and the retry was a second billed call under a
+    limit that had lost count (behaviour since ADR-0012). The run ends as `cost_unknown`
+    before the second request. Without a limit, and for failures that can't have cost
+    anything, retries are unchanged. A chain no longer asks its second route in this case.
+  - **A repeated `finish_reason` in a stream** (some hosts send it again with the usage)
+    failed a whole, billed answer as "stream finished twice". The same word again is
+    accepted. A different one is still refused.
+  - **A refusal of an endpoints file could still quote the file**: through the address
+    parser's own words (a key where a port or an IPv6 address belongs) and as the name of
+    an unknown or repeated field. It quotes nothing now.
+  - **An adapter error chained the exception it came from**, and a `JSONDecodeError` or a
+    `ValidationError` keeps the text it refused: a host's body could travel on
+    `__cause__` or `__context__`. Nothing is chained now, and the key-leak test walks the
+    chain.
+  - A stream cut in the middle of a line is the retryable "closed the stream", not "not
+    valid JSON". A 403 says it may be the key or the host's refusal. A 400 says the
+    request was refused as written and is not retried.
+
 ### Added
 
+- **An endpoint's own output cap and deadline** (ADR-0024, decision 48):
+  `"max_output_tokens"` and `"timeout_seconds"` in the endpoints file, used for that
+  endpoint in place of `VANTHOR_MAX_OUTPUT_TOKENS` and `VANTHOR_PROVIDER_TIMEOUT_SECONDS`.
+  The defaults did not change. `docs/examples/endpoints.json` gives `openrouter` 8,192
+  tokens and 300 seconds, for a model that reasons first. The worst case of a lost call
+  is counted with the cap that was sent.
+- **A runbook for the first real run** (`docs/runbooks/first-real-run.md`, ADR-0024
+  slice 2, part A), for Windows PowerShell, with `docs/examples/price-table-openrouter.json`
+  and `docs/examples/routes-openrouter.json`. A test parses each of its `vanthor`
+  commands with the real parser.
 - **The OpenAI-compatible adapter, with streaming (ADR-0024, slice 1, section 17).**
   `gateway/openai_compat.py` reaches any host that speaks `POST {base}/chat/completions`
   (OpenRouter, Together, Fireworks, Groq, DeepInfra, or a vLLM or llama.cpp server a

@@ -432,8 +432,106 @@ def test_a_stream_that_goes_on_after_it_finished_is_refused(server):
         *wire.text_events("Hello"), STOP, wire.chunk({"content": " more"}), wire.DONE
     )
     assert "continued after" in ends_in(server, reply, InvalidModelResponse).message
-    reply = wire.sse_reply(*wire.text_events("Hello"), STOP, STOP, wire.DONE)
-    assert "finished twice" in ends_in(server, reply, InvalidModelResponse).message
+    # A second, different ending is refused. The same word again is not a
+    # second ending (the test below).
+    for second in (wire.chunk(finish_reason="length"), TOOLS):
+        reply = wire.sse_reply(*wire.text_events("Hello"), STOP, second, wire.DONE)
+        assert "finished twice" in ends_in(server, reply, InvalidModelResponse).message
+
+
+def test_a_finish_reason_repeated_on_a_later_event_is_the_same_ending(server):
+    """Decision 49. Some hosts repeat the finish_reason on the event that
+    carries the usage. The answer was generated and billed: refusing it as
+    "finished twice" would throw away an answer that is whole."""
+    repeated = wire.chunk(finish_reason="stop", usage=dict(wire.USAGE))
+    streamed = wire.sse_reply(*wire.text_events("Hel", "lo"), STOP, repeated, wire.DONE)
+    response = same_as_whole(server, wire.text_reply("Hello"), streamed)
+    assert response.stop_reason is StopReason.END_TURN
+    assert response.usage == Usage(input_tokens=21, output_tokens=7)
+    # With a tool call, and repeated twice, on events with an empty delta.
+    again = wire.chunk({}, finish_reason="tool_calls")
+    streamed = wire.sse_reply(
+        ROLE,
+        *wire.tool_call_events("calculator", CALC_TEXT, call_id="c1"),
+        TOOLS,
+        again,
+        wire.chunk(finish_reason="tool_calls", usage=dict(wire.USAGE)),
+        wire.DONE,
+    )
+    response = same_as_whole(server, whole_call(("c1", "calculator", CALC)), streamed)
+    assert response.message.tool_calls == (ToolCall(id="c1", name="calculator", arguments=CALC),)
+    # A call's end is said once, however often the reason is repeated.
+    server.enqueue(streamed)
+    assert [type(e) for e in events_of(server)].count(ToolCallEnd) == 1
+    # A repeat that carries text or a piece of a call is not a repeat.
+    more = wire.chunk({"content": "more"}, finish_reason="stop")
+    reply = wire.sse_reply(*wire.text_events("Hello"), STOP, more, wire.DONE)
+    assert "continued after" in ends_in(server, reply, InvalidModelResponse).message
+
+
+def test_a_tool_call_in_a_stream_cut_at_the_token_limit_is_refused(server):
+    """Decision 46, streamed: ``length`` while a call is open. What arrived
+    of the arguments may be valid JSON, and the call is still not run."""
+    for fragments in ((CALC_TEXT,), ("{}",), ()):
+        reply = wire.sse_reply(
+            ROLE,
+            *wire.tool_call_events("calculator", *fragments, call_id="c1"),
+            wire.chunk(finish_reason="length"),
+            wire.usage_chunk(),
+            wire.DONE,
+        )
+        error = ends_in(server, reply, InvalidModelResponse)
+        assert "output token limit" in error.message
+    # Text alone that was cut is the token-limit stop, as in complete().
+    reply = wire.sse_reply(
+        *wire.text_events("cut off he"),
+        wire.chunk(finish_reason="length"),
+        wire.usage_chunk(),
+        wire.DONE,
+    )
+    same_as_whole(server, wire.text_reply("cut off he", finish_reason="length"), reply)
+
+
+def test_a_body_cut_in_the_middle_of_a_line_is_a_closed_stream(server):
+    """A connection that drops inside an event leaves half a line. That is
+    a cut stream (retryable), not an answer that is "not valid JSON" (never
+    retried)."""
+    line = wire.sse_line(wire.chunk({"content": "Hello"}))
+    for cut in (line[: len(line) // 2], line.rstrip(b"\n"), b"data: [DO", b": keep-al"):
+        reply = wire.raw_sse_reply(wire.sse_line(ROLE), cut)
+        error = ends_in(server, reply, ProviderError)
+        assert isinstance(error, ProviderError)
+        assert error.retryable is True and error.unmetered is True
+        assert "closed the stream" in error.message
+    # The end marker is a whole line also without its line feed.
+    whole = wire.raw_sse_reply(
+        wire.sse_line(ROLE),
+        wire.sse_line(wire.chunk({"content": "Hello"})),
+        wire.sse_line(STOP),
+        wire.sse_line(wire.usage_chunk()),
+        b"data: [DONE]",
+    )
+    same_as_whole(server, wire.text_reply("Hello"), whole)
+
+
+def test_an_unreadable_event_keeps_its_text_nowhere_on_the_error(server):
+    """As for complete(): no JSONDecodeError, UnicodeDecodeError or
+    ValidationError, each of which holds what it refused, is chained."""
+    for bad in (
+        f"data: {{broken {KEY}\n\n".encode(),
+        b"data: \xff\xfe " + KEY.encode() + b"\n\n",
+        wire.sse_line(wire.calls_chunk(wire.piece(0, name=f"bad {KEY} " + "x" * 300))),
+    ):
+        server.enqueue(wire.raw_sse_reply(wire.sse_line(ROLE), bad, wire.sse_line(wire.DONE)))
+        with pytest.raises(InvalidModelResponse) as caught:
+            collected(server)
+        seen: list[BaseException] = []
+        each: BaseException | None = caught.value
+        while each is not None and each not in seen:
+            seen.append(each)
+            each = each.__cause__ or each.__context__
+        assert len(seen) == 1, seen
+        assert KEY not in repr(caught.value) + caught.value.message
 
 
 def test_an_unknown_finish_reason_and_a_content_filter(server):

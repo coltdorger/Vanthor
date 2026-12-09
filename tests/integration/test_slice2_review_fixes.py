@@ -350,7 +350,10 @@ def test_a_timed_out_call_is_charged_its_worst_case_too(ledger):
     assert day(ledger)[0] == worst_case(provider.requests[0])
 
 
-def test_a_lost_call_followed_by_an_answer_counts_the_answer_and_the_worst_case(ledger):
+def test_a_lost_call_under_a_budget_is_not_retried_and_counts_its_worst_case(ledger):
+    """Until ADR-0024, decision 47, the lost call was retried first, and this
+    test counted the retry's answer on top of the worst case. Under a budget
+    the retry is no longer sent: the lost call may have been billed."""
     budget(ledger, "day", "100")
     lost = ProviderError("the answer was lost", retryable=True, unmetered=True)
     provider = ScriptedMockProvider([lost, final("ok")])
@@ -358,9 +361,23 @@ def test_a_lost_call_followed_by_an_answer_counts_the_answer_and_the_worst_case(
     execution = h.run()
     # Unknown cost under a budget still ends the run: that has not changed.
     assert (execution.state, execution.error_code) == (S.BUDGET_EXHAUSTED, "cost_unknown")
+    assert len(provider.requests) == 1 and execution.usage.total_tokens == 0
+    assert day(ledger)[0] == worst_case(provider.requests[0])
+
+
+def test_after_an_answer_a_lost_call_counts_the_answer_and_the_worst_case(ledger):
+    """What the test above used to hold, in the order that still happens:
+    tokens that were reported and a lost call's worst case are both counted."""
+    budget(ledger, "day", "100")
+    lost = ProviderError("the answer was lost", retryable=True, unmetered=True)
+    call = ToolCall(id="c1", name="calculator", arguments={"operation": "add", "a": 1, "b": 2})
+    provider = ScriptedMockProvider([tool_use(call), lost, final("ok")])
+    h = harness(provider, ledger, prices=CHEAP, limits=ExecutionLimits(max_provider_retries=1))
+    execution = h.run()
+    assert (execution.state, execution.error_code) == (S.BUDGET_EXHAUSTED, "cost_unknown")
     answered = D(execution.usage.total_tokens) / D(1_000_000)
-    assert answered > 0
-    assert day(ledger)[0] == worst_case(provider.requests[0]) + answered
+    assert answered > 0 and len(provider.requests) == 2
+    assert day(ledger)[0] == worst_case(provider.requests[1]) + answered
 
 
 def test_a_worst_case_above_the_reservation_is_charged_as_the_reservation(ledger):

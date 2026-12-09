@@ -165,3 +165,28 @@ def tool_call_stream(
         *tail,
         DONE,
     )
+
+
+# ------------------------------------------------- what an error can show
+def chain_of(error: BaseException) -> list[BaseException]:
+    """``error`` and everything chained to it, by cause and by context."""
+    found: list[BaseException] = []
+    todo: list[BaseException | None] = [error]
+    while todo:
+        each = todo.pop()
+        if each is None or any(each is seen for seen in found):
+            continue
+        found.append(each)
+        todo += [each.__cause__, each.__context__]
+    return found
+
+
+def everything_in(error: BaseException) -> str:
+    """Every text an exception and its chain can show: what a traceback
+    prints, and what the exceptions hold (a JSONDecodeError's document, a
+    UnicodeDecodeError's bytes, a ValidationError's inputs)."""
+    shown: list[str] = []
+    for each in chain_of(error):
+        shown += [repr(each), str(each), repr(each.args), repr(getattr(each, "__dict__", {}))]
+        shown += [repr(getattr(each, name, "")) for name in ("doc", "object", "message")]
+    return "\n".join(shown)

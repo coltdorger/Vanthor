@@ -43,8 +43,17 @@ def normalize_base_url(url: str) -> str:
     try:
         parts = urlsplit(candidate)
         _ = parts.port  # reading .port is what validates it
-    except ValueError as exc:
-        raise ValueError(f"base URL is not a valid URL: {exc}") from exc
+    except ValueError:
+        valid = False
+    else:
+        valid = True
+    if not valid:
+        # Raised out here and without the parser's own words: those quote
+        # part of the address ("Port could not be cast to integer value as
+        # '...'"), and an address a person mistyped can hold a key.
+        raise ValueError(
+            "base URL is not a valid URL (check the port, and the brackets of an IPv6 address)"
+        )
     if parts.scheme not in _ALLOWED_SCHEMES:
         raise ValueError("base URL must start with http:// or https://")
     if not parts.hostname:

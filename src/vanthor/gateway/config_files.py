@@ -49,10 +49,13 @@ def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return found
 
 
-def read_json_object(path: Path, what: str) -> dict[str, Any]:
+def read_json_object(path: Path, what: str, *, name_keys: bool = True) -> dict[str, Any]:
     """Read ``path`` as a JSON object. ``what`` names the file in errors.
 
     A key that is written twice in one object, at any depth, is refused.
+    With ``name_keys=False`` the message does not say which key: the
+    endpoints file is read that way, because a message about it quotes
+    nothing its author wrote (ADR-0024, decisions 34 and 50).
 
     Numbers with a decimal point are parsed as :class:`~decimal.Decimal`, not
     ``float``. A price written as ``0.15`` in the file is then exactly 0.15,
@@ -75,12 +78,19 @@ def read_json_object(path: Path, what: str) -> dict[str, Any]:
             object_pairs_hook=_no_duplicate_keys,
         )
     except _DuplicateKey as exc:
-        raise ConfigurationError(
-            f"{what} '{path}' has the key '{clip_detail(exc.key, 64)}' more than once: "
-            "the second would silently replace the first"
-        ) from exc
-    except (ValueError, RecursionError) as exc:
-        raise ConfigurationError(f"{what} '{path}' is not valid JSON") from exc
+        problem = (
+            f"has the key '{clip_detail(exc.key, 64)}' more than once"
+            if name_keys
+            else "has a key more than once"
+        ) + ": the second would silently replace the first"
+    except (ValueError, RecursionError):
+        problem = "is not valid JSON"
+    else:
+        problem = ""
+    if problem:
+        # Raised out here, with nothing chained: a JSONDecodeError keeps the
+        # whole text of the file, and a duplicate key's error keeps the key.
+        raise ConfigurationError(f"{what} '{path}' {problem}")
     if not isinstance(data, dict):
         raise ConfigurationError(f"{what} '{path}' must contain a JSON object")
     return data

@@ -155,6 +155,18 @@ table under the provider name (`compat_openrouter`), or its cost is reported as 
 and a run with a cost limit stops. An endpoint can also be a route of a chain
 (`{"provider": "compat_openrouter", "model": "..."}`). See ADR-0024, sections 4 and 17.
 
+A model that reasons before it answers needs more output tokens and more time than the
+defaults (1,024 tokens, 60 seconds). Give them to its endpoint alone, in the endpoints
+file: `"max_output_tokens": 8192, "timeout_seconds": 300` (the example file does, for
+`openrouter`), and pass `--timeout` for the run as a whole. Two things to expect with a
+cost limit or a budget: an answer cut at the output limit runs no tool and fails as
+`output_truncated`, and a call that failed after it was sent is not retried, because it
+may already have been billed (`cost_unknown`).
+
+**The first run with real money**, step by step for Windows PowerShell (the key, the
+price table, three budgets, one run whole and one streamed, reading `vanthor usage`):
+[docs/runbooks/first-real-run.md](docs/runbooks/first-real-run.md).
+
 ### Token usage, cost and routing
 
 Every run reports its token usage per provider and model, in the `[USAGE]` line, in the

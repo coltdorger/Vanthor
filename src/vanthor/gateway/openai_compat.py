@@ -55,6 +55,7 @@ from pydantic import (
     Field,
     SecretStr,
     StrictBool,
+    StrictInt,
     ValidationError,
     field_validator,
     model_validator,
@@ -74,7 +75,7 @@ from vanthor.gateway.adapter_support import (
     normalize_base_url,
     strict_json_loads,
 )
-from vanthor.gateway.config_files import describe_validation_error, read_json_object
+from vanthor.gateway.config_files import read_json_object
 from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse, StopReason
 from vanthor.gateway.streaming import (
     StreamEvent,
@@ -113,6 +114,14 @@ MAX_ENDPOINTS = 32
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
 DEFAULT_TIMEOUT_SECONDS = 60.0
+# The bounds of an endpoint's own output cap and deadline: those of the
+# settings they stand in for (VANTHOR_MAX_OUTPUT_TOKENS,
+# VANTHOR_PROVIDER_TIMEOUT_SECONDS). A test holds them equal.
+MAX_OUTPUT_TOKENS = 131_072
+MAX_TIMEOUT_SECONDS = 600.0
+# The fields an endpoint has. A message about the file may name these and no
+# other key of it: a key the file's author invented can be a pasted secret.
+ENDPOINT_FIELDS = ("name", "base_url", "key_env", "stream", "max_output_tokens", "timeout_seconds")
 DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 # One line of a stream. A piece of text is a few bytes, and a whole tool call
 # in one event is a few kilobytes.
@@ -125,6 +134,7 @@ _PLAIN_ID = re.compile(r"^[A-Za-z0-9_.:\-]{1,128}$")
 _REDACTED = "[redacted]"
 _THREAD_NAME = "vanthor-compat-http"
 _SSE_TYPE = "text/event-stream"
+_DONE_LINE = b"data: [DONE]"
 # Words a person might write a key under. An endpoints file with one of them
 # is refused with a sentence about keys, not with "extra inputs are not
 # permitted".
@@ -159,6 +169,16 @@ class Endpoint(BaseModel):
     # False: this endpoint offers no ``stream()``, and its answers arrive
     # whole. For a host whose streamed tool calls or usage can't be read.
     stream: StrictBool = True
+    # The most output tokens one call to THIS endpoint may produce
+    # (``max_tokens`` on the wire). Unset: what the request carries, which is
+    # VANTHOR_MAX_OUTPUT_TOKENS. A model that reasons before it answers
+    # spends these on its reasoning too (ADR-0024, decision 48).
+    max_output_tokens: StrictInt | None = Field(default=None, ge=1, le=MAX_OUTPUT_TOKENS)
+    # The one deadline of a request to THIS endpoint, in seconds. Unset:
+    # VANTHOR_PROVIDER_TIMEOUT_SECONDS. The same bounds as that setting.
+    timeout_seconds: float | None = Field(
+        default=None, gt=0, le=MAX_TIMEOUT_SECONDS, allow_inf_nan=False
+    )
 
     @field_validator("base_url")
     @classmethod
@@ -219,7 +239,7 @@ def load_endpoints(path: Path) -> tuple[Endpoint, ...]:
     message quotes a value of the file: a person who pasted a key into it
     must not find that key again in a terminal's scrollback or a log.
     """
-    data = read_json_object(path, "endpoints file")
+    data = read_json_object(path, "endpoints file", name_keys=False)
     listed = data.get("endpoints")
     for entry in listed if isinstance(listed, list) else []:
         if not isinstance(entry, dict):
@@ -238,12 +258,35 @@ def load_endpoints(path: Path) -> tuple[Endpoint, ...]:
                 "shaped VANTHOR_<NAME>_API_KEY, never the key itself. If a real key was in "
                 "this file, revoke it at the provider"
             )
+    problems: str | None = None
     try:
         return EndpointsFile.model_validate(data).endpoints
     except ValidationError as exc:
-        raise ConfigurationError(
-            f"invalid endpoints file '{path}': {describe_validation_error(exc)}"
-        ) from exc
+        problems = _describe_problems(exc)
+    # Raised out here, with nothing chained: a ValidationError keeps the
+    # input it refused, and its text would show a value of the file.
+    raise ConfigurationError(f"invalid endpoints file '{path}': {problems}")
+
+
+def _describe_problems(exc: ValidationError) -> str:
+    """Where each problem of an endpoints file is, quoting nothing of the file.
+
+    Like ``describe_validation_error``, except that a key the file's author
+    wrote is never named: an unknown field is "a field that is not one of
+    ...", because a key pasted where a field name belongs would otherwise be
+    printed as the place of the problem.
+    """
+    found: list[str] = []
+    for error in exc.errors(include_input=False, include_context=False, include_url=False):
+        place = list(error["loc"])
+        if error["type"] == "extra_forbidden":
+            where = ".".join(str(part) for part in place[:-1]) or "file"
+            allowed = ", ".join(ENDPOINT_FIELDS) if place[:-1] else "endpoints"
+            found.append(f"{where}: has a field that is not one of: {allowed}")
+        else:
+            where = ".".join(str(part) for part in place) or "file"
+            found.append(f"{where}: {error['msg']}")
+    return "; ".join(dict.fromkeys(found))
 
 
 # ================================================================== the adapter
@@ -268,6 +311,7 @@ class OpenAICompatProvider:
         connect_timeout_seconds: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
         max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+        max_output_tokens: int | None = None,
         id_factory: Callable[[], str] = new_tool_call_id,
     ) -> None:
         if _ENDPOINT_NAME.fullmatch(name) is None:
@@ -284,6 +328,10 @@ class OpenAICompatProvider:
             raise ConfigurationError(f"the timeouts of {self._name} must be greater than zero")
         if max_response_bytes <= 0 or max_line_bytes <= 0:
             raise ConfigurationError(f"the size caps of {self._name} must be greater than zero")
+        if max_output_tokens is not None and not 1 <= max_output_tokens <= MAX_OUTPUT_TOKENS:
+            raise ConfigurationError(
+                f"max_output_tokens of {self._name} must be between 1 and {MAX_OUTPUT_TOKENS}"
+            )
         if api_key is not None and not api_key.get_secret_value().strip():
             raise ConfigurationError(f"the API key of {self._name} must not be empty")
         if api_key is not None and not _header_safe(api_key.get_secret_value()):
@@ -303,6 +351,7 @@ class OpenAICompatProvider:
         self._connect_timeout = float(connect_timeout_seconds)
         self._max_response_bytes = max_response_bytes
         self._max_line_bytes = max_line_bytes
+        self._max_output_tokens = max_output_tokens
         self._id_factory = id_factory
 
     @property
@@ -313,9 +362,25 @@ class OpenAICompatProvider:
     def base_url(self) -> str:
         return self._base_url
 
+    @property
+    def max_output_tokens(self) -> int | None:
+        """This endpoint's own output cap, if the endpoints file gives one.
+
+        It is sent as ``max_tokens`` in place of the request's. The runtime
+        reads it (``gateway.routing.output_token_cap``) when it works out
+        the most a lost call can have cost: that bound must be the number
+        that was sent, not the number that was asked for.
+        """
+        return self._max_output_tokens
+
+    def _output_cap(self, request: ModelRequest) -> int:
+        own = self._max_output_tokens
+        return request.max_output_tokens if own is None else own
+
     async def complete(self, request: ModelRequest) -> ModelResponse:
+        unexpected: ProviderError
         try:
-            body = _encode_body(request, stream=False)
+            body = _encode_body(request, stream=False, max_tokens=self._output_cap(request))
             call = Call()
             raw = await await_in_worker(
                 lambda: self._exchange(body, "application/json", self._read_capped, call),
@@ -329,7 +394,10 @@ class OpenAICompatProvider:
             # The last line of defense for "adapters never leak raw exceptions"
             # (ADR-0011). Reaching it means a bug in this adapter, so it is not
             # retryable: the same input would hit the same bug.
-            raise self._unexpected(exc) from None
+            unexpected = self._unexpected(exc)
+        # Raised out here, so that the raw exception is not kept on
+        # ``__context__`` either: it can hold the body or a header.
+        raise unexpected
 
     # ----------------------------------------------------------- transport
     def _exchange[T](
@@ -368,6 +436,7 @@ class OpenAICompatProvider:
         # After that the host may have generated, and billed, an answer
         # nobody received.
         connected = sent = False
+        failure: ProviderError
         try:
             connection.connect()
             connected = True
@@ -394,18 +463,21 @@ class OpenAICompatProvider:
         except VanthorError:
             raise
         except (OSError, http.client.HTTPException) as exc:
-            # ``from None``: what http.client raised is not kept. A header it
-            # refused would be in that exception, and the header is the key.
-            raise self._transport_error(exc, connected=connected, sent=sent) from None
+            failure = self._transport_error(exc, connected=connected, sent=sent)
         except ValueError:
             # http.client refuses a header or a path it can't write.
-            raise ProviderError(
+            failure = ProviderError(
                 f"the request to {self._name} could not be written", retryable=False
-            ) from None
+            )
         finally:
             call.detach()
             with contextlib.suppress(OSError):
                 connection.close()
+        # Raised after the handlers, not inside one: what http.client raised
+        # is then kept nowhere, not as ``__cause__`` and not as
+        # ``__context__``. A header it refused would be in that exception,
+        # and the header is the key.
+        raise failure
 
     def _read_capped(self, response: http.client.HTTPResponse, deadline: float) -> bytes:
         header = response.headers.get("Content-Length")
@@ -486,8 +558,20 @@ class OpenAICompatProvider:
         message = f"{self._name} returned HTTP {status}"
         if detail:
             message += f": {detail}"
-        if status in (401, 403):
+        if status == 401:
             message += " (check the key the endpoint's key_env names)"
+        elif status == 403:
+            message += (
+                " (check the key the endpoint's key_env names, or the host refused the "
+                "request, for example its moderation)"
+            )
+        elif status in (400, 404, 422):
+            # Not retried: the same request would be refused the same way.
+            message += (
+                " (the host refused the request as it was written, so it is not retried: "
+                "check the model's name, and whether this model accepts tools and the "
+                "conversation as VANTHOR sends it)"
+            )
         elif 300 <= status <= 399:
             message += " (a redirect is never followed: write the final address in base_url)"
         return ProviderError(message, retryable=is_retryable_status(status))
@@ -548,10 +632,9 @@ class OpenAICompatProvider:
         return ProviderError(message, retryable=retryable, unmetered=True)
 
     def _decode_response(self, raw: bytes, request: ModelRequest) -> ModelResponse:
-        try:
-            data = strict_json_loads(raw)
-        except ValueError as exc:
-            raise InvalidModelResponse(f"{self._name} response was not valid JSON") from exc
+        data = _parsed(raw)
+        if data is _NOT_JSON:
+            raise InvalidModelResponse(f"{self._name} response was not valid JSON")
         if not isinstance(data, dict):
             raise InvalidModelResponse(f"{self._name} response was not a JSON object")
         reported = self._reported_error(data)
@@ -580,10 +663,11 @@ class OpenAICompatProvider:
                 # must not be able to pick the price it is charged at.
                 model=request.model,
             )
-        except ValidationError as exc:
-            raise InvalidModelResponse(
-                f"{self._name} response did not fit the provider-independent response shape"
-            ) from exc
+        except ValidationError:
+            pass  # raised below: a ValidationError keeps the text it refused
+        raise InvalidModelResponse(
+            f"{self._name} response did not fit the provider-independent response shape"
+        )
 
     def _only_choice(self, choices: object) -> dict[str, Any]:
         if not isinstance(choices, list) or len(choices) != 1:
@@ -632,16 +716,15 @@ class OpenAICompatProvider:
             name = function.get("name")
             if not isinstance(name, str) or not name:
                 raise InvalidModelResponse(f"{self._name} tool call had no function name")
-            try:
-                calls.append(
-                    ToolCall(
-                        id=self._kept_id(wire_call.get("id"), seen),
-                        name=name,
-                        arguments=self._decode_arguments(function.get("arguments")),
-                    )
+            arguments = self._decode_arguments(function.get("arguments"))
+            call: ToolCall | None = None
+            with contextlib.suppress(ValidationError):
+                call = ToolCall(
+                    id=self._kept_id(wire_call.get("id"), seen), name=name, arguments=arguments
                 )
-            except ValidationError as exc:
-                raise InvalidModelResponse(f"{self._name} tool call was malformed") from exc
+            if call is None:
+                raise InvalidModelResponse(f"{self._name} tool call was malformed")
+            calls.append(call)
         return tuple(calls)
 
     def _decode_arguments(self, arguments: object) -> dict[str, Any]:
@@ -654,12 +737,9 @@ class OpenAICompatProvider:
             raise InvalidModelResponse(f"{self._name} tool call arguments were not a JSON string")
         if not arguments.strip():
             return {}
-        try:
-            parsed = strict_json_loads(arguments)
-        except ValueError as exc:
-            raise InvalidModelResponse(
-                f"{self._name} tool call arguments were not valid JSON"
-            ) from exc
+        parsed = _parsed(arguments)
+        if parsed is _NOT_JSON:
+            raise InvalidModelResponse(f"{self._name} tool call arguments were not valid JSON")
         if not isinstance(parsed, dict):
             raise InvalidModelResponse(f"{self._name} tool call arguments were not a JSON object")
         return parsed
@@ -683,6 +763,17 @@ class OpenAICompatProvider:
             # The calls are what was sent, so they decide.
             return StopReason.TOOL_USE if has_calls else StopReason.END_TURN
         if finish_reason == "length":
+            if has_calls:
+                # The answer was cut at the output cap while the model was
+                # writing a tool call. What arrived of the call can still be
+                # valid JSON ("{}", or an object that lost its last fields),
+                # and running it would be running something the model did
+                # not finish asking for. Refused, never trimmed to the text.
+                raise InvalidModelResponse(
+                    f"{self._name} cut the answer at the output token limit in the middle "
+                    "of a tool call: the call is not run. Raise max_output_tokens for the "
+                    "endpoint, or VANTHOR_MAX_OUTPUT_TOKENS"
+                )
             return StopReason.MAX_TOKENS
         shown = self._scrub(finish_reason, 40) if isinstance(finish_reason, str) else "none"
         raise InvalidModelResponse(f"{self._name} returned an unknown finish_reason ({shown})")
@@ -725,8 +816,9 @@ class StreamingOpenAICompatProvider(OpenAICompatProvider):
         chain's bound on the first event asks "is this host alive", not "has
         it said something useful" (ADR-0024, decision 18).
         """
+        unexpected: ProviderError | None = None
         try:
-            body = _encode_body(request, stream=True)
+            body = _encode_body(request, stream=True, max_tokens=self._output_cap(request))
             loop = asyncio.get_running_loop()
             queue: asyncio.Queue[bytes | VanthorError | None] = asyncio.Queue()
             stop = threading.Event()
@@ -759,15 +851,20 @@ class StreamingOpenAICompatProvider(OpenAICompatProvider):
                 # The body ended without "[DONE]": a cut connection, not a
                 # malformed answer. No StreamStop was yielded, so no response
                 # exists and no tool of this turn can run.
-                raise ProviderError(
-                    f"{self._name} closed the stream before the response was complete",
-                    retryable=True,
-                    unmetered=True,
-                )
+                raise self._cut_stream()
         except VanthorError:
             raise
         except Exception as exc:
-            raise self._unexpected(exc) from None
+            unexpected = self._unexpected(exc)
+        if unexpected is not None:
+            raise unexpected  # out here: the raw exception is kept nowhere
+
+    def _cut_stream(self) -> ProviderError:
+        return ProviderError(
+            f"{self._name} closed the stream before the response was complete",
+            retryable=True,
+            unmetered=True,
+        )
 
     def _pump_lines(
         self,
@@ -833,7 +930,14 @@ class StreamingOpenAICompatProvider(OpenAICompatProvider):
             if len(buffer) > self._max_line_bytes:
                 raise self._long_line()
         if buffer.strip() and not stop.is_set():
-            deliver(buffer)  # a last line with no line feed after it
+            # The body ended inside a line. Only the end marker is a whole
+            # line without its line feed. Anything else is a line that was
+            # cut: a closed connection (retryable), not a malformed answer,
+            # and handing it on would report half an event as "not valid
+            # JSON", which is never retried.
+            if buffer.strip() != _DONE_LINE:
+                raise self._cut_stream()
+            deliver(buffer)
 
     def _long_line(self) -> InvalidModelResponse:
         return InvalidModelResponse(
@@ -879,6 +983,8 @@ class _SseDecoder:
         self._calls: dict[int, _OpenCall] = {}
         self._seen_ids: set[str] = set()
         self._finish: StopReason | None = None
+        # The host's own word for it, to tell a repeat from a second ending.
+        self._finish_word: object = None
         self.done = False
 
     def feed(self, line: bytes) -> list[StreamEvent]:
@@ -888,10 +994,14 @@ class _SseDecoder:
             # requested model, as in complete(): never the host's claim.
             self._started = True
             events.append(StreamStart(model=self._model))
+        text = ""
+        valid = True
         try:
             text = line.decode("utf-8").strip("\r")
-        except UnicodeDecodeError as exc:
-            raise InvalidModelResponse(f"{self._who} stream was not valid UTF-8") from exc
+        except UnicodeDecodeError:
+            valid = False  # raised below: the exception holds the line
+        if not valid:
+            raise InvalidModelResponse(f"{self._who} stream was not valid UTF-8")
         field, colon, value = text.partition(":")
         if colon and field in ("", "event", "id", "retry"):
             return events  # a comment, or a field this format does not use
@@ -906,19 +1016,20 @@ class _SseDecoder:
             self.done = True
             events.append(StreamStop(stop_reason=self._finish))
             return events
-        try:
-            data = strict_json_loads(payload)
-        except ValueError as exc:
-            raise InvalidModelResponse(f"{self._who} stream event was not valid JSON") from exc
+        data = _parsed(payload)
+        if data is _NOT_JSON:
+            raise InvalidModelResponse(f"{self._who} stream event was not valid JSON")
         if not isinstance(data, dict):
             raise InvalidModelResponse(f"{self._who} stream event was not a JSON object")
         reported = self._provider._reported_error(data)
         if reported is not None:
             raise reported
-        try:
-            events.extend(self._decode(data))
-        except ValidationError as exc:
-            raise InvalidModelResponse(f"{self._who} stream tool call was malformed") from exc
+        decoded: list[StreamEvent] | None = None
+        with contextlib.suppress(ValidationError):
+            decoded = list(self._decode(data))
+        if decoded is None:
+            raise InvalidModelResponse(f"{self._who} stream tool call was malformed")
+        events.extend(decoded)
         return events
 
     def _decode(self, data: dict[str, Any]) -> Iterator[StreamEvent]:
@@ -960,8 +1071,18 @@ class _SseDecoder:
         finish_reason = choice.get("finish_reason")
         if finish_reason is not None:
             if self._finish is not None:
-                raise InvalidModelResponse(f"{self._who} stream finished twice")
+                # Some hosts repeat the finish_reason on a later event (the
+                # one that carries the usage). The same word again, with
+                # nothing else in the delta (checked above), says nothing
+                # new. A different word is a second ending, and picking one
+                # of two would be a guess.
+                if finish_reason != self._finish_word:
+                    raise InvalidModelResponse(
+                        f"{self._who} stream finished twice, with two different reasons"
+                    )
+                return
             self._finish = self._provider._stop_reason(finish_reason, has_calls=bool(self._calls))
+            self._finish_word = finish_reason
             for index in self._calls:
                 yield ToolCallEnd(index=index)
 
@@ -1014,7 +1135,7 @@ class _SseDecoder:
 
 
 # ==================================================================== encoding
-def _encode_body(request: ModelRequest, *, stream: bool) -> bytes:
+def _encode_body(request: ModelRequest, *, stream: bool, max_tokens: int | None = None) -> bytes:
     messages: list[dict[str, Any]] = []
     if request.system:
         messages.append({"role": "system", "content": request.system})
@@ -1023,7 +1144,7 @@ def _encode_body(request: ModelRequest, *, stream: bool) -> bytes:
     payload: dict[str, Any] = {
         "model": request.model,
         "messages": messages,
-        "max_tokens": request.max_output_tokens,
+        "max_tokens": request.max_output_tokens if max_tokens is None else max_tokens,
         "n": 1,
         "stream": stream,
     }
@@ -1073,6 +1194,23 @@ def _encode_message(message: Message) -> list[dict[str, Any]]:
 
 
 # ===================================================================== helpers
+_NOT_JSON: Any = object()
+
+
+def _parsed(raw: bytes | str) -> Any:
+    """``raw`` as strict JSON, or ``_NOT_JSON``.
+
+    A marker and not an exception, so that the caller raises its own error
+    outside any handler: a ``JSONDecodeError`` keeps the whole text it could
+    not read (``.doc``), and chained to an error it would carry a host's
+    body, with whatever the host echoed in it, to wherever the error goes.
+    """
+    try:
+        return strict_json_loads(raw)
+    except ValueError:
+        return _NOT_JSON
+
+
 def _header_safe(value: str) -> bool:
     return value.isascii() and value.isprintable() and " " not in value
 
@@ -1113,6 +1251,12 @@ def build_endpoint_provider(
         # An endpoint that names no variable sends no Authorization header,
         # whatever key happens to be around.
         api_key=api_key if endpoint.key_env is not None else None,
-        timeout_seconds=timeout_seconds,
+        # The endpoint's own deadline and output cap, where the file gives
+        # them (decision 48): a model that reasons first needs more of both
+        # than the defaults, and only that endpoint should get more.
+        timeout_seconds=(
+            timeout_seconds if endpoint.timeout_seconds is None else endpoint.timeout_seconds
+        ),
         connect_timeout_seconds=connect_timeout_seconds,
+        max_output_tokens=endpoint.max_output_tokens,
     )
