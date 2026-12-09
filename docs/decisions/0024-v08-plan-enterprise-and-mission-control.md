@@ -2169,6 +2169,279 @@ chain of nothing but the mock provider and shows it refused for a repository tha
 not the sandbox, at both gates, and allowed for the sandbox as approved. A second test
 reads the function's source for any branch that names a chain.
 
+### 17. Slice 1 as built (amendment, 2026-12-09)
+
+Section 4 was the plan. This is what was built from it on `feat/v08-openai`, on top of
+slice 3 (PR #106), and the choices the plan left open or that turned out differently
+once the code was written. They continue this ADR's numbering (section 16 ends at 31).
+None blocks anything and each has a way back. **Decisions 36, 38 and 42 are the ones I
+would look at first**: they are where the code departs from a sentence of section 4.
+
+**What exists now.**
+
+- `gateway/openai_compat.py`: `complete()` and `stream()` for one named endpoint, on
+  `http.client`. Tool calls, usage, and the classification of failures of 4.2.
+- `gateway/transport.py`: one request, one deadline, a bound on the connect phase, and
+  the worker thread a caller can end.
+- An endpoints file (`VANTHOR_ENDPOINTS_FILE`, example `docs/examples/endpoints.json`).
+  The endpoint `openrouter` is the provider `compat_openrouter`: for `VANTHOR_PROVIDER`,
+  `vanthor run --provider`, an agent's stored provider, and a route of a chain.
+- `cli/endpoints.py`: the one function that reads a key.
+- `VANTHOR_MAX_OUTPUT_TOKENS` (decision 42).
+- A connect-phase timeout in the new adapter and in the Ollama adapter (issue #107,
+  item 1).
+- **Nothing changed for a setup without an endpoints file.** The default provider is the
+  mock, no address is built in, `gateway/streaming.py` and the runtime are untouched,
+  and `provider_refusal` is untouched.
+
+**Decisions 1 and 2 were decided by the founder on 2026-12-09** and are recorded in the
+list below: one OpenAI-compatible host plus Bedrock, and a first real run capped at USD 1
+per run, 5 per day and 10 in total. The host is not chosen yet (the founder leans to
+OpenRouter), so the adapter stays host-neutral, and decision 44 says what was done so
+that OpenRouter's shape works.
+
+**32. `compat_NAME` is checked as a word when settings load, and looked up in the file
+when the provider is built.** Section 4.8 said "checked when settings are loaded". As
+built it follows decision 25 instead, which came later and for a reason that holds here
+too: the worker validates settings for every task it claims, and a check that reads a
+file can fail for a reason that has nothing to do with the value. So: the shape
+(`compat_` and a name of a lower-case letter, then lower-case letters, digits or `_`, at
+most 25 characters, 32 with the prefix, which is what an agent's stored provider already
+allows) and "an endpoint needs `VANTHOR_ENDPOINTS_FILE`" are refused at load. Whether the
+file *has* the name is found when the provider is built, before any run starts, with the
+names the file does have. *Tradeoff*: a typing error in a name is found one step later
+than a typing error in a word, still before anything is sent. The file is opened only
+when the selected provider is an endpoint, the router or a chain: a run with the mock
+never reads it, so a mistake in it can't stop such a run. **Way back:** read the file in
+a settings validator.
+
+**33. A key is read in `cli/endpoints.py`, in one function, and only for the endpoints
+the selected provider can reach.** `_key_source` reads the environment, and, only when
+the caller says `dot_env=True`, the one line of `.env` in the working directory through
+`config/envfile.read_variable`. `vanthor run` passes `True`. The background run
+(`_open_background_run`, which is what the worker uses) passes `False`, and
+`cli/worker.py` names none of this: decision 123 of ADR-0022 stands. A key is read for
+the selected endpoint, or for the endpoints the selected chain's routes name, and for no
+other: a key that is not needed is not in the process's memory. *What changed with it,
+together, as 4.4 said they must*: `read_variable` has a second caller, the list of
+modules that read the environment has a sixth entry (`cli/endpoints.py`), and the tests
+and AGENTS.md §5 say so. *Tradeoff*: `vanthor run` in a directory with a `.env` now
+reads one line of it when an endpoint's key is not in the environment. It reads no other
+line and puts nothing into the environment. `vanthor agents work`, typed by a person, is
+still the worker and reads the environment only: I chose "the worker never reads `.env`"
+over "a typed command may", because the two rules conflict there and the first is the
+one about unattended work. **Way back:** pass `dot_env=False` everywhere.
+
+**34. An endpoints file that seems to hold a key is refused, and no message quotes a
+value of the file.** An endpoint has four fields (`name`, `base_url`, `key_env`,
+`stream`) and unknown fields are refused, so a key has nowhere to go. Two refusals are
+worded on their own, because "extra inputs are not permitted" does not tell a person
+what they did: a field named like a key (`api_key`, `key`, `token`, `authorization`,
+`headers` and a few more), and a `key_env` that is not shaped
+`VANTHOR_<NAME>_API_KEY`, which is what pasting the key where the name belongs looks
+like. Both say to revoke the key if it was real. An address with credentials or a query
+string is refused by the rule every base URL already has. *Why no message quotes the
+file*: the person who made this mistake has a real key in the file, and an error that
+echoes it puts it in a terminal's scrollback, a CI log or an issue. *Not done*: scanning
+every string for something that "looks like" a key (`sk-...`). Key formats are each
+host's own, and a pattern list would be wrong quietly. The structure is the rule.
+**Way back:** none wanted.
+
+**35. Two classes: an endpoint with `"stream": false` has no `stream()` at all.** The
+runtime and the router ask "can this provider stream" of the object
+(`isinstance(provider, StreamingModelProvider)`, which looks for the method). A flag
+inside one class would need both of them to learn a second question. With
+`OpenAICompatProvider` (complete only) and `StreamingOpenAICompatProvider`, the existing
+fallback works unchanged: the answer arrives whole, a chain does not apply its
+first-event bound to that route (decision 19), and no line of `routing.py` or the
+runtime changed. *Tradeoff*: two names for one adapter. `build_endpoint_provider` picks.
+
+**36. `StreamStart` is yielded at the first line of the body, not at the headers.**
+Decision 18 left this duty to slice 1: the chain's bound asks "is this host alive", and
+"any event counts, including one VANTHOR drops". As built, the first non-empty line of
+the event stream yields `StreamStart`, whatever the line is: a comment a host sends to
+keep the connection open (OpenRouter sends `: OPENROUTER PROCESSING`), a piece of
+reasoning that is then dropped, or the first real event. The headers alone do not count.
+*Why not the headers*: section 13.3 says "the status line and the first event of the
+body", and with an aggregator the headers come from the aggregator's edge while the host
+behind it may be dead. *The cost, stated*: a host that sends keep-alive comments and
+never an answer is "alive" for the bound and is held until
+`VANTHOR_PROVIDER_TIMEOUT_SECONDS`, the one deadline. That is 13.3's own rule ("a host
+that is alive and slow to think is the model's choice"), and a test pins both halves.
+The stream names the model that was asked for, which closes the "stream that names no
+model" limit of section 16.1 for this adapter (issue #107, item 2, is still open for the
+router). **Way back:** yield it when the response is opened, one line.
+
+**37. `StreamStop` is yielded at `[DONE]`, not at the `finish_reason`.** Section 4.6
+said "when `finish_reason` arrives it emits `ToolCallEnd` for every open call, then the
+usage if there is any, then `StreamStop`". With `include_usage` the usage arrives in an
+event of its own *after* the one that carries `finish_reason`, so a stop at the
+`finish_reason` would always come before the usage and every streamed answer would have
+an unknown cost. As built: `ToolCallEnd` for every open call at the `finish_reason`,
+`StreamUsage` whenever a `usage` object arrives (the latest replaces the earlier, which
+is what the event means), and `StreamStop` at `[DONE]`, and only if a `finish_reason`
+came. Both of 4.6's "did not finish" cases hold: a body that ends without `[DONE]` is a
+retryable `ProviderError` (a cut connection) with no `StreamStop`, and `[DONE]` without
+a `finish_reason` is an `InvalidModelResponse`. Anything with content after the
+`finish_reason` is refused. *Tradeoff*: a host that never sends `[DONE]` fails every
+streamed call, loudly, and `"stream": false` is its answer.
+
+**38. The few places where the adapter is lenient, each for a named reason.** "Refuse,
+never repair" is the rule, and these are all the exceptions:
+
+- `finish_reason: "stop"` on an answer that carries tool calls is read as a tool use
+  (some hosts do this, and the Ollama adapter has the same rule). The calls are what was
+  sent. `"tool_calls"` with no call is refused.
+- Empty or missing `arguments` are `{}`, a tool with no parameters, in both paths,
+  because the accumulator has always read an empty argument text that way.
+  Arguments sent as a JSON object instead of JSON text are **refused**: the wire format
+  says a string, and a host that differs there differs in ways I have not seen.
+- A failure reported inside a 200 body or inside a stream (`{"error": ...}`), which is
+  how an aggregator passes on the failure of the host behind it, is a `ProviderError`,
+  retryable when its `code` is a number that is a retryable status. It is counted as
+  unmetered: the request was accepted.
+- `refusal` (a model's refusal in a field of its own) is read as the answer's text when
+  `content` is empty. It is what the model said to the person.
+- A tool call's ID that repeats on every piece is the same call. A *different* ID for
+  the same index, or one that arrives after the call began without one, is refused.
+- Unknown `event:`, `id:` and `retry:` lines and comment lines are skipped (4.6). Any
+  other line that is not `data:` is refused.
+
+What stays strict, with a test each: exactly one choice, arguments that are an object
+or an error, a piece with no `index`, a first piece with no name, a name that changes,
+an unknown `finish_reason`, content that is not text, a line over the cap, bytes that
+are not UTF-8.
+
+**39. Connecting has a bound of its own: 10 seconds, never more than the request's
+timeout, and in a chain never more than the first-event bound (issue #107, item 1).**
+Section 16.1's known limit: while `connect()` blocks there is no socket yet that the
+caller could shut down, so a host that drops every packet kept a daemon thread until
+the provider timeout. Now the connection is opened with `min(10, timeout)`, and for a
+route of a chain with `min(that, VANTHOR_FIRST_EVENT_SECONDS)`: the chain has left the
+route by then anyway, so a longer attempt only keeps a thread. After connecting, reads
+have the request's deadline as before. A timeout while connecting is retryable and
+**not** unmetered: nothing was sent, so nothing can have been billed, and a fallback
+under a cost limit works for this case (unlike decision 24's silent host). **The same
+bound is in the Ollama adapter**, where it was cheap and safe: one constructor
+argument, the socket's timeout set back to the call's timeout after connecting, and a
+test that a slow answer after a fast connect is not cut. *Why a constant and no
+setting*: connecting to a host that is there takes well under a second, and a ninth
+timing variable is one more thing to set wrongly. *Not done*: making `connect()` itself
+abortable (a non-blocking connect and a selector). It would end the thread at once
+instead of within the bound, at the price of reimplementing what `http.client` does for
+TLS and for hosts with several addresses. *Not changed*: the Anthropic adapter, whose
+transport is the SDK's. **Way back:** `connect_timeout_seconds` on `ProviderConfig` is
+already a field, so a setting is three lines.
+
+**40. `gateway/transport.py` is new, and only the new adapter uses it.** Section 4.5
+planned it. It holds the deadline reader (written again, not imported from `forge/`),
+the connect bound, and a copy of the Ollama adapter's worker-thread code. *The cost*:
+that code now exists twice in `gateway/`. I did not move the Ollama adapter onto the
+module: its thread's name and its `_Call` are named by existing tests, and "a refactor
+that changes no behaviour, held by the contract tests" (4.10) is honest only as a commit
+of its own. It is the follow-up 4.10 names, once the Bedrock adapter is merged too.
+The Ollama adapter still bounds each read by the socket timeout and checks its deadline
+between reads, as before: its hosts are a person's own.
+
+**41. The peer check is built, and `provider_refusal` was not touched.** Decision 6 (a
+loopback endpoint counts as local for decision 5 of ADR-0022) is not confirmed, so every
+endpoint is hosted, also one at `127.0.0.1`: a test shows it refused for a repository
+that is not the sandbox, and a second reads the function for any branch that names an
+endpoint. The adapter's half of 4.9 exists already, because it is safe on its own: for
+an address written as this machine (`127.0.0.1`, `localhost`, `::1`) the connected
+socket's peer must be a loopback address, or nothing of the request is written.
+`http://` is accepted only for those three spellings. *Two details*: `gateway/` can't
+import `cli/`, so the adapter has its own constant, and a test holds it equal to
+`LOCAL_HOSTS`. And for an `https://` address on this machine the TLS handshake happens
+inside `connect()`, before the check: the handshake carries no key and no text.
+
+**42. `VANTHOR_MAX_OUTPUT_TOKENS` is defined here exactly as ADR-0023 defines it, so it
+exists on two branches.** Section 4.2 says the cap comes from "the setting ADR-0023
+adds: not a second one", and 4.10 says it is PR #98's. Slice 1 goes first (decision 14),
+and the first real run needs the setting: with 1,024 output tokens a model that reasons
+before it answers can spend all of them on reasoning and return nothing. So the same
+field (`max_output_tokens`, default 1024, 1 to 131,072), handed to the context builder
+by `vanthor run` and by the worker, which is the same wiring. I took the name, the
+default and the bounds from PR #98's diff and nothing else of it. **The overlap**:
+whichever of the two branches merges second meets a conflict in `config/settings.py`,
+two lines of `cli/`, and `.env.example`, and resolves it by keeping one copy. Nothing
+of the adapter depends on the setting: it sends whatever the request carries.
+
+**43. The value of every `VANTHOR_<NAME>_API_KEY` variable is removed from what a run
+stores.** `harness_tokens` already did this for `VANTHOR_..._TOKEN` (the push's token).
+It now matches the key's shape too, so a key in the worker's environment is removed from
+stored events, console lines of a background run, stored answers and proposals, whether
+or not that run used the endpoint. A key that came from `.env` is not in the
+environment, so `vanthor run` hands the values it read to the same function for its
+events file. The adapter also scrubs its own key from a host's text before quoting it,
+which is what protects the console, where nothing is redacted. *Tradeoff*: none I can
+see. An unrelated variable that happens to have this shape has its value treated as a
+secret, which is the safe direction.
+
+**44. OpenRouter works as one endpoint among others, and the adapter sends nothing
+that names this project.** Its OpenAI-compatible address is
+`https://openrouter.ai/api/v1/chat/completions` with a Bearer key: a base URL with a
+path, which a test takes apart, and the shapes I know it to send are tested against the
+fake server (a comment line before the first event, a failure of the upstream host as an
+event inside the stream or inside a 200 body). `docs/examples/endpoints.json` and
+`.env.example` name it, with no key. *Not sent*: the optional attribution headers
+(`HTTP-Referer`, `X-Title`). They would tell a third party which project is calling.
+*Not built*: the fields with which a request can tell OpenRouter which host may serve it
+or that its data must not be kept. They are not part of the common shape, and an
+endpoint has four fields. **This matters for the choice of host**: decision 1's
+recommendation was a host used directly, "not through an aggregator". With an aggregator
+the text is read by two parties (the aggregator, and whichever host it picks), and which
+host that is can change from call to call unless the account's own settings pin it. That
+is settable in the OpenRouter account today, with no code. If it should be set per
+request instead, that is a fifth field of an endpoint and an amendment here. **None of
+this was checked against a real host**: no network call was made, and part A of the
+trial (slice 2) is where it is.
+
+**45. Where a price comes from, and what "unknown" does here.** Unchanged rules, said
+once for this adapter: a price is a line of the person's price table keyed by the
+endpoint's provider name (`{"provider": "compat_openrouter", "model": ...}`), VANTHOR
+ships none, an answer or a stream without `usage` has an unknown cost (never zero), and
+under a cost limit an unknown cost stops the run. A streamed request asks for the usage
+(`stream_options.include_usage`). For the first real run under decision 2's caps this
+means: add the model's price to the table before the run, or the first call ends it as
+`cost_unknown`, which is the safe failure.
+
+**Tests.** A fake server in the test process, no socket to the outside. The contract
+suite runs against the adapter and against the adapter behind a router (both halves,
+`complete()` and `stream()`). Beyond it: every refusal of 4.2, the deadline with a body
+that drips and with headers that drip, the connect bound with a connection attempt that
+is never answered (for both adapters), the peer check with a peer that is not loopback,
+a key that appears in no output of a failing call (six ways a host can send it back,
+whole and streamed), an endpoints file with a key in it refused without quoting it, no
+`urllib.request` in the adapter, a proxy variable and a `Location` header that send
+nothing anywhere, and an unknown provider name hosted for `provider_refusal`. For
+`stream()`, each shape of 4.6 and 4.11: arguments in one piece and in twenty, two calls
+interleaved, a piece with no `index`, a stream without `[DONE]`, one that ends in the
+middle of a call, a usage event and none, comment lines and nothing else until the
+deadline, a line over the cap, a multi-byte character cut by a chunk boundary (at three
+places, and with the whole stream sent one byte at a time). Each is either "equals what
+`complete()` returns for the same answer" or "ends in the named error, **and the run
+failed with no tool requested**".
+
+**Known limits of this slice.**
+
+- **No real host was called.** Everything about a particular host's stream (how it cuts
+  a tool call, whether it honours `include_usage`, what it sends while a model reasons)
+  is what part A of the trial finds. `"stream": false` per endpoint is the way out that
+  needs no code.
+- **While a model reasons, nothing is shown**, and the first-event bound does not fire
+  (decision 36). A chat route wants a model that answers at once (decision 15).
+- **The whole streamed answer is under one deadline** (4.6). With the default of 60
+  seconds a long answer is cut at 60 seconds, as a retryable error after output began,
+  which the runtime does not retry. A conversation wants the setting raised.
+- **A key in `.env` or in the environment is a key in a plain file or a process**
+  (4.4). What limits a leaked key is the cap at the provider.
+- **Issue #107, items 2 to 6, are untouched.** Item 1 is closed for the Ollama and the
+  OpenAI-compatible adapters by decision 39.
+- **The worker's check "does every route's provider build" is still at build time**
+  (decision 27). A chain that names an endpoint whose key is missing fails when that
+  chain is built, with the variable's name.
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -2214,8 +2487,9 @@ reads the function's source for any branch that names a chain.
 
 ## Decisions for the founder
 
-Each has a recommendation and one line on how to go back. **Decisions 1 to 5, 13, 15 and
-17 block the slices named.** The rest are built the recommended way when their slice is
+Each has a recommendation and one line on how to go back. **Decisions 3 to 5, 13, 15 and
+17 block the slices named. Decisions 1 and 2 were decided by the founder on 2026-12-09**
+(recorded under each below). The rest are built the recommended way when their slice is
 built, and are easy to change. Numbers 1 to 12 and 14 are as in the first version of this
 plan. **Decision 13 is replaced** (it said "agent memory stays deferred"), and 15, 16 and
 17 are new, all for the assistant.
@@ -2223,7 +2497,7 @@ plan. **Decision 13 is replaced** (it said "agent memory stays deferred"), and 1
 | To start | You decide |
 |---|---|
 | Slice 1 (the adapter, with streaming) and slice 3 (routes) | Nothing. 14 says in which order with PR #98 |
-| Slice 2 (the first real run) | 1 and 2 |
+| Slice 2 (the first real run) | Nothing more: 1 and 2 are decided (2026-12-09). The founder still picks the host and creates the key |
 | Slice 4 (the assistant) | 13 and 17 to build it, 15 to use it with a hosted model |
 | Slice 5 (the box) | 3 and 4 |
 | Slice 7 (the inbox) | 5 |
@@ -2231,7 +2505,13 @@ plan. **Decision 13 is replaced** (it said "agent memory stays deferred"), and 1
 
 ### Blocking
 
-1. **FOUNDER DECISION REQUIRED: which hosted providers, with which keys** (new external
+1. **DECIDED by the founder on 2026-12-09: one OpenAI-compatible host, plus Bedrock.**
+   Which host is not chosen yet (the founder leans to OpenRouter), so slice 1's adapter
+   is host-neutral and its example names OpenRouter with no key (section 17, decision
+   44, which also says what an aggregator changes about who reads the text). The
+   founder creates the account and the key, with a spending cap at the provider. Bedrock
+   is PR #98's (ADR-0023). The question as it was asked:
+   **Which hosted providers, with which keys** (new external
    systems and API keys; blocks slice 2, and with it every real-model step of section
    3. Slice 1 can be built without it). **Recommendation:** two to begin with. One
    OpenAI-compatible host of open-weight models, used directly and not through an
@@ -2242,7 +2522,12 @@ plan. **Decision 13 is replaced** (it said "agent memory stays deferred"), and 1
    credit on each at the provider, and keep the keys out of the repository. Which model
    on that host the assistant talks with is decision 15. **Revert:**
    delete the keys at the provider. VANTHOR goes back to the mock provider and Ollama.
-2. **FOUNDER DECISION REQUIRED: the first real run, and what it may spend** (spending
+2. **DECIDED by the founder on 2026-12-09: yes, capped at USD 1 per run, 5 per day and
+   10 in total.** The caps are set with `vanthor budget set` in the trial's own
+   workspace (section 5), and the model's price must be in the price table first, or
+   the first call ends as `cost_unknown` (section 17, decision 45). The question as it
+   was asked:
+   **The first real run, and what it may spend** (spending
    money; blocks slice 2). This is ADR-0022's decision 6 and ADR-0021's 16, 26, 42 and 58
    asked once more, now with a protocol (section 5). **Recommendation:** yes, as the
    first thing after slice 1, in a workspace of its own with a budget of USD 1 per run, 5
@@ -2339,7 +2624,9 @@ plan. **Decision 13 is replaced** (it said "agent memory stays deferred"), and 1
     model names known to be forwarded is yours, because that function changes only with
     you: I would add it for the names I can confirm, and I have not confirmed any.
     **Revert:** a documentation line.
-14. **Slice 1 waits for PR #98** (4.10). **Recommendation:** merge or decline #98 first.
+14. **Slice 1 waits for PR #98** (4.10). *As it went (2026-12-09)*: slice 1 was built
+    first, on top of slice 3, and whichever of the two merges second rebases (section
+    17, decision 42, names the one setting both define). **Recommendation:** merge or decline #98 first.
     If it will wait more than a few days, say so and slice 1 goes first. **Revert:** a
     rebase, by whichever branch comes second.
 16. **What the assistant keeps, and for how long** (14.2, 14.6). **Recommendation:**
@@ -2353,6 +2640,15 @@ plan. **Decision 13 is replaced** (it said "agent memory stays deferred"), and 1
     key and its one column (21), the chat model setting (22), migration 21 (23), **how
     a silent route is counted, and what that does under a cost limit (24: please
     read)**, and how a provider name is checked (25). Each has its way back there.
+26. to 31. **Slice 3 after its review** (section 16.1, added 2026-12-09).
+32. to 45. **Slice 1 as built** (section 17, added 2026-12-09): how an endpoint's name
+    is checked (32), where a key is read and who may read `.env` (33), an endpoints file
+    with a key refused (34), two classes for an endpoint that can't stream (35), **when
+    a stream starts (36), when it stops (37) and where the adapter is lenient (38)**,
+    the connect bound (39), the new transport module (40), the peer check and decision 5
+    (41), **`VANTHOR_MAX_OUTPUT_TOKENS` on two branches (42)**, key values removed from
+    what a run stores (43), OpenRouter and what an aggregator changes (44), prices and
+    unknown cost (45). Each has its way back there.
 
 ## Consequences
 

@@ -194,16 +194,19 @@ def test_only_a_variables_name_is_looked_for(tmp_path, name):
         read_variable(env(tmp_path, b"X=1\n"), name)
 
 
-def test_only_the_forge_command_reads_a_dot_env_file():
+def test_only_two_modules_read_a_dot_env_file():
     """Settings are not loaded from ``.env``: the one reader is called by
-    the one command that pushes."""
+    the command that pushes, and since ADR-0024 (section 4.4, decision 33)
+    by the one function that reads an endpoint's key for a typed command.
+    ``tests/security/test_compat_gate.py`` holds what that second caller may
+    do, and that the worker is not it."""
     source = Path(__file__).resolve().parents[2] / "src" / "vanthor"
     users = sorted(
         path.relative_to(source).as_posix()
         for path in source.rglob("*.py")
         if "envfile" in path.read_text(encoding="utf-8") and path.name != "envfile.py"
     )
-    assert users == ["cli/forge.py"]
+    assert users == ["cli/endpoints.py", "cli/forge.py"]
     code = (source / "config" / "envfile.py").read_text(encoding="utf-8")
     body = code[code.index('"""', 3) :]
     for word in ("os.environ", "putenv", "expandvars", "shlex", "print(", "eval", "exec("):

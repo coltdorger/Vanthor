@@ -132,6 +132,29 @@ On Windows PowerShell use `$env:ANTHROPIC_API_KEY = "..."` and `$env:VANTHOR_MOD
 The reasoning is in
 [ADR-0014](docs/decisions/0014-anthropic-adapter-and-optional-provider-dependencies.md).
 
+
+### Using an OpenAI-compatible host, or a server you run
+
+One adapter reaches every host that speaks the common `chat/completions` API (OpenRouter,
+Together, Fireworks, Groq, DeepInfra) and servers such as vLLM or llama.cpp. It needs no
+extra and no SDK. **There is no default address**: you name each endpoint in a file, and
+the file names the *variable* that holds its key, never the key.
+
+```bash
+# docs/examples/endpoints.json names an endpoint "openrouter" with
+# "key_env": "VANTHOR_OPENROUTER_API_KEY". Put a spending cap on the key at the provider.
+export VANTHOR_ENDPOINTS_FILE=docs/examples/endpoints.json
+export VANTHOR_OPENROUTER_API_KEY=...        # or one line of .env in this directory
+uv run vanthor run "What is 25 multiplied by 17?" \
+  --provider compat_openrouter --model A-MODEL-ID-FROM-THE-HOSTS-CATALOGUE --stream
+```
+
+A hosted model costs money, and your prompt is sent to that host (and, through an
+aggregator, to the host it picks). VANTHOR ships no prices: add the model to your price
+table under the provider name (`compat_openrouter`), or its cost is reported as unknown
+and a run with a cost limit stops. An endpoint can also be a route of a chain
+(`{"provider": "compat_openrouter", "model": "..."}`). See ADR-0024, sections 4 and 17.
+
 ### Token usage, cost and routing
 
 Every run reports its token usage per provider and model, in the `[USAGE]` line, in the

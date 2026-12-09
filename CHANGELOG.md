@@ -48,6 +48,39 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Added
 
+- **The OpenAI-compatible adapter, with streaming (ADR-0024, slice 1, section 17).**
+  `gateway/openai_compat.py` reaches any host that speaks `POST {base}/chat/completions`
+  (OpenRouter, Together, Fireworks, Groq, DeepInfra, or a vLLM or llama.cpp server a
+  person runs), on the standard library: no SDK, no new dependency, no redirect followed,
+  no proxy variable read. **Nothing changes without an endpoints file**: the default
+  provider is still the mock and no address is built in.
+  - **Named endpoints.** `VANTHOR_ENDPOINTS_FILE` names a JSON file of endpoints
+    (`docs/examples/endpoints.json`). The endpoint `openrouter` is the provider
+    `compat_openrouter`, for `VANTHOR_PROVIDER`, `--provider`, an agent's stored provider
+    and a route of a chain. An address is `https://`, or `http://` only for this machine.
+  - **Keys by the name of their variable.** The file holds no key, only `key_env`
+    (`VANTHOR_<NAME>_API_KEY`), and a file that seems to hold a key is refused without
+    quoting it. The value is read in one function (`cli/endpoints.py`): from the
+    environment, or for `vanthor run` only, from one line of `.env` in the working
+    directory. The worker reads the environment only. The key goes into one header, is
+    scrubbed from a host's error text, and is removed from everything a run stores.
+  - **`complete()` and `stream()`.** Tool calls, usage and cost, and failures classified
+    by status. Server-sent events are read by hand into the seven events of ADR-0013, and
+    `gateway/streaming.py` and the runtime did not change. Tool arguments are a JSON
+    object or the answer is refused, never repaired, and a streamed tool call can't be
+    acted on before the stream has ended. `"stream": false` per endpoint for a host whose
+    stream can't be read.
+  - **One request, one deadline** (`gateway/transport.py`): a host that drips bytes is
+    given up at `VANTHOR_PROVIDER_TIMEOUT_SECONDS`, a streamed answer included.
+  - **`VANTHOR_MAX_OUTPUT_TOKENS`** (default 1024): the output cap of one model call,
+    defined as ADR-0023 defines it (PR #98 adds the same setting: the second to merge
+    keeps one copy).
+  - Every endpoint counts as **hosted** for an engineering assignment (decision 5 of
+    ADR-0022), also one on this machine, until the founder confirms decision 6.
+    `provider_refusal` was not touched.
+  - No real host was called. That is slice 2, which decisions 1 and 2 (decided
+    2026-12-09: one OpenAI-compatible host plus Bedrock, and USD 1 per run, 5 per day,
+    10 in total) now allow.
 - **Routes by purpose: named chains in the routes file** (v0.8 slice 3, ADR-0024,
   sections 13 and 16, with decisions 18 to 25). A routes file may have `"chains"` beside
   `"routes"`: `{"chains": {"chat": [...], "work": [...]}}`, each an ordered list with its
@@ -204,6 +237,13 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ### Fixed
 
+- **A host that never answers a connection attempt no longer keeps a thread until the
+  provider timeout** (issue #107, item 1; ADR-0024, decision 39). Connecting has a bound
+  of its own in the OpenAI-compatible and the Ollama adapters: 10 seconds, never more
+  than the call's timeout, and for a route of a chain never more than
+  `VANTHOR_FIRST_EVENT_SECONDS`. A timeout while connecting is retryable and counted as
+  no work done (nothing was sent). After connecting, a call has its whole timeout as
+  before.
 - **Review fixes for v0.8 slice 3, routes by purpose** (ADR-0024, section 16.1, with six
   more decisions, 26 to 31). None of this was released.
   - **A route label can no longer be chosen by a provider outside a chain.** The router

@@ -36,7 +36,9 @@ from enum import StrEnum
 from types import TracebackType
 from typing import ClassVar, Self
 
-from tests.contract import fake_anthropic, fake_ollama
+from pydantic import SecretStr
+
+from tests.contract import fake_anthropic, fake_ollama, fake_openai
 from tests.contract.fake_http import Reply, ScriptedHttpServer, json_reply, unused_local_url
 from vanthor.core.errors import ProviderError
 from vanthor.core.messages import ToolCall
@@ -50,6 +52,7 @@ from vanthor.gateway.mock import (
     tool_use,
 )
 from vanthor.gateway.ollama import OllamaProvider
+from vanthor.gateway.openai_compat import StreamingOpenAICompatProvider
 from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse, StopReason
 from vanthor.gateway.routing import Route, RoutingProvider
 from vanthor.gateway.streaming import (
@@ -513,6 +516,128 @@ class AnthropicDriver(ProviderDriver):
         self._server.enqueue(reply)
 
 
+# ------------------------------------------------- OpenAI-compatible driver
+class OpenAICompatDriver(ProviderDriver):
+    """The OpenAI-compatible adapter against a fake ``/chat/completions`` on
+    127.0.0.1 (ADR-0024, section 4). Only the server is fake: the adapter
+    speaks HTTP over a real socket and reads real server-sent events."""
+
+    id = "openai-compat"
+    failures = frozenset(Failure)
+    malformations = frozenset(Malformation)
+    streams = True
+    stream_faults = frozenset(StreamFault)
+
+    _STATUS: ClassVar[dict[Failure, int]] = {
+        Failure.RATE_LIMITED: 429,
+        Failure.SERVER_ERROR: 503,
+        Failure.UNAUTHORIZED: 401,
+        Failure.BAD_REQUEST: 400,
+    }
+
+    def __init__(self) -> None:
+        self._server = ScriptedHttpServer()
+        self._provider: StreamingOpenAICompatProvider | None = None
+        self._calls = 0
+
+    def _build(self, base_url: str, timeout_seconds: float = 5) -> StreamingOpenAICompatProvider:
+        return StreamingOpenAICompatProvider(
+            name="contract",
+            base_url=f"{base_url}/v1",
+            api_key=SecretStr(fake_openai.FAKE_API_KEY),
+            timeout_seconds=timeout_seconds,
+        )
+
+    def __enter__(self) -> Self:
+        self._server.__enter__()
+        self._provider = self._build(self._server.url)
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self._server.__exit__(exc_type, exc, tb)
+
+    @property
+    def provider(self) -> ModelProvider:
+        assert self._provider is not None, "use the driver as a context manager"
+        return self._provider
+
+    def _enqueue_text(self, text: str) -> None:
+        if self.streaming:
+            cuts = (len(text) // 3, 2 * len(text) // 3)
+            pieces = (text[: cuts[0]], text[cuts[0] : cuts[1]], text[cuts[1] :])
+            self._server.enqueue(fake_openai.text_stream(*pieces))
+        else:
+            self._server.enqueue(fake_openai.text_reply(text))
+
+    def prime_text_answer(self) -> str:
+        self._enqueue_text("Hello from the fake OpenAI-compatible server.")
+        return "Say hello."
+
+    def prime_tool_call(self) -> str:
+        self._calls += 1
+        call_id = f"call_test_{self._calls:04d}"
+        if self.streaming:
+            # The arguments arrive as JSON text cut at arbitrary places.
+            text = json.dumps(TOOL_ARGUMENTS)
+            reply = fake_openai.tool_call_stream(
+                TOOL_NAME, text[:9], text[9:23], text[23:], call_id=call_id
+            )
+        else:
+            reply = fake_openai.tool_call_reply(
+                fake_openai.tool_call(TOOL_NAME, TOOL_ARGUMENTS, call_id)
+            )
+        self._server.enqueue(reply)
+        return OBJECTIVE
+
+    def prime_answer_after_tool(self) -> None:
+        self._enqueue_text(FINAL_ANSWER)
+
+    def tool_results_seen(self) -> list[str]:
+        messages = self._server.last_request.json()["messages"]
+        return [m["content"] for m in messages if m["role"] == "tool"]
+
+    def prime_failure(self, failure: Failure) -> None:
+        if failure is Failure.CONNECTION_REFUSED:
+            self._provider = self._build(unused_local_url())
+        elif failure is Failure.TIMEOUT:
+            self._provider = self._build(self._server.url, timeout_seconds=0.3)
+            self._server.enqueue(Reply(hang=True))
+        else:
+            self._server.enqueue(fake_openai.error_reply(self._STATUS[failure]))
+
+    def prime_malformed(self, malformation: Malformation) -> None:
+        if malformation is Malformation.NOT_JSON:
+            self._server.enqueue(Reply(body=b"<html>not json</html>"))
+        elif malformation is Malformation.WRONG_SHAPE:
+            self._server.enqueue(json_reply({"unexpected": ["shape"]}))
+        elif self.streaming:
+            self.prime_stream_fault(StreamFault.BAD_TOOL_ARGUMENTS)
+        else:
+            self._server.enqueue(
+                fake_openai.tool_call_reply(fake_openai.tool_call(TOOL_NAME, [1, 2, 3]))
+            )
+
+    def prime_stream_fault(self, fault: StreamFault) -> None:
+        if fault is StreamFault.CUT_BEFORE_OUTPUT:
+            # Headers and the role arrive, then the connection drops.
+            reply = fake_openai.sse_reply(
+                fake_openai.chunk({"role": "assistant", "content": ""}), cut_after_parts=True
+            )
+        elif fault is StreamFault.CUT_AFTER_OUTPUT:
+            reply = fake_openai.sse_reply(
+                *fake_openai.text_events(PARTIAL_TEXT), cut_after_parts=True
+            )
+        else:
+            # The stream finishes, but the call's JSON text never closed.
+            reply = fake_openai.tool_call_stream(TOOL_NAME, '{"operation": "multiply", "a": 25')
+        self._server.enqueue(reply)
+
+
 # -------------------------------------------------------------- router drivers
 class _TextOnlyProvider:
     """A route that can't use tools. Every contract request offers the
@@ -567,13 +692,26 @@ class RouterOverAnthropicDriver(AnthropicDriver):
         return RoutingProvider([Route("hosted", super().provider, "routed-model")])
 
 
+class RouterOverOpenAICompatDriver(OpenAICompatDriver):
+    """The router in front of the OpenAI-compatible adapter: a route names an
+    endpoint as its provider (ADR-0024, section 4.8)."""
+
+    id = "router-openai-compat"
+
+    @property
+    def provider(self) -> ModelProvider:
+        return RoutingProvider([Route("hosted", super().provider, "routed-model")])
+
+
 # Every provider VANTHOR ships must be listed here.
 DRIVERS: tuple[type[ProviderDriver], ...] = (
     ArithmeticMockDriver,
     ScriptedMockDriver,
     OllamaDriver,
     AnthropicDriver,
+    OpenAICompatDriver,
     RouterOverMockDriver,
     RouterOverOllamaDriver,
     RouterOverAnthropicDriver,
+    RouterOverOpenAICompatDriver,
 )

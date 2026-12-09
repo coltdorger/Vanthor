@@ -19,6 +19,12 @@ from vanthor.gateway.factory import (
 )
 from vanthor.gateway.mock import ArithmeticMockProvider, ScriptedMockProvider
 from vanthor.gateway.ollama import OllamaProvider
+from vanthor.gateway.openai_compat import (
+    Endpoint,
+    OpenAICompatProvider,
+    StreamingOpenAICompatProvider,
+    load_endpoints,
+)
 from vanthor.gateway.provider import (
     ModelProvider,
     ModelRequest,
@@ -47,6 +53,7 @@ __all__ = [
     "AnthropicProvider",
     "ArithmeticMockProvider",
     "CostReport",
+    "Endpoint",
     "ModelCost",
     "ModelPrice",
     "ModelProvider",
@@ -54,6 +61,7 @@ __all__ = [
     "ModelResponse",
     "ModelUsage",
     "OllamaProvider",
+    "OpenAICompatProvider",
     "PriceTable",
     "ProviderConfig",
     "Route",
@@ -67,6 +75,7 @@ __all__ = [
     "StreamStop",
     "StreamUsage",
     "StreamingModelProvider",
+    "StreamingOpenAICompatProvider",
     "TextDelta",
     "ToolCallArgumentsDelta",
     "ToolCallEnd",
@@ -75,6 +84,7 @@ __all__ = [
     "UsageLedger",
     "build_provider",
     "collect_stream",
+    "load_endpoints",
     "load_price_table",
     "load_routes",
     "replay_as_stream",

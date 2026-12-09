@@ -28,8 +28,11 @@ It is a reader of one line, not a loader:
 No third-party parser: Pydantic is the only runtime dependency (ADR-0001),
 and a ``.env`` dialect with expansion is exactly what is not wanted here.
 
-Only ``cli/forge.py`` calls this (a test holds that), at the moment of a
-push.
+Two functions call this, and tests hold each: ``_token_source`` in
+``cli/forge.py`` at the moment of a push or a sync, and since ADR-0024
+(section 4.4) ``_key_source`` in ``cli/endpoints.py``, for the key of an
+OpenAI-compatible endpoint, only in a command a person typed. The worker
+calls neither.
 """
 
 from __future__ import annotations
