@@ -81,6 +81,8 @@ RESERVED_VARIABLES = frozenset(
         # Credentials for the same models through another door.
         "CLAUDE_CODE_OAUTH_TOKEN",
         "AZURE_OPENAI_API_KEY",
+        # The Bedrock API key (ADR-0023).
+        "AWS_BEARER_TOKEN_BEDROCK",
     }
 )
 MAX_SECRET_CHARS = 16_384

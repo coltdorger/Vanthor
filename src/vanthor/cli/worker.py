@@ -1578,7 +1578,9 @@ def _run_claim(
                 events=events,
                 prices=parts.prices,
                 context=ContextBuilder(
-                    system_prompt=system_prompt(config), budget=settings.context_budget()
+                    system_prompt=system_prompt(config),
+                    budget=settings.context_budget(),
+                    max_output_tokens=settings.max_output_tokens,
                 ),
                 knowledge=parts.knowledge,
                 # A stage's run of an assignment with a cost limit of its

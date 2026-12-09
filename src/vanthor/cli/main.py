@@ -424,7 +424,9 @@ def _cmd_run(
         events=events,
         prices=prices,
         stream=args.stream,
-        context=ContextBuilder(budget=settings.context_budget()),
+        context=ContextBuilder(
+            budget=settings.context_budget(), max_output_tokens=settings.max_output_tokens
+        ),
         sessions=store,
         knowledge=retriever,
         spending=spending,

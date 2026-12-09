@@ -19,6 +19,8 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 from vanthor.core.errors import ConfigurationError
 from vanthor.gateway.anthropic import DEFAULT_BASE_URL as DEFAULT_ANTHROPIC_BASE_URL
 from vanthor.gateway.anthropic import AnthropicProvider
+from vanthor.gateway.bedrock import DEFAULT_REGION as DEFAULT_BEDROCK_REGION
+from vanthor.gateway.bedrock import BedrockProvider
 from vanthor.gateway.config_files import describe_validation_error, read_json_object
 from vanthor.gateway.mock import ArithmeticMockProvider
 from vanthor.gateway.ollama import DEFAULT_BASE_URL, DEFAULT_TIMEOUT_SECONDS, OllamaProvider
@@ -61,6 +63,9 @@ class ProviderConfig(BaseModel):
     # asterisks instead of the key.
     anthropic_api_key: SecretStr | None = None
     anthropic_base_url: str = DEFAULT_ANTHROPIC_BASE_URL
+    bedrock_api_key: SecretStr | None = None
+    bedrock_region: str = DEFAULT_BEDROCK_REGION
+    bedrock_base_url: str | None = None
     timeout_seconds: float = Field(default=DEFAULT_TIMEOUT_SECONDS, gt=0)
     # Only used by the "router" provider, in preference order.
     routes: tuple[RouteConfig, ...] = ()
@@ -107,6 +112,20 @@ def _build_anthropic(config: ProviderConfig) -> ModelProvider:
     )
 
 
+def _build_bedrock(config: ProviderConfig) -> ModelProvider:
+    if config.bedrock_api_key is None:
+        raise ConfigurationError(
+            "provider 'bedrock' needs a Bedrock API key: set the AWS_BEARER_TOKEN_BEDROCK "
+            "environment variable"
+        )
+    return BedrockProvider(
+        api_key=config.bedrock_api_key,
+        region=config.bedrock_region,
+        base_url=config.bedrock_base_url,
+        timeout_seconds=config.timeout_seconds,
+    )
+
+
 def _build_router(config: ProviderConfig) -> ModelProvider:
     if not config.routes:
         raise ConfigurationError(
@@ -142,6 +161,7 @@ _ADAPTERS: dict[str, Callable[[ProviderConfig], ModelProvider]] = {
     "mock": _build_mock,
     "ollama": _build_ollama,
     "anthropic": _build_anthropic,
+    "bedrock": _build_bedrock,
 }
 
 _BUILDERS: dict[str, Callable[[ProviderConfig], ModelProvider]] = {
