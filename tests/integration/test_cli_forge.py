@@ -718,7 +718,7 @@ def test_commands_that_only_look_read_a_version_14_database_and_migrate_nothing(
     assert raw(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name") == schema
     # The first command that changes something brings it up to date.
     ok("forge", "repo", "add", "sandbox", "--path", str(checkout), *TEAM, "--yes")
-    assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)] and LATEST_VERSION == 23
+    assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)] and LATEST_VERSION == 24
     assignment = created(requirement)
     asked_ok("forge", "assign", "approve", assignment, "--sha256", sha(assignment))
 

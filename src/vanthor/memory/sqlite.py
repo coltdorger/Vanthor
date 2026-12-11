@@ -1257,6 +1257,62 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 23",
         ),
     ),
+    # v0.8 slice 8: workspaces as tenants (ADR-0024, section 9; 9.5 is what was built).
+    #
+    # ``workspace_members``: an operating-system account and one of four
+    # roles, per workspace. ``account_key`` is the name without regard to
+    # case (:func:`vanthor.memory.members.account_key`) and is the key, so
+    # one account is on a list once however it is spelled. A workspace with
+    # no row has no list, and behaves as it did before the table existed.
+    #
+    # ``workspace_rules``: one row per workspace for what it states beside
+    # its members. ``four_eyes``: who created or queued a thing does not
+    # approve its gates. ``audit_keep_days``: how long audit records are
+    # meant to be kept, which is reported and never enforced (nothing
+    # deletes an audit record).
+    #
+    # ``agent_tasks.queued_by``: the actor that put a task in the queue, so
+    # that the four-eyes rule has a second account to compare with. '' is a
+    # task from before the column existed: nothing is recorded for it, and
+    # nothing is compared.
+    #
+    # A version 23 database is read as it is by a store that only looks: no
+    # statement of a looking store names the column or either table without
+    # asking first whether it is there (sqlite_agents.READABLE_VERSIONS).
+    Migration(
+        version=24,
+        name="workspaces as tenants: members, rules, and who queued a task",
+        statements=(
+            """
+            CREATE TABLE workspace_members (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                account_key  TEXT NOT NULL,
+                account      TEXT NOT NULL,
+                role         TEXT NOT NULL
+                             CHECK (role IN ('owner', 'operator', 'requester', 'auditor')),
+                added_at     TEXT NOT NULL,
+                added_by     TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, account_key)
+            )
+            """,
+            """
+            CREATE TABLE workspace_rules (
+                user_id         TEXT    NOT NULL,
+                workspace_id    TEXT    NOT NULL,
+                four_eyes       INTEGER NOT NULL DEFAULT 0 CHECK (four_eyes IN (0, 1)),
+                audit_keep_days INTEGER
+                                CHECK (audit_keep_days IS NULL
+                                       OR audit_keep_days BETWEEN 1 AND 36500),
+                updated_at      TEXT    NOT NULL,
+                updated_by      TEXT    NOT NULL,
+                PRIMARY KEY (user_id, workspace_id)
+            )
+            """,
+            "ALTER TABLE agent_tasks ADD COLUMN queued_by TEXT NOT NULL DEFAULT ''",
+            "PRAGMA user_version = 24",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

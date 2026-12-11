@@ -461,8 +461,11 @@ def test_a_new_database_is_at_the_latest_version(store, db):
     # change set (migration 19, ADR-0022, slice 5), and what CI said about
     # a pushed commit with the fix rounds (migration 20, ADR-0022, slice 6),
     # and the assistant's memory, allow list and hand-offs with the
-    # local-only mark (migration 22, ADR-0024, slice 4).
+    # local-only mark (migration 22, ADR-0024, slice 4), and the members list
+    # with the workspace's rules (migration 24, ADR-0024, slice 8).
     assert tables == {
+        "workspace_members",
+        "workspace_rules",
         "assistant_facts",
         "assistant_summaries",
         "assistant_pieces",
