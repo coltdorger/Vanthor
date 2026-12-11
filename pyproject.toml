@@ -21,7 +21,7 @@ dependencies = [
 # Hosted-provider SDKs are opt-in (ADR-0014): `uv sync --extra anthropic`.
 # Only gateway/anthropic.py may import the SDK, and it does so lazily.
 anthropic = [
-    "anthropic>=2.8.0,<2.9",
+    "anthropic>=2.8.0,<2.15",
 ]
 
 [project.scripts]
