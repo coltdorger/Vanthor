@@ -36,14 +36,14 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Literal
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from vanthor.core.errors import (
     AgentBudgetExceeded,
@@ -1280,3 +1280,59 @@ def _rows(totals: dict[tuple[str, str, str, str], _Total]) -> tuple[UsageRow, ..
         )
         for (day, provider, model, currency), total in sorted(totals.items())
     )
+
+
+class ModelUse(BaseModel):
+    """One model a run called, from the ledger: a line of ``vanthor report``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    provider: str
+    model: str
+    calls: int = Field(ge=0)
+    input_tokens: int = Field(ge=0)
+    output_tokens: int = Field(ge=0)
+
+
+_SQL_EXECUTION_MODELS = (
+    "SELECT provider, model, calls, input_tokens, output_tokens FROM usage_models "
+    "WHERE user_id = ? AND workspace_id = ? AND execution_id = ? ORDER BY provider, model"
+)
+
+
+def read_execution_models(
+    path: Path, scope: Scope, execution_ids: Sequence[str]
+) -> dict[str, tuple[ModelUse, ...]]:
+    """Which models each of ``execution_ids`` called, for a command that
+    only looks (``vanthor report``): it creates no file and runs no
+    migration. Every column named has been in the table since it was
+    created. A run the ledger does not know has no entry: a run with no
+    workspace budget and no price table is recorded nowhere but in its own
+    row."""
+    if not path.is_file() or not execution_ids:
+        return {}
+    database = SQLiteDatabase(path, label="usage database", read_only=True)
+    found: dict[str, tuple[ModelUse, ...]] = {}
+    with database.transaction(write=False) as connection:
+        if connection.execute(_SQL_TABLE_EXISTS, ("usage_models",)).fetchone() is None:
+            return {}
+        for execution_id in execution_ids:
+            rows = connection.execute(
+                _SQL_EXECUTION_MODELS, (scope.user_id, scope.workspace_id, execution_id)
+            ).fetchall()
+            try:
+                uses = tuple(
+                    ModelUse(
+                        provider=str(row[0]),
+                        model=str(row[1]),
+                        calls=row[2],
+                        input_tokens=row[3],
+                        output_tokens=row[4],
+                    )
+                    for row in rows
+                )
+            except ValidationError as exc:
+                raise StorageError("a stored usage line can't be read") from exc
+            if uses:
+                found[execution_id] = uses
+    return found

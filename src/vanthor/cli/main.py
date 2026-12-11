@@ -40,6 +40,10 @@ Examples::
     vanthor memory list
     vanthor chat eval --cost-cap 0.25
     vanthor policy providers local-only
+    vanthor members add colt --role owner
+    vanthor audit export --to audit.jsonl
+    vanthor audit verify audit.jsonl
+    vanthor report TASK --to report.md
 
 Progress lines go to stderr and the final answer goes to stdout, so
 ``vanthor run ... > answer.txt`` captures only the answer. The exit code is 0
@@ -111,10 +115,12 @@ from vanthor.cli import endpoints as endpoints_cli
 from vanthor.cli import forge as forge_cli
 from vanthor.cli import knowledge as knowledge_cli
 from vanthor.cli import locality, security
+from vanthor.cli import members as members_cli
 from vanthor.cli import memory as memory_cli
 from vanthor.cli import plugins as plugins_cli
 from vanthor.cli import policy as policy_cli
 from vanthor.cli import proposals as proposals_cli
+from vanthor.cli import report as report_cli
 from vanthor.cli import runlog as runlog_cli
 from vanthor.cli import secrets as secrets_cli
 from vanthor.cli import sessions as sessions_cli
@@ -241,6 +247,8 @@ def build_parser() -> argparse.ArgumentParser:
     status_cli.add_parsers(sub)
     chat_cli.add_parser(sub)
     memory_cli.add_parser(sub)
+    members_cli.add_parser(sub)
+    report_cli.add_parser(sub)
     return parser
 
 
@@ -266,6 +274,12 @@ def main(
         return EXIT_USAGE
 
     try:
+        # The one role check (ADR-0024, section 9.2): before the command
+        # opens anything that writes. A workspace with no members list is
+        # not checked: it behaves as it did before lists existed.
+        refused = members_cli.check(args, settings, err)
+        if refused is not None:
+            return refused
         return _dispatch(args, settings, out, err, answers)
     except KeyboardInterrupt:
         # Ctrl-C outside a run (a management command, or the moments before
@@ -276,6 +290,9 @@ def main(
         # However the command ended, no plugin's host process outlives it
         # (ADR-0019).
         security.close_plugin_hosts()
+        # The role belongs to this command and to no later one (a test, or
+        # anything else that calls main twice in one process).
+        members_cli.forget()
 
 
 def _dispatch(
@@ -300,7 +317,8 @@ def _dispatch(
             err,
             sources=(forge_cli.waiting, proposals_cli.waiting),
             stopped=stop_cli.stop_check(settings.stop_file_path()),
-            noting=(forge_cli.coder_note,),
+            noting=(forge_cli.coder_note, members_cli.note, audit_cli.retention_note),
+            may_look=members_cli.may_look(settings),
         )
     if args.command == "chat":
         # The assistant (ADR-0024, section 14). It is handed how a run's
@@ -322,8 +340,21 @@ def _dispatch(
         return plugins_cli.run(args, settings, out, err, answers)
     if args.command == "policy":
         return policy_cli.run(args, settings, out, err, answers)
+    if args.command == "report":
+        # Forge's store stays Forge's: the report is handed an assignment's
+        # facts and the checkouts it must not write into (decision 120).
+        return report_cli.run(
+            args,
+            settings,
+            out,
+            err,
+            assignment=forge_cli.report_facts,
+            checkouts=forge_cli.checkouts,
+        )
+    if args.command == "members":
+        return members_cli.run(args, settings, out, err, answers)
     if args.command == "audit":
-        return audit_cli.run(args, settings, out, err)
+        return audit_cli.run(args, settings, out, err, checkouts=forge_cli.checkouts)
     if args.command == "sessions":
         return sessions_cli.run(args, settings, out, err)
     if args.command == "knowledge":
