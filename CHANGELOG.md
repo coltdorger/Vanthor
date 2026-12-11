@@ -6,6 +6,49 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Added (v0.8 slice 8: workspaces as tenants, ADR-0024 section 9 and 9.5)
+
+**A role is a recorded rule for honest use, not a security boundary.** Whoever can read
+the database file can read everything in it. A role decides which person may type which
+command, and puts that on the record.
+
+- **`vanthor members add ACCOUNT --role ROLE | remove ACCOUNT | list`**: a members list
+  per workspace, by operating-system account, with one of four roles (owner, operator,
+  requester, auditor). Each change is asked and audited. The first account on a list
+  must be an owner, and the last owner can't be removed or given another role.
+- **A workspace without a members list behaves exactly as before.** Nothing is checked
+  and nothing new is recorded.
+- **One role check** for every command, before it starts. A command the table does not
+  know needs an owner. A refusal names the roles the command is for and is an audit
+  record (`role.refused`: the command's name, never its arguments).
+- **`actor_role`** in every audit record a listed person causes: the role they acted in.
+- **`vanthor members four-eyes on|off`** (off by default). With it on, the account that
+  created an assignment or queued a task does not approve its own: the assignment, the
+  plan, the push, a fix round, and a knowledge proposal. Compared in the store, in the
+  write that approves.
+- **`vanthor audit export --to FILE [--since] [--until]`**: the audit log as JSON Lines
+  with a manifest beside it (`FILE.manifest.json`: counts, first and last hash, the
+  file's SHA-256). The export is itself a record. Owner and auditor.
+- **`vanthor audit verify FILE`**: checks an exported file's hash chain and its manifest
+  with no database, on any machine. It says what it can't know: whether records before
+  the first or after the last are missing.
+- **`vanthor audit retention [--days N | --clear]`**: how long the workspace says it
+  keeps audit records. **Stated and reported, never enforced**: no command deletes an
+  audit record, and `vanthor status` says how old the oldest one is.
+- **`vanthor report TASK | --assignment ID --to FILE [--with-answers]`**: one Markdown
+  file about a task or an assignment, written by the harness from stored rows and audit
+  records. No model writes a word of it. A requester gets one only for what they asked
+  for.
+- `vanthor status` says that a workspace has a members list, and
+  `--all-workspaces` shows a listed workspace only to an account that reads there.
+- **Migration 24**: `workspace_members`, `workspace_rules`, and one column,
+  `agent_tasks.queued_by`. A version 23 database is read as it is by every command that
+  only looks.
+- `docs/development/tenants.md` documents all of it.
+
+**Nothing is deleted** by this slice except a row of the members list on
+`members remove`. No new setting, no dependency, nothing that listens.
+
 ### Added (the Amazon Bedrock provider, ADR-0023, PR #98, merged into v0.8)
 
 - **`--provider bedrock`**: Amazon Bedrock's Converse API with a Bedrock API key

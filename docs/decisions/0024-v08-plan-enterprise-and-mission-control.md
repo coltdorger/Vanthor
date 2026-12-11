@@ -171,7 +171,7 @@ and 12 say why I still recommend it for v0.8, and what would change my mind.
 | **5. The always-on box** | Running `agents run-due` from a timer on the mini PC: example unit files, what survives a reboot, a backup command, a refusal of unattended hosted runs with no budget, a worker's last-seen mark. Section 6 | VANTHOR installs nothing: a person copies two unit files. The refusal only narrows | **Decision 3** (the operating system, and that a timer may start the worker) and **decision 4** (the refusal changes what works today) |
 | **6. The operator view** | `vanthor status` and `vanthor inbox`: everything that waits on a person, the queue, spending against budgets and by route, the worker's last run, the database's size. Section 7 | Read-only stores. No listener, no write | **No** |
 | **7. The approval inbox** | A run can be suspended at a tool call that needs approval and go on after a person answered. A new ending of the state machine, a checkpoint, the next migration. Section 8 | Opt-in per agent (`--ask TOOL`, empty by default): with nothing stored, a background run declines as today | **BLOCKED: decision 5** (the runtime may suspend a run). And I recommend part B of slice 2 first (section 3) |
-| **8. Workspaces as tenants** | Roles by operating-system account, `vanthor audit export` and `audit verify`, `vanthor report`. Section 9 | A workspace without a members list behaves as today. Nothing is deleted | **No** (decisions 8, 9 and 10 are built the recommended way) |
+| **8. Workspaces as tenants** | Roles by operating-system account, `vanthor audit export` and `audit verify`, `vanthor report`. Section 9. **Built 2026-12-11: section 9.5** | A workspace without a members list behaves as today. Nothing is deleted | **No** (decisions 8, 9 and 10 are built the recommended way) |
 | **9. The simulated enterprise workflow** | The release gate: one assignment in a workspace that plays the company, from a requester's request to a verified audit export, on the box, with a real hosted model. And the same path with the mock provider as a test in CI. Section 10 | A demonstration a person runs | **Needs slices 1, 2 and 5 to 8, and decisions 1 to 5.** It does not need the assistant |
 | **10. Bedrock streaming (optional)** | `stream()` for ADR-0023's adapter: ConverseStream, with AWS's binary event-stream framing. Section 4.6 | Without it Bedrock answers whole, which is what unattended work needs | **Not needed for the gate or for the assistant.** After PR #98 is merged, as an amendment of ADR-0023 by whoever owns it |
 
@@ -1226,6 +1226,274 @@ refused unless its provider is on this machine, by the same shared function as s
 can clear it. It is how recommendation 3 of section 6.6 is enforced and not merely
 intended, and it is the form in which "enterprise data stays isolated from household
 data" (FOUNDATION §4.5) first becomes a rule in code.
+
+#### 9.5 Slice 8 as built (amendment, 2026-12-11)
+
+Sections 9.1 to 9.3 were the plan. This is what was built from them on
+`feat/v08-tenants`, on top of `milestone/v0.8` at `c497026`, and the choices the plan left
+open or that turned out differently once the code was read. They continue this ADR's
+numbering (section 19 ends at 106; 72 is section 17's proxy), as 107 to 122. None blocks anything and
+each has a way back. **Decisions 110, 111 and 112 are the ones I would look at first**:
+110 is where I had to decide what the plan's four-row table means for ninety commands,
+111 adds the only process-wide state in `memory/`, and 112 gives a requester less than
+"read their own tasks" might suggest.
+
+**What exists now.**
+
+- `vanthor members add ACCOUNT --role ROLE | remove ACCOUNT | list | four-eyes on|off`.
+  Per workspace, asked, audited, changed only from `cli/members.py`.
+- **One check**, `check` in `cli/members.py`, called by `cli/main.py` for every command
+  before it is dispatched. A workspace with no members list is not checked.
+- The role a person acts in, in every audit record they cause (`actor_role`), and a
+  record of every refusal (`role.refused`).
+- The four-eyes rule, off by default, compared in the store at five gates.
+- `vanthor audit export --to FILE [--since] [--until]`, `vanthor audit verify FILE`
+  (no database), `vanthor audit retention [--days N | --clear]`.
+- `vanthor report TASK | --assignment ID --to FILE [--with-answers]`.
+- Two lines on `vanthor status`: that there is a members list, and the oldest audit
+  record against the retention statement.
+- `docs/development/tenants.md`, which begins with the sentence of 9.1.
+- **Migration 24.** No new setting, no dependency, nothing that listens, no package.
+  **Nothing is deleted**: the one `DELETE` this slice added takes a row out of
+  `workspace_members`.
+
+**Not built, on purpose.** Nothing of section 9 was left out. Three things a reader
+might expect and will not find, each with its decision: a requester's own view of the
+queue beside the report (112), a refusal of `audit export` into a checkout of *another*
+workspace (121), and any use of the retention number by `agents prune` (119).
+
+**107. The migration is 24, and a version 23 database is read as it is.** The plan
+expected the inbox (slice 7) to take 23. Slice 4's review took 23 first (decision 95),
+and slice 7 is not built. So this slice has 24: two tables (`workspace_members`,
+`workspace_rules`) and one column (`agent_tasks.queued_by`). *The column is the part
+that needed care.* A store that only looks reads a database at the version it has, with
+the statements written for that version. I did not add `queued_by` to any statement a
+looking store runs: it is written by `insert_task` (a writing store, which migrated
+first) and read by two statements that ask for the schema version before they name it.
+The write is a statement of its own (`_SQL_SET_QUEUED_BY`, in the transaction that
+queues the task) and asks for the version too. My first version put the column into
+the `INSERT`, and more than ten existing tests failed: they build an older database by
+holding a writing store at an older schema and then queue a task in it. No real store
+is ever in that state, but those tests are how every "an old file is read as it is"
+promise is checked, so the code changed and they did not.
+So 23 joins `READABLE_VERSIONS` and every look at an older file works unchanged. *If
+slice 7 is built on another branch at the same time, it will also want 24*: whichever
+merges second renumbers, which is mechanical here (one `Migration`, one constant
+`QUEUED_BY_VERSION`, and the tests that name the number). **Whoever adds migration 25
+decides again whether 24 is readable.**
+
+**108. Members and rules are two tables beside the policy, not part of the policy
+document.** Section 11 says "members in the policy store", and the natural reading is a
+`members` key in the workspace's policy JSON. I did not do that, for one reason: the
+four-eyes rule has to be compared *inside the write that approves*, in
+`memory/sqlite_forge.py`, and `memory/` may not import `security/`, which is the only
+package that knows what the policy document means. A row can be read by one SQL
+statement under the same lock. The cost is a migration, and that `audit verify`'s check
+of the policy hash does not cover the list. (A list edited in the file leaves no
+record. That is true of every row in the database, and it is what "not a security
+boundary" means.) This follows the local-only mark (decision 94), which made the same
+choice for the same reason.
+
+**109. One check, in `main`, and a table with a line for every command.** The plan says
+the check is "one function in `cli/`, called by every command that changes or decides".
+Calling it from each command would be about sixty call sites, and the failure mode of
+that design is a command somebody adds next month without the call. So the check is
+called once, in `cli/main.py`, before `_dispatch`, and it looks the command up in one
+table (`NEEDS` in `cli/members.py`, keyed by the words a person types). **A command
+that is not in the table needs an owner**: closed, not open. A test walks the real
+argument parser and fails when a command has no line or a line has no command, so the
+table can't fall behind the parser. *Tradeoff*: the need of a command lives in a
+different file from the command. I think that is right for a rule a person should be
+able to read on one screen.
+
+**110. What each role may do, command by command.** The plan's table has four rows of
+prose. Turning it into ninety lines needed nine words (`MAY` in `memory/members.py`) and
+these calls, each of which could have gone the other way:
+
+| Question | Built | Why |
+|---|---|---|
+| Who may `vanthor run` and `vanthor chat`? | owner, requester | Both ask a model to do work, which is what a requester is. An operator "answers what waits" and does not start new work |
+| Who runs the worker (`agents run-due`, `agents work`)? | owner, operator | Operating the machine is the operator's job. On the box the timer's account must be on the list as one of the two |
+| Who may read? | owner, operator, auditor | An operator can't answer what they can't see. A requester is in decision 112 |
+| `budget release` | operator | The inbox lists it as a thing that waits. It changes no budget |
+| `forge sync` | operator | It reads CI and moves an assignment to a state that waits |
+| Schedules and triggers | owner | They are part of what an agent is and does unattended |
+| `knowledge add`, `knowledge remove` | owner | Knowledge is shown to every agent of the workspace as reference data: it is configuration |
+| Sessions (`rename`, `rewind`, `delete`) and the assistant's memory (`edit`, `pin`, `forget`) | owner | A session has no recorded owner to compare a requester with, and each of these removes or rewrites stored text |
+| `agents prune` | owner with `--apply`, a reader without | Without `--apply` it counts |
+| `audit export` | owner, auditor | The plan's row for the auditor. An operator reads the log (`audit list`) and does not hand it on |
+| `forge export` | a reader | It writes a patch a person asked for and changes nothing stored but its own record |
+| `members list` | anyone on the list | A person refused elsewhere should be able to see who to ask |
+| `audit verify FILE` | nobody is asked | It opens no workspace (decision 118) |
+
+An account that is **not on the list** is refused everything except the last line.
+
+**111. The role goes into every record the command writes, by the one function that
+appends.** The plan: "the role in force goes into the audit record of the command".
+There are more than forty store methods that write a record for a person, and each
+takes `actor`. Adding a `role` parameter to each was the honest-looking way and the
+fragile one: every future method would have to remember it. Instead the check calls
+`set_role_in_force(actor, scope, role)` and `append_record`, which is the single place
+a record is added, puts `actor_role` into the data of a record whose actor and scope
+are those. A record of the worker, of the runtime, or of another workspace is left
+alone. **This is process-wide state in `memory/`, which the package otherwise avoids**,
+and I want that seen. It is acceptable because one command is one process, `main`
+clears it when the command ends (tests call `main` many times in one process), and a
+test holds that one module sets it. *What it does not cover*: a record already at the
+4,000-character bound is kept without the role rather than refused, because losing a
+record is worse than losing a field of it. *A refusal* writes nothing else, so it gets
+a record of its own (`role.refused`: the command's name, the role, the need; never the
+arguments). *The first `members add`* names no role, truthfully: there was no list
+when it ran. *The way back*: delete the three functions, and records stop carrying the
+field. Old records verify either way, since the field is ordinary data under the hash.
+
+**112. A requester reads through `vanthor report`, and through nothing else.** The plan
+gives a requester "read their own tasks and reports". `agents tasks`, `status` and
+`inbox` show the whole workspace, and filtering each by who queued a row would be the
+same rule written in six places, with six chances to leak another person's objective.
+`vanthor report TASK` is one place: it compares the account that queued the first task
+of the tree (or created the assignment) with the account at the command line, and
+refuses another's. A report works at any state, so it also answers "is my task done".
+*What a requester loses*: they must keep the ID that `agents enqueue` printed, because
+they can't list. If that hurts in the simulated workflow, the fix is one new command
+that lists a requester's own tasks, not a filter on the existing ones.
+
+**113. Account names are compared without regard to case, everywhere.** Windows treats
+`Colt` and `colt` as one account and reports the spelling it was created with. Linux
+treats them as two. A list that matched exactly would mean one thing on the laptop and
+another on the box, for the same database. So `account_key` folds case on every
+platform, and the table's key is the folded name, so one account is on a list once.
+*Cost*: two Linux accounts that differ only in case can't hold different roles. A name
+must be bare: no `DOMAIN\name`, no `name@host`. VANTHOR is never told a domain
+(`getpass.getuser` returns the bare name), so a list that held one would match nobody,
+and it is refused with that explanation. `unknown` can't be added: it is what every
+account without a name is recorded as.
+
+**114. A list can always be changed by somebody.** The first member must be an owner
+(the plan). I added: an owner is removed, or given another role, only while another
+owner stays, or as the last member of all. Without that, one typo leaves a workspace
+that nobody can administer short of editing the file. Removing the last member leaves
+no list, which is decision 8's way back, and the workspace is open again. **The store
+checks again under the write lock** that the actor is an owner: the command line looked
+earlier, and another command may have changed the list in between. If your own account
+would not be on the list you are starting, the question says so before you answer.
+Adding, changing and removing all ask. A list is capped at 200 accounts.
+
+**115. Four-eyes is a subcommand, needs a list, and is compared at five gates.** The
+plan writes `--four-eyes`, a flag with no command to hang on, so it is `vanthor members
+four-eyes on|off`. Switching it on only narrows and is not asked about. Switching it
+off asks. It can't be switched on without a members list (there is nobody to tell
+apart), and it is cleared in the write that removes the last member, so that "no list"
+always means "as before". *The gates*: `forge assign approve`, `forge plan approve`,
+`forge push`, `forge fix` (against the account that created the assignment), and
+`knowledge proposals accept` (against the account that queued the task that asked, or
+the first task of its tree). `cancel` and `reject` are not gates: they approve nothing.
+*Where*: one function in `memory/sqlite_forge.py` and six lines in
+`memory/sqlite_proposals.py`, each reading the rule from its row under the write lock
+of the write that would approve. A test switches the rule on between the command's look
+and its write, and the write refuses. *What is compared* is two recorded actors, with
+case folded. **Something with no recorded account is the same as nobody**: a task
+queued by a schedule, a trigger or a delegation, an assignment from before `created_by`
+was filled, a task from before migration 24. I chose "not held" over "refused" there
+because the alternative blocks every scheduled task's proposal for ever, and because a
+rule that guesses is worse than one that says what it can't see. Slice 7's inbox must
+call the same comparison when it is built.
+
+**116. When the list can't be read, the command does not start. `stop` still does.** A
+database that is not a database, or a members row that does not parse, is never "no
+list": that would let every account do everything exactly when something is wrong. The
+check says so and exits 1. *One exception*: `vanthor stop` (not `--clear`). The brake
+needs no database and only narrows, and it must work on the worst day. For a command
+that writes, the check first lets SQLite finish what a writer that crashed left behind
+(`recover`, which the worker already calls), because the command itself would have
+repaired the file and a read-only look can't: without this, a workspace with no list
+could be locked out by a stale journal, which would break "behaves exactly as today".
+
+**117. The export is one self-contained file, and its bytes are the same on every
+platform.** JSON Lines, ASCII (`ensure_ascii`), every line ended by `\n` and written in
+binary, so that the SHA-256 in the manifest is the same on Linux and on Windows. The
+first line is a header with the user and the workspace, because both are inside every
+record's hash and the file must verify with nothing else at hand. A record's data is
+written as a JSON object when writing it again in canonical form gives the stored text
+back, which is every record VANTHOR wrote. Otherwise the stored text itself goes into
+`data_text`: an export never repairs what it exports. **`--since` and `--until` choose
+a run, not a filter**: from the first record at or after one to the last at or before
+the other, with everything between, also a record whose clock was wrong. A file with a
+gap could not be verified. A day (`2026-12-11`) means the whole day in UTC. The rows are
+read under the write lock, and the `audit.exported` record is appended in the same
+transaction after the files are written, so the record names exactly what is in the
+file. It holds numbers and hashes, never the path. The manifest is `FILE.manifest.json`
+beside the file. Both must be new, and a manifest in the way stops the export before
+the first byte.
+
+**118. `audit verify FILE` opens no database, and says what it did not check.** It
+reads no workspace and is the only command the role check does not look at: a file is
+checked by whoever has it. It recomputes the chain from the first record in the file. A
+file that does not begin at record 1 says "what came before it is not in the file and
+was not checked". It holds the file against the manifest beside it when there is one,
+and says so when there is none. **A file cut off at its end still verifies by itself**:
+that is the limit of a hash chain, the output says it, and the manifest or
+`--expect-head` is what notices. Lines ending in CRLF (an editor, a transfer in text
+mode) are read all the same, and the manifest mismatch then names the cause instead of
+leaving a person to guess. Nothing of a record's data is ever printed, and a file that
+is not an export is refused by line number, never by quoting it.
+
+**119. Retention is a number, a line on two screens, and nothing else.** `vanthor audit
+retention --days N` stores it in `workspace_rules` with an `audit.retention` record that
+says `enforced: false`. `audit retention` and `vanthor status` show the oldest record
+and how many are older. The line appears on `status` only when something is stated. A
+test holds that the number is named in four files and that neither `cli/prune.py` nor
+`memory/sqlite_retention.py` is one of them, and the table's triggers that abort
+`DELETE` and `UPDATE` are untouched. It lives under `audit` and not under `members`
+because it is about the log. It is owner-only to state, like the other rules.
+
+**120. The report is built from rows and from the audit records that name them.** For a
+task: the tree it is part of (`agents tree`'s reader), each task's runs, and every audit
+record whose data holds one of the IDs or whose execution is one of the runs. "Who
+approved, and when, in which role" is read from those records, not from the current
+members list, which may have changed since. *The model of a run* comes from the usage
+ledger, and where the ledger has no line (a workspace with no budget keeps none) from
+the run's stored events, marked `(log)` because that log can be pruned. A cost with no
+price says `unknown`, never 0. *Text*: an objective and a requirement are a person's
+and are in a fenced block that says so, with a fence longer than any run of backticks
+inside it and every line passed through `terminal_safe`. A model's answer is in the
+same kind of block only with `--with-answers`. **The objectives of delegated tasks are
+left out** even then: a model wrote them. A plan, a diff, a reviewer's reason and a CI
+log never appear. *Forge*: `cli/report.py` may not open Forge's store (two tests have
+held since v0.7 that only Forge's commands do), so `cli/forge.py` got one function,
+`report_facts`, as decision 53 did for the inbox. It reuses the lines `forge show`
+prints, with one difference that the report states: the verdict is given as stored,
+without comparing the checkout on disk with what the reviewer saw. `--to` is required:
+a report is a file to hand on, and printing a model's answer to a terminal has rules of
+its own that this command does not need. Writing one is recorded (`report.written`,
+with the file's SHA-256). If that record can't be written the file is removed again.
+
+**121. Where an export and a report may not be written.** As `forge export`: a new
+file only (`O_EXCL`), never through a symbolic link, never into the data directory, and
+never into a registered checkout. The list of checkouts is Forge's, so `cli/forge.py`
+hands it over (`checkouts`), and it is **this workspace's** registrations. A checkout
+registered in another workspace of the same user is not refused. `cli/outfile.py` holds
+the two functions. `forge export` keeps its own copy: its refusals are words of Forge's
+audit records, and I did not want to change a merged command's errors in a slice about
+something else. Unifying them is a small refactor for later.
+
+**122. What the check does when the database can't be read.** It refuses: "whether
+this workspace has a members list can't be read, so nothing was started". A list that
+can't be read is never taken for no list. Two exceptions, both narrow. *`vanthor stop`*
+goes on (not `stop --clear`): the brake only narrows and needs no database. *A file
+that is plainly no SQLite database* (it has bytes, and its first 16 are not the ones
+every SQLite file begins with) is treated as having no list, because nothing could
+ever have written one into it. The command then goes on and says what it said before
+this slice: `error: the session database at ... failed: file is not a database`, with
+that command's own exit code. Four existing tests pin those sentences and codes, and
+"a workspace without a members list behaves exactly as today" covers a file that never
+held a workspace. A locked database, a damaged page and a schema newer than this
+VANTHOR are all still refused. `vanthor members list` does not use the exception: it
+says the file is no database, not that the list is empty. *Tradeoff*: someone who can
+overwrite the database file with other bytes gets past the role check, and every
+command they then run fails on that same file. Someone who can do that could delete
+the file too, which has always meant "a new workspace with no list": a role is not a
+security boundary (9.1).
 
 ### 10. Slice 9: the simulated enterprise workflow
 
@@ -3837,9 +4105,12 @@ today, and each wants its own ADR before any code.
 8. **A role is a recorded rule by operating-system account, for honest use, and not a
    security boundary** (9.1). **Recommendation:** build it and say so in the first
    paragraph of its documentation. **Revert:** `members remove` until the list is empty.
+   *As built (2026-12-11)*: section 9.5, decisions 107 to 116.
 9. **Audit records are exported and verified, and never deleted in v0.8** (9.3). A stored
    retention period is reported, not enforced. **Recommendation:** yes, until the size of
    the log is a number worth acting on. **Revert:** nothing to undo.
+   *As built (2026-12-11)*: section 9.5, decisions 117 to 119. Nothing reads the stored
+   period to remove anything.
 10. **A workspace can be marked local-only** (9.4). **Recommendation:** yes, built with
     the assistant in slice 4. It is the first rule about where a workspace's content may
     go outside Forge, and what makes a private conversation private. **Revert:** clear
@@ -3926,7 +4197,7 @@ today, and each wants its own ADR before any code.
 - Two migrations (21 and 22, in build order): the assistant's tables with the ledger's
   route column, and the inbox's two tables. (As built: slice 3 took 21 for the route
   column alone and slice 4 took 22 for the assistant's tables and the local-only mark,
-  so the inbox's will be 23. Decision 83.) And one small table or row for the worker's
+  so the inbox's will be 23. Decision 83. Later still: slice 4's review took 23 and slice 8 took 24 for the members list, so the inbox's will be 25. Decision 107.) And one small table or row for the worker's
   last-seen mark. No existing table changes except by that one column.
 - The plan depends on a pull request it does not own. If ADR-0023 changes in review,
   sections 4.2, 4.5 and 4.10 are the ones to read again.

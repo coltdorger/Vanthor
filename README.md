@@ -805,6 +805,33 @@ write into the real checkout, and then keeps nothing), and **no signed-in CLI ha
 this yet**: the steps are in
 [the runbook](docs/runbooks/forge-with-claude-code.md#claude-code-as-the-coder).
 
+### More than one person: members, roles, the audit export and the report
+
+**A role in VANTHOR is a recorded rule for honest use, like a budget. It is not a security
+boundary**: VANTHOR has no authentication, and whoever can write the database file is
+held by none of it. A workspace with no members list behaves exactly as before.
+
+```bash
+vanthor members add colt --role owner        # the first member must be an owner (asks)
+vanthor members add rita --role requester    # owner | operator | requester | auditor
+vanthor members list
+vanthor members four-eyes on                 # who asked does not approve (off by default)
+
+vanthor audit export --to audit.jsonl        # JSON Lines with chain hashes, and a manifest
+vanthor audit verify audit.jsonl             # checks the file with no database, anywhere
+vanthor audit retention --days 365           # stated and reported. Nothing is ever deleted
+
+vanthor report TASK --to report.md           # built by the harness from stored rows
+vanthor report --assignment ID --to report.md
+```
+
+An owner changes things, an operator answers what waits and runs the worker, a requester
+queues work and reports on their own, an auditor reads, exports and verifies. Every audit
+record a person causes carries the role they acted in. No model writes a report, and a
+model's answer is in one only with `--with-answers`, as marked data. The whole of it is in
+[docs/development/tenants.md](docs/development/tenants.md), and the reasons in
+[ADR-0024](docs/decisions/0024-v08-plan-enterprise-and-mission-control.md), section 9.5.
+
 ### Quality checks (the same ones CI runs)
 
 ```bash
