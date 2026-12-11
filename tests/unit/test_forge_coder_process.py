@@ -164,7 +164,9 @@ def test_the_program_is_an_absolute_path_to_a_file_outside_what_vanthor_writes(t
     # On Windows a name that is not an .exe is refused before it is looked for.
     nowhere = "nowhere.exe" if sys.platform == "win32" else "nowhere"
     assert program_problem(str(tmp_path / nowhere)) == "does not exist"
-    assert program_problem(str(tmp_path)) == "is not a file"
+    folder = tmp_path / ("folder.exe" if sys.platform == "win32" else "folder")
+    folder.mkdir()
+    assert program_problem(str(folder)) == "is not a file"
 
 
 @pytest.mark.parametrize("name", ["claude.cmd", "claude.bat", "claude.ps1", "claude", "claude.CMD"])
