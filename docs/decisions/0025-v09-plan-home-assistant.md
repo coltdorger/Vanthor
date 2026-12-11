@@ -1,7 +1,9 @@
 # ADR-0025: v0.9 plan: the home assistant (three brains, lane-first routing, routines on every screen)
 
 - **Date:** 2026-12-09
-- **Status:** Proposed. **A plan only: nothing in it is built, and this ADR adds no code.** It
+- **Status:** Accepted (plan). **The founder said yes to all 13 decisions as recommended on
+  2026-12-11** (section 13), with decision 9 amended for a Google TV box. **Nothing in it is
+  built, and this ADR adds no code.** It
   is the spec for v0.9, "Ambient intelligence" (FOUNDATION.md §12), written from the founder's
   own description of how he wants to use VANTHOR at home. It builds on ADR-0024 (v0.8: the
   OpenAI-compatible adapter, routes by purpose, the assistant with memory, the operator view)
@@ -284,8 +286,15 @@ How a screen opens a page depends on the screen:
 
 - **A browser kiosk** (the smart mirror, a spare tablet, a mini PC behind a TV): the easiest.
   It keeps a page open that listens for "show this" from VANTHOR.
-- **A Roku TV:** a Roku can't simply open a web page. Options are a small Roku channel we write
-  (more work), casting from another device, or an HDMI stick that runs a browser. Decision 9.
+- **A Google TV box or stick** (the founder's choice, decision 9): it runs Android apps, so a
+  browser app on it opens the dashboard page, and Home Assistant's Android TV integration can
+  turn it on and off, switch inputs and launch apps. The main TV gets a Google TV box; other
+  TVs get cheap Google TV sticks, so every screen is the same platform with one way to show a
+  page. Which browser app, and whether "show this" can open a page directly or needs the app
+  to keep a page open that listens, is checked in phase 4.
+- **A Roku TV:** a Roku can't simply open a web page. It stays controlled by the existing
+  Roku plugin (power, apps), and a Google TV stick in one of its HDMI ports can show dashboards
+  if that TV needs them.
 
 **New dashboards come from Ergo, through a person.** Ergo writes the definition file, which is
 data, not code: a list of widgets from a fixed set. It lands in the approval inbox (ADR-0024
@@ -332,7 +341,7 @@ mini brain test.
 | 1 | **The front desk in the harness:** Ollama as a local provider route, the lane call, lanes with their tool sets, spoken-result templates, DeepSeek fallback. Text only, at the terminal | The 20-request test (grown to about 40 with home and routine requests) passes 100% inside VANTHOR, with the mock house | Nothing new |
 | 2 | **One room, voice:** fold `roku-voice` into VANTHOR as a voice channel (wake word, Whisper, Kokoro British voice) on the PC's own mic and speaker. Roku control through the existing plugin | "Hey Vanthor, turn off the TV" works end to end, with the spoken result coming from the tool | Starting STT/TTS programs from VANTHOR (process exception) |
 | 3 | **Home Assistant and routines:** install it, the Home Assistant plugin, routine files, House Mood and low light/bedtime in one room | The bedtime sequence runs by voice in one room | Admin install (Docker/VM), any smart devices bought |
-| 4 | **Screens and dashboards:** the LAN dashboard server, `tomorrow` and `forge`, one screen | "Display tomorrow on my TV" works | A listening port on the LAN; a TV stick or kiosk device |
+| 4 | **Screens and dashboards:** the LAN dashboard server, `tomorrow` and `forge`, one screen | "Display tomorrow on my TV" works | A listening port on the LAN; a Google TV box or stick |
 | 5 | **Data and the debrief:** calendar, Canvas, Asana, nutrition (or VANTHOR's log), Spotify; the scheduled debrief with Ergo | "What's on the plate" answers in under 4 s with today's real data | Each new account/token; personal data to Ergo |
 | 6 | **Every room:** satellites per room, room-aware replies; then the smart mirror | A command in any room acts and answers in that room | Each satellite and the mirror hardware |
 | 7 | **Ergo builds dashboards, and games:** dashboard definitions through the inbox; trivia | A new dashboard is proposed, approved and shown by voice | Nothing new |
@@ -409,7 +418,7 @@ Nothing below is bought, created, installed or started without his explicit yes 
 | Home Assistant (Docker Desktop or a VM) | Admin install | 3 |
 | Smart bulbs/switches, lamp plugs, blind motors | Spending, devices | 3 |
 | A listening port on the LAN for dashboards and satellites | Security change | 4 |
-| A TV stick or kiosk device per screen | Spending, devices | 4 |
+| A Google TV box for the main TV, Google TV sticks for others | Spending, devices | 4 |
 | Canvas, Asana, calendar, Spotify (Premium) tokens or app registrations | New accounts / keys | 5 |
 | A nutrition app's API, if not VANTHOR's own log | New account | 5 |
 | Personal data (assignments, tasks, calendar) sent to Ergo | Data to a hosted provider | 5 |
@@ -422,6 +431,10 @@ Nothing below is bought, created, installed or started without his explicit yes 
 
 Recommended answers are in **bold**. Each can be changed later; the ones marked *blocking* stop
 their phase.
+
+**Answered 2026-12-11: the founder said yes to all 13 as recommended**, with decision 9 changed
+from a generic browser stick to Google TV (below). None of the purchases, accounts or installs in
+section 12 are approved by this: each still gets his yes when its phase starts.
 
 1. *Blocking phase 1.* **Lane-first routing with lanes `chat`, `home`, `routine`, `hard`,
    `cant`.** Alternative: keep the v0.8 single router.
@@ -436,7 +449,10 @@ their phase.
 7. **The debrief is prepared on a schedule** (for example 7 AM and 3 PM, local time) rather
    than on demand.
 8. **Nutrition: start with VANTHOR's own food log**, connect an app later if it has an API.
-9. **TV screens through an HDMI browser stick** rather than writing a Roku channel.
+9. **TV screens through Google TV**: a Google TV box on the main TV and cheap Google TV sticks
+   on the others, each showing dashboards in a browser app and controlled through Home
+   Assistant, rather than writing a Roku channel or mixing different browser sticks.
+   *(Amended 2026-12-11: the founder is getting a Google TV box.)*
 10. **Spoken "yes" counts only for the middle column of section 11**; spending and Forge still
     need the inbox or the terminal.
 11. **Locks, alarms, garage doors and heat sources are not connected in v0.9 at all.**
