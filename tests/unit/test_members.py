@@ -107,7 +107,9 @@ def test_the_table_of_what_a_role_may_do_is_exactly_the_plan(db):
         ("tab\there", "no space"),
         ("bell\x07", "printable"),
         ("ACME\\colt", "bare account name"),
-        ("colt@box", "bare account name"),
+        ("colt@box@acme", "one @"),
+        ("@acme", "one @"),
+        ("colt@", "one @"),
         ("C:colt", "bare account name"),
         ("home/colt", "bare account name"),
         ("unknown", "without a name"),
@@ -119,7 +121,10 @@ def test_an_account_name_is_a_bare_printable_name(name, word):
 
 
 def test_names_a_machine_really_reports_are_accepted():
-    for name in ("colt", "Colt.Dorger", "svc_vanthor", "colt-admin", "Jörg", "user1$"):
+    # The last is what a machine joined to a directory (sssd, Active
+    # Directory) reports as the account's name (decision 133).
+    for name in ("colt", "Colt.Dorger", "svc_vanthor", "colt-admin", "Jörg", "user1$",
+                 "colt@acme.example"):  # fmt: skip
         assert why_not_account(name) is None, name
 
 
@@ -231,7 +236,7 @@ def test_only_an_owner_changes_a_list_and_the_store_asks_again_under_the_lock(db
         with pytest.raises(MembersRefused, match="only an owner changes"):
             set_four_eyes(db, SCOPE, True, actor=actor, confirmation="x")
         with pytest.raises(MembersRefused, match="only an owner changes"):
-            set_audit_keep_days(db, SCOPE, 30, actor=actor)
+            set_audit_keep_days(db, SCOPE, 30, actor=actor, confirmation="x")
     assert len(read_membership(db, SCOPE).members) == 2
     assert len(records(db)) == 2
 
@@ -292,18 +297,23 @@ def test_the_retention_statement_is_stored_recorded_and_enforces_nothing(db):
     store = SQLiteSecurityStore(db)
     for index in range(3):
         store.append(SCOPE, AuditEntry(type="policy.changed", actor=COLT, data={"n": index}))
-    record = set_audit_keep_days(db, SCOPE, 1, actor=COLT)
+    record = set_audit_keep_days(db, SCOPE, 1, actor=COLT, confirmation="interactive")
     assert record is not None and record.type == "audit.retention"
-    assert record.data == {"keep_days": 1, "enforced": False}
+    assert record.data == {"keep_days": 1, "enforced": False, "confirmation": "interactive"}
     assert read_membership(db, SCOPE).rules.audit_keep_days == 1
-    assert set_audit_keep_days(db, SCOPE, 1, actor=COLT) is None
-    cleared = set_audit_keep_days(db, SCOPE, None, actor=COLT)
-    assert cleared is not None and cleared.data == {"keep_days": None, "enforced": False, "was": 1}
+    assert set_audit_keep_days(db, SCOPE, 1, actor=COLT, confirmation="x") is None
+    cleared = set_audit_keep_days(db, SCOPE, None, actor=COLT, confirmation="preapproved")
+    assert cleared is not None and cleared.data == {
+        "keep_days": None,
+        "enforced": False,
+        "confirmation": "preapproved",
+        "was": 1,
+    }
     # Every record is still there, and the four-eyes rule was not touched.
     assert store.verify(SCOPE).records == 5
     for days in (0, -1, 36_501):
         with pytest.raises(MembersRefused, match="between 1 and 36500"):
-            set_audit_keep_days(db, SCOPE, days, actor=COLT)
+            set_audit_keep_days(db, SCOPE, days, actor=COLT, confirmation="x")
 
 
 def test_a_stored_row_that_can_not_be_read_is_an_error_never_an_empty_list(db):
@@ -358,3 +368,26 @@ def test_a_record_at_the_size_bound_is_kept_without_the_role_rather_than_lost(db
     full = AuditEntry(type="policy.changed", actor=COLT, data={"k": "x" * 3990})
     assert ROLE_FIELD not in store.append(SCOPE, full).data
     assert store.verify(SCOPE).ok
+
+
+# ================================================================ review fixes
+def test_an_account_is_compared_in_one_unicode_form_and_eszett_is_ss():
+    composed, combining = "J\u00f6rg", "Jo\u0308rg"
+    assert composed != combining and account_key(composed) == account_key(combining)
+    assert same_account(f"os:{composed}", f"os:{combining.upper()}")
+    # Decision 133: the accepted cost of `casefold`, like case itself.
+    assert account_key("stra\u00dfe") == account_key("STRASSE") == "strasse"
+    assert account_key("Colt@ACME.example") == "colt@acme.example"
+    assert not same_account("os:colt@acme.example", "os:colt")
+
+
+def test_a_database_of_a_newer_vanthor_has_a_list_that_is_not_read(db):
+    import sqlite3
+
+    owner(db)
+    connection = sqlite3.connect(db)
+    connection.execute("PRAGMA user_version = 99")
+    connection.commit()
+    connection.close()
+    with pytest.raises(StorageError, match=r"schema version 99.*upgrade VANTHOR"):
+        read_membership(db, SCOPE)

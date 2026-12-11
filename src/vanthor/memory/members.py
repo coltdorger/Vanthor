@@ -20,6 +20,7 @@ existed: the account that runs a command may do everything.
 
 from __future__ import annotations
 
+import unicodedata
 from datetime import datetime
 from typing import Final, Literal, get_args
 
@@ -37,7 +38,8 @@ ROLES: Final[tuple[Role, ...]] = get_args(Role)
 # ``member``   any account on the list
 # ``read``     look at what the workspace holds
 # ``report``   write a report: every role, a requester only of their own
-# ``request``  queue work: a task, a Forge assignment, a run, a conversation
+# ``request``  queue work: a task, a Forge assignment, a run that starts a
+#              new session (not a conversation: decision 123)
 # ``decide``   answer what waits: Forge's gates, proposals, retry, cancel, stop
 # ``work``     run the worker
 # ``audit``    export the audit log
@@ -94,18 +96,22 @@ def why_not_account(name: str) -> str | None:
     """Why ``name`` can't be an account on a members list, or None.
 
     An account is the name the operating system reports, as
-    ``cli/security.actor`` records it: printable, with no space. No domain
-    or machine part (``DOMAIN\\name``, ``name@host``): VANTHOR never sees
-    one, so a list that held one would match nobody.
+    ``cli/security.actor`` records it: printable, with no space. No
+    ``DOMAIN\\name`` and no path: VANTHOR never sees one, so a list that
+    held one would match nobody. ``name@domain`` is allowed (decision 133):
+    a machine joined to a directory (sssd, Active Directory) reports exactly
+    that as the account's name, and the whole of it is compared.
     """
     if not 1 <= len(name) <= MAX_ACCOUNT_CHARS:
         return f"must be 1 to {MAX_ACCOUNT_CHARS} characters"
     if any(not ch.isprintable() or ch.isspace() for ch in name):
         return "must be printable characters with no space"
-    if any(ch in name for ch in "\\/:@"):
+    if any(ch in name for ch in "\\/:"):
         return (
-            "must be the bare account name, with no domain, machine or path part (none of \\ / : @)"
+            "must be the bare account name, with no domain prefix and no path part (none of \\ / :)"
         )
+    if name.count("@") > 1 or name.startswith("@") or name.endswith("@"):
+        return "may hold one @ with a name on both sides (name@domain), as a directory reports"
     if account_key(name) == NO_ACCOUNT:
         return f"can't be {NO_ACCOUNT!r}: that is what every account without a name is called"
     return None
@@ -119,8 +125,14 @@ def account_key(name: str) -> str:
     spelling it was created with, and a list that means one thing on the
     laptop and another on the box is worse than a list that can't tell two
     Linux accounts apart that differ only in case.
+
+    The name is first brought to one Unicode form (NFC), so that a name one
+    machine reports with a composed letter and another with a letter and a
+    combining mark is one account. ``casefold`` also reads ``ß`` as ``ss``:
+    two accounts that differ only in that are one here, which is the same
+    accepted cost as two that differ only in case (decision 133).
     """
-    return name.casefold()
+    return unicodedata.normalize("NFC", name).casefold()
 
 
 def account_of(actor: str) -> str | None:

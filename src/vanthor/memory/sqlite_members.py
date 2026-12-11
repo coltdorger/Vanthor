@@ -27,6 +27,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from vanthor.core.errors import StorageError
+from vanthor.memory import sqlite
 from vanthor.memory.audit import (
     AUDIT_RETENTION,
     MEMBERS_ADDED,
@@ -47,7 +48,7 @@ from vanthor.memory.members import (
     account_key,
     why_not_account,
 )
-from vanthor.memory.sqlite import Connection, SQLiteDatabase
+from vanthor.memory.sqlite import Connection, SQLiteDatabase, schema_version
 from vanthor.memory.sqlite_security import append_record
 from vanthor.memory.store import Scope
 
@@ -143,6 +144,16 @@ def read_membership(path: Path, scope: Scope) -> Membership:
         return Membership()
     database = SQLiteDatabase(path, label="workspace database", read_only=True)
     with database.transaction(write=False) as connection:
+        version = schema_version(connection)
+        if version > sqlite.LATEST_VERSION:
+            # Written by a newer VANTHOR: its list may mean something this
+            # code does not know, so it is not read as a list or as none
+            # (decision 129). The sentence is the one a writing store says.
+            raise StorageError(
+                f"the workspace database at {path} has schema version {version}, and this "
+                f"VANTHOR only knows versions up to {sqlite.LATEST_VERSION}: upgrade VANTHOR "
+                "to use it"
+            )
         return membership(connection, scope)
 
 
@@ -324,6 +335,7 @@ def set_audit_keep_days(
     days: int | None,
     *,
     actor: str,
+    confirmation: str,
     clock: datetime | None = None,
 ) -> AuditRecord | None:
     """State how long audit records are meant to be kept (None: withdraw the
@@ -341,7 +353,11 @@ def set_audit_keep_days(
         _put_rules(
             connection, scope, found.rules.model_copy(update={"audit_keep_days": days}), actor, now
         )
-        data: dict[str, object] = {"keep_days": days, "enforced": False}
+        data: dict[str, object] = {
+            "keep_days": days,
+            "enforced": False,
+            "confirmation": confirmation,
+        }
         if found.rules.audit_keep_days is not None:
             data["was"] = found.rules.audit_keep_days
         return append_record(

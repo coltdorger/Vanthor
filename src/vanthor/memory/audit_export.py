@@ -52,6 +52,41 @@ MANIFEST_SUFFIX: Final = ".manifest.json"
 # this is the bound that keeps a wrong file name from filling memory.
 MAX_EXPORT_BYTES: Final = 512 * 1024 * 1024
 
+# Every key a line of an export may hold (decision 125). A key that is not
+# in the set is under no hash, so a file that holds one is refused: what a
+# reader sees in the file must be what was verified.
+HEADER_KEYS: Final = frozenset(
+    {
+        "format",
+        "version",
+        "chain_version",
+        "user_id",
+        "workspace_id",
+        "exported_at",
+        "since",
+        "until",
+    }
+)
+RECORD_KEYS: Final = frozenset(
+    {
+        "sequence",
+        "timestamp",
+        "type",
+        "actor",
+        "execution_id",
+        "data",
+        "data_text",
+        "previous_hash",
+        "hash",
+    }
+)
+# The header's keys that no hash covers: when the file was written and the
+# range that was asked for. Verification says so.
+HEADER_DATES: Final = ("exported_at", "since", "until")
+# What some editors put before the first character of a file they save as
+# UTF-8. An export never begins with it.
+UTF8_BOM: Final = b"\xef\xbb\xbf"
+
 # ``(sequence, timestamp, type, actor, execution_id, data_json,
 # previous_hash, hash)``, each exactly as stored.
 Row = tuple[int, str, str, str, str, str, str, str]
@@ -93,6 +128,9 @@ class ParsedExport(_Frozen):
     # Whether a line ended in ``\\r\\n``: the file went through something
     # that changed its line endings, so its SHA-256 is not the exported one.
     crlf: bool = False
+    # Whether the file began with a UTF-8 byte order mark, which an editor
+    # added: it was read without it, and its SHA-256 is not the exported one.
+    bom: bool = False
 
 
 def _moment(text: str) -> datetime | None:
@@ -241,10 +279,34 @@ def _text(value: object, where: str, name: str) -> str:
     return value
 
 
+class _KeyTwice(ValueError):
+    """A JSON object in a line names one key twice."""
+
+
+def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Build one JSON object of a line, at any depth. A key that is there
+    twice is refused: a JSON reader keeps one of the two values and shows
+    the other to nobody, so a hash could be right for a value a person
+    never reads."""
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise _KeyTwice
+    return found
+
+
 def parse(data: bytes) -> ParsedExport:
-    """Read the bytes of an export file. Raises :class:`ExportUnreadable`."""
+    """Read the bytes of an export file. Raises :class:`ExportUnreadable`.
+
+    A line is refused when it names a key twice (at any depth) or holds a
+    key an export does not have: every character of a record's line is
+    either under the record's hash or refused. The header's dates are the
+    exception, and :data:`HEADER_DATES` names them.
+    """
     if len(data) > MAX_EXPORT_BYTES:
         raise ExportUnreadable(f"the file is larger than {MAX_EXPORT_BYTES} bytes")
+    bom = data.startswith(UTF8_BOM)
+    if bom:
+        data = data[len(UTF8_BOM) :]
     raw = data.split(b"\n")
     if raw and raw[-1] == b"":
         raw.pop()
@@ -255,11 +317,18 @@ def parse(data: bytes) -> ParsedExport:
     documents: list[dict[str, Any]] = []
     for number, line in enumerate(lines, start=1):
         try:
-            value = json.loads(line.decode("utf-8"))
+            value = json.loads(line.decode("utf-8"), object_pairs_hook=_object)
+        except _KeyTwice:
+            raise ExportUnreadable(f"line {number} names a key twice") from None
         except (ValueError, RecursionError):
             raise ExportUnreadable(f"line {number} is not JSON") from None
         if not isinstance(value, dict):
             raise ExportUnreadable(f"line {number} is not a JSON object")
+        known = HEADER_KEYS if number == 1 else RECORD_KEYS
+        if not known.issuperset(value):
+            # Not quoted: the key is text somebody else wrote.
+            what = "the header" if number == 1 else "a record"
+            raise ExportUnreadable(f"line {number} holds a key that {what} of an export has not")
         documents.append(value)
     header = documents[0]
     if header.get("format") != EXPORT_FORMAT:
@@ -306,7 +375,7 @@ def parse(data: bytes) -> ParsedExport:
                 _text(document.get("hash"), where, "hash"),
             )
         )
-    return ParsedExport(scope=scope, rows=tuple(rows), header=header, crlf=crlf)
+    return ParsedExport(scope=scope, rows=tuple(rows), header=header, crlf=crlf, bom=bom)
 
 
 def verify_run(scope: Scope, rows: Sequence[Row]) -> ExportStatus:
@@ -372,6 +441,11 @@ def manifest_problems(
                 if parsed.crlf
                 else ""
             )
+            + (
+                ": a UTF-8 byte order mark was put before its first character, by an editor"
+                if parsed.bom
+                else ""
+            )
         )
     checks = (
         ("user_id", parsed.scope.user_id, "names another user"),
@@ -384,6 +458,12 @@ def manifest_problems(
     problems.extend(
         f"the manifest {words}" for key, value, words in checks if document.get(key) != value
     )
+    # The header's dates are under no hash. The manifest is the only other
+    # place that names them, so the two are at least held against each other.
+    if any(document.get(key) != parsed.header.get(key) for key in HEADER_DATES):
+        problems.append(
+            "the manifest names another time of export or another range than the file's header"
+        )
     if status.ok and document.get("head") != status.head:
         problems.append("the manifest names another head hash: records were cut off or added")
     return tuple(problems)

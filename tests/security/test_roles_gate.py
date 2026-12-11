@@ -112,6 +112,16 @@ def test_only_the_forms_that_only_look_need_less_than_their_command():
     # A file is verified with no database: nothing of a workspace is asked.
     assert need("audit", "verify", file="x.jsonl") == "open"
     assert need("audit", "verify", file=None) == "read"
+    # The other way round (decision 123): a run that continues a stored
+    # session needs more than a run that starts one, and the conversation is
+    # an owner's, because both read and rewrite text no account is recorded for.
+    assert need("run", session=None, resume=False) == "request"
+    assert need("run", session="ses_1", resume=False) == "admin"
+    assert need("run", session=None, resume=True) == "admin"
+    assert need("run", session="", resume=False) == "admin"  # typed, and empty
+    assert members_cli.NEEDS[("chat",)] == "admin"
+    assert need("chat", None) == "admin"
+    assert need("chat", "eval") == "request"  # sends nothing of the memory or a session
     # Nothing else is open.
     assert [words for words, value in members_cli.NEEDS.items() if value == "open"] == []
 
@@ -219,6 +229,13 @@ def test_the_four_eyes_rule_is_compared_in_the_write_that_approves():
     accept = inspect.getsource(sqlite_proposals.SQLiteProposalStore.accept)
     assert "four_eyes(connection, scope)" in accept
     assert accept.index("four_eyes(connection, scope)") < accept.index("store_document(")
+    # A refusal by the rule is recorded after the write that refused was
+    # undone, in a write of its own (decision 124), as Forge records its own.
+    assert calls_of(accept, "_record_refusal") == 1
+    assert accept.index("store_document(") < accept.index("self._record_refusal(")
+    recording = inspect.getsource(sqlite_proposals.SQLiteProposalStore._record_refusal)
+    assert "transaction(write=True)" in recording and "KNOWLEDGE_PROPOSAL_REFUSED" in recording
+    assert calls_of(inspect.getsource(sqlite_forge), "_record_refusal") > 4
     # The rule is read from the row, under the caller's connection: it is
     # not handed in by a command line that looked earlier.
     for function in (

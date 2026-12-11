@@ -185,7 +185,9 @@ def test_an_owner_who_would_lock_themselves_out_is_told_before_they_say_yes(db):
     assert "You are os:colt, and would not be on it" in err
 
 
-@pytest.mark.parametrize("name", ["ACME\\colt", "colt@box", "two words", "unknown", ""])
+@pytest.mark.parametrize(
+    "name", ["ACME\\colt", "colt@box@acme", "@acme", "colt@", "two words", "unknown", ""]
+)
 def test_a_name_that_is_not_a_bare_account_name_is_refused(db, name):
     code, _out, err = cli("members", "add", name, "--role", "owner", "--yes")
     assert code == EXIT_USAGE and "an account name" in err
@@ -199,7 +201,7 @@ def test_removing_asks_keeps_an_owner_and_the_last_removal_ends_the_list(db):
     code, _out, err = cli("members", "remove", "olga")
     assert code == EXIT_EXECUTION_FAILED and "use --yes" in err
     assert "Nothing to change" in ok("members", "remove", "nobody", "--yes")
-    ok("members", "four-eyes", "on")
+    ok("members", "four-eyes", "on", "--yes")
     for name in ("olga", "rita", "adam"):
         assert f"{name} was removed" in ok("members", "remove", name, "--yes")
     code, out, err = asked("members", "remove", "colt")
@@ -234,8 +236,8 @@ MATRIX: list[tuple[tuple[str, ...], set[str]]] = [
     (("agents", "create", "another", "--yes"), {"colt"}),
     (("policy", "deny", "calculator"), {"colt"}),
     (("members", "add", "zed", "--role", "auditor", "--yes"), {"colt"}),
-    (("members", "four-eyes", "on"), {"colt"}),
-    (("audit", "retention", "--days", "90"), {"colt"}),
+    (("members", "four-eyes", "on", "--yes"), {"colt"}),
+    (("audit", "retention", "--days", "90", "--yes"), {"colt"}),
     (("audit", "retention"), {"colt", "olga", "adam"}),
     (("agents", "prune", "--apply", "--yes"), {"colt"}),
 ]
@@ -387,7 +389,7 @@ def test_status_says_there_is_a_list_and_another_workspace_is_shown_only_to_who_
 ):
     company()
     ok("agents", "create", "helper", "--yes")
-    ok("members", "four-eyes", "on")
+    ok("members", "four-eyes", "on", "--yes")
     text = ok("status")
     assert "members: 1 owner, 1 operator, 1 requester, 1 auditor. Four-eyes rule on." in text
     monkeypatch.setenv("VANTHOR_WORKSPACE_ID", "home")
@@ -445,7 +447,7 @@ def test_four_eyes_on_the_account_that_created_an_assignment_does_not_approve_it
 ):
     company()
     ok("members", "add", "pat", "--role", "owner", "--yes")
-    assert "Compared in the write that approves" in ok("members", "four-eyes", "on")
+    assert "Compared in the write that approves" in ok("members", "four-eyes", "on", "--yes")
     assignment = assignment_by(be, "colt", checkout, requirement)
     code, out, err = asked("forge", "assign", "approve", assignment)
     assert code == EXIT_EXECUTION_FAILED, out
@@ -497,7 +499,7 @@ def test_four_eyes_a_requesters_assignment_is_approved_by_the_operator(
     db, be, checkout, requirement
 ):
     company()
-    ok("members", "four-eyes", "on")
+    ok("members", "four-eyes", "on", "--yes")
     assignment = assignment_by(be, "rita", checkout, requirement)
     # A requester creates and does not approve: that is their role, with or
     # without the rule.
@@ -514,7 +516,7 @@ def test_four_eyes_the_account_that_queued_a_task_does_not_accept_its_answer(db,
     monkeypatch.setenv("VANTHOR_ALLOWED_TOOLS", "calculator,delegate")
     company()
     shared.team()
-    ok("members", "four-eyes", "on")
+    ok("members", "four-eyes", "on", "--yes")
     be("rita")
     lead = shared.enqueue()
     be("olga")
@@ -532,6 +534,19 @@ def test_four_eyes_the_account_that_queued_a_task_does_not_accept_its_answer(db,
     assert f"answers task {lead}, which os:rita queued" in err and "four-eyes" in err
     assert [p["status"] for p in shared.listed()] == ["pending"]
     assert shown("knowledge", "list")["documents"] == []
+    # The refusal is a record of its own, written after the refused write
+    # was undone (decision 124): which proposal, which task, why, and who in
+    # which role. Never the text.
+    (refusal,) = audit("knowledge.proposal_refused")
+    assert refusal["actor"] == "os:rita"
+    assert refusal["data"]["proposal"] == proposal["id"]
+    assert (refusal["data"]["what"], refusal["data"]["reason"]) == ("accept", "four_eyes")
+    assert refusal["data"]["queued_task"] == lead and refusal["data"]["actor_role"] == "owner"
+    assert set(refusal["data"]) == {
+        "proposal", "task", "agent", "for_task", "for_agent", "root_task", "what", "reason",
+        "queued_task", "actor_role",
+    }  # fmt: skip
+    assert audit("knowledge.proposal_accepted") == []
     # Rejecting approves nothing, and anyone who decides may.
     be("olga")
     code, _out, err = cli("knowledge", "proposals", "accept", proposal["id"], "--yes",
@@ -792,7 +807,7 @@ def test_retention_is_a_statement_that_is_reported_and_deletes_nothing(db, monke
     out = ok("audit", "retention")
     assert "no retention statement" in out and "the oldest of 3 record(s)" in out
     assert "retention" not in ok("status")
-    out = ok("audit", "retention", "--days", "30")
+    out = ok("audit", "retention", "--days", "30", "--yes")
     assert "stated to be kept for 30 day(s)" in out and "2 are older than that" in out
     assert "Reported, not enforced: nothing deletes an audit record" in out
     assert "Nothing to change" in ok("audit", "retention", "--days", "30")
@@ -804,8 +819,12 @@ def test_retention_is_a_statement_that_is_reported_and_deletes_nothing(db, monke
     assert "2 are older than that" in status
     # Every record is still there: the statement removed none.
     assert shown("audit", "verify")["records"] == 4
-    assert audit("audit.retention")[0]["data"] == {"keep_days": 30, "enforced": False}
-    ok("audit", "retention", "--clear")
+    assert audit("audit.retention")[0]["data"] == {
+        "keep_days": 30,
+        "enforced": False,
+        "confirmation": "preapproved",
+    }
+    ok("audit", "retention", "--clear", "--yes")
     assert "no retention statement" in ok("audit", "retention")
     for wrong in ("0", "-3", "36501"):
         code, _out, err = cli("audit", "retention", "--days", wrong)
@@ -815,7 +834,7 @@ def test_retention_is_a_statement_that_is_reported_and_deletes_nothing(db, monke
 
 def test_the_audit_table_still_refuses_every_delete_and_update(db):
     ok("agents", "create", "helper", "--yes")
-    ok("audit", "retention", "--days", "1")
+    ok("audit", "retention", "--days", "1", "--yes")
     connection = sqlite3.connect(db)
     for statement in ("DELETE FROM audit_log", "UPDATE audit_log SET actor = 'x'"):
         with pytest.raises(sqlite3.DatabaseError):
@@ -940,7 +959,7 @@ def test_a_report_of_an_assignment_names_each_person_and_holds_no_models_text(
     db, be, out_dir, checkout, requirement
 ):
     company()
-    ok("members", "four-eyes", "on")
+    ok("members", "four-eyes", "on", "--yes")
     assignment = assignment_by(be, "rita", checkout, requirement)
     be("olga")
     code, _out, err = asked("forge", "assign", "approve", assignment)
@@ -988,3 +1007,429 @@ def test_a_report_reads_an_older_database_and_only_then_records_itself(db, out_d
     text = (out_dir / "r.md").read_text(encoding="utf-8")
     assert "The result is 425." in text
     assert "no role recorded (the workspace had no members list then)" in text
+
+
+# ================================================================ review fixes (decisions 123 to 137)
+def test_a_requester_never_opens_the_conversation_or_continues_a_stored_session(db, be):
+    # Decision 123. `chat` reads and writes the assistant's memory, and a
+    # stored session records no account: both are an owner's.
+    company()
+    ok("run", SUM, "--save", "--quiet")  # colt's stored session
+    be("rita")
+    for command, typed in (
+        (("chat",), "chat"),
+        (("chat", "--session", "assistant"), "chat"),
+        (("run", SUM, "--resume"), "run"),
+    ):
+        code, out, err = cli(*command, stdin=io.StringIO("/remember rita was here\n"))
+        assert code == EXIT_EXECUTION_FAILED and out == "", command
+        assert "os:rita is requester there" in err and f"`vanthor {typed}` is for: owner." in err
+    session = "ses_" + "0" * 16
+    code, _out, err = cli("run", SUM, "--session", session)
+    assert code == EXIT_EXECUTION_FAILED and "is for: owner." in err
+    # A run that starts a new conversation is still what a requester does.
+    ok("run", SUM, "--quiet")
+    ok("run", SUM, "--save", "--quiet")
+    for refused_too in ("olga", "adam"):
+        be(refused_too)
+        code, _out, err = cli("chat")
+        assert code == EXIT_EXECUTION_FAILED and "has a members list" in err
+        code, _out, err = cli("run", SUM, "--resume")
+        assert code == EXIT_EXECUTION_FAILED and "has a members list" in err
+    be("colt")
+    # Nothing of rita's reached the assistant's memory.
+    assert "rita was here" not in ok("memory", "list")
+    ok("run", SUM, "--resume", "--quiet")
+    refused = [r for r in audit("role.refused") if r["actor"] == "os:rita"]
+    # Once for each command in an hour (decision 136): `chat` and `run`.
+    assert [(r["data"]["command"], r["data"]["needs"]) for r in refused] == [
+        ("chat", "admin"),
+        ("run", "admin"),
+    ]
+
+
+def test_a_repeated_refusal_is_said_every_time_and_recorded_once_an_hour(db, be):
+    # Decision 136: a timer whose account is not on the list.
+    company()
+    be("timer")
+    for attempt in range(4):
+        code, _out, err = cli("agents", "run-due", "--quiet")
+        assert code == EXIT_EXECUTION_FAILED and "os:timer is not on it" in err
+        assert ("is in the audit log already" in err) == (attempt > 0)
+    cli("agents", "work")
+    be("mallory")
+    cli("agents", "run-due", "--quiet")
+    be("colt")
+    assert [(r["actor"], r["data"]["command"]) for r in audit("role.refused")] == [
+        ("os:timer", "agents run-due"),
+        ("os:timer", "agents work"),
+        ("os:mallory", "agents run-due"),
+    ]
+
+
+def test_a_refusal_in_another_hour_is_recorded_again(db):
+    from vanthor.cli.members import _recorded_this_hour
+
+    store = SQLiteSecurityStore(db)
+    moments = iter(
+        [datetime(2026, 12, 11, 9, 59, 59, tzinfo=UTC), datetime(2026, 12, 11, 10, 0, tzinfo=UTC)]
+    )
+    store._clock = lambda: next(moments)
+    for _ in range(2):
+        store.append(
+            SCOPE,
+            AuditEntry(type="role.refused", actor="os:timer", data={"command": "agents run-due"}),
+        )
+    records = store.list_records(SCOPE, limit=500, type_prefix="role.refused")
+
+    def found(actor: str, typed: str, hour: int, minute: int) -> int | None:
+        now = datetime(2026, 12, 11, hour, minute, tzinfo=UTC)
+        return _recorded_this_hour(records, actor, typed, now)
+
+    assert found("os:timer", "agents run-due", 9, 59) == 1
+    assert found("os:timer", "agents run-due", 10, 30) == 2
+    assert found("os:timer", "agents run-due", 11, 0) is None
+    assert found("os:timer", "agents work", 10, 30) is None
+    assert found("os:other", "agents run-due", 10, 30) is None
+
+
+def test_four_eyes_and_the_retention_statement_ask_before_they_change(db):
+    # Decision 137: every change to a list or a rule is confirmed.
+    ok("members", "add", "colt", "--role", "owner", "--yes")
+    for command in (
+        ("members", "four-eyes", "on"),
+        ("audit", "retention", "--days", "30"),
+    ):
+        # No terminal and no --yes: nothing changes, and it says how.
+        code, out, err = cli(*command)
+        assert code == EXIT_EXECUTION_FAILED and "use --yes to confirm" in err, command
+        # Asked, and the answer is no.
+        code, out, err = asked(*command, answer="n\n")
+        assert code == EXIT_EXECUTION_FAILED and "[y/N]" in err and "not confirmed" in err
+    listing = shown("members", "list")
+    assert listing["four_eyes"] is False
+    assert shown("audit", "retention")["keep_days"] is None
+    assert audit("members.four_eyes") == [] and audit("audit.retention") == []
+    code, out, err = asked("members", "four-eyes", "on")
+    assert code == EXIT_OK and "Switch the four-eyes rule on" in err
+    assert audit("members.four_eyes")[0]["data"]["confirmation"] == "interactive"
+    code, out, err = asked("audit", "retention", "--days", "30")
+    assert code == EXIT_OK and "nothing deletes an audit record" in err
+    assert audit("audit.retention")[0]["data"]["confirmation"] == "interactive"
+    # The same statement again changes nothing, and asks nothing.
+    code, out, err = cli("audit", "retention", "--days", "30")
+    assert code == EXIT_OK and "Nothing to change" in out and "[y/N]" not in err
+    code, _out, err = cli("audit", "retention", "--clear")
+    assert code == EXIT_EXECUTION_FAILED and "use --yes to confirm" in err
+    code, _out, err = asked("audit", "retention", "--clear")
+    assert code == EXIT_OK and "Withdraw the statement" in err
+    assert shown("audit", "retention")["keep_days"] is None
+    # Looking never asks.
+    code, _out, err = cli("audit", "retention")
+    assert code == EXIT_OK and "[y/N]" not in err
+
+
+# ---------------------------------------------------------------- the brake (decision 126)
+def test_a_brake_set_in_a_workspace_with_a_list_is_not_released_from_another(db, be, monkeypatch):
+    company()
+    stop_file = db.with_name("STOP")
+    ok("stop")
+    lines = stop_file.read_text(encoding="utf-8").splitlines()
+    assert lines[0].startswith("stopped by os:colt at ")
+    assert json.loads(lines[1]) == {
+        "vanthor_stop": 1,
+        "actor": "os:colt",
+        "user_id": "local",
+        "workspace_id": "personal",
+    }
+    # mallory is on no list. In `personal` the check refuses her.
+    be("mallory")
+    code, _out, err = cli("stop", "--clear")
+    assert code == EXIT_EXECUTION_FAILED and "os:mallory is not on it" in err
+    # `scratch` has no list, and the stop file is the same file.
+    with monkeypatch.context() as elsewhere:
+        elsewhere.setenv("VANTHOR_WORKSPACE_ID", "scratch")
+        code, out, err = cli("stop", "--clear")
+        assert code == EXIT_EXECUTION_FAILED and out == ""
+        assert "stopped by os:colt in user=local, workspace=personal" in err
+        assert "Release the brake from that workspace" in err and "owner, operator" in err
+        # The operator of `personal` too releases it from `personal`.
+        be("olga")
+        code, _out, err = cli("stop", "--clear")
+        assert code == EXIT_EXECUTION_FAILED and "The stop file was left" in err
+        # Looking and stopping are as they were.
+        code, out, _err = cli("stop", "--status")
+        assert code == EXIT_EXECUTION_FAILED and "Stopped" in out
+        assert "already stopped" in ok("stop")
+        assert not shown("audit", "list")["records"]  # nothing was recorded in scratch
+    assert stop_file.exists()
+    # The refusals are records of the workspace whose brake it is.
+    be("colt")
+    refused = [r for r in audit("role.refused") if r["data"]["command"] == "stop --clear"]
+    assert [(r["actor"], r["data"]["role"], r["data"]["needs"]) for r in refused] == [
+        ("os:mallory", "none", "decide"),
+        ("os:olga", "operator", "decide"),
+    ]
+    be("olga")
+    assert "Runs can start again" in ok("stop", "--clear")
+    assert not stop_file.exists()
+
+
+def test_a_brake_of_a_workspace_without_a_list_is_released_as_before(db, be, monkeypatch):
+    company()
+    stop_file = db.with_name("STOP")
+    with monkeypatch.context() as elsewhere:
+        elsewhere.setenv("VANTHOR_WORKSPACE_ID", "scratch")
+        be("anybody")
+        ok("stop")
+        ok("stop", "--clear")  # in the workspace it was set in
+        ok("stop")
+        elsewhere.setenv("VANTHOR_WORKSPACE_ID", "another")
+        ok("stop", "--clear")  # and from a third: scratch has no list
+        ok("stop")
+    be("olga")
+    ok("stop", "--clear")  # and by who decides in a workspace that has one
+    # A file made by hand, or by an older VANTHOR, names no workspace.
+    for content in ("", "stopped by os:colt at 2026-12-01T00:00:00+00:00\n", "{not json\n",
+                    '{"vanthor_stop": 1, "user_id": "no such id!", "workspace_id": 5}\n'):  # fmt: skip
+        stop_file.write_text(content, encoding="utf-8", newline="\n")
+        with monkeypatch.context() as elsewhere:
+            elsewhere.setenv("VANTHOR_WORKSPACE_ID", "scratch")
+            be("anybody")
+            ok("stop", "--clear")
+        assert not stop_file.exists()
+    be("colt")
+    assert audit("role.refused") == []
+
+
+def test_who_set_a_brake_is_read_without_following_a_link(db, tmp_path):
+    from vanthor.cli.stop import set_in
+
+    ok("stop")
+    stop_file = db.with_name("STOP")
+    assert set_in(stop_file) == (SCOPE, "os:colt")
+    assert set_in(tmp_path / "absent") is None
+    link = tmp_path / "link"
+    try:
+        link.symlink_to(stop_file)
+    except OSError:  # a Windows account that may not make links
+        return
+    assert set_in(link) is None
+    assert set_in(tmp_path) is None  # a directory
+
+
+# ---------------------------------------------------------------- what can't be read
+def test_a_database_of_a_newer_vanthor_is_refused_by_the_check_and_stop_still_works(db, be):
+    # Decisions 122 and 129: no list in it, and still not "no list".
+    ok("agents", "create", "helper", "--yes")
+    connection = sqlite3.connect(db)
+    connection.execute("PRAGMA user_version = 99")
+    connection.commit()
+    connection.close()
+    for command in (("status",), ("tools",), ("agents", "list"), ("members", "list"),
+                    ("agents", "enqueue", "helper", SUM)):  # fmt: skip
+        code, out, err = cli(*command)
+        assert code == EXIT_EXECUTION_FAILED and out == "", command
+        assert "schema version 99" in err and "upgrade VANTHOR" in err
+        if command != ("members", "list"):
+            assert "has a members list can't be read, so nothing was started" in err
+    # The brake, and the look at it, need no database.
+    assert "Not stopped" in ok("stop", "--status")
+    ok("stop")
+    code, _out, err = cli("stop", "--clear")
+    assert code == EXIT_EXECUTION_FAILED and "schema version 99" in err
+    assert db.with_name("STOP").exists()
+
+
+def test_the_check_waits_for_a_writer_as_every_reader_does_and_then_refuses(db, monkeypatch):
+    # Decision 130: also in a workspace without a list, and also for a
+    # command that opened no database before this slice (`stop --clear`).
+    import threading
+
+    from vanthor.memory.sqlite import SQLiteDatabase
+
+    ok("agents", "create", "helper", "--yes")
+    writer = sqlite3.connect(db, isolation_level=None, check_same_thread=False)
+    writer.execute("BEGIN EXCLUSIVE")
+    release = threading.Timer(0.4, lambda: writer.execute("COMMIT"))
+    release.start()
+    try:
+        # Waited for the writer to finish.
+        assert "Runs were not stopped" in ok("stop", "--clear")
+    finally:
+        release.join()
+    writer.execute("BEGIN EXCLUSIVE")
+    try:
+        monkeypatch.setitem(SQLiteDatabase.__init__.__kwdefaults__, "busy_timeout_seconds", 0.05)
+        code, out, err = cli("stop", "--clear")
+        assert code == EXIT_EXECUTION_FAILED and out == ""
+        assert "database is locked" in err and "so nothing was started" in err
+        # The brake is not held back by it.
+        ok("stop")
+    finally:
+        writer.execute("ROLLBACK")
+        writer.close()
+
+
+# ---------------------------------------------------------------- export and verify
+def test_a_file_with_a_header_and_no_record_does_not_verify(db, out_dir):
+    ok("agents", "create", "helper", "--yes")
+    target = out_dir / "audit.jsonl"
+    ok("audit", "export", "--to", str(target))
+    header = target.read_bytes().split(b"\n")[0] + b"\n"
+    alone = out_dir / "header-only.jsonl"
+    alone.write_bytes(header)
+    code, out, _err = cli("audit", "verify", str(alone))
+    assert code == EXIT_EXECUTION_FAILED and out.startswith("EMPTY:")
+    assert "no audit record" in out and "OK" not in out
+    code, out, _err = cli("audit", "verify", str(alone), "--json")
+    document = json.loads(out)
+    assert code == EXIT_EXECUTION_FAILED
+    assert (document["ok"], document["records"]) == (False, 0)
+    assert document["problem"] == "the file holds no audit record"
+
+
+def test_a_line_with_a_key_twice_or_a_key_no_export_has_is_refused(db, out_dir):
+    for name in ("one", "two"):
+        ok("agents", "create", name, "--yes")
+    target = out_dir / "audit.jsonl"
+    ok("audit", "export", "--to", str(target))
+    (out_dir / "audit.jsonl.manifest.json").unlink()
+    original = target.read_bytes()
+    lines = original.split(b"\n")[:-1]
+
+    def refused(new: list[bytes], words: str) -> None:
+        target.write_bytes(b"\n".join(new) + b"\n")
+        code, out, err = cli("audit", "verify", str(target))
+        assert code == EXIT_EXECUTION_FAILED and out == "", words
+        assert words in err and "Nothing was verified" in err
+        assert "SECRET" not in err and "approved_by" not in err
+
+    # A key no hash covers, added to a record: a reader would see it.
+    record = json.loads(lines[1])
+    extra = json.dumps({**record, "approved_by": "SECRET"}, separators=(",", ":")).encode()
+    refused([lines[0], extra, lines[2]], "line 2 holds a key that a record of an export has not")
+    # The same key twice: the hash is right for the last, a person may read the first.
+    twice = lines[1][:-1] + b',"actor":' + json.dumps(record["actor"]).encode() + b"}"
+    twice = twice.replace(b'"actor":"os:colt"', b'"actor":"os:SECRET"', 1)
+    assert json.loads(twice) == record  # what a lenient reader would have verified
+    refused([lines[0], twice, lines[2]], "line 2 names a key twice")
+    # Inside a record's data too.
+    nested = lines[2].replace(b'"data":{', b'"data":{"agent":"SECRET",', 1)
+    assert json.loads(nested) == json.loads(lines[2])
+    refused([lines[0], lines[1], nested], "line 3 names a key twice")
+    # And in the header.
+    header = json.loads(lines[0])
+    more = json.dumps({**header, "note": "SECRET"}, separators=(",", ":")).encode()
+    refused([more, *lines[1:]], "line 1 holds a key that the header of an export has not")
+    refused([lines[0][:-1] + b',"workspace_id":"SECRET"}', *lines[1:]], "line 1 names a key twice")
+    target.write_bytes(original)
+    out = ok("audit", "verify", str(target))
+    # What is under no hash is said.
+    assert "The dates in the file's first line" in out and "no hash" in out
+    assert shown("audit", "verify", str(target))["header_dates_covered"] is False
+
+
+def test_a_header_date_that_was_edited_is_noticed_only_by_the_manifest(db, out_dir):
+    ok("agents", "create", "helper", "--yes")
+    target = out_dir / "audit.jsonl"
+    ok("audit", "export", "--to", str(target))
+    lines = target.read_bytes().split(b"\n")
+    header = json.loads(lines[0])
+    header["exported_at"] = "2020-01-01T00:00:00+00:00"
+    target.write_bytes(b"\n".join([json.dumps(header, separators=(",", ":")).encode(), *lines[1:]]))
+    code, out, _err = cli("audit", "verify", str(target))
+    assert code == EXIT_EXECUTION_FAILED and "MISMATCH" in out
+    assert "another time of export or another range than the file's header" in out
+    (out_dir / "audit.jsonl.manifest.json").unlink()
+    assert "OK: 1 audit record(s)" in ok("audit", "verify", str(target))
+
+
+def test_a_byte_order_mark_is_said_and_the_records_are_still_checked(db, out_dir):
+    ok("agents", "create", "helper", "--yes")
+    target = out_dir / "audit.jsonl"
+    ok("audit", "export", "--to", str(target))
+    target.write_bytes(b"\xef\xbb\xbf" + target.read_bytes())
+    code, out, _err = cli("audit", "verify", str(target))
+    assert code == EXIT_EXECUTION_FAILED and "not byte for byte" in out
+    assert "a UTF-8 byte order mark was put before its first character" in out
+    (out_dir / "audit.jsonl.manifest.json").unlink()
+    out = ok("audit", "verify", str(target))
+    assert "OK: 1 audit record(s)" in out and "begins with a UTF-8 byte order mark" in out
+    document = shown("audit", "verify", str(target))
+    assert (document["bom"], document["crlf"]) == (True, False)
+
+
+def test_an_export_whose_record_can_not_be_written_leaves_no_file(db, out_dir, monkeypatch):
+    # Decision 128: no export without its record, as a report has none.
+    from vanthor.core.errors import StorageError
+
+    ok("agents", "create", "helper", "--yes")
+    target = out_dir / "audit.jsonl"
+    seen: list[bool] = []
+
+    def fails(self, connection, scope, entry):
+        # Both files are there when the record is about to be appended.
+        seen.append(target.is_file() and (out_dir / "audit.jsonl.manifest.json").is_file())
+        raise StorageError("the security database failed: disk full")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(SQLiteSecurityStore, "_append", fails)
+        code, out, err = cli("audit", "export", "--to", str(target))
+    assert code == EXIT_EXECUTION_FAILED and out == "" and "disk full" in err
+    assert seen == [True]
+    assert list(out_dir.iterdir()) == []
+    assert audit("audit.exported") == []
+    # A file that was there before is never taken away by a refusal.
+    target.write_bytes(b"mine")
+    code, _out, err = cli("audit", "export", "--to", str(target))
+    assert code == EXIT_EXECUTION_FAILED and target.read_bytes() == b"mine"
+
+
+@pytest.mark.parametrize(
+    "typed",
+    [
+        "20261211",
+        "2026-12-11 09:30",
+        "2026-W50",
+        "2026-12",
+        "2026-12-11T09",
+        "11.12.2026",
+        "20261211T093000",
+        "today",
+    ],
+)
+def test_a_time_that_is_neither_a_day_nor_a_full_time_is_refused(db, out_dir, typed):
+    # Decision 131: `20261211` is ISO too, and would be read as midnight.
+    ok("agents", "create", "helper", "--yes")
+    for flag in ("--since", "--until"):
+        code, out, err = cli("audit", "export", "--to", str(out_dir / "x.jsonl"), flag, typed)
+        assert code == EXIT_USAGE and out == ""
+        assert "takes a day (YYYY-MM-DD) or a full ISO time" in err
+    assert list(out_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "typed",
+    ["2999-12-11", "2999-12-11T09:30", "2999-12-11T09:30:00Z", "2999-12-11T09:30:00.5+01:00"],
+)
+def test_a_day_and_a_full_time_are_taken(db, out_dir, typed):
+    ok("agents", "create", "helper", "--yes")
+    assert "Exported 1 audit record(s)" in ok(
+        "audit", "export", "--to", str(out_dir / "x.jsonl"), "--until", typed
+    )
+
+
+def test_an_account_a_directory_reports_with_its_domain_is_matched_whole(db, be):
+    # Decision 133: sssd and Active Directory report `name@domain`.
+    ok("members", "add", "colt@acme.example", "--role", "owner", "--yes")
+    be("Colt@acme.example")
+    ok("members", "add", "rita@acme.example", "--role", "requester", "--yes")
+    be("Rita@ACME.example")
+    assert shown("members", "list")["you"] == {"actor": "os:Rita@ACME.example", "role": "requester"}
+    be("rita")  # the bare name is another account
+    code, _out, err = cli("members", "list")
+    assert code == EXIT_EXECUTION_FAILED and "os:rita is not on it" in err
+    be("rita@other.example")
+    code, _out, err = cli("members", "list")
+    assert code == EXIT_EXECUTION_FAILED and "is not on it" in err

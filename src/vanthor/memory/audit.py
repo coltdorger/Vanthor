@@ -131,6 +131,11 @@ KNOWLEDGE_PROPOSED = "knowledge.proposed"
 KNOWLEDGE_PROPOSAL_SKIPPED = "knowledge.proposal_skipped"
 KNOWLEDGE_PROPOSAL_ACCEPTED = "knowledge.proposal_accepted"
 KNOWLEDGE_PROPOSAL_REJECTED = "knowledge.proposal_rejected"
+# v0.8 slice 8 (ADR-0024, decision 124): the store refused to accept a
+# proposal under its write lock because of the four-eyes rule. Written in a
+# write of its own after the refused one was undone, as ``forge.refused``
+# is: the proposal, the tasks, the reason. Never the text.
+KNOWLEDGE_PROPOSAL_REFUSED = "knowledge.proposal_refused"
 # v0.7: Forge (ADR-0022, slice 1). Registering a repository and every move
 # of an assignment is a person's decision, recorded in the write that makes
 # it: names, IDs, a commit, counts, and keyed digests. Never a requirement's

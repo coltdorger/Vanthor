@@ -35,7 +35,8 @@ from __future__ import annotations
 
 import argparse
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Final, TextIO
 
@@ -43,12 +44,13 @@ from vanthor.cli import security
 from vanthor.cli.approval import confirm
 from vanthor.config.settings import Settings
 from vanthor.core.errors import StorageError
-from vanthor.memory.audit import ROLE_REFUSED, AuditEntry
+from vanthor.memory.audit import ROLE_REFUSED, AuditEntry, AuditRecord
 from vanthor.memory.members import (
     ROLES,
     Membership,
     Need,
     Role,
+    account_key,
     account_of,
     may,
     roles_for,
@@ -74,8 +76,9 @@ EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
 # flag.
 NEEDS: Final[dict[tuple[str, ...], Need]] = {
     # ---- asking for work
+    # A run that starts a new conversation. One that continues a stored
+    # session (``--session``, ``--resume``) needs an owner: :func:`needed`.
     ("run",): "request",
-    ("chat",): "request",
     ("chat", "eval"): "request",
     ("agents", "enqueue"): "request",
     ("forge", "assign", "create"): "request",
@@ -182,6 +185,11 @@ NEEDS: Final[dict[tuple[str, ...], Need]] = {
     ("forge", "repo", "sandbox"): "admin",
     ("forge", "repo", "github"): "admin",
     ("forge", "repo", "remove"): "admin",
+    # The conversation reads and writes the assistant's memory (/remember,
+    # /memory, /forget, the remember tool) and continues a stored session
+    # that records no account: what `memory edit` and `sessions rewind`
+    # need (decision 123).
+    ("chat",): "admin",
     ("chat", "allow"): "admin",
     ("chat", "disallow"): "admin",
     ("memory", "edit"): "admin",
@@ -219,6 +227,13 @@ def needed(args: argparse.Namespace) -> Need:
     looks needs less in that form, and each such form is named here."""
     command = command_of(args)
     need = NEEDS.get(command, UNCLASSIFIED)
+    if command == ("run",) and (
+        getattr(args, "session", None) is not None or getattr(args, "resume", False)
+    ):
+        # A stored session records no account, so continuing one can't be
+        # held to "your own": it reads and rewrites a conversation that may
+        # be somebody else's, as `sessions rewind` does (decision 123).
+        return "admin"
     if command == ("agents", "prune") and not getattr(args, "apply", False):
         return "read"  # without --apply it counts and removes nothing
     if command == ("stop",) and getattr(args, "status", False):
@@ -318,8 +333,50 @@ def check(args: argparse.Namespace, settings: Settings, err: TextIO) -> int | No
         ),
         file=err,
     )
-    _record_refusal(settings, actor, role, typed, need, err)
+    _record_refusal(settings, scope, actor, role, typed, need, err)
     return EXIT_FAILED
+
+
+def brake_refusal(settings: Settings, setter: Scope, set_by: str, err: TextIO) -> bool:
+    """Whether this command may not release a brake that was set in the
+    workspace ``setter`` (``vanthor stop --clear``; decision 126). True
+    after the refusal was said on ``err`` and recorded.
+
+    The stop file covers every workspace of the data directory, and the
+    role check of ``main`` asked about the workspace this command runs in.
+    So a brake that was set in a workspace with a members list is released
+    from that workspace, where its list is asked: from anywhere else it is
+    refused. A workspace without a list holds nobody, as before.
+    """
+    scope = settings.scope()
+    if setter == scope:
+        return False  # `check` asked this workspace's list already
+    try:
+        found = read_membership(settings.database_path(), setter)
+    except StorageError as exc:
+        print(
+            terminal_safe(
+                f"error: {exc.message}. Runs were stopped from {setter}, and whether it has "
+                "a members list can't be read, so the stop file was left"
+            ),
+            file=err,
+        )
+        return True
+    if not found.listed:
+        return False
+    actor = security.actor()
+    role = found.role_of(actor)
+    print(
+        terminal_safe(
+            f"error: runs were stopped by {set_by or 'an account'} in {setter}, which has a "
+            f"members list. Release the brake from that workspace, where `vanthor stop "
+            f"--clear` is for: {', '.join(roles_for('decide'))}. You are in {scope}. The stop "
+            "file was left. (A role is a rule for honest use, not a lock.)"
+        ),
+        file=err,
+    )
+    _record_refusal(settings, setter, actor, role, "stop --clear", "decide", err)
+    return True
 
 
 def forget() -> None:
@@ -328,12 +385,59 @@ def forget() -> None:
     clear_role_in_force()
 
 
+# How many of the newest ``role.refused`` records are looked at for one that
+# says the same thing in the same hour.
+_REPEAT_SCAN: Final = 500
+
+
+def _recorded_this_hour(
+    records: Sequence[AuditRecord], actor: str, typed: str, now: datetime
+) -> int | None:
+    """The sequence number of a ``role.refused`` record of ``actor`` for the
+    command ``typed`` in the UTC hour of ``now``, or None."""
+    hour = now.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+    for record in reversed(records):
+        moment = record.timestamp.astimezone(UTC)
+        if moment < hour:
+            break
+        if moment - hour >= timedelta(hours=1):
+            continue  # a clock that was ahead: not this hour either
+        if record.actor == actor and record.data.get("command") == typed:
+            return record.sequence
+    return None
+
+
 def _record_refusal(
-    settings: Settings, actor: str, role: Role | None, typed: str, need: Need, err: TextIO
+    settings: Settings,
+    scope: Scope,
+    actor: str,
+    role: Role | None,
+    typed: str,
+    need: Need,
+    err: TextIO,
 ) -> None:
+    """Append ``role.refused``, once for an account and a command in one UTC
+    hour (decision 136). A timer whose account is not on the list is refused
+    every minute for ever, and a log that nothing may delete must not grow by
+    a record a minute that says what the one before it said. The refusal
+    itself is said every time."""
     try:
-        security.open_store(settings.database_path()).append(
-            settings.scope(),
+        store = security.open_store(settings.database_path())
+        before = _recorded_this_hour(
+            store.list_records(scope, limit=_REPEAT_SCAN, type_prefix=ROLE_REFUSED),
+            actor,
+            typed,
+            datetime.now(UTC),
+        )
+        if before is not None:
+            print(
+                f"note: this refusal is in the audit log already (record {before}, within "
+                "this hour): a repeat is not recorded again.",
+                file=err,
+            )
+            return
+        store.append(
+            scope,
             AuditEntry(
                 type=ROLE_REFUSED,
                 actor=actor,
@@ -513,13 +617,13 @@ def _add(
             f"Start a members list for {scope} with {account} as owner? From then on only "
             "accounts on the list can use this workspace, each in its role."
         )
-        if role == "owner" and (mine is None or mine.casefold() != account.casefold()):
+        if role == "owner" and (mine is None or account_key(mine) != account_key(account)):
             question += (
                 f" You are {actor}, and would not be on it: you could not change it afterwards."
             )
     else:
         was = next(
-            (m.role for m in found.members if m.account.casefold() == account.casefold()), None
+            (m.role for m in found.members if account_key(m.account) == account_key(account)), None
         )
         if was == role:
             print(terminal_safe(f"Nothing to change: {account} is already {role}."), file=out)
@@ -554,7 +658,9 @@ def _remove(
     path, scope = settings.database_path(), settings.scope()
     account = str(args.account)
     found = read_membership(path, scope)
-    existing = next((m for m in found.members if m.account.casefold() == account.casefold()), None)
+    existing = next(
+        (m for m in found.members if account_key(m.account) == account_key(account)), None
+    )
     if existing is None:
         print(terminal_safe(f"Nothing to change: {account} is not on the list."), file=out)
         return EXIT_OK
@@ -593,20 +699,25 @@ def _four_eyes(
     if found.rules.four_eyes == on:
         print(f"Nothing to change: the four-eyes rule is already {args.state}.", file=out)
         return EXIT_OK
-    method = "not_required"
-    if not on:
-        # Switching it off widens what one account may do alone, so it asks.
-        # Switching it on only narrows.
-        asked = _asked(
-            f"Switch the four-eyes rule off for {scope}? The account that created an "
-            "assignment or queued a task may then approve its gates itself.",
-            args,
-            stdin,
-            err,
-        )
-        if asked is None:
-            return EXIT_FAILED
-        method = asked
+    # Both directions ask, as every change to a list or a rule does (section
+    # 9.2: "confirmed"; decision 137). Off widens what one account may do
+    # alone. On can stop the only person who is there from approving their
+    # own assignment, which is worth one question too.
+    method = _asked(
+        (
+            f"Switch the four-eyes rule on for {scope}? The account that created an "
+            "assignment or queued a task can then not approve its gates: another account "
+            "must."
+            if on
+            else f"Switch the four-eyes rule off for {scope}? The account that created an "
+            "assignment or queued a task may then approve its gates itself."
+        ),
+        args,
+        stdin,
+        err,
+    )
+    if method is None:
+        return EXIT_FAILED
     record = set_four_eyes(path, scope, on, actor=security.actor(), confirmation=method)
     if record is None:
         print(f"Nothing to change: the four-eyes rule is already {args.state}.", file=out)

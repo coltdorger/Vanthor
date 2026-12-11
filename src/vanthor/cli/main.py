@@ -354,7 +354,7 @@ def _dispatch(
     if args.command == "members":
         return members_cli.run(args, settings, out, err, answers)
     if args.command == "audit":
-        return audit_cli.run(args, settings, out, err, checkouts=forge_cli.checkouts)
+        return audit_cli.run(args, settings, out, err, answers, checkouts=forge_cli.checkouts)
     if args.command == "sessions":
         return sessions_cli.run(args, settings, out, err)
     if args.command == "knowledge":

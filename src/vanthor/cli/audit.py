@@ -42,6 +42,7 @@ deletes an audit record.**
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import re
 from collections.abc import Callable
@@ -51,6 +52,7 @@ from pathlib import Path
 from typing import TextIO
 
 from vanthor.cli import security
+from vanthor.cli.approval import confirm
 from vanthor.cli.outfile import OutputRefused, destination, remove_written, write_new
 from vanthor.config.settings import Settings
 from vanthor.core.errors import StorageError
@@ -145,6 +147,12 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
         "--days", type=int, metavar="N", help=f"keep records for N days (1 to {MAX_KEEP_DAYS})"
     )
     stated.add_argument("--clear", action="store_true", help="withdraw the statement")
+    retention.add_argument(
+        "--yes",
+        action="store_true",
+        help="with --days or --clear: confirm without being asked (needed when there is "
+        "no terminal)",
+    )
     retention.add_argument("--json", action="store_true", help="print JSON")
 
 
@@ -158,6 +166,7 @@ def run(
     settings: Settings,
     out: TextIO,
     err: TextIO,
+    stdin: TextIO | None = None,
     *,
     checkouts: Checkouts | None = None,
 ) -> int:
@@ -171,7 +180,7 @@ def run(
         try:
             if args.action == "export":
                 return _export(args, settings, out, err, checkouts)
-            return _retention(args, settings, out, err)
+            return _retention(args, settings, out, err, stdin)
         except _Usage as exc:
             print(terminal_safe(f"error: {exc}"), file=err)
             return EXIT_USAGE
@@ -442,6 +451,14 @@ class _Usage(Exception):
 
 
 _DAY = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+# A full time: the day, a ``T``, hours and minutes at least, and optionally
+# seconds, a fraction and an offset. Nothing shorter and no other spelling
+# (decision 131): ``20261211`` is also ISO 8601, Python reads it as midnight,
+# and "until midnight" silently leaves out the day a person meant.
+_TIME = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}"
+    r"(:[0-9]{2}(\.[0-9]{1,6})?)?(Z|[+-][0-9]{2}:[0-9]{2})?$"
+)
 
 
 def _when(text: str, flag: str, *, end: bool) -> datetime:
@@ -455,6 +472,8 @@ def _when(text: str, flag: str, *, end: bool) -> datetime:
             # The last moment of the day, so that "until 2026-12-11" holds
             # everything recorded on the 11th.
             return start + timedelta(days=1) - timedelta(microseconds=1) if end else start
+        if _TIME.fullmatch(cleaned) is None:
+            raise ValueError
         moment = datetime.fromisoformat(cleaned)
     except ValueError:
         raise _Usage(
@@ -522,9 +541,19 @@ def _export(
 
     # The file and the record are one step of the store: no record of an
     # export that wrote nothing.
-    rows, record = security.open_store(path).export_records(
-        scope, since=since, until=until, actor=security.actor(), write=write
-    )
+    try:
+        rows, record = security.open_store(path).export_records(
+            scope, since=since, until=until, actor=security.actor(), write=write
+        )
+    except StorageError:
+        if written:
+            # Both files were written and the record of them was not (the
+            # append or the commit failed): no export without its record,
+            # as a report has none (decision 128). Only what this command
+            # made a moment ago is taken away.
+            remove_written(target)
+            remove_written(beside)
+        raise
     whole = "the whole log" if written.get("whole_log") else "a part of the log"
     for line in (
         f"Exported {len(rows)} audit record(s) of {scope}, #{rows[0][0]} to #{rows[-1][0]} "
@@ -576,6 +605,9 @@ def _verify_file(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         print(terminal_safe(f"error: {target}: {exc}. Nothing was verified."), file=err)
         return EXIT_FAILED
     status = verify_run(parsed.scope, parsed.rows)
+    # An export always holds a record (`audit export` writes no file for an
+    # empty range), so a header alone is a file whose records were removed.
+    empty = status.records == 0
     beside = (
         Path(args.manifest).expanduser()
         if args.manifest
@@ -591,7 +623,7 @@ def _verify_file(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             problems = ("the manifest can't be read as JSON",)
         manifest_state = "mismatch" if problems else "match"
     head_matches = expected is None or expected == status.head
-    ok = status.ok and head_matches and not problems
+    ok = status.ok and head_matches and not problems and not empty
     if args.json:
         print(
             json.dumps(
@@ -608,9 +640,12 @@ def _verify_file(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
                     "from_the_start": status.from_the_start,
                     "head": status.head,
                     "broken_at": status.broken_at,
-                    "problem": status.problem,
+                    "problem": "the file holds no audit record" if empty else status.problem,
                     "expected_head": expected,
                     "crlf": parsed.crlf,
+                    "bom": parsed.bom,
+                    # exported_at, since and until: under no hash.
+                    "header_dates_covered": False,
                     "manifest": {"state": manifest_state, "problems": list(problems)},
                 },
                 indent=2,
@@ -619,6 +654,16 @@ def _verify_file(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         )
         return EXIT_OK if ok else EXIT_FAILED
     scope = parsed.scope
+    if empty:
+        print(
+            terminal_safe(
+                f"EMPTY: {target} holds the header of an export of {scope} and no audit "
+                "record. An export always holds at least one, so the records were removed. "
+                "Nothing was verified."
+            ),
+            file=out,
+        )
+        return EXIT_FAILED
     if not status.ok:
         print(
             terminal_safe(
@@ -655,16 +700,13 @@ def _verify_file(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         for problem in problems:
             print(f"  - {problem}", file=out)
         return EXIT_FAILED
-    if status.records == 0:
-        print(terminal_safe(f"OK: {target} holds no audit record of {scope}."), file=out)
-    else:
-        print(
-            terminal_safe(
-                f"OK: {status.records} audit record(s) of {scope} in {target}, "
-                f"#{status.first} to #{status.last}, form one chain."
-            ),
-            file=out,
-        )
+    print(
+        terminal_safe(
+            f"OK: {status.records} audit record(s) of {scope} in {target}, "
+            f"#{status.first} to #{status.last}, form one chain."
+        ),
+        file=out,
+    )
     print(f"  head: {status.head}", file=out)
     if status.records and not status.from_the_start:
         print(
@@ -683,6 +725,17 @@ def _verify_file(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         )
     if parsed.crlf:
         print("  note: the file's lines end in CRLF. The records were read all the same.", file=out)
+    if parsed.bom:
+        print(
+            "  note: the file begins with a UTF-8 byte order mark, which an editor added. "
+            "The records were read all the same.",
+            file=out,
+        )
+    print(
+        "  The dates in the file's first line (when it was exported, and the range asked "
+        "for) are under\n  no hash: the chain does not cover them.",
+        file=out,
+    )
     print(
         "  No database was opened. This shows that the records in the file are consistent "
         "with\n  each other. It can't show that the end wasn't cut off, or that the whole "
@@ -750,13 +803,41 @@ def retention_note(path: Path, scope: Scope) -> tuple[str, ...]:
     return () if found.keep_days is None else (_retention_words(found, now),)
 
 
-def _retention(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
+def _retention(
+    args: argparse.Namespace,
+    settings: Settings,
+    out: TextIO,
+    err: TextIO,
+    stdin: TextIO | None,
+) -> int:
     path, scope = settings.database_path(), settings.scope()
     if args.days is not None and not 1 <= args.days <= MAX_KEEP_DAYS:
         raise _Usage(f"--days must be between 1 and {MAX_KEEP_DAYS}")
     record = None
-    if args.days is not None or args.clear:
-        record = set_audit_keep_days(path, scope, args.days, actor=security.actor())
+    changing = args.days is not None or args.clear
+    if changing and read_membership(path, scope).rules.audit_keep_days != args.days:
+        # Stating and withdrawing both ask, as every change to a workspace's
+        # rules does (section 9.2: "confirmed"; decision 137).
+        question = (
+            f"Withdraw the statement of how long audit records of {scope} are kept?"
+            if args.days is None
+            else f"State that audit records of {scope} are meant to be kept for {args.days} "
+            "day(s)? It is a statement: nothing deletes an audit record."
+        )
+        approved, method = confirm(
+            question, stdin=stdin or io.StringIO(), err=err, assume_yes=args.yes
+        )
+        if not approved:
+            reason = (
+                "there is no terminal to ask on: use --yes to confirm"
+                if method == "non_interactive"
+                else "not confirmed"
+            )
+            print(f"Nothing was changed ({reason}).", file=err)
+            return EXIT_FAILED
+        record = set_audit_keep_days(
+            path, scope, args.days, actor=security.actor(), confirmation=method
+        )
     now = datetime.now(UTC)
     found = read_retention(path, scope, now)
     if args.json:
@@ -782,6 +863,6 @@ def _retention(args: argparse.Namespace, settings: Settings, out: TextIO, err: T
     print(terminal_safe(f"{scope}: {words}."), file=out)
     if record is not None:
         print(f"  recorded as audit record {record.sequence}", file=out)
-    elif args.days is not None or args.clear:
+    elif changing:
         print("  Nothing to change: it said so already.", file=out)
     return EXIT_OK

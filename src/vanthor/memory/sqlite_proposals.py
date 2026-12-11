@@ -38,6 +38,7 @@ from pydantic import ValidationError
 from vanthor.core.errors import StorageError
 from vanthor.memory.audit import (
     KNOWLEDGE_PROPOSAL_ACCEPTED,
+    KNOWLEDGE_PROPOSAL_REFUSED,
     KNOWLEDGE_PROPOSAL_REJECTED,
     AuditEntry,
 )
@@ -77,9 +78,14 @@ MAX_LIST_LIMIT = 1000
 
 class FourEyesRefused(StorageError):
     """A workspace's four-eyes rule kept a proposal from being accepted by
-    the account that queued the task it answers. Nothing was written."""
+    the account that queued the task it answers. Nothing of the acceptance
+    was written. ``data`` is what the record of the refusal holds."""
 
     code = "four_eyes"
+
+    def __init__(self, message: str, data: dict[str, object]) -> None:
+        super().__init__(message)
+        self.data = data
 
 
 _HASH = re.compile(r"[0-9a-f]{64}")
@@ -218,93 +224,124 @@ class SQLiteProposalStore:
         The document, the proposal's new status and the audit record are
         one transaction. Raises :class:`ProposalNotPending` for a proposal
         that was already decided, and :class:`StorageError` for one that
-        does not exist or can't be used.
+        does not exist or can't be used. A refusal by the four-eyes rule
+        (:class:`FourEyesRefused`) leaves a record of its own.
         """
-        with self._database.transaction(write=True) as connection:
-            now = self._clock()
-            proposal = self._pending(connection, scope, proposal_id)
-            # The four-eyes rule (ADR-0024, section 9.2): where the
-            # workspace has it on, the account that queued the task this
-            # answer was given for does not accept it as knowledge. Asked
-            # of the task that asked and of the first task of its tree: a
-            # person queued one of the two. A task that is gone, or that no
-            # account queued, compares with nobody.
-            if four_eyes(connection, scope):
-                for asked in sorted({proposal.parent_task_id, proposal.root_task_id}):
-                    by = queued_by(connection, scope, asked)
-                    if same_account(actor, by):
-                        raise FourEyesRefused(
-                            f"proposal {proposal_id} answers task {asked}, which {by} "
-                            "queued, and this workspace has the four-eyes rule on: another "
-                            "account accepts it. Nothing was stored"
-                        )
-            text = proposal.text
-            actual = content_hash(text)
-            if actual != proposal.content_hash:
-                raise StorageError(
-                    f"the stored text of proposal {proposal_id} is not the text that was "
-                    "proposed (its hash does not match): nothing was stored. Reject it"
+        try:
+            with self._database.transaction(write=True) as connection:
+                now = self._clock()
+                proposal = self._pending(connection, scope, proposal_id)
+                # The four-eyes rule (ADR-0024, section 9.2): where the
+                # workspace has it on, the account that queued the task this
+                # answer was given for does not accept it as knowledge. Asked
+                # of the task that asked and of the first task of its tree: a
+                # person queued one of the two. A task that is gone, or that no
+                # account queued, compares with nobody.
+                if four_eyes(connection, scope):
+                    for asked in sorted({proposal.parent_task_id, proposal.root_task_id}):
+                        by = queued_by(connection, scope, asked)
+                        if same_account(actor, by):
+                            raise FourEyesRefused(
+                                f"proposal {proposal_id} answers task {asked}, which {by} "
+                                "queued, and this workspace has the four-eyes rule on: another "
+                                "account accepts it. Nothing was stored",
+                                {
+                                    **_provenance(proposal),
+                                    "what": "accept",
+                                    "reason": "four_eyes",
+                                    "queued_task": asked,
+                                },
+                            )
+                text = proposal.text
+                actual = content_hash(text)
+                if actual != proposal.content_hash:
+                    raise StorageError(
+                        f"the stored text of proposal {proposal_id} is not the text that was "
+                        "proposed (its hash does not match): nothing was stored. Reject it"
+                    )
+                if why_not_text(text) is not None or proposal_text(text) != text:
+                    # What `finish` refuses to propose is refused here again: a
+                    # row from before that rule, or one somebody wrote by hand,
+                    # may hold characters no terminal drew for the person.
+                    raise StorageError(
+                        f"the stored text of proposal {proposal_id} is not one that may be "
+                        "proposed (it holds characters a terminal does not draw, or is not in a "
+                        "document's form): nothing was stored. Reject it"
+                    )
+                if _HASH.fullmatch(expected_hash) is None or expected_hash != actual:
+                    raise StorageError(
+                        f"proposal {proposal_id} is not the text that was shown (another "
+                        "sha256): nothing was stored. Look at it again"
+                    )
+                chosen = (
+                    title
+                    if title is not None
+                    else proposal_title(proposal.agent_id, proposal.task_id)
                 )
-            if why_not_text(text) is not None or proposal_text(text) != text:
-                # What `finish` refuses to propose is refused here again: a
-                # row from before that rule, or one somebody wrote by hand,
-                # may hold characters no terminal drew for the person.
-                raise StorageError(
-                    f"the stored text of proposal {proposal_id} is not one that may be "
-                    "proposed (it holds characters a terminal does not draw, or is not in a "
-                    "document's form): nothing was stored. Reject it"
+                try:
+                    chunks = chunk_text(text, max_chars=chunk_chars)
+                except ValueError as exc:
+                    raise StorageError(str(exc)) from exc
+                added = store_document(
+                    connection,
+                    scope,
+                    source=proposal_source(proposal.id),
+                    title=chosen,
+                    text=text,
+                    chunks=chunks,
+                    digest=actual,
+                    now=now,
+                    **({} if self._document_id is None else {"new_id": self._document_id}),
                 )
-            if _HASH.fullmatch(expected_hash) is None or expected_hash != actual:
-                raise StorageError(
-                    f"proposal {proposal_id} is not the text that was shown (another "
-                    "sha256): nothing was stored. Look at it again"
+                if added.outcome is not AddOutcome.ADDED:
+                    # One proposal is one document, and a proposal is decided
+                    # once: a document with this source means the row was put
+                    # back to pending by hand.
+                    raise StorageError(
+                        f"there already is a document for proposal {proposal_id}: nothing "
+                        "was changed"
+                    )
+                decided = self._decide(
+                    connection, scope, proposal, "accepted", actor, now, added.record.id
                 )
-            chosen = (
-                title if title is not None else proposal_title(proposal.agent_id, proposal.task_id)
-            )
-            try:
-                chunks = chunk_text(text, max_chars=chunk_chars)
-            except ValueError as exc:
-                raise StorageError(str(exc)) from exc
-            added = store_document(
-                connection,
-                scope,
-                source=proposal_source(proposal.id),
-                title=chosen,
-                text=text,
-                chunks=chunks,
-                digest=actual,
-                now=now,
-                **({} if self._document_id is None else {"new_id": self._document_id}),
-            )
-            if added.outcome is not AddOutcome.ADDED:
-                # One proposal is one document, and a proposal is decided
-                # once: a document with this source means the row was put
-                # back to pending by hand.
-                raise StorageError(
-                    f"there already is a document for proposal {proposal_id}: nothing was changed"
+                append_record(
+                    connection,
+                    scope,
+                    AuditEntry(
+                        type=KNOWLEDGE_PROPOSAL_ACCEPTED,
+                        actor=actor,
+                        data={
+                            **_provenance(proposal),
+                            "document": added.record.id,
+                            "chars": len(text),
+                            "chunks": len(chunks),
+                            "confirmation": confirmation,
+                            **_text_digest(digest, text),
+                        },
+                    ),
+                    now,
                 )
-            decided = self._decide(
-                connection, scope, proposal, "accepted", actor, now, added.record.id
-            )
-            append_record(
-                connection,
-                scope,
-                AuditEntry(
-                    type=KNOWLEDGE_PROPOSAL_ACCEPTED,
-                    actor=actor,
-                    data={
-                        **_provenance(proposal),
-                        "document": added.record.id,
-                        "chars": len(text),
-                        "chunks": len(chunks),
-                        "confirmation": confirmation,
-                        **_text_digest(digest, text),
-                    },
-                ),
-                now,
-            )
-            return decided, added.record
+                return decided, added.record
+        except FourEyesRefused as refused:
+            # After the rollback, in a write of its own (decision 124).
+            self._record_refusal(scope, actor, refused)
+            raise
+
+    def _record_refusal(self, scope: Scope, actor: str, refused: FourEyesRefused) -> None:
+        """Append ``knowledge.proposal_refused`` in a write of its own,
+        after the write it is about was undone (as Forge's ``forge.refused``
+        is). If even that can't be written, the refusal still reaches the
+        person: the caller raises it."""
+        try:
+            with self._database.transaction(write=True) as connection:
+                append_record(
+                    connection,
+                    scope,
+                    AuditEntry(type=KNOWLEDGE_PROPOSAL_REFUSED, actor=actor, data=refused.data),
+                    self._clock(),
+                )
+        except StorageError:
+            pass
 
     def reject(
         self,

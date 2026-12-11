@@ -17,6 +17,7 @@ from vanthor.memory import Scope, SQLiteSecurityStore
 from vanthor.memory.audit import GENESIS_HASH, AuditEntry, canonical_json, record_hash
 from vanthor.memory.audit_export import (
     EXPORT_FORMAT,
+    HEADER_DATES,
     MANIFEST_SUFFIX,
     ExportUnreadable,
     Row,
@@ -399,3 +400,64 @@ def test_an_export_that_wrote_nothing_leaves_no_record(tmp_path: Path):
             write=lambda *_: "0" * 64,
         )  # fmt: skip
     assert store.verify(SCOPE).records == 1
+
+
+# ================================================================ review fixes (decision 125)
+def test_a_key_twice_or_a_key_no_export_has_is_no_export_at_any_depth():
+    rows = chain(2)
+    data = exported(rows)
+    header, first, second = lines_of(data)
+    assert parse(data).rows == tuple(rows)
+    record = json.loads(first)
+    cases = {
+        "names a key twice": [
+            rejoin([header, first[:-1] + b',"type":"x"}', second]),
+            rejoin([header[:-1] + b',"user_id":"other"}', first, second]),
+            rejoin([header, first.replace(b'"data":{', b'"data":{"n":{"a":1,"a":2},', 1), second]),
+        ],
+        "holds a key that a record of an export has not": [
+            rejoin([header, json.dumps({**record, "comment": "x"}).encode(), second]),
+            rejoin([header, first, header]),  # a second header among the records
+        ],
+        "holds a key that the header of an export has not": [
+            rejoin([json.dumps({**json.loads(header), "sequence": 1}).encode(), first, second]),
+        ],
+    }
+    for words, files in cases.items():
+        for changed in files:
+            with pytest.raises(ExportUnreadable, match=words) as caught:
+                parse(changed)
+            assert str(caught.value).startswith("line ")
+
+
+def test_a_byte_order_mark_is_read_past_and_named_by_the_manifest_check():
+    rows = chain(2)
+    data = exported(rows)
+    document = beside(rows, data)
+    marked = b"\xef\xbb\xbf" + data
+    parsed = parse(marked)
+    assert parsed.bom is True and parsed.rows == tuple(rows) and parse(data).bom is False
+    status = verify_run(parsed.scope, parsed.rows)
+    assert status.ok
+    (problem,) = manifest_problems(document, marked, parsed, status)
+    assert "byte order mark" in problem and "CRLF" not in problem
+    # Only at the very start: anywhere else it is not JSON.
+    with pytest.raises(ExportUnreadable, match="line 2 is not JSON"):
+        parse(rejoin([lines_of(data)[0], b"\xef\xbb\xbf" + lines_of(data)[1]]))
+
+
+def test_the_headers_dates_are_under_no_hash_and_only_the_manifest_holds_them():
+    rows = chain(2)
+    data = exported(rows)
+    document = beside(rows, data)
+    header, *records = lines_of(data)
+    edited = json.loads(header)
+    for key in HEADER_DATES:
+        changed = rejoin(
+            [json.dumps({**edited, key: "2020-01-01"}, separators=(",", ":")).encode(), *records]
+        )
+        parsed = parse(changed)
+        status = verify_run(parsed.scope, parsed.rows)
+        assert status.ok  # the chain does not notice
+        problems = manifest_problems(document, changed, parsed, status)
+        assert any("another time of export or another range" in p for p in problems), key
