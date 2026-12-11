@@ -727,9 +727,20 @@ record for it. The check is one function, `check` in `cli/members.py`, called on
 new command gets its line in the PR that adds it (a command with no line needs an owner,
 and `tests/security/test_roles_gate.py` fails until the line exists). What a role may do
 is the table `MAY` in `memory/members.py`: a change to it, or a fifth role, is an ADR.
-Only `cli/members.py` changes a members list or the four-eyes rule, and only
-`cli/audit.py` the retention statement (`memory/sqlite_members.py`, each with its audit
-record in one write, each asking under the write lock whether the actor is an owner). No
+**`vanthor chat` and a run that continues a stored session (`run --session`,
+`--resume`) need an owner** (decision 123): the conversation writes the assistant's
+memory and a session records no account, so never give either to a requester before a
+session says whose it is. Only `cli/members.py` changes a members list or the four-eyes
+rule, and only `cli/audit.py` the retention statement (`memory/sqlite_members.py`, each
+with its audit record in one write, each asking under the write lock whether the actor
+is an owner). **Each of those changes asks** (`confirm`, `--yes` with no terminal), on
+and off alike (decision 137). A refusal is a `role.refused` record, once for an account
+and a command in a UTC hour (decision 136): never record a repeat a minute. `vanthor
+stop` writes who set the brake and in which workspace into the stop file, **only `stop
+--clear` reads that** (`set_in`), and `members.brake_refusal` is the one other place a
+list is asked on behalf of a command: a brake set in a workspace with a list is
+released from that workspace (decision 126). Stopping, and the runtime's question,
+never read the file's content. No
 tool, no model, the runtime and nothing outside `cli/` and `memory/` reads a list.
 **Roles never give a model anything.** The role a person acts in is added to every
 record they cause by `append_record`, from what `check` set (`set_role_in_force`,
@@ -737,13 +748,21 @@ process-wide on purpose, decision 111): never set it anywhere else, and never pa
 into a store. The four-eyes rule is compared **in the write that approves**
 (`_held_to_four_eyes` in `memory/sqlite_forge.py`, at four gates, and `accept` in
 `memory/sqlite_proposals.py`), from the two recorded accounts (`same_account`): a new
-gate that a person passes must call it, and must not take the rule as an argument.
+gate that a person passes must call it, and must not take the rule as an argument. A
+refusal by the rule leaves a record in a write of its own after the rollback
+(`forge.refused`, `knowledge.proposal_refused`): a new gate does the same. The paths
+where one person still passes are listed in decision 135 and in `tenants.md`: a change
+that adds or closes one updates both.
 **Nothing deletes an audit record** (founder decision 9): the retention statement is a
 number that `status` reports, and no code may read it to remove anything. `audit export`
 and `report` write new files only (`cli/outfile.py`: `O_EXCL`, never through a link,
 never into the data directory or a registered checkout), as bytes with `\n` line
 endings so that a file's SHA-256 is the same on Windows. `audit verify FILE` opens no
-database. `cli/report.py` imports no provider and no runtime: **no model writes a
+database. **A line of an export holds only `RECORD_KEYS` (the header `HEADER_KEYS`),
+each once** (`parse` in `memory/audit_export.py`, decision 125): a new field of the
+format is a new key in those sets and a decision about whether a hash covers it, and
+`verify` says what none covers (`HEADER_DATES`). A list in a database of a newer schema
+is never read (`read_membership`, decision 129). `cli/report.py` imports no provider and no runtime: **no model writes a
 report**, a person's or a model's text reaches one only through `_block`, and Forge's
 store stays Forge's (`forge_cli.report_facts` hands the facts over, as `waiting` does).
 

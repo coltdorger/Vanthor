@@ -49,6 +49,45 @@ command, and puts that on the record.
 **Nothing is deleted** by this slice except a row of the members list on
 `members remove`. No new setting, no dependency, nothing that listens.
 
+### Changed (v0.8 slice 8, after an independent review: ADR-0024 section 9.6, decisions 123 to 137)
+
+- **`vanthor chat`, `vanthor run --session ID` and `vanthor run --resume` need an
+  owner** in a workspace with a members list. A requester could read and write the
+  assistant's memory through the conversation and continue another account's session:
+  a session records no account. A requester's `vanthor run "..."` still starts a new
+  one.
+- **A four-eyes refusal of a knowledge proposal is an audit record**
+  (`knowledge.proposal_refused`, reason `four_eyes`), written after the refused write
+  was undone, as `forge.refused` is.
+- **`vanthor audit verify FILE` is stricter**: a line with a key an export does not
+  have, or with a key twice (at any depth), is refused. A file with a header and no
+  record fails (`EMPTY`). A leading UTF-8 byte order mark is read past and named. The
+  output says that the header's dates are under no hash, and the manifest check
+  compares them.
+- **`vanthor stop --clear` is refused from another workspace** when the brake was set
+  in a workspace that has a members list: the stop file now records who set it and
+  where. A brake of a workspace without a list, and a stop file made by hand, are
+  released as before.
+- **`members four-eyes on` and `audit retention --days | --clear` ask first** (`--yes`
+  where there is no terminal), like every other change to a list or a rule. *Scripts
+  that call them need `--yes` now.*
+- **A database written by a newer VANTHOR is refused by the role check**, as the
+  documentation already said. `vanthor stop` still works.
+- **`role.refused` is recorded once for an account and a command in a UTC hour.** A
+  timer whose account is not on the list no longer adds a record a minute.
+- `audit export --since/--until` take `YYYY-MM-DD` or a full time with a `T`, and
+  nothing else: `20261211` was read as midnight and is now refused.
+- An export whose `audit.exported` record can't be written is removed again, with its
+  manifest.
+- An account on a members list may be `name@domain`, as a machine joined to a directory
+  reports it. Names are compared in Unicode form NFC, and `ß` counts as `ss`.
+- Documented: the two paths where one person still passes the four-eyes rule (a
+  schedule or trigger, and the creator of a Forge assignment for proposals from it), the
+  two records that carry no `actor_role`, that the timer's account must be owner or
+  operator, and two known limits (a locked database refuses after 5 seconds also in a
+  workspace without a list; paths are compared exactly on a file system that ignores
+  case).
+
 ### Added (the Amazon Bedrock provider, ADR-0023, PR #98, merged into v0.8)
 
 - **`--provider bedrock`**: Amazon Bedrock's Converse API with a Bedrock API key
