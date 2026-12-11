@@ -15,7 +15,7 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 | v0.6 | Multi-agent orchestration | Apr 2027 | Specialized agents collaborate with observable histories | 🟡 |
 | v0.7 | Forge | May 2027 | Approved engineering assignment, from requirements to tested PR | 🟡 slices 1 to 5 of 7 built (5: push and draft pull request, sandbox repository only), runs switched off by default ([ADR-0022](docs/decisions/0022-v07-plan-forge.md)) |
 | v0.8 | Enterprise & Mission Control | Jun – Jul 2027 | Simulated end-to-end enterprise workflow | ⬜ planned in 10 slices (one optional), nothing built ([ADR-0024](docs/decisions/0024-v08-plan-enterprise-and-mission-control.md)). Blocked on founder decisions 1 to 5, 13, 15 and 17 |
-| v0.9 | Ambient intelligence | Aug – Sep 2027 | Personalized voice interaction and authorized device automation | ⬜ |
+| v0.9 | Ambient intelligence | Aug – Sep 2027 | Personalized voice interaction and authorized device automation | ⬜ planned as the home assistant in 9 phases, nothing built ([ADR-0025](docs/decisions/0025-v09-plan-home-assistant.md)) |
 | v1.0 | Operational platform | Oct – Nov 2027 | Stable, documented, independently evaluated platform | ⬜ |
 
 ## v0.1 Genesis: progress
