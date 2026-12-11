@@ -284,9 +284,18 @@ OLDEST_READABLE_VERSION = 7
 # are run only by ``vanthor chat``, whose store migrates before it reads. A
 # look at a version 22 database finds every recalled piece without a role
 # and every summary mark without an anchor, which is true of it.
+# Version 23 is read as it is too (ADR-0024, slice 8, decision 107).
+# Migration 24 added the members list, the workspace's rules and one column,
+# ``agent_tasks.queued_by``. No statement a looking store runs names the
+# column: it is written by ``insert_task`` in a statement of its own that
+# asks for the version first, and read by two that do the same (the
+# four-eyes rule and ``vanthor report``). A look at a version 23 database finds no
+# members list and no rule, which is true of it.
 READABLE_VERSIONS: frozenset[int] = frozenset(
-    {7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23}
+    {7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24}
 )
+# The schema version from which a task says who queued it.
+QUEUED_BY_VERSION = 24
 # The schema version from which a task can have been delegated.
 DELEGATION_VERSION = 11
 # The schema version from which a delegation can carry a deadline for
@@ -526,6 +535,18 @@ _SQL_INSERT_TASK = (
     "dedupe_key, schedule_id, scheduled_for, trigger_id, source_task_id, chain_root, "
     "chain_depth) "
     "VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+# Who queued a task, written in the transaction that queued it and as a
+# statement of its own: a store that was held at an older schema (the tests
+# build their older databases that way) still queues a task, as it did.
+_SQL_SET_QUEUED_BY = (
+    "UPDATE agent_tasks SET queued_by = ? WHERE user_id = ? AND workspace_id = ? AND id = ?"
+)
+# Who queued a task (ADR-0024, section 9.2): the second account of the
+# four-eyes rule, and a line of ``vanthor report``. Only for a database that
+# has the column (``QUEUED_BY_VERSION``).
+_SQL_QUEUED_BY = (
+    "SELECT queued_by FROM agent_tasks WHERE user_id = ? AND workspace_id = ? AND id = ?"
 )
 _SQL_TASK_BY_KEY = (
     "SELECT id FROM agent_tasks "
@@ -2055,6 +2076,10 @@ def insert_task(
             depth,
         ),
     )
+    if schema_version(connection) >= QUEUED_BY_VERSION:
+        # Who queued it, as the audit record below names them: a person's
+        # account, a schedule, a trigger, a delegation.
+        connection.execute(_SQL_SET_QUEUED_BY, (actor, *key, task_id))
     # The task and the agent, never the objective: the log is forever, and a
     # task's text is its owner's to delete one day.
     data: dict[str, object] = {"task": task_id, "agent": agent.id, "max_attempts": attempts}
@@ -3155,3 +3180,27 @@ def _metrics(agent_id: str, tasks: dict[str, int], runs: list[RunRecord]) -> Age
         last_run_at=max((run.started_at for run in runs), default=None),
         oldest_run_at=min((run.started_at for run in runs), default=None),
     )
+
+
+def queued_by(connection: Connection, scope: Scope, task_id: str) -> str:
+    """The actor that queued ``task_id``, or '' when nothing says: no such
+    task (it was pruned), a task from before the account was recorded, or a
+    database from before the column. Inside the caller's transaction."""
+    if schema_version(connection) < QUEUED_BY_VERSION:
+        return ""
+    row = connection.execute(
+        _SQL_QUEUED_BY, (scope.user_id, scope.workspace_id, task_id)
+    ).fetchone()
+    return "" if row is None else str(row[0])
+
+
+def read_queued_by(path: Path, scope: Scope, task_id: str) -> str:
+    """:func:`queued_by` for a command that only looks: it creates no file
+    and runs no migration."""
+    if not path.is_file():
+        return ""
+    database = SQLiteDatabase(path, label="agent database", read_only=True)
+    with database.transaction(write=False) as connection:
+        if connection.execute(_SQL_TABLE_EXISTS, ("agent_tasks",)).fetchone() is None:
+            return ""
+        return queued_by(connection, scope, task_id)

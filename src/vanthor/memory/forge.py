@@ -368,6 +368,10 @@ RefusalReason = Literal[
     # The assignment is not in ``checks_failed``, or no failure is stored
     # for the pushed commit.
     "no_failure",
+    # v0.8 slice 8 (ADR-0024, section 9.2). The workspace has the four-eyes
+    # rule on, and the account at the gate is the one that created the
+    # assignment.
+    "four_eyes",
     # The stored failure is not the text with the hash the person was
     # shown (a later ``forge sync`` replaced it).
     "failure_changed",

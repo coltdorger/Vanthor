@@ -6,6 +6,88 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Added (v0.8 slice 8: workspaces as tenants, ADR-0024 section 9 and 9.5)
+
+**A role is a recorded rule for honest use, not a security boundary.** Whoever can read
+the database file can read everything in it. A role decides which person may type which
+command, and puts that on the record.
+
+- **`vanthor members add ACCOUNT --role ROLE | remove ACCOUNT | list`**: a members list
+  per workspace, by operating-system account, with one of four roles (owner, operator,
+  requester, auditor). Each change is asked and audited. The first account on a list
+  must be an owner, and the last owner can't be removed or given another role.
+- **A workspace without a members list behaves exactly as before.** Nothing is checked
+  and nothing new is recorded.
+- **One role check** for every command, before it starts. A command the table does not
+  know needs an owner. A refusal names the roles the command is for and is an audit
+  record (`role.refused`: the command's name, never its arguments).
+- **`actor_role`** in every audit record a listed person causes: the role they acted in.
+- **`vanthor members four-eyes on|off`** (off by default). With it on, the account that
+  created an assignment or queued a task does not approve its own: the assignment, the
+  plan, the push, a fix round, and a knowledge proposal. Compared in the store, in the
+  write that approves.
+- **`vanthor audit export --to FILE [--since] [--until]`**: the audit log as JSON Lines
+  with a manifest beside it (`FILE.manifest.json`: counts, first and last hash, the
+  file's SHA-256). The export is itself a record. Owner and auditor.
+- **`vanthor audit verify FILE`**: checks an exported file's hash chain and its manifest
+  with no database, on any machine. It says what it can't know: whether records before
+  the first or after the last are missing.
+- **`vanthor audit retention [--days N | --clear]`**: how long the workspace says it
+  keeps audit records. **Stated and reported, never enforced**: no command deletes an
+  audit record, and `vanthor status` says how old the oldest one is.
+- **`vanthor report TASK | --assignment ID --to FILE [--with-answers]`**: one Markdown
+  file about a task or an assignment, written by the harness from stored rows and audit
+  records. No model writes a word of it. A requester gets one only for what they asked
+  for.
+- `vanthor status` says that a workspace has a members list, and
+  `--all-workspaces` shows a listed workspace only to an account that reads there.
+- **Migration 24**: `workspace_members`, `workspace_rules`, and one column,
+  `agent_tasks.queued_by`. A version 23 database is read as it is by every command that
+  only looks.
+- `docs/development/tenants.md` documents all of it.
+
+**Nothing is deleted** by this slice except a row of the members list on
+`members remove`. No new setting, no dependency, nothing that listens.
+
+### Changed (v0.8 slice 8, after an independent review: ADR-0024 section 9.6, decisions 123 to 137)
+
+- **`vanthor chat`, `vanthor run --session ID` and `vanthor run --resume` need an
+  owner** in a workspace with a members list. A requester could read and write the
+  assistant's memory through the conversation and continue another account's session:
+  a session records no account. A requester's `vanthor run "..."` still starts a new
+  one.
+- **A four-eyes refusal of a knowledge proposal is an audit record**
+  (`knowledge.proposal_refused`, reason `four_eyes`), written after the refused write
+  was undone, as `forge.refused` is.
+- **`vanthor audit verify FILE` is stricter**: a line with a key an export does not
+  have, or with a key twice (at any depth), is refused. A file with a header and no
+  record fails (`EMPTY`). A leading UTF-8 byte order mark is read past and named. The
+  output says that the header's dates are under no hash, and the manifest check
+  compares them.
+- **`vanthor stop --clear` is refused from another workspace** when the brake was set
+  in a workspace that has a members list: the stop file now records who set it and
+  where. A brake of a workspace without a list, and a stop file made by hand, are
+  released as before.
+- **`members four-eyes on` and `audit retention --days | --clear` ask first** (`--yes`
+  where there is no terminal), like every other change to a list or a rule. *Scripts
+  that call them need `--yes` now.*
+- **A database written by a newer VANTHOR is refused by the role check**, as the
+  documentation already said. `vanthor stop` still works.
+- **`role.refused` is recorded once for an account and a command in a UTC hour.** A
+  timer whose account is not on the list no longer adds a record a minute.
+- `audit export --since/--until` take `YYYY-MM-DD` or a full time with a `T`, and
+  nothing else: `20261211` was read as midnight and is now refused.
+- An export whose `audit.exported` record can't be written is removed again, with its
+  manifest.
+- An account on a members list may be `name@domain`, as a machine joined to a directory
+  reports it. Names are compared in Unicode form NFC, and `ß` counts as `ss`.
+- Documented: the two paths where one person still passes the four-eyes rule (a
+  schedule or trigger, and the creator of a Forge assignment for proposals from it), the
+  two records that carry no `actor_role`, that the timer's account must be owner or
+  operator, and two known limits (a locked database refuses after 5 seconds also in a
+  workspace without a list; paths are compared exactly on a file system that ignores
+  case).
+
 ### Added (the Amazon Bedrock provider, ADR-0023, PR #98, merged into v0.8)
 
 - **`--provider bedrock`**: Amazon Bedrock's Converse API with a Bedrock API key

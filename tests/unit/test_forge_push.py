@@ -221,7 +221,7 @@ def test_the_broker_removes_every_variable_of_that_shape_and_hands_it_to_no_plug
 
 # ================================================================ migration 19
 def test_migration_19_adds_two_tables_and_has_no_place_for_a_token():
-    assert LATEST_VERSION == 23 and PUSH_VERSION == 19 and {18, 19} <= READABLE_VERSIONS
+    assert LATEST_VERSION == 24 and PUSH_VERSION == 19 and {18, 19} <= READABLE_VERSIONS
     migration = MIGRATIONS[18]
     statements = [" ".join(s.split()) for s in migration.statements]
     assert migration.version == 19 and statements[-1] == "PRAGMA user_version = 19"

@@ -83,6 +83,20 @@ message. Don't open a public issue. Include reproduction steps and the affected 
 
 ## Known limitations
 
+- **A role is not a security boundary** (ADR-0024, sections 9.1 and 9.5). The members
+  list of a workspace is matched against the operating-system account name as the
+  environment reports it. Anyone who can run `vanthor` can set `LOGNAME` to another name,
+  and anyone who can write the database file can edit the list, the four-eyes rule and
+  every row they guard with any SQLite tool. Roles and the four-eyes rule stop accidents
+  between honest people and make the audit log say who acted in which role. They stop
+  nobody who means to pass them. A real boundary needs one process that owns the database
+  and authenticates who asks (ADR-0018, slice 4), which does not exist yet.
+- **An exported audit log is tamper-evident, not tamper-proof.** `vanthor audit verify
+  FILE` shows that the records in a file are consistent with each other. Whoever can
+  rewrite the file can rewrite every hash in it and the manifest beside it, and a file cut
+  off at its end still verifies by itself. Only a head hash that was noted somewhere else
+  (`--expect-head`) notices either. The file holds the names of agents, tools and
+  accounts.
 - **The Claude Code coder is not confined by VANTHOR, and has not met a signed-in CLI**
   (ADR-0026, "As built"). Everything after the CLI's first model call is untested: that it
   writes without asking, that it stays in its directory, what its result event holds. On

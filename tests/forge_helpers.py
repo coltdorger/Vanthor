@@ -390,10 +390,16 @@ def before_review(schema):
     a line could name its route.
 
     And before migration 22 (ADR-0024, slice 4, section 19), which only adds:
-    without the assistant's tables and the table of the local-only mark."""
+    without the assistant's tables and the table of the local-only mark.
+
+    And before migration 24 (ADR-0024, slice 8, section 9.5), which adds two
+    tables and one column: without the members list and the workspace's
+    rules, and with the table of tasks as it was before a task said who
+    queued it."""
     columns = {
         "usage_runs": " assignment_id TEXT NOT NULL DEFAULT '',",
         "usage_models": " route TEXT NOT NULL DEFAULT '',",
+        "agent_tasks": " queued_by TEXT NOT NULL DEFAULT '',",
     }
     return [
         (kind, name, sql.replace(columns[name], "") if name in columns and sql else sql)
@@ -406,4 +412,6 @@ def before_review(schema):
         and "forge_pushes" not in name
         and not name.startswith(("assistant_", "sqlite_autoindex_assistant_"))
         and "workspace_marks" not in name
+        and "workspace_members" not in name
+        and "workspace_rules" not in name
     ]

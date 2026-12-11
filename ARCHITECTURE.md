@@ -1166,6 +1166,44 @@ It prints counts, IDs and what a person typed, never a model's text. Nothing lis
 counts runs that have usage lines of more than one route of a chain: a count of runs, and
 a lower bound (decisions 56 and 67).
 
+### 12.6 Workspaces as tenants (ADR-0024, sections 9 and 9.5)
+
+**A role is a recorded rule for honest use, not a security boundary.** There is no
+authentication: the account is what the environment reports, and the database is a file.
+
+```text
+vanthor <any command>
+  cli/main.main
+    └─ cli/members.check(args)           once, before _dispatch
+         ├─ NEEDS[command]               what the command needs: one word (unclassified: admin)
+         ├─ memory/sqlite_members.read_membership     read-only, no migration
+         │     no list ─────────────────► the command runs, as before lists existed
+         ├─ memory/members.may(role, need)             the table MAY, nothing configurable
+         │     no  ─► error, a `role.refused` record, exit 1
+         └─ yes ─► set_role_in_force(actor, scope, role)
+                      └─ memory/sqlite_security.append_record adds `actor_role`
+                         to every record this person causes in this workspace
+
+a gate (forge assign approve | plan approve | push | fix, proposals accept)
+  the store, under its write lock: four_eyes(connection, scope) and
+  same_account(actor, who created or queued it) ─► refused, recorded
+
+vanthor audit export --to FILE     SQLiteSecurityStore.export_records: rows read under the
+                                   write lock, memory/audit_export.render (bytes, "\n"),
+                                   cli/outfile.write_new (O_EXCL), FILE.manifest.json,
+                                   then the `audit.exported` record: one write
+vanthor audit verify FILE          memory/audit_export.parse + verify_run. No database
+vanthor audit retention            a number in workspace_rules. Reported. Deletes nothing
+vanthor report TASK | --assignment ID --to FILE
+                                   cli/report.py: read-only stores, the audit rows that
+                                   name it, cli/forge.report_facts handed in by main.py.
+                                   No provider, no runtime: no model writes a report
+```
+
+Migration 24 adds `workspace_members`, `workspace_rules` and one column,
+`agent_tasks.queued_by`. No table of this slice is read by a tool, the runtime or
+anything outside `cli/` and `memory/`.
+
 ## 13. Deliberately not built yet
 
 More hosted providers (Bedrock is ADR-0023, on its own branch), extended thinking, prompt caching and image input for the Anthropic

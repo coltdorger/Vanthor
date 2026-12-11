@@ -131,6 +131,11 @@ KNOWLEDGE_PROPOSED = "knowledge.proposed"
 KNOWLEDGE_PROPOSAL_SKIPPED = "knowledge.proposal_skipped"
 KNOWLEDGE_PROPOSAL_ACCEPTED = "knowledge.proposal_accepted"
 KNOWLEDGE_PROPOSAL_REJECTED = "knowledge.proposal_rejected"
+# v0.8 slice 8 (ADR-0024, decision 124): the store refused to accept a
+# proposal under its write lock because of the four-eyes rule. Written in a
+# write of its own after the refused one was undone, as ``forge.refused``
+# is: the proposal, the tasks, the reason. Never the text.
+KNOWLEDGE_PROPOSAL_REFUSED = "knowledge.proposal_refused"
 # v0.7: Forge (ADR-0022, slice 1). Registering a repository and every move
 # of an assignment is a person's decision, recorded in the write that makes
 # it: names, IDs, a commit, counts, and keyed digests. Never a requirement's
@@ -248,6 +253,28 @@ ASSISTANT_TARGET_REMOVED = "assistant.target.removed"
 ASSISTANT_HANDOFF = "assistant.handoff"
 ASSISTANT_DISPATCH_SIMULATED = "assistant.dispatch.simulated"
 WORKSPACE_LOCAL_ONLY = "workspace.local_only"
+# v0.8 slice 8: workspaces as tenants (ADR-0024, section 9; 9.5 is what was built). A
+# change of a workspace's members list or of its four-eyes rule is a
+# person's decision, recorded in the write that makes it: the account, the
+# role, what it was. ``role.refused``: a command was not started because the
+# account that typed it has no role that may: the command's name (never its
+# arguments), the role the account has, and what the command needs. A
+# command that was allowed leaves no record of its own: every record it
+# writes carries the role in the field ``actor_role``. ``audit.exported``:
+# records were written to a file a person named: the first and last
+# sequence number, the count, the head hash and the file's SHA-256, never
+# the path. ``audit.retention``: how long records are meant to be kept was
+# stated or withdrawn. It is a statement: nothing deletes a record.
+# ``report.written``: a report of a task or an assignment was written to a
+# file: which, the file's SHA-256, and whether it holds a model's answers.
+MEMBERS_ADDED = "members.added"
+MEMBERS_CHANGED = "members.changed"
+MEMBERS_REMOVED = "members.removed"
+MEMBERS_FOUR_EYES = "members.four_eyes"
+ROLE_REFUSED = "role.refused"
+AUDIT_EXPORTED = "audit.exported"
+AUDIT_RETENTION = "audit.retention"
+REPORT_WRITTEN = "report.written"
 
 
 class _Frozen(BaseModel):
