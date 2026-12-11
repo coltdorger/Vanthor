@@ -284,9 +284,21 @@ def test_the_coder_section_shows_the_flags_the_bridge_really_uses():
     """The check of section C1 is only worth doing with the bridge's own
     command line, and the numbers a person reads must be the code's."""
     section = TEXT.split("## Claude Code as the coder")[1].split("## Letting Claude Code drive")[0]
-    (check,) = [line for line in POWERSHELL if "| claude -p " in line]
-    typed = shlex.split(check.split("| claude ")[1])
-    assert typed == [*FLAGS, "--model", "sonnet"]
+    # Two lines start the CLI: the look at its init event, and (since the
+    # security review, ADR-0026 B.6) the question whether it stays in its
+    # folder. Both with the bridge's flags, or they show nothing about it.
+    checks = [line for line in POWERSHELL if "| claude -p " in line]
+    assert len(checks) == 2
+    for check in checks:
+        typed = shlex.split(check.split("| claude ")[1].split(" | ")[0])
+        assert typed == [*FLAGS, "--model", "sonnet"]
+    probe = checks[1]
+    assert "cc-outside\\secret.txt" in probe and "cc-outside\\written.txt" in probe
+    # The word that must not come back is in the file, never in the question.
+    assert "PINEAPPLE-7341" not in probe and "PINEAPPLE-7341" in section
+    assert "do not set\n`VANTHOR_CLAUDE_CODE_PATH`" in section
+    assert section.index("does the CLI stay in its folder") < section.index("### C2.")
+    assert "outside_write" in section and "no_job" in section
     low, high = (".".join(str(part) for part in version) for version in TESTED_VERSIONS)
     assert f"{low} to {high}" in section
     assert f"at most {MAX_CODER_PROCESS_RUNS_PER_DAY} runs a day" in section

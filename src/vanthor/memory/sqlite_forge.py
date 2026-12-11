@@ -720,9 +720,11 @@ _GIT_SHA = re.compile(GIT_SHA_PATTERN[1:-1])
 _STEP = re.compile(r"[a-z_]{1,32}")
 # The coder's process (ADR-0026): its runs of a UTC day are counted from the
 # audit log, whose stamps are ISO texts in UTC and so compare as texts.
+# **Per user, over all of the user's workspaces** ("Review fixes", L3): the
+# subscription the runs spend is a person's, and a workspace is a name
+# anybody can make another of.
 _SQL_CODER_RUNS = (
-    "SELECT COUNT(*) FROM audit_log WHERE user_id = ? AND workspace_id = ? AND type = ? "
-    "AND created_at >= ?"
+    "SELECT COUNT(*) FROM audit_log WHERE user_id = ? AND type = ? AND created_at >= ?"
 )
 _MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 _CLI_VERSION = re.compile(r"[0-9]{1,6}(\.[0-9]{1,6}){2}")
@@ -3636,8 +3638,9 @@ class SQLiteForgeStore:
 
     # ================================================================ the coder's process
     def coder_process_runs_today(self, scope: Scope) -> int:
-        """How many runs of the Claude Code CLI this workspace has started
-        on the current UTC day (ADR-0026, section 10). Only looks."""
+        """How many runs of the Claude Code CLI this user has started on
+        the current UTC day, in every workspace (ADR-0026, section 10).
+        Only looks."""
         with self._database.transaction(write=False) as connection:
             if connection.execute(_SQL_TABLE_EXISTS, ("audit_log",)).fetchone() is None:
                 return 0
@@ -3659,9 +3662,10 @@ class SQLiteForgeStore:
 
         Under the write lock, and before any process exists: the run that
         holds ``lease_token`` for ``task_id`` must be the one the checkout
-        was read again for (:meth:`check_base`), and the workspace must
-        have started fewer than ``MAX_CODER_PROCESS_RUNS_PER_DAY`` such
-        runs on this UTC day. The count is of the
+        was read again for (:meth:`check_base`), and the user must have
+        started fewer than ``MAX_CODER_PROCESS_RUNS_PER_DAY`` such runs on
+        this UTC day, counted over all of the user's workspaces. The count
+        is of the
         ``forge.coder_process.started`` records, which nothing removes:
         the record this writes is what the next call counts. Returns which
         run of the day this is.
@@ -3704,10 +3708,11 @@ class SQLiteForgeStore:
                     if started >= MAX_CODER_PROCESS_RUNS_PER_DAY:
                         raise ForgeRefused(
                             "coder_process_limit",
-                            f"{scope} has started {started} run(s) of the Claude Code coder "
-                            f"today (UTC), and {MAX_CODER_PROCESS_RUNS_PER_DAY} is the most a "
-                            f"day has (ADR-0026, decision 8): the coder of {what} was not "
-                            "started, and the assignment has failed. Create it again tomorrow",
+                            f"user {scope.user_id} has started {started} run(s) of the Claude "
+                            "Code coder today (UTC, in all workspaces), and "
+                            f"{MAX_CODER_PROCESS_RUNS_PER_DAY} is the most a day has (ADR-0026, "
+                            f"decision 8): the coder of {what} was not started, and the "
+                            "assignment has failed. Create it again tomorrow",
                         )
                     number = started + 1
                     append_record(
@@ -3768,10 +3773,13 @@ class SQLiteForgeStore:
         written: int = 0,
         refused: int = 0,
         deleted: int = 0,
+        outside: int = 0,
     ) -> None:
         """Record how a run of the Claude Code CLI ended
         (``forge.coder_process.ended``): one word, the CLI's version as it
-        said it, and counts. Changes no row. Never a path and never
+        said it, and counts (``outside``: how many names changed where the
+        CLI must not write, which ends the run as ``outside_write``).
+        Changes no row. Never a path and never
         anything the process printed: ``ended`` and ``version`` are stored
         only in the shape of a word and of a version."""
         if _ASSIGNMENT_ID.fullmatch(assignment_id) is None:
@@ -3798,6 +3806,7 @@ class SQLiteForgeStore:
                         "written": max(0, int(written)),
                         "refused": max(0, int(refused)),
                         "deleted": max(0, int(deleted)),
+                        "outside": max(0, int(outside)),
                     },
                 ),
                 self._clock(),
@@ -4271,13 +4280,14 @@ def _record_refusal(
 
 
 def _coder_runs(connection: Connection, scope: Scope, now: datetime) -> int:
-    """How many ``forge.coder_process.started`` records ``scope`` has on
-    the UTC day of ``now``. The audit log is append-only, so the count
-    can't be lowered by anything VANTHOR does."""
+    """How many ``forge.coder_process.started`` records the user of
+    ``scope`` has on the UTC day of ``now``, in every workspace. The audit
+    log is append-only, so the count can't be lowered by anything VANTHOR
+    does."""
     day = now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
     row = connection.execute(
         _SQL_CODER_RUNS,
-        (scope.user_id, scope.workspace_id, FORGE_CODER_STARTED, day.isoformat()),
+        (scope.user_id, FORGE_CODER_STARTED, day.isoformat()),
     ).fetchone()
     return int(row[0]) if row else 0
 

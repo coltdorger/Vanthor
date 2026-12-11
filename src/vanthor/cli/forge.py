@@ -715,16 +715,17 @@ def waiting(path: Path, scope: Scope) -> tuple[Waiting, ...]:
 
 def coder_note(path: Path, scope: Scope) -> tuple[str, ...]:
     """For ``vanthor status``: how many runs of the Claude Code coder this
-    workspace has started today, against the day's limit (ADR-0026,
-    section 10). A count, read without changing anything, and no line at
-    all for a workspace that never started one today."""
+    user has started today, in every workspace, against the day's limit
+    (ADR-0026, section 10). A count, read without changing anything, and
+    no line at all for a user who never started one today."""
     store = read_store(path)
     started = 0 if store is None else store.coder_process_runs_today(scope)
     if not started:
         return ()
     return (
         f"Claude Code as Forge's coder: {started} of {MAX_CODER_PROCESS_RUNS_PER_DAY} run(s) "
-        "of today (UTC) started. They run on a subscription, which no budget here meters",
+        f"of today (UTC) started by user {scope.user_id}, in all workspaces. They run on a "
+        "subscription, which no budget here meters",
     )
 
 
@@ -2012,7 +2013,7 @@ def _agent_line(role: str, agent: AgentRecord) -> str:
             "changed file passes the path rules of this repository. What it is shown is sent "
             "to Anthropic under the account the CLI is signed in to, with that account's "
             "data settings: a consumer subscription, not API terms. No budget here meters "
-            f"it: at most {MAX_CODER_PROCESS_RUNS_PER_DAY} runs a day"
+            f"it: at most {MAX_CODER_PROCESS_RUNS_PER_DAY} runs a day for a user"
         )
     tools = ", ".join(agent.config.tools) or "none"
     approved = ", ".join(agent.config.preapproved)

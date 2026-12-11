@@ -898,10 +898,20 @@ def test_only_one_module_calls_the_coder_bridge():
     assert importers == {"cli/forge_run.py"}
     runner = (SRC / "cli" / "forge_run.py").read_text(encoding="utf-8")
     used = set(re.findall(r"\bcoder_process\.(\w+)", runner)) - {"py"}
+    # With the review fixes of ADR-0026: the program as it was resolved
+    # once (L4), and the look at the real checkout before and after (M1).
     assert used == {
         "program_problem", "model_problem", "make_copy", "CopyRefused", "run", "compare",
         "Copy", "Found", "Result", "COMPLETED", "DEADLINE_SECONDS",
+        "resolve_program", "Program", "watch", "changed_outside", "Outside",
     }  # fmt: skip
+    # The process is started by the resolved path, with what the file was
+    # then, and the checkout is looked at again before anything is decided.
+    assert "cli.program.path,\n" in runner and "found=cli.program,\n" in runner
+    start = runner.index("coder_process.run(")
+    look = runner.index("coder_process.changed_outside(")
+    assert runner.index("coder_process.watch(") < start < look
+    assert look < runner.index("coder_process.compare(") < runner.index("store.record_write(")
     # One call starts the process, and it is handed the copy, never the checkout.
     assert runner.count("coder_process.run(") == 1 and runner.count("coder_process.make_copy(") == 1
 
@@ -929,6 +939,9 @@ def test_only_one_module_calls_the_coder_bridge():
             "    if False:\n        return Result(",
         ),
         ('ctypes.WinDLL("kernel32", use_last_error=True)', 'ctypes.CDLL("libc.so.6")'),
+        # The review fixes: the environment's constant, and no start
+        # without a job object where one is needed.
+        ("env=child_environment(environ),", "env={**child_environment(environ), **extra},"),
     ],
 )
 def test_the_coder_pin_catches_a_change_to_the_call(old, new):

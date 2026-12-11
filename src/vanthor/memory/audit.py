@@ -220,13 +220,14 @@ FORGE_FIX_QUEUED = "forge.fix.queued"
 # that is run by one process of the Claude Code CLI leaves two records.
 # ``forge.coder_process.started``, written under the store's write lock
 # before the process starts, in the write that counts the run against the
-# workspace's limit per UTC day: the assignment, the task and its run, the
+# user's limit per UTC day: the assignment, the task and its run, the
 # model's name, how many files and bytes were copied into the working
 # directory, and which run of the day it is. ``forge.coder_process.ended``:
 # one word for how it ended, the CLI's version as its init event said it,
 # the turns and token counts of its result event, how many files it changed,
-# how many of those were written and refused, and how many deletions were
-# ignored. Never a path, the prompt or anything the process printed.
+# how many of those were written and refused, how many deletions were
+# ignored, and how many names changed where the CLI must not write
+# (``ended`` is then ``outside_write``). Never a path, the prompt or anything the process printed.
 FORGE_CODER_STARTED = "forge.coder_process.started"
 FORGE_CODER_ENDED = "forge.coder_process.ended"
 # v0.8 slice 4: the assistant (ADR-0024, sections 14 and 19). A record

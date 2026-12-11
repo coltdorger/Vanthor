@@ -19,6 +19,39 @@ All notable changes to VANTHOR are documented here. The format follows
   Its key is removed from everything a run stores. `VANTHOR_MAX_OUTPUT_TOKENS` is one
   setting, as ADR-0023 and ADR-0024 (decision 42) both defined it.
 - The message for a provider name that is none now lists `bedrock` too.
+### Security (the Claude Code coder: fixes after the independent review, ADR-0026 B.6)
+
+- **A tripwire on the real checkout (M1).** Before the CLI starts, every file of the
+  checkout (by SHA-256) and what git runs or is configured by (`.git/config`, `HEAD`,
+  `hooks/`, `info/`) is recorded. After it ended, and before VANTHOR writes anything, it
+  is compared, with the run's own directory beside the copy. Any difference: nothing is
+  taken, the task fails for good, `forge.coder_process.ended` says `outside_write` with
+  a new count `outside`. **Not a confinement**: a read outside the copy and a write
+  anywhere else on the machine are still seen by nothing. ADR-0026, B.6.1, says so in
+  plain words, and B.6.2 proposes an operating-system boundary that is not built.
+- **Windows: nothing runnable in the CLI's directory (M2).** `.exe .com .dll .msi .scr
+  .lnk` at any depth and `.bat .cmd .ps1 .vbs .js` at the root of the copy are never
+  copied and never taken back.
+- **Windows: no start without a job object (M3).** The job is made before the process.
+  None, or a process that can't be put into it: `ended: no_job`, nothing taken.
+- **The init check reads more (L1)**: the copy as the only directory, no skill, no
+  command, only built-in plugins, telemetry off. Recorded again from Claude Code 2.1.345.
+- **The copy is below a private directory beside the data directory (L2)**, mode 0700,
+  not in the machine's temporary directory, and nothing starts below a `CLAUDE.md`,
+  `AGENTS.md` or `.mcp.json`.
+- **The daily limit is per user, over all workspaces (L3).**
+- **The program is resolved once (L4)** and started by its real path, and not if the
+  file changed since `prepare` (`program_changed`).
+- **Token counts from the CLI are cut to 0..10^9, and the `ended` record is written
+  whatever else fails (L5).**
+- **Changed: the output cap (L6)** is 8 MiB for one line and 256 MiB in all, was 4 MiB
+  in all. With `--verbose` every file the CLI reads is printed, and an ordinary run on
+  a larger repository would have burned one of the six runs. Nothing of it is kept.
+- **`DISABLE_TELEMETRY=1` is set for the child (L7)**, and SECURITY.md says that the CLI
+  writes into the real `~/.claude`.
+- **The runbook's check C1** has a second part the founder runs once, signed in: the
+  CLI is asked to read and to write outside its directory, and both must be refused.
+
 ### Added (Forge: Claude Code as the coder, ADR-0026, a sandbox experiment)
 
 - **The founder's decision of 2026-12-11** ("this claude code sub can be the forge"): the
@@ -44,7 +77,8 @@ All notable changes to VANTHOR are documented here. The format follows
 - **Its edits become a change set only through `record_write`**, with Forge's path rules
   and bounds. One refused path (outside the writable patterns, protected, a link, `.git`,
   not UTF-8, a file it was never shown) means nothing is kept. Deletions are ignored.
-- **At most 6 runs per workspace per UTC day**, counted under the write lock. Audit
+- **At most 6 runs per UTC day**, counted under the write lock (per user since the
+  review fixes below). Audit
   records `forge.coder_process.started` and `forge.coder_process.ended` (no path, no
   prompt, no output). `vanthor status` shows the day's count, and the usage ledger has
   the run under `claude_code` with its tokens and a cost of 0: the price table must name

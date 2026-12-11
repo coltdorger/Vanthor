@@ -104,8 +104,9 @@ MAX_WRITES = 400
 # word has no model provider: its coder's stage is run by one process of
 # the Claude Code CLI (``forge/coder_process.py``), and it runs nothing else.
 CODER_PROCESS_PROVIDER: Final = "claude_code"
-# How many runs of that process one workspace may start per UTC day
-# (founder decision of 2026-12-11, ADR-0026, decision 8). A subscription has
+# How many runs of that process one user may start per UTC day, counted
+# over all of the user's workspaces (founder decision of 2026-12-11,
+# ADR-0026, decision 8, and "Review fixes", L3). A subscription has
 # no price per token, so the budgets can't meter it: this count is the
 # limit that bites. One assignment is one coder's run and at most three fix
 # rounds, so 6 is one whole assignment and the start of a second. Counted
@@ -384,7 +385,7 @@ RefusalReason = Literal[
     # An agent that names the Claude Code CLI was given a task that is not
     # a coder's stage: it has no model, and runs nothing else.
     "coder_process_only",
-    # The workspace has started its runs of the CLI for this UTC day.
+    # The user has started their runs of the CLI for this UTC day.
     "coder_process_limit",
 ]
 ROLES: Final[tuple[str, ...]] = ("planner", "coder", "reviewer")

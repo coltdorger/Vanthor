@@ -796,11 +796,12 @@ coder's stage can be run by your own Claude Code CLI on your subscription instea
 model provider ([ADR-0026](docs/decisions/0026-claude-code-coder-bridge.md)). Set
 `VANTHOR_CLAUDE_CODE_PATH` to the absolute path of the program, create an agent with
 `vanthor agents create NAME --provider claude_code --model MODEL`, and name it as an
-assignment's `--coder`. VANTHOR then starts the CLI headless in a temporary **copy** of the
+assignment's `--coder`. VANTHOR then starts the CLI headless in a **copy** of the
 checkout, with edit tools only and none of VANTHOR's variables, and takes back what it
 changed through the same path rules as any write. The gates are the same. It works for
 the sandbox repository only, at most 6 runs a day, and your code is sent to Anthropic under
-your consumer account. VANTHOR does not sandbox the CLI, and **no signed-in CLI has run
+your consumer account. VANTHOR does not sandbox the CLI (it only notices, afterwards, a
+write into the real checkout, and then keeps nothing), and **no signed-in CLI has run
 this yet**: the steps are in
 [the runbook](docs/runbooks/forge-with-claude-code.md#claude-code-as-the-coder).
 

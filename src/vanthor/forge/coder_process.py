@@ -23,14 +23,20 @@ quietly:
   API key can be on it: they are not on the list, and a name that looks
   like one is refused even if it were. This module does not read
   ``os.environ``: the caller hands the environment in.
-* **A working directory of its own** (:func:`make_copy`): a fresh temporary
-  directory holding a copy of what the coder's ``repo_read`` could read,
-  without ``.git`` and without the files Claude Code treats as
-  instructions. Never the checkout.
-* **Bounded.** One deadline for the whole process, a cap on what is read
-  from stdout and on what is kept of stderr, and the child and whatever it
+* **A working directory of its own** (:func:`make_copy`): a fresh directory
+  below one only this account may enter, holding a copy of what the
+  coder's ``repo_read`` could read, without ``.git``, without the files
+  Claude Code treats as instructions and without anything Windows would
+  run by its name. Never the checkout.
+* **Bounded.** One deadline for the whole process, a cap on one line and on
+  all of stdout, nothing kept of stderr, and the child and whatever it
   started can always be ended (a process group on POSIX, a job object on
-  Windows).
+  Windows, and without a job object nothing is started there).
+* **A tripwire, not a wall** (:func:`watch`, :func:`changed_outside`): the
+  real checkout and the parts of its ``.git`` that run or configure
+  something are hashed before the process and again after it. A
+  difference means the CLI's confinement did not hold, and the caller
+  takes nothing. It sees a write after it happened, in those places only.
 * **Called by one module**: ``cli/forge_run.py``. The runtime, the gateway,
   every tool and ``agents/`` name nothing of this file.
 
@@ -52,7 +58,9 @@ CLI update shows here, on every run.
 **It is a process boundary, not a confinement.** The child runs under the same
 operating-system account. What keeps its file tools in the working
 directory is the CLI's own ``--restricted`` mode, which is the CLI's
-promise and not VANTHOR's. See ADR-0026, "What could go wrong", and
+promise and not VANTHOR's. The tripwire notices a broken promise in the
+checkout. It does not notice a file that was read, or one written
+anywhere else. See ADR-0026, "Review fixes" and "What could go wrong", and
 SECURITY.md.
 """
 
@@ -66,6 +74,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess  # the second recorded exception to the no-subprocess rule (ADR-0026)
 import sys
 import tempfile
@@ -130,14 +139,38 @@ _VERSION = re.compile(r"(\d{1,6})\.(\d{1,6})\.(\d{1,6})")
 # ---------------------------------------------------------------- bounds
 # One deadline for the whole process.
 DEADLINE_SECONDS = 900.0
-MAX_STDOUT_BYTES = 4 * 1024 * 1024
+# With ``--verbose`` the CLI prints every tool result, so every file it
+# reads comes back on stdout: 40 turns on a copy of up to 20 MB pass 4 MiB
+# (ADR-0015's figure, for a CLI with no tool) on an ordinary run, and each
+# such end would cost one of the day's six runs. Nothing of stdout is kept
+# but the result event, so what needs a bound is memory, which is one
+# line's. The total is a guard against a process that prints for ever, and
+# the deadline is the other one (ADR-0026, "Review fixes", L6).
+MAX_LINE_BYTES = 8 * 1024 * 1024
+MAX_STDOUT_BYTES = 256 * 1024 * 1024
 MAX_STDERR_BYTES = 64 * 1024
+# What a count from the CLI's result event is cut to: a number a process
+# printed is not written into a ledger as it came.
+MAX_COUNT = 10**9
 # How much of the checkout is copied, or the stage is refused before
 # anything starts.
 MAX_COPY_FILES = 2_000
 MAX_COPY_BYTES = 20_000_000
 # How many names of a tree are looked at, in the checkout or in the copy.
 MAX_WALK_ENTRIES = 50_000
+# The tripwire (:func:`watch`) looks at every name of the checkout, also
+# the ones no coder may read, so its bound is wider. Past it nothing is
+# started: a tree that is watched in part is not watched. Up to this many
+# bytes are hashed, in the order of the walk, and a file after that is
+# compared by its size and its time of change.
+MAX_WATCH_ENTRIES = 200_000
+MAX_WATCH_HASH_BYTES = 256 * 1024 * 1024
+# What of ``.git`` the tripwire reads: what git runs (hooks) and what tells
+# git what to run or where to send (config, info/attributes), and HEAD.
+# Not the index and not the objects: `git status` in another window, or an
+# editor with a git panel, rewrites the index, and a tripwire that goes off
+# by itself costs a run of the day and teaches a person to ignore it.
+WATCHED_GIT = frozenset({"config", "head", "hooks", "info"})
 # How long a group is given after "terminate" before "kill".
 TERMINATE_GRACE_SECONDS = 1.0
 # How often the caller's reasons to stop are asked while the child runs.
@@ -153,6 +186,25 @@ _CREATE_NEW_PROCESS_GROUP = 0x00000200
 # Claude Code treats as instructions and configuration. They are written by
 # whoever wrote the repository. ``.git`` is left out before these.
 NEVER_COPIED = frozenset({"claude.md", "claude.local.md", "agents.md", ".claude", ".mcp.json"})
+# The same files in a directory **above** the working directory: Claude
+# Code looks for instructions upwards from where it runs. One of them
+# there, and nothing is started. ``.claude`` is not in this set: the
+# account's own one is in its home directory, which may be above.
+NEVER_ABOVE = frozenset({"claude.md", "claude.local.md", "agents.md", ".mcp.json"})
+# Files Windows runs, or loads into a program, when it is asked for a bare
+# name, and it looks in the current directory before ``PATH``. The CLI's
+# current directory is the root of the copy, so a ``git.exe`` or ``rg.cmd``
+# there could be started in place of the real one by whatever the CLI
+# starts. Never copied and never taken back, by extension, in any case, on
+# every platform (ADR-0026, "Review fixes", M2):
+# * binaries and shortcuts, at any depth: no coder writes one as text;
+# * scripts too, at the root of the copy only. At any depth this would
+#   take every JavaScript and PowerShell repository away from the coder,
+#   and Windows does not search a subdirectory of the current one.
+NEVER_ANYWHERE = frozenset({".exe", ".com", ".dll", ".msi", ".scr", ".lnk"})
+NEVER_AT_ROOT = NEVER_ANYWHERE | {".bat", ".cmd", ".ps1", ".vbs", ".js"}
+# The one directory of a run's own directory: the CLI's current directory.
+COPY_NAME = "repo"
 
 # ---------------------------------------------------------------- the environment
 # What the child may be told about the machine. Names only: a value is
@@ -185,6 +237,13 @@ _WINDOWS_ENV = (
     "USERNAME",
     "CLAUDE_CONFIG_DIR",
 )
+# Set for every run, whatever the caller's environment says. The CLI sends
+# usage telemetry unless it is told not to, and a coder's run is no
+# reason to send more than the model call itself. Checked on Claude Code
+# 2.1.345 (2026-12-11): with this variable the init event says
+# ``"analytics_disabled": true``, without it ``false``, and the init check
+# reads that field (ADR-0026, "Review fixes", L7).
+_ALWAYS_SET = (("DISABLE_TELEMETRY", "1"),)
 # Never passed, whatever a list above says: the harness's own configuration,
 # every credential of a model provider (with an API key in its environment
 # the CLI may bill that key per token instead of using the subscription),
@@ -212,16 +271,48 @@ class CopyRefused(Exception):
 
 @dataclass
 class Copy:
-    """The working directory of one run: where it is, and what was put
-    there (each path with the SHA-256 of its bytes)."""
+    """The working directory of one run: where it is, the directory of the
+    run that holds it and nothing else, and what was put there (each path
+    with the SHA-256 of its bytes)."""
 
     root: Path
+    holder: Path
     manifest: dict[str, str] = field(default_factory=dict)
     total_bytes: int = 0
 
     def remove(self) -> None:
         """Remove the directory this module made, and only that one."""
-        shutil.rmtree(self.root, ignore_errors=True)
+        shutil.rmtree(self.holder, ignore_errors=True)
+
+
+@dataclass(frozen=True)
+class Program:
+    """The CLI's program as it was found when the stage was prepared: its
+    real path (no link left in it), and what the file was then."""
+
+    path: str
+    identity: tuple[int, int, int, int]
+
+
+@dataclass(frozen=True)
+class Watched:
+    """What :func:`watch` saw of a checkout: one text per name."""
+
+    states: dict[str, str]
+
+
+@dataclass(frozen=True)
+class Outside:
+    """What changed where the CLI must not write, as counts: names of the
+    checkout's working tree, names of its ``.git``, and names beside the
+    working directory in the run's own directory."""
+
+    tree: int = 0
+    git: int = 0
+    beside: int = 0
+
+    def __bool__(self) -> bool:
+        return bool(self.tree or self.git or self.beside)
 
 
 @dataclass(frozen=True)
@@ -281,6 +372,7 @@ def child_environment(environ: Mapping[str, str], *, windows: bool | None = None
         value = lookup.get(name.upper() if on_windows else name)
         if value:
             passed[name] = value
+    passed.update(_ALWAYS_SET)
     return passed
 
 
@@ -312,6 +404,8 @@ def program_problem(
         return "does not exist"
     if not os.path.isfile(real):
         return "is not a file"
+    if on_windows and not real.lower().endswith(".exe"):
+        return "is a link to a file that is not an .exe"
     if not on_windows and not os.access(real, os.X_OK):
         return "is not a program this account may run"
     for directory in apart_from:
@@ -324,6 +418,43 @@ def program_problem(
         ):
             return "is inside a directory VANTHOR writes to or a model's files are in"
     return None
+
+
+def _identity(path: str) -> tuple[int, int, int, int] | None:
+    try:
+        status = os.stat(path, follow_symlinks=False)
+    except (OSError, ValueError):
+        return None
+    if not stat.S_ISREG(status.st_mode):
+        return None
+    return (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns)
+
+
+def resolve_program(program: str) -> Program | None:
+    """The real path of ``program``, resolved **once**, with what the file
+    is now, or None when there is no such file. The process is started by
+    this path and by no other spelling: a link that is turned to another
+    file after :func:`program_problem` was asked is not followed again."""
+    try:
+        real = os.path.realpath(program, strict=True)
+    except (OSError, ValueError):
+        return None
+    identity = _identity(real)
+    return None if identity is None else Program(path=real, identity=identity)
+
+
+def program_changed(found: Program) -> bool:
+    """Whether the file at ``found.path`` is no longer the file that was
+    resolved: a part of the path is a link now, or it is another file, or
+    it was written to. Asked just before the process is started. It
+    narrows the moment in which the program can be swapped. It does not
+    close it: the operating system opens the path once more."""
+    try:
+        if os.path.realpath(found.path, strict=True) != found.path:
+            return True
+    except (OSError, ValueError):
+        return True
+    return _identity(found.path) != found.identity
 
 
 def model_problem(model: str | None) -> str | None:
@@ -352,12 +483,16 @@ def version_problem(version: str) -> str | None:
 
 
 # ================================================================ walking a tree
-def _each(root: Path, enter: Callable[[str, str], bool]) -> Iterator[tuple[str, str]]:
+def _each(
+    root: Path, enter: Callable[[str, str], bool], *, limit: int | None = None
+) -> Iterator[tuple[str, str]]:
     """Every name below ``root`` that ``enter`` takes, as (path with ``/``,
     kind), never following a link. ``kind`` is ``file``, ``dir`` or
     ``other`` (a link, a junction, a FIFO, a device). ``enter`` is asked
     about every name that is met, and a directory it does not take is not
-    gone into. Raises :class:`CopyRefused` past :data:`MAX_WALK_ENTRIES`."""
+    gone into. Raises :class:`CopyRefused` past ``limit`` names
+    (:data:`MAX_WALK_ENTRIES` where none is given)."""
+    limit = MAX_WALK_ENTRIES if limit is None else limit
     seen = 0
     pending: list[str] = [""]
     while pending:
@@ -370,9 +505,9 @@ def _each(root: Path, enter: Callable[[str, str], bool]) -> Iterator[tuple[str, 
             continue
         for entry in found:
             seen += 1
-            if seen > MAX_WALK_ENTRIES:
+            if seen > limit:
                 raise CopyRefused(
-                    "bound", f"the tree has more than {MAX_WALK_ENTRIES} names: it is not walked"
+                    "bound", f"the tree has more than {limit} names: it is not walked"
                 )
             path = f"{relative}/{entry.name}" if relative else entry.name
             try:
@@ -399,36 +534,134 @@ def _sha256(data: bytes) -> str:
 
 
 # ================================================================ the copy
-def make_copy(approval: Approval, *, apart_from: Sequence[Path] = ()) -> Copy:
+def runs_by_name(path: str) -> bool:
+    """Whether the file ``path`` (relative, with ``/``) is one Windows
+    could run or load by its bare name from where the CLI runs:
+    :data:`NEVER_ANYWHERE` at any depth, :data:`NEVER_AT_ROOT` at the
+    root. By the extension, in any case."""
+    name = path.rsplit("/", 1)[-1].casefold().rstrip(" .")
+    dot = name.rfind(".")
+    extension = name[dot:] if dot >= 0 else ""
+    return extension in (NEVER_ANYWHERE if "/" in path else NEVER_AT_ROOT)
+
+
+def _private_directory(under: Path) -> Path:
+    """``under``, made if it is not there, as a directory only this
+    account can enter: its real path. Raises :class:`CopyRefused` when it
+    is something else. On POSIX that is checked (the owner, and no bit for
+    a group or for others). On Windows a directory takes the access list
+    of the one it is made in, and this module reads no access list."""
+    refused = CopyRefused(
+        "invalid",
+        f"{under} is not a directory that only this account can enter: no working "
+        "directory of the Claude Code coder is made there. Remove it, and it is made again",
+    )
+    try:
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(under, 0o700)
+        status = os.lstat(under)
+    except (OSError, ValueError):
+        raise refused from None
+    if not stat.S_ISDIR(status.st_mode):
+        raise refused
+    if hasattr(os, "geteuid") and (
+        status.st_uid != os.geteuid() or stat.S_IMODE(status.st_mode) & 0o077
+    ):
+        raise refused
+    return Path(os.path.realpath(under))
+
+
+def _instructions_above(root: Path) -> str | None:
+    """The first directory above ``root`` that holds one of
+    :data:`NEVER_ABOVE`, as ``directory/name``, or None."""
+    for directory in root.parents:
+        try:
+            with os.scandir(directory) as entries:
+                names = sorted(entry.name for entry in entries)
+        except OSError:
+            continue
+        for name in names:
+            if name.casefold() in NEVER_ABOVE:
+                return str(directory / name)
+    return None
+
+
+def make_copy(approval: Approval, *, under: Path, apart_from: Sequence[Path] = ()) -> Copy:
     """A fresh working directory holding a copy of every file of the
     approved checkout that the coder's ``repo_read`` may read.
 
-    Read through :mod:`vanthor.forge.files` (no link followed, regular
-    files with one name only) and asked of
+    **Where.** ``under`` is a directory of this account's (the caller
+    names one beside VANTHOR's data directory). It is made with mode 0700
+    if it is missing and refused if it is anyone else's or open to anyone
+    else. Each run gets a fresh directory in it, and the working directory
+    is the one directory in that. So no other account can put a file
+    above the CLI's working directory, which the machine's temporary
+    directory can't promise, and a file the CLI writes beside its working
+    directory is in a place where nothing else is (:func:`changed_outside`).
+    Nothing is started when a directory above holds one of
+    :data:`NEVER_ABOVE`.
+
+    **What.** Read through :mod:`vanthor.forge.files` (no link followed,
+    regular files with one name only) and asked of
     :func:`~vanthor.memory.forge.read_refusal` first. Left out, always:
     ``.git`` at any depth, the unreadable list, whatever is not a plain
     file or directory, a name a path may not be spelled with, a file over
-    the size a tool reads, and :data:`NEVER_COPIED` at any depth. Raises
-    :class:`CopyRefused` when the copy would be larger than its bounds, or
-    when the directory can't be made outside ``apart_from``. Nothing is
-    left behind then.
+    the size a tool reads, :data:`NEVER_COPIED` at any depth, and what
+    :func:`runs_by_name`. Raises :class:`CopyRefused` when the copy would
+    be larger than its bounds, or when the directory can't be made as
+    said, outside ``apart_from``. Nothing of the run is left behind then.
     """
     checkout = Path(approval.checkout)
-    root = Path(os.path.realpath(tempfile.mkdtemp(prefix="vanthor-coder-")))
-    copy = Copy(root=root)
+    apart = CopyRefused(
+        "invalid",
+        f"{under} is inside the checkout or VANTHOR's data directory, or holds one of "
+        "them: no working directory is made there",
+    )
+
+    def not_apart(directory: Path) -> bool:
+        inner = PurePath(os.path.realpath(directory))
+        for other in (checkout, *apart_from):
+            outer = PurePath(os.path.realpath(other))
+            if is_within(inner, outer) or is_within(outer, inner):
+                return True
+        return False
+
+    # Asked before anything is made, so that nothing is made in a checkout,
+    # and again of the directory that was made.
+    if not_apart(under):
+        raise apart
+    base = _private_directory(under)
     try:
-        for directory in (checkout, *apart_from):
-            outer = PurePath(os.path.realpath(directory))
-            if is_within(PurePath(root), outer) or is_within(outer, PurePath(root)):
-                raise CopyRefused(
-                    "invalid",
-                    "the temporary directory of this machine is inside the checkout or "
-                    "VANTHOR's data directory: no working directory is made there",
-                )
+        holder = Path(os.path.realpath(tempfile.mkdtemp(prefix="run-", dir=base)))
+    except (OSError, ValueError):
+        raise CopyRefused(
+            "write_failed", "the working directory of the run could not be made"
+        ) from None
+    root = holder / COPY_NAME
+    copy = Copy(root=root, holder=holder)
+    try:
+        try:
+            os.mkdir(root, 0o700)
+        except OSError:
+            raise CopyRefused(
+                "write_failed", "the working directory of the run could not be made"
+            ) from None
+        if not_apart(root):
+            raise apart
+        above = _instructions_above(root)
+        if above is not None:
+            raise CopyRefused(
+                "invalid",
+                f"{above} is above the working directory of the run, and Claude Code reads "
+                "such a file as instructions wherever it is started below it: move it, or "
+                "move VANTHOR's data directory",
+            )
 
         def enter(path: str, kind: str) -> bool:
             name = path.rsplit("/", 1)[-1].casefold()
             if name == ".git" or name in NEVER_COPIED or kind == "other":
+                return False
+            if kind == "file" and runs_by_name(path):
                 return False
             if why_not_path(path) is not None or read_refusal(approval, path) is not None:
                 return False
@@ -485,7 +718,8 @@ def compare(copy: Copy) -> Found:
 
     A file that is new or holds other bytes is a candidate. Anything that
     is not a plain file or directory (a link the child made), a ``.git``
-    part, one of :data:`NEVER_COPIED`, a name a path is not spelled with
+    part, one of :data:`NEVER_COPIED`, a file that :func:`runs_by_name`,
+    a name a path is not spelled with
     and a file that can't be read as a tool reads one are each a refusal:
     the caller then takes nothing. Every file is read through
     :mod:`vanthor.forge.files`, so no link is followed on the way.
@@ -502,7 +736,8 @@ def compare(copy: Copy) -> Found:
             refused.append((path, "link"))
         elif why_not_path(path) is not None:
             refused.append((path, "path"))
-        elif name in NEVER_COPIED:
+        elif name in NEVER_COPIED or (kind == "file" and runs_by_name(path)):
+            # Never copied, so it is new: the CLI made it.
             refused.append((path, "protected"))
         else:
             return True
@@ -529,6 +764,132 @@ def compare(copy: Copy) -> Found:
     # In the order of the paths, whatever order the tree was walked in.
     candidates.sort(key=lambda candidate: candidate.path)
     return Found(candidates=tuple(candidates), refused=tuple(refused), deleted=deleted)
+
+
+# ================================================================ the tripwire
+def _file_state(path: Path, budget: list[int]) -> str:
+    """What a regular file is, as one text: the SHA-256 of its bytes while
+    ``budget`` (bytes still hashed) lasts, its size and time of change
+    after that. No link is followed. A file that can't be read is the
+    same text both times it is asked about."""
+    try:
+        status = os.lstat(path)
+        if status.st_size > budget[0]:
+            return f"file~{status.st_size}:{status.st_mtime_ns}"
+        descriptor = os.open(
+            path,
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0),
+        )
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                return "other"
+            digest = hashlib.sha256()
+            while True:
+                chunk = os.read(descriptor, _READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                budget[0] -= len(chunk)
+                digest.update(chunk)
+        finally:
+            os.close(descriptor)
+        return f"file:{digest.hexdigest()}"
+    except (OSError, ValueError):
+        return "file?"
+
+
+def _link_state(path: Path) -> str:
+    try:
+        return f"other:{os.readlink(path)}"
+    except (OSError, ValueError):
+        return "other"
+
+
+def watch(checkout: Path) -> Watched:
+    """What the real checkout holds now, name by name, so that a second
+    look can tell whether anything changed there (ADR-0026, "Review
+    fixes", M1).
+
+    **The working tree**: every name outside ``.git``, also the ones no
+    coder may read and the ones git ignores, each as what it is (a
+    directory, a link with where it points, a file with the hash of its
+    bytes). **Of ``.git``**: :data:`WATCHED_GIT`, with everything below
+    ``hooks`` and ``info`` (or the file itself, where ``.git`` is a file
+    that points elsewhere). No link is followed. Raises
+    :class:`CopyRefused` for a tree of more than
+    :data:`MAX_WATCH_ENTRIES` names.
+    """
+    states: dict[str, str] = {}
+    budget = [MAX_WATCH_HASH_BYTES]
+    seen = [0]
+
+    def look(root: Path, prefix: str, enter: Callable[[str, str], bool]) -> None:
+        for path, kind in _each(root, enter, limit=MAX_WATCH_ENTRIES):
+            seen[0] += 1
+            if seen[0] > MAX_WATCH_ENTRIES:
+                raise CopyRefused(
+                    "bound", f"the tree has more than {MAX_WATCH_ENTRIES} names: it is not walked"
+                )
+            target = root.joinpath(*path.split("/"))
+            if kind == "dir":
+                states[prefix + path] = "dir"
+            elif kind == "file":
+                states[prefix + path] = _file_state(target, budget)
+            else:
+                states[prefix + path] = _link_state(target)
+
+    def outside_git(path: str, _kind: str) -> bool:
+        return path.casefold() != ".git"
+
+    def of_git(path: str, _kind: str) -> bool:
+        return path.split("/", 1)[0].casefold() in WATCHED_GIT
+
+    try:
+        look(checkout, "", outside_git)
+        git = checkout / ".git"
+        status = os.lstat(git)
+        if stat.S_ISDIR(status.st_mode):
+            look(git, ".git/", of_git)
+        elif stat.S_ISREG(status.st_mode):
+            states[".git"] = _file_state(git, budget)
+        else:
+            states[".git"] = _link_state(git)
+    except FileNotFoundError:
+        states[".git"] = "absent"
+    except OSError:
+        states[".git"] = "file?"
+    return Watched(states=states)
+
+
+def changed_outside(copy: Copy, checkout: Path, before: Watched) -> Outside:
+    """What changed, since ``before`` was taken, where the CLI must not
+    write: in the real checkout, in the watched parts of its ``.git``, and
+    beside the working directory (a ``../name`` from there). Asked after
+    the process has ended and **before VANTHOR writes anything itself**.
+    Anything at all, and the caller takes nothing of the run.
+
+    What it can't see: a file that was only read, and a write anywhere
+    else on the machine. A tripwire where a break-out would do the most
+    lasting harm, not a confinement."""
+    try:
+        after = watch(checkout).states
+    except CopyRefused:
+        # The tree grew past what is walked while the CLI ran.
+        return Outside(tree=1)
+    differing = [
+        name
+        for name in before.states.keys() | after.keys()
+        if before.states.get(name) != after.get(name)
+    ]
+    git = sum(1 for name in differing if name.casefold().split("/", 1)[0] == ".git")
+    try:
+        with os.scandir(copy.holder) as entries:
+            beside = sum(1 for entry in entries if entry.name != COPY_NAME)
+    except OSError:
+        beside = 1
+    return Outside(tree=len(differing) - git, git=git, beside=beside)
 
 
 # ================================================================ the job object
@@ -558,26 +919,38 @@ _JOB_KILL_ON_CLOSE = 0x00002000
 _JOB_EXTENDED_LIMITS = 9
 
 
-def _new_job(handle: int) -> Any | None:  # pragma: no cover - Windows only
-    """A job object that ends its members when it is closed, with the
-    process behind ``handle`` in it, or None when Windows refused one
-    (ADR-0026, decision 12). Whatever the process starts from then on is a
-    member too. A child it started in the instant before it was assigned
-    is not: the CLI has no tool that starts one."""
+def _needs_job() -> bool:
+    """Whether a process is started only inside a job object: on Windows,
+    where there is no process group to end."""
+    return sys.platform == "win32"
+
+
+def _kernel32() -> Any:  # pragma: no cover - Windows only
+    if sys.platform != "win32":
+        raise OSError("there is no kernel32 here")
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+    kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p)
+    kernel32.SetInformationJobObject.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    )
+    kernel32.AssignProcessToJobObject.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+    kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    return kernel32
+
+
+def _create_job() -> Any | None:  # pragma: no cover - Windows only
+    """A job object that ends its members when it is closed, with nobody
+    in it yet, or None when Windows refused one (ADR-0026, decision 12).
+    Made **before** the process: without a job nothing is started
+    ("Review fixes", M3)."""
     if sys.platform != "win32":
         return None
     try:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
-        kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p)
-        kernel32.SetInformationJobObject.argtypes = (
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-        )
-        kernel32.AssignProcessToJobObject.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
-        kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+        kernel32 = _kernel32()
         job = kernel32.CreateJobObjectW(None, None)
         if not job:
             return None
@@ -585,7 +958,7 @@ def _new_job(handle: int) -> Any | None:  # pragma: no cover - Windows only
         limits.LimitFlags = _JOB_KILL_ON_CLOSE
         if not kernel32.SetInformationJobObject(
             job, _JOB_EXTENDED_LIMITS, ctypes.byref(limits), ctypes.sizeof(limits)
-        ) or not kernel32.AssignProcessToJobObject(job, handle):
+        ):
             kernel32.CloseHandle(job)
             return None
         return job
@@ -593,14 +966,25 @@ def _new_job(handle: int) -> Any | None:  # pragma: no cover - Windows only
         return None
 
 
+def _assign_job(job: Any, handle: int) -> bool:  # pragma: no cover - Windows only
+    """Put the process behind ``handle`` into ``job``, and say whether
+    Windows did. Whatever the process starts from then on is a member
+    too. A child it started in the instant before it was assigned is not:
+    the CLI has no tool that starts one."""
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(_kernel32().AssignProcessToJobObject(job, handle))
+    except (OSError, AttributeError, ValueError):
+        return False
+
+
 def _close_job(job: Any) -> None:  # pragma: no cover - Windows only
     """Close the job object: Windows then ends every process in it."""
     if sys.platform != "win32":
         return
     with contextlib.suppress(OSError, AttributeError, ValueError):
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
-        kernel32.CloseHandle(job)
+        _kernel32().CloseHandle(job)
 
 
 # ================================================================ one process
@@ -610,6 +994,8 @@ class _Reading:
     process. Written by the threads, read by :func:`run` after they ended
     or under ``lock``."""
 
+    # The working directory the process was started in.
+    root: str = ""
     lock: threading.Lock = field(default_factory=threading.Lock)
     stop: threading.Event = field(default_factory=threading.Event)
     ended: Ended = ""
@@ -627,11 +1013,28 @@ class _Reading:
         self.stop.set()
 
 
-def _init_problem(event: dict[str, Any]) -> tuple[Ended, str] | None:
+def _same_directory(said: object, root: str) -> bool:
+    if not isinstance(said, str) or not said or "\x00" in said:
+        return False
+    try:
+        return os.path.normcase(os.path.realpath(said)) == os.path.normcase(root)
+    except (OSError, ValueError):
+        return False
+
+
+def _init_problem(event: dict[str, Any], root: str) -> tuple[Ended, str] | None:
     """Why a process whose ``system/init`` event is ``event`` is ended at
     once, or None: it has exactly the five tools, no MCP server, the
-    permission mode that was asked for and no API key, and it is a version
-    the check was repeated against."""
+    permission mode that was asked for and no API key, it works in
+    ``root`` and in no other directory, it loaded no skill, no command and
+    no plugin that is not built into the CLI, its telemetry is off, and it
+    is a version the check was repeated against.
+
+    The fields are the ones Claude Code 2.1.345 printed on 2026-12-11 for
+    the bridge's command line (ADR-0026, "Review fixes", L1): ``cwd``,
+    ``original_cwd``, ``additional_directories``, ``skills``,
+    ``slash_commands``, ``plugins`` (each with ``name``, ``path`` and
+    ``source``) and ``analytics_disabled``."""
     tools = event.get("tools")
     if (
         not isinstance(tools, list)
@@ -649,6 +1052,24 @@ def _init_problem(event: dict[str, Any]) -> tuple[Ended, str] | None:
             "the CLI's process would use an API key, which is billed per token: only its "
             "own saved login is used",
         )
+    if not _same_directory(event.get("cwd"), root) or (
+        "original_cwd" in event and not _same_directory(event["original_cwd"], root)
+    ):
+        return "unexpected", "the CLI's process does not work in the copy it was started in"
+    if event.get("additional_directories") not in (None, []):
+        return "unexpected", "the CLI's process may work in a second directory"
+    if event.get("skills") != [] or event.get("slash_commands") != []:
+        return "unexpected", "the CLI's process loaded a skill or a command"
+    plugins = event.get("plugins")
+    if not isinstance(plugins, list) or not all(
+        isinstance(plugin, dict)
+        and plugin.get("path") == "builtin"
+        and ("source" not in plugin or str(plugin["source"]).endswith("@builtin"))
+        for plugin in plugins
+    ):
+        return "unexpected", "the CLI's process loaded a plugin that is not built into it"
+    if event.get("analytics_disabled", True) is not True:
+        return "unexpected", "the CLI's process has its telemetry on"
     version = event.get("claude_code_version")
     problem = version_problem(version if isinstance(version, str) else "")
     if problem is not None:
@@ -673,7 +1094,7 @@ def _take(reading: _Reading, line: bytes) -> None:
         if reading.initialised:
             reading.end("unexpected", "the CLI started a second session")
             return
-        problem = _init_problem(event)
+        problem = _init_problem(event, reading.root)
         if problem is not None:
             reading.end(*problem)
             return
@@ -717,6 +1138,12 @@ def _pump_stdout(stream: IO[bytes], reading: _Reading) -> None:
             *lines, pending = pending.split(b"\n")
             for line in lines:
                 _take(reading, line)
+            if len(pending) > MAX_LINE_BYTES:
+                reading.end(
+                    "too_much_output",
+                    f"the CLI printed one line of more than {MAX_LINE_BYTES} bytes: it was ended",
+                )
+                pending = b""
     except (OSError, ValueError):
         pass
     if pending and not reading.ended:
@@ -764,8 +1191,8 @@ def _end_tree(proc: subprocess.Popen[bytes], job: Any | None, *, polite: bool) -
 
     POSIX: the child leads its own process group, which is told to
     terminate (``polite``), given a moment, and killed, before the child is
-    collected. Windows: closing the job object ends every member. Without
-    a job object (Windows refused one) only the CLI's own process is ended.
+    collected. Windows: closing the job object ends every member, and
+    there is always one there (:func:`run` starts nothing without it).
     """
     if hasattr(os, "killpg") and job is None:
         if polite and not _exited(proc):
@@ -798,7 +1225,14 @@ def _close_pipes(proc: subprocess.Popen[bytes], threads: Sequence[threading.Thre
 
 
 def _count(value: object) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+    """A count the CLI printed, as a number from 0 to :data:`MAX_COUNT`."""
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        return 0
+    return min(value, MAX_COUNT)
+
+
+def _no_job(detail: str) -> Result:
+    return Result(ended="no_job", detail=detail)
 
 
 def run(
@@ -808,10 +1242,17 @@ def run(
     copy: Copy,
     environ: Mapping[str, str],
     *,
+    found: Program | None = None,
     should_stop: Callable[[], str | None] = lambda: None,
     deadline_seconds: float | None = None,
 ) -> Result:
     """Run the CLI once, headless, in ``copy``, and say how it ended.
+
+    ``program`` is the path that is started, as it is. ``found`` is what
+    :func:`resolve_program` said of it when the stage was prepared: with
+    it, nothing is started when the file is no longer that file. On
+    Windows nothing is started without a job object, and a process that
+    can't be put into it is ended at once (``no_job``).
 
     ``prompt`` is written to the child's stdin. ``should_stop`` is asked
     about once a second while the child runs: any answer ends the process
@@ -823,6 +1264,18 @@ def run(
     """
     if model_problem(model) is not None:
         return Result(ended="not_started", detail="the model's name is not a plain name")
+    if found is not None and (found.path != program or program_changed(found)):
+        return Result(
+            ended="program_changed",
+            detail="the Claude Code CLI's program is not the file it was when the stage was "
+            "prepared: it was not started",
+        )
+    job = _create_job() if _needs_job() else None
+    if _needs_job() and job is None:
+        return _no_job(
+            "Windows gave no job object, and without one what the CLI starts could not be "
+            "ended: it was not started"
+        )
     try:
         proc = subprocess.Popen(  # noqa: S603 - argv of constants and a checked name, no shell (ADR-0026)
             [program, *FLAGS, "--model", model],
@@ -838,12 +1291,25 @@ def run(
             creationflags=_CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
         )
     except (OSError, ValueError) as exc:
+        if job is not None:
+            _close_job(job)
         return Result(
             ended="not_started",
             detail=f"the Claude Code CLI could not be started ({type(exc).__name__})",
         )
-    job = _new_job(int(getattr(proc, "_handle", 0))) if sys.platform == "win32" else None
-    reading = _Reading()
+    if job is not None and not _assign_job(job, int(getattr(proc, "_handle", 0))):
+        # Fail closed: a process outside the job could leave something
+        # running. It has read nothing yet (its stdin was not written).
+        _end_tree(proc, job, polite=False)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    stream.close()
+        return _no_job(
+            "the CLI's process could not be put into its job object: it was ended at once, "
+            "before it was given anything"
+        )
+    reading = _Reading(root=str(copy.root))
     limit = DEADLINE_SECONDS if deadline_seconds is None else deadline_seconds
     threads: list[threading.Thread] = []
     for target, arguments in (
@@ -890,9 +1356,11 @@ def run(
         version=version,
         model=model_said,
         turns=_count(result.get("num_turns")) if isinstance(result, dict) else 0,
-        input_tokens=_count(usage.get("input_tokens"))
-        + _count(usage.get("cache_creation_input_tokens"))
-        + _count(usage.get("cache_read_input_tokens")),
+        input_tokens=_count(
+            _count(usage.get("input_tokens"))
+            + _count(usage.get("cache_creation_input_tokens"))
+            + _count(usage.get("cache_read_input_tokens"))
+        ),
         output_tokens=_count(usage.get("output_tokens")),
     )
     if ended:

@@ -10,9 +10,12 @@ its behaviour file says.
 
 **The events are recorded, not invented.** ``UI``, ``INIT`` and ``RESULT``
 are the events Claude Code 2.1.345 printed on 2026-12-11 for exactly the
-bridge's command line, in an empty directory, with an empty environment and
+bridge's command line, in an empty directory, with an empty environment
+(but ``DISABLE_TELEMETRY=1``, which the bridge always sets) and
 an empty home directory (so: not signed in, no model call), cut to the
-fields the bridge reads and a few it must ignore. A real run's result has
+fields the bridge reads and a few it must ignore. ``cwd`` and
+``original_cwd`` are the directory the process runs in: the fake fills in
+its own where the event holds :data:`CWD`. A real run's result has
 ``is_error: false`` and no ``api_error``: that one field pair is the only
 thing here that was not seen, because the development container is not
 signed in.
@@ -32,9 +35,24 @@ from pathlib import Path
 from typing import Any
 
 UI = {"type": "system", "subtype": "ui_invalidate", "event": "ui.render"}
+# Stands for the directory the fake is started in.
+CWD = "<cwd>"
+# The five built-in plugins 2.1.345 listed, as it listed them.
+PLUGINS = [
+    {"name": name, "path": "builtin", "source": f"{name}@builtin"}
+    for name in (
+        "cc-plugin-agents-md",
+        "cc-plugin-telemetry",
+        "cc-plugin-privacy",
+        "cc-plugin-plugin-authoring",
+        "cc-plugin-verbs",
+    )
+]
 INIT: dict[str, Any] = {
     "type": "system",
     "subtype": "init",
+    "cwd": CWD,
+    "original_cwd": CWD,
     "tools": ["Edit", "Glob", "Grep", "Read", "Write"],
     "mcp_servers": [],
     "model": "claude-sonnet-4-5",
@@ -43,8 +61,11 @@ INIT: dict[str, Any] = {
     "apiKeySource": "none",
     "claude_code_version": "2.1.345",
     "agents": ["claude", "Explore", "general-purpose", "Plan"],
+    "output_style": "default",
     "skills": [],
-    "plugins": [{"name": "cc-plugin-agents-md", "path": "builtin"}],
+    "plugins": PLUGINS,
+    "analytics_disabled": True,
+    "product_feedback_disabled": False,
     "sandbox_enabled": False,
     "additional_directories": [],
 }
@@ -95,6 +116,7 @@ with runs.open("a", encoding="utf-8") as stream:
     }) + "\n")
 
 def say(event):
+    event = {key: os.getcwd() if value == "<cwd>" else value for key, value in event.items()}
     sys.stdout.write(json.dumps(event) + "\n")
     sys.stdout.flush()
 

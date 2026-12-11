@@ -277,10 +277,19 @@ def test_the_cli_writes_in_a_copy_and_vanthor_records_each_file(
         ({**INIT, "claude_code_version": "2.1.339"}, "version"),
         ({k: v for k, v in INIT.items() if k != "claude_code_version"}, "version"),
         (None, "unexpected"),
+        # The review's L1: where it works, and what it loaded.
+        ({**INIT, "cwd": "/"}, "unexpected"),
+        ({**INIT, "additional_directories": ["/"]}, "unexpected"),
+        ({**INIT, "skills": ["deploy"]}, "unexpected"),
+        ({**INIT, "slash_commands": ["/review"]}, "unexpected"),
+        ({**INIT, "plugins": [{"name": "mine", "path": "/home/x/.claude/plugins/mine"}]}, "unexpected"),
+        ({**INIT, "analytics_disabled": False}, "unexpected"),
     ],
     ids=[
         "an extra tool", "a missing tool", "bypass mode", "an MCP server", "an API key",
         "a newer CLI", "an older CLI", "no version", "no init event",
+        "another directory", "a second directory", "a skill", "a command",
+        "a plugin of the user's", "telemetry on",
     ],
 )  # fmt: skip
 def test_a_process_that_is_not_what_was_asked_for_is_ended_and_nothing_is_taken(
@@ -391,7 +400,16 @@ def test_a_process_that_leaves_something_running_has_it_ended_after_a_clean_end(
     assert not _alive(child)
 
 
-def test_more_output_than_the_cap_ends_the_run(db, checkout, claude, tmp_path):  # noqa: F811
+def test_more_output_than_the_cap_ends_the_run(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    claude,
+    tmp_path,
+    monkeypatch,
+):
+    # The cap is 256 MiB (ADR-0026, "Review fixes", L6): lowered here so
+    # that the test does not print that much.
+    monkeypatch.setattr(coder_process, "MAX_STDOUT_BYTES", 4 * 1024 * 1024)
     fake_claude.behave(claude, edits=EDITS, flood=80)  # 80 events of 60 kB: 4.8 MB
     before = files(checkout)
     assignment, _summary, _err = coded(tmp_path, checkout)
@@ -401,33 +419,76 @@ def test_more_output_than_the_cap_ends_the_run(db, checkout, claude, tmp_path): 
 
 
 # ================================================================ the path rules
-def test_what_the_cli_wrote_outside_its_copy_is_in_no_change_set(
+def _outside_edits(where: str, root: Path) -> tuple[dict, ...]:
+    return {
+        "a new file in the checkout": (write(str(root / "src" / "direct.py"), "x = 1\n"),),
+        "a file of the checkout": (write(str(root / "README.md"), "taken over\n"),),
+        "a git hook": (write(str(root / ".git" / "hooks" / "pre-commit"), "#!/bin/sh\n"),),
+        "the git config": (write(str(root / ".git" / "config"), "[core]\n\tx = y\n"),),
+        "beside the copy": (write("../escaped.txt", "out\n"),),
+    }[where]
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "a new file in the checkout", "a file of the checkout", "a git hook", "the git config",
+        "beside the copy",
+    ],
+)  # fmt: skip
+def test_a_write_outside_the_copy_that_can_be_seen_fails_the_run(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    claude,
+    tmp_path,
+    where,
+):
+    """The review's M1. The CLI's own ``--restricted`` mode is what keeps
+    its file tools in the copy, and nothing of VANTHOR's did until now. The
+    real checkout, what git runs in its ``.git``, and the place beside the
+    copy are looked at again after the process: a change there means the
+    confinement did not hold, so nothing of the run is taken, **also not
+    the good files it wrote into its copy**. The write itself has
+    happened: VANTHOR puts nothing back, and says where to look."""
+    fake_claude.behave(claude, edits=(*EDITS, *_outside_edits(where, checkout)))
+    before = files(checkout)
+    assignment, summary, _err = coded(tmp_path, checkout)
+    assert status(assignment) == "failed"
+    assert changed(assignment) == []
+    task = coder_task(summary)
+    assert (task["status"], task["error_code"]) == ("failed", "forge_coder_process_failed")
+    (over,) = records("forge.coder_process.ended")
+    assert (over["ended"], over["written"]) == ("outside_write", 0) and over["outside"] >= 1
+    said = shown("agents", "task", task["task"])["error_message"]
+    assert "outside_write" in said
+    assert "look at `git status`, .git/hooks and .git/config" in said
+    # Nothing of the copy reached the checkout.
+    assert (checkout / "src" / "calc.py").read_bytes() == before["src/calc.py"]
+    assert not (checkout / "tests" / "test_calc.py").exists()
+    assert len(fake_claude.runs(claude)) == 1  # final: not tried a second time
+
+
+def test_a_write_somewhere_else_on_the_machine_is_not_seen(
     db,  # noqa: F811
     checkout,  # noqa: F811
     claude,
     tmp_path,
 ):
-    """``../`` and an absolute path. VANTHOR takes changes from the copy
-    and from nowhere else, so such a write never reaches the checkout or a
-    row. It has still happened on disk: the CLI's own confinement is what
-    should have refused it, and that is the CLI's promise (ADR-0026)."""
-    target = tmp_path / "absolute.txt"
-    fake_claude.behave(
-        claude,
-        edits=(
-            *EDITS,
-            write("../escaped.txt", "out\n"),
-            write(str(target), "out\n"),
-            write(str(checkout / "src" / "direct.py"), "x = 1\n"),
-        ),
-    )
+    """**The known limit, pinned so that nobody reads more into the
+    tripwire than it is.** A file written by an absolute path to a place
+    that is neither the checkout nor beside the copy is noticed by
+    nothing of VANTHOR's: the run ends ready. It reaches no change set
+    (changes are taken from the copy and from nowhere else), but it has
+    happened on disk, and so would a read of any file of the account.
+    What stands against that is the CLI's ``--restricted`` mode alone
+    (ADR-0026, "Review fixes", M1, and SECURITY.md)."""
+    target = tmp_path / "elsewhere" / "absolute.txt"
+    fake_claude.behave(claude, edits=(*EDITS, write(str(target), "out\n")))
     assignment, _summary, _err = coded(tmp_path, checkout)
     assert status(assignment) == "ready"
     assert changed(assignment) == ["src/calc.py", "tests/test_calc.py"]
-    # The file the fake wrote straight into the checkout is in no row: the
-    # diff a person and the reviewer read does not hold it, and `git
-    # status` in the checkout shows it.
-    assert "direct.py" not in json.dumps(shown("forge", "changes", assignment))
+    assert target.read_text(encoding="utf-8") == "out\n"
+    assert records("forge.coder_process.ended")[0]["outside"] == 0
 
 
 @pytest.mark.parametrize(

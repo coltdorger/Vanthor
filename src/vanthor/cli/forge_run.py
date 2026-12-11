@@ -240,11 +240,23 @@ def runs_coder_process(agent: AgentRecord) -> bool:
 @dataclass(frozen=True)
 class CoderProcess:
     """What :func:`prepare` checked for a coder's stage that the Claude
-    Code CLI runs: the program a person configured and the model the
-    agent names."""
+    Code CLI runs: the program a person configured, as the one real file
+    it was resolved to then (the process is started by that path, and not
+    if the file has changed since), and the model the agent names."""
 
-    program: str
+    program: coder_process.Program
     model: str
+
+
+def coder_directory(database: Path) -> Path:
+    """Where the working directories of the Claude Code coder are made:
+    a directory **beside** VANTHOR's data directory, named after it
+    (ADR-0026, "Review fixes", L2). Not in the machine's temporary
+    directory, where another account can put an ``AGENTS.md`` above it,
+    and not inside the data directory or a checkout. Nothing is created
+    here."""
+    data = database.parent
+    return data.parent / f"{data.name or 'vanthor'}-coder"
 
 
 class NotRun(Exception):
@@ -560,14 +572,19 @@ def prepare(
             if problem is not None
             else coder_process.model_problem(claim.agent.config.model)
         )
-        if problem is not None:
+        # Resolved once, here: the path that was checked is the path that
+        # is started (ADR-0026, "Review fixes", L4).
+        resolved = None if problem is not None else coder_process.resolve_program(program)
+        if problem is None and resolved is None:
+            problem = f"{CLI_PATH} does not exist"
+        if problem is not None or resolved is None:
             raise refused(
                 "coder_process_off",
                 f"the Claude Code coder of {what} was not started: {problem}. It is off "
                 f"unless {CLI_PATH} holds the absolute path of the Claude Code CLI on this "
                 "machine (ADR-0026, section 8)",
             )
-        cli = CoderProcess(program=program, model=claim.agent.config.model or "")
+        cli = CoderProcess(program=resolved, model=claim.agent.config.model or "")
     if reviewing:
         return _prepare_review(store, scope, claim, assignment, ledger, clean, refused)
     taken = sorted(TOOL_NAMES & set(registry.names()))
@@ -753,11 +770,14 @@ def run_coder(
     the checkout is made; the usage ledger admits the run (where there is
     one, with a price of exactly 0 that a person wrote into the price
     table); the store counts the run against the day's limit and records
-    that it starts; the process runs in the copy; **after a clean end
-    only**, every changed file is asked about, and if all pass each is
+    that it starts; the process runs in the copy; the real checkout is
+    looked at again, and **if anything changed there while the CLI ran,
+    nothing is taken** (``outside_write``); **after a clean end only**,
+    every changed file is asked about, and if all pass each is
     written with ``record_write``. A timeout, a stop, a crash, an
     unexpected init event or one refused file takes nothing. The copy is
-    removed whatever happened.
+    removed whatever happened, and how the run ended is recorded whatever
+    happened.
 
     ``spending`` is the worker's ledger for this run (the stage's own is
     used where the assignment has a cost limit), ``clean`` the workspace's
@@ -799,12 +819,27 @@ def run_coder(
                 "subscription that VANTHOR can't meter, and a person says so with an explicit "
                 "0 (input and output). It was not started",
             )
+    root = Path(approval.checkout)
     try:
-        copy = coder_process.make_copy(approval, apart_from=(path.parent,))
+        copy = coder_process.make_copy(
+            approval, under=coder_directory(path), apart_from=(path.parent,)
+        )
     except coder_process.CopyRefused as exc:
         return refuse("coder_process_off", f"{exc}. Nothing was started for {what}")
+    try:
+        # The tripwire (ADR-0026, "Review fixes", M1): what the real
+        # checkout and its .git hold before the process exists.
+        watched = coder_process.watch(root)
+    except coder_process.CopyRefused as exc:
+        copy.remove()
+        return refuse(
+            "coder_process_off",
+            f"{exc}. The checkout could not be watched for writes, so nothing was started "
+            f"for {what}",
+        )
     reserved = False
     ended, version, written, refused_count = "not_started", "", 0, 0
+    outside = coder_process.Outside()
     result = coder_process.Result(ended="not_started")
     found = coder_process.Found(candidates=(), refused=(), deleted=0)
     counted = False
@@ -878,14 +913,38 @@ def run_coder(
             return None
 
         result = coder_process.run(
-            cli.program,
+            cli.program.path,
             cli.model,
             CODER_PREAMBLE + task.objective,
             copy,
             os.environ,
+            found=cli.program,
             should_stop=should_stop,
         )
         ended, version = result.ended, result.version
+        # Before anything else is decided, and before VANTHOR writes a
+        # byte itself: did the CLI stay in its copy? However it ended.
+        outside = coder_process.changed_outside(copy, root, watched)
+        if outside:
+            ended = "outside_write"
+            say(
+                f"While the Claude Code coder of {what} ran, something changed where it must "
+                f"not write: {outside.tree} name(s) in the checkout, {outside.git} in its "
+                f".git (config, hooks, info, HEAD), {outside.beside} beside its working "
+                "directory. Either the CLI's own confinement did not hold, or something "
+                "else wrote there (an editor, a command in another window). Nothing the "
+                "CLI changed was taken, and VANTHOR put nothing back: look at `git status`, "
+                f".git/hooks and .git/config in {approval.checkout} before anything else is "
+                "done with it"
+            )
+            return _coder_failed(
+                CODER_FAILED_CODE,
+                f"the checkout of {what} changed while the Claude Code coder ran "
+                f"(outside_write: {outside.tree} in the working tree, {outside.git} in .git, "
+                f"{outside.beside} beside the copy). Nothing was taken and nothing was put "
+                "back: look at `git status`, .git/hooks and .git/config there first",
+                execution_id=execution_id,
+            )
         if result.ended != coder_process.COMPLETED:
             code = stopped_by if result.ended == "stopped" and stopped_by else CODER_FAILED_CODE
             return _coder_failed(
@@ -924,7 +983,6 @@ def run_coder(
                 "forge.refused record for each",
                 execution_id=execution_id,
             )
-        root = Path(approval.checkout)
         for write in writes:
             pending = PendingWrite(
                 checkout=approval.checkout,
@@ -979,12 +1037,18 @@ def run_coder(
             cost=Decimal(0),
         )
     finally:
-        copy.remove()
+        # Three things, each whatever the others did: the record of how the
+        # run ended is not lost because the directory could not be removed
+        # or the ledger refused a number (ADR-0026, "Review fixes", L5).
+        try:
+            copy.remove()
+        except Exception as exc:  # said, and the record below is still written
+            say(f"The working directory of {what} could not be removed ({type(exc).__name__})")
         if reserved and ledger is not None:
             # Tokens as the CLI's result event reported them, at the price
             # of 0 a person wrote. The dollar figure the CLI prints is what
             # the tokens would cost at API prices, not a bill: not stored.
-            with contextlib.suppress(StorageError, ValueError):
+            try:
                 ledger.settle(
                     scope,
                     execution_id,
@@ -1005,8 +1069,10 @@ def run_coder(
                         ),
                     ),
                 )
+            except Exception as exc:  # said, and the record below is still written
+                say(f"The usage of {what} could not be recorded ({type(exc).__name__})")
         if counted:
-            with contextlib.suppress(StorageError):
+            try:
                 store.end_coder_process(
                     scope,
                     assignment.id,
@@ -1020,6 +1086,12 @@ def run_coder(
                     written=written,
                     refused=refused_count,
                     deleted=found.deleted,
+                    outside=outside.tree + outside.git + outside.beside,
+                )
+            except Exception as exc:  # said: nothing is left to do with it
+                say(
+                    f"How the Claude Code coder of {what} ended ({ended}) could not be "
+                    f"recorded ({type(exc).__name__})"
                 )
 
 
