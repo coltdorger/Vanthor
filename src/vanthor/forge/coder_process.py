@@ -916,6 +916,8 @@ class _JobLimits(ctypes.Structure):
 
 
 _JOB_KILL_ON_CLOSE = 0x00002000
+# The exit code a member of the job gets when the run is ended.
+_JOB_ENDED_CODE = 1
 _JOB_EXTENDED_LIMITS = 9
 
 
@@ -938,6 +940,7 @@ def _kernel32() -> Any:  # pragma: no cover - Windows only
         ctypes.c_uint32,
     )
     kernel32.AssignProcessToJobObject.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+    kernel32.TerminateJobObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
     kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
     return kernel32
 
@@ -980,11 +983,21 @@ def _assign_job(job: Any, handle: int) -> bool:  # pragma: no cover - Windows on
 
 
 def _close_job(job: Any) -> None:  # pragma: no cover - Windows only
-    """Close the job object: Windows then ends every process in it."""
+    """End every process in the job, then close it.
+
+    ``TerminateJobObject`` ends the members at once with exit code 1, so an
+    ended run never looks like a clean exit (Windows CI, 2026-12-11: closing
+    alone ended them with code 0). Closing the handle is the second line:
+    the job was made to end its members when closed.
+    """
     if sys.platform != "win32":
         return
     with contextlib.suppress(OSError, AttributeError, ValueError):
-        _kernel32().CloseHandle(job)
+        kernel32 = _kernel32()
+        try:
+            kernel32.TerminateJobObject(job, _JOB_ENDED_CODE)
+        finally:
+            kernel32.CloseHandle(job)
 
 
 # ================================================================ one process

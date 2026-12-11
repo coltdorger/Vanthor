@@ -161,7 +161,9 @@ def test_the_program_is_an_absolute_path_to_a_file_outside_what_vanthor_writes(t
     assert program_problem("") == "is not set"
     assert program_problem("claude") == "must be an absolute path"
     assert program_problem("bin/claude") == "must be an absolute path"
-    assert program_problem(str(tmp_path / "nowhere")) == "does not exist"
+    # On Windows a name that is not an .exe is refused before it is looked for.
+    nowhere = "nowhere.exe" if sys.platform == "win32" else "nowhere"
+    assert program_problem(str(tmp_path / nowhere)) == "does not exist"
     assert program_problem(str(tmp_path)) == "is not a file"
 
 
