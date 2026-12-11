@@ -6,6 +6,8 @@ something is wrong with the harness's security posture, not just its behavior.
 
 import ast
 import json
+import re
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -44,6 +46,9 @@ class _NoArgs(BaseModel):
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "vanthor"
 HOST = "plugins/host_process.py"
+# The Claude Code coder bridge (ADR-0026): the second file that may start a
+# process, and the only one that may load ``ctypes`` (for a Windows job object).
+CODER = "forge/coder_process.py"
 LOADER = "plugins/loader.py"
 
 # ---------------------------------------------------------------------------
@@ -240,13 +245,21 @@ def test_no_os_process_calls_or_attribute_eval():
     assert offenders == {}
 
 
-# The one recorded exception to "no subprocess in src/" (ADR-0019, decided by
-# the founder on 2026-11-26): the plugin host starts a child process for an
-# approved plugin. It is one file and one module. Adding a second entry, or a
-# second module to this one, is a new decision for the founder and a new ADR,
-# and test_the_subprocess_exception_is_exactly_one_file fails until this
+# The recorded exceptions to "no subprocess in src/". Each is one file, a
+# founder's decision and an ADR:
+#
+# * ADR-0019, decided by the founder on 2026-11-26: the plugin host starts a
+#   child process for an approved plugin.
+# * ADR-0026, decided by the founder on 2026-12-11 ("this claude code sub can
+#   be the forge", decisions 2 and 12): the coder bridge starts the Claude
+#   Code CLI for a coder's stage of an approved sandbox assignment, and ends
+#   its process tree on Windows through a job object, which needs ``ctypes``.
+#
+# Adding a third entry, or a module to one of these, is a new decision for
+# the founder and a new ADR, and
+# test_the_subprocess_exception_is_exactly_two_files fails until this
 # constant, AGENTS.md and the ADR all say the same thing.
-PROCESS_EXCEPTION = {HOST: {"subprocess"}}
+PROCESS_EXCEPTION = {HOST: {"subprocess"}, CODER: {"subprocess", "ctypes"}}
 # Ways to start a process that don't import the subprocess module.
 PROCESS_STARTERS = {
     "create_subprocess_exec",
@@ -303,12 +316,16 @@ def test_no_shell_or_unsafe_deserialization_modules():
     assert offenders == {}
 
 
-def test_the_subprocess_exception_is_exactly_one_file():
-    # The allowance itself is pinned: one file, one module.
-    assert {"plugins/host_process.py": {"subprocess"}} == PROCESS_EXCEPTION
+def test_the_subprocess_exception_is_exactly_two_files():
+    # The allowance itself is pinned: two files, and what each may import.
+    assert {
+        "plugins/host_process.py": {"subprocess"},
+        "forge/coder_process.py": {"subprocess", "ctypes"},
+    } == PROCESS_EXCEPTION
     # It is used (an allowance nobody needs any more must be removed)...
     importers = {name for name, text in _sources() if "subprocess" in _forbidden_imports(text)}
-    assert importers == {"plugins/host_process.py"}
+    assert importers == {"plugins/host_process.py", "forge/coder_process.py"}
+    assert {name for name, text in _sources() if "ctypes" in _forbidden_imports(text)} == {CODER}
     # ...and written down where agents and people read the rules.
     repo = SRC.parents[1]
     rules = (repo / "AGENTS.md").read_text(encoding="utf-8")
@@ -316,8 +333,22 @@ def test_the_subprocess_exception_is_exactly_one_file():
     assert rules.count("host_process.py") == 1
     adr = repo / "docs" / "decisions" / "0019-plugin-host-process.md"
     assert "src/vanthor/plugins/host_process.py" in adr.read_text(encoding="utf-8")
-    # The wheel ships nothing else that could start one: experimental/ is
-    # outside src/ (ADR-0015, tests/security/test_experimental_containment.py).
+    # The second one: named once in the rules, with its ADR and the day the
+    # founder decided it, and the ADR names the file and that decision.
+    assert "src/vanthor/forge/coder_process.py" in rules and "ADR-0026" in rules
+    assert rules.count("coder_process.py") == 1
+    assert "decided by the founder on 2026-12-11" in " ".join(rules.split())
+    bridge = (repo / "docs" / "decisions" / "0026-claude-code-coder-bridge.md").read_text(
+        encoding="utf-8"
+    )
+    assert "src/vanthor/forge/coder_process.py" in bridge
+    assert "this claude code sub can be the forge" in bridge
+    # The wheel ships nothing else that could start one: the experimental
+    # bridge of ADR-0015 was removed with this decision (ADR-0026, decision
+    # 14), and only the vanthor package is built.
+    assert not (repo / "experimental").exists()
+    project = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
+    assert project["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"] == ["src/vanthor"]
 
 
 def _process_start_offences(source: str, *, host: bool = False) -> list[str]:
@@ -356,12 +387,12 @@ def _process_start_offences(source: str, *, host: bool = False) -> list[str]:
 
 def test_nothing_else_in_source_starts_a_process():
     """No asyncio subprocess, no multiprocessing, no process pool, no
-    os.startfile, anywhere in src/, the excepted file included: it starts
-    its one child one way."""
+    os.startfile, anywhere in src/, the two excepted files included: each
+    starts its one child one way."""
     offenders = {
         name: found
         for name, text in _sources()
-        if (found := _process_start_offences(text, host=name == HOST))
+        if (found := _process_start_offences(text, host=name in PROCESS_EXCEPTION))
     }
     assert offenders == {}
 
@@ -638,6 +669,294 @@ def test_the_plugin_host_starts_one_process_one_way():
     # The child's side of the host starts nothing at all.
     child = (SRC / "plugins" / "host_child.py").read_text(encoding="utf-8")
     assert "subprocess" not in child
+
+
+# ----------------------------------------------------- the coder's one Popen
+# What the coder bridge's one process start looks like, as source (ADR-0026,
+# sections 2 to 4). A change to any of it is a change to what the founder
+# decided on 2026-12-11, and fails here until this text is changed with it.
+CODER_ARGV = "[program, *FLAGS, '--model', model]"
+CODER_KEYWORDS = {
+    "stdin": "subprocess.PIPE",
+    "stdout": "subprocess.PIPE",
+    "stderr": "subprocess.PIPE",
+    "cwd": "copy.root",
+    "env": "child_environment(environ)",
+    "close_fds": "True",
+    "start_new_session": "sys.platform != 'win32'",
+    "creationflags": "_CREATE_NEW_PROCESS_GROUP if sys.platform == 'win32' else 0",
+}
+CODER_FLAGS = (
+    "('-p', '--restricted', '--safe-mode', '--tools', 'Read,Edit,Write,Glob,Grep', "
+    "'--permission-mode', 'acceptEdits', '--permission-prompts', 'none', "
+    "'--strict-mcp-config', '--disable-slash-commands', '--no-chrome', "
+    "'--no-session-persistence', '--max-turns', '40', '--output-format', 'stream-json', "
+    "'--verbose')"
+)
+# Everything of VANTHOR the bridge may import: the file walk and the pure
+# path rules. No store, no setting, no command, no runtime, no gateway.
+CODER_VANTHOR_IMPORTS = {"vanthor.forge", "vanthor.memory.forge"}
+
+
+def _coder_problems(source: str) -> list[str]:
+    """What is wrong with how ``source`` (the coder bridge) starts a
+    process. Empty for the file as decided."""
+    tree = ast.parse(source)
+    problems = []
+    used = {
+        node.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "subprocess"
+    }
+    if used != {"Popen", "PIPE", "TimeoutExpired"}:
+        problems.append(f"uses subprocess.{sorted(used)}")
+    owners = _owner_ids(tree)
+    for module in ("subprocess", "ctypes"):
+        if any(
+            isinstance(node, ast.Name) and node.id == module and id(node) not in owners
+            for node in ast.walk(tree)
+        ):
+            problems.append(f"{module} is handed on, aliased or looked up by a computed name")
+    imports = [
+        (alias.name, alias.asname)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    ]
+    for module in ("subprocess", "ctypes", "sys", "os"):
+        if imports.count((module, None)) != 1 or _bindings(tree, module) != 1:
+            problems.append(f"{module} is not imported plainly and exactly once")
+    if any(
+        isinstance(node, ast.ImportFrom)
+        and (node.module or "").split(".")[0] in {"subprocess", "ctypes"}
+        for node in ast.walk(tree)
+    ):
+        problems.append("a name is imported from subprocess or ctypes")
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Attribute) and node.func.attr == "Popen")
+            or (isinstance(node.func, ast.Name) and node.func.id == "Popen")
+        )
+    ]
+    if len(calls) != 1:
+        problems.append(f"{len(calls)} Popen calls")
+        return problems
+    (call,) = calls
+    if ast.unparse(call.func) != "subprocess.Popen":
+        problems.append("Popen is not called as subprocess.Popen")
+    # Popen is written as this call and as the type of a parameter. Anywhere
+    # else it is being kept to be called later.
+    annotations = {
+        id(node.annotation.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.arg)
+        and isinstance(node.annotation, ast.Subscript)
+        and ast.unparse(node.annotation) == "subprocess.Popen[bytes]"
+    }
+    mentions = {
+        id(node)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and node.attr == "Popen"
+    }
+    if mentions != {id(call.func), *annotations}:
+        problems.append("Popen is mentioned outside its one call and its annotations")
+    if [ast.unparse(argument) for argument in call.args] != [CODER_ARGV]:
+        problems.append("the argv is not the approved one")
+    if any(keyword.arg is None for keyword in call.keywords):
+        problems.append("** in the Popen call")
+    keywords = {keyword.arg: ast.unparse(keyword.value) for keyword in call.keywords if keyword.arg}
+    if keywords != CODER_KEYWORDS or len(keywords) != len(call.keywords):
+        problems.append("the keywords are not the approved ones")
+    never = sorted(
+        {
+            node.arg
+            for node in ast.walk(tree)
+            if isinstance(node, ast.keyword) and node.arg in POPEN_NEVER
+        }
+    )
+    if never:
+        problems.append(f"a forbidden keyword: {never}")
+    for name, expected in {
+        "FLAGS": CODER_FLAGS,
+        "_CREATE_NEW_PROCESS_GROUP": "512",
+        "TOOLS": "('Read', 'Edit', 'Write', 'Glob', 'Grep')",
+        "PERMISSION_MODE": "'acceptEdits'",
+    }.items():
+        values = [
+            ast.unparse(node.value)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and [ast.unparse(target) for target in node.targets] == [name]
+        ]
+        if values != [expected] or _bindings(tree, name) != 1:
+            problems.append(f"{name} is not bound once, to {expected}")
+    for name in ("child_environment", "run", "model_problem"):
+        if _bindings(tree, name) != 1:
+            problems.append(f"{name} is not defined exactly once")
+    # The model's name is checked in the function that starts the process,
+    # before the call.
+    (run,) = [
+        node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "run"
+    ]
+    first = run.body[1] if ast.get_docstring(run) is not None else run.body[0]
+    if not (
+        isinstance(first, ast.If)
+        and ast.unparse(first.test) == "model_problem(model) is not None"
+        and isinstance(first.body[0], ast.Return)
+        and first.lineno < call.lineno
+    ):
+        problems.append("the model's name is not checked before the process is started")
+    # This module reads no environment of its own: it is handed one.
+    if any(
+        isinstance(node, ast.Attribute) and node.attr in {"environ", "getenv"}
+        for node in ast.walk(tree)
+    ):
+        problems.append("the module reads the environment itself")
+    # ctypes is for the job object: nothing of it that calls into a C
+    # library but the Windows kernel's.
+    ctypes_used = {
+        node.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "ctypes"
+    }
+    allowed = {
+        "Structure", "WinDLL", "byref", "sizeof", "c_void_p", "c_wchar_p", "c_int", "c_int64",
+        "c_uint32", "c_uint64", "c_size_t",
+    }  # fmt: skip
+    if not ctypes_used <= allowed:
+        problems.append(f"uses ctypes.{sorted(ctypes_used - allowed)}")
+    libraries = [
+        ast.unparse(node)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "ctypes.WinDLL"
+    ]
+    if set(libraries) != {"ctypes.WinDLL('kernel32', use_last_error=True)"}:
+        problems.append("a library other than kernel32 is loaded")
+    return problems
+
+
+def _vanthor_imports(source: str) -> set[str]:
+    found = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("vanthor"):
+            found.add(node.module or "")
+        elif isinstance(node, ast.Import):
+            found.update(alias.name for alias in node.names if alias.name.startswith("vanthor"))
+    return found
+
+
+def test_the_coder_bridge_starts_one_process_one_way():
+    """ADR-0026, section 2: one ``Popen`` call, an argument list of a
+    configured program, constant flags and a checked model name, exactly
+    the approved keywords (three pipes, an explicit environment built from
+    what the caller hands in, the copy as the working directory, no
+    inherited files, its own process group), no ``**``, no shell."""
+    source = (SRC / CODER).read_text(encoding="utf-8")
+    assert _coder_problems(source) == []
+    # And it reads no store: it imports the file walk and the pure rules.
+    assert _vanthor_imports(source) == CODER_VANTHOR_IMPORTS
+    imported = {
+        node.names[0].name if isinstance(node, ast.Import) else (node.module or "")
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Import | ast.ImportFrom)
+    }
+    assert not {name for name in imported if "sqlite" in name or "socket" in name or "http" in name}
+    assert "urllib" not in imported and "asyncio" not in imported
+    # It removes one thing: the directory it made itself.
+    removing = re.findall(r"\b(?:rmtree|unlink|os\.remove|rmdir|rename|removedirs)\(", source)
+    assert removing == ["rmtree("]
+    assert "os.replace" not in source and "write_text" not in source
+
+
+def test_only_one_module_calls_the_coder_bridge():
+    """``cli/forge_run.py``, as it is the only one that builds the file
+    tools. The runtime, the gateway, every tool, ``agents/`` and every
+    other command name nothing of it."""
+    importers = set()
+    for name, text in _sources():
+        for node in ast.walk(ast.parse(text)):
+            if isinstance(node, ast.ImportFrom):
+                names = {f"{node.module}.{alias.name}" for alias in node.names} | {
+                    node.module or ""
+                }
+            elif isinstance(node, ast.Import):
+                names = {alias.name for alias in node.names}
+            else:
+                continue
+            if any(found.startswith("vanthor.forge.coder_process") for found in names):
+                importers.add(name)
+        # Nor is it reached by its name in a string (importlib is pinned above).
+        if name != "cli/forge_run.py":
+            assert "vanthor.forge.coder_process" not in text, name
+    assert importers == {"cli/forge_run.py"}
+    runner = (SRC / "cli" / "forge_run.py").read_text(encoding="utf-8")
+    used = set(re.findall(r"\bcoder_process\.(\w+)", runner)) - {"py"}
+    assert used == {
+        "program_problem", "model_problem", "make_copy", "CopyRefused", "run", "compare",
+        "Copy", "Found", "Result", "COMPLETED", "DEADLINE_SECONDS",
+    }  # fmt: skip
+    # One call starts the process, and it is handed the copy, never the checkout.
+    assert runner.count("coder_process.run(") == 1 and runner.count("coder_process.make_copy(") == 1
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ('[program, *FLAGS, "--model", model]', '[program, *FLAGS, "--model", model, prompt]'),
+        ('[program, *FLAGS, "--model", model]', 'f"{program} --model {model}"'),
+        ("env=child_environment(environ),", "env=None,"),
+        ("env=child_environment(environ),", "env=dict(environ),"),
+        ("cwd=copy.root,", "cwd=approval.checkout,"),
+        ("close_fds=True,", "close_fds=True, shell=True,"),
+        ("close_fds=True,", "close_fds=True, executable='/bin/sh',"),
+        ("stdin=subprocess.PIPE,", "stdin=None,"),
+        ('    "--restricted",\n', ""),
+        ('    "--safe-mode",\n', ""),
+        ('    "--strict-mcp-config",\n', ""),
+        ('    "Read,Edit,Write,Glob,Grep",\n', '    "Read,Edit,Write,Glob,Grep,Bash",\n'),
+        ('    "acceptEdits",\n', '    "bypassPermissions",\n'),
+        ('    "--verbose",\n', '    "--verbose",\n    "--dangerously-skip-permissions",\n'),
+        ("import subprocess  #", "import subprocess as sp  #"),
+        (
+            "    if model_problem(model) is not None:\n        return Result(",
+            "    if False:\n        return Result(",
+        ),
+        ('ctypes.WinDLL("kernel32", use_last_error=True)', 'ctypes.CDLL("libc.so.6")'),
+    ],
+)
+def test_the_coder_pin_catches_a_change_to_the_call(old, new):
+    source = (SRC / CODER).read_text(encoding="utf-8")
+    assert old in source, old
+    assert _coder_problems(source.replace(old, new)) != []
+
+
+@pytest.mark.parametrize(
+    "added",
+    [
+        "subprocess.run(['id'])",
+        "subprocess.check_output(['id'])",
+        "subprocess.Popen(['id'])",
+        "start = subprocess.Popen",
+        "run_ = subprocess",
+        "os.environ.get('ANTHROPIC_API_KEY')",
+        "os.getenv('HOME')",
+        "ctypes.CDLL('libc.so.6').system(b'id')",
+        "ctypes.pythonapi",
+        "lib = ctypes",
+        "from ctypes import CDLL",
+        "from subprocess import Popen",
+    ],
+)
+def test_the_coder_pin_catches_anything_added_to_the_file(added):
+    source = (SRC / CODER).read_text(encoding="utf-8")
+    assert _coder_problems(source + "\n" + added + "\n") != []
 
 
 # ----------------------------------------------- the scanners, tested themselves

@@ -5,7 +5,7 @@ requirement.**
 One test goes through the real CLI in separate processes with no terminal,
 sharing one database file: a person registers a checkout and stores a
 requirement, and the approval is refused, also with ``--yes`` and the hash
-of the text (ADR-0025, decision 13), until it is answered on a terminal.
+of the text (ADR-0026, decision 13), until it is answered on a terminal.
 After it, nothing is queued and nothing in the checkout has changed.
 
 The rest is read from the source: who can reach the store that approves,
@@ -213,7 +213,7 @@ def test_an_assignment_is_approved_only_by_a_person_who_was_shown_it(tmp_path):
     shown = vanthor.shown("forge", "assign", "show", assignment)
     digest = hashlib.sha256(REQUIREMENT.strip().encode()).hexdigest()
     assert shown["sha256"] == digest and shown["requirement"] == REQUIREMENT.strip()
-    # What closed on 2026-12-09 (ADR-0025, decision 13): the hash is on the
+    # What closed on 2026-12-09 (ADR-0026, decision 13): the hash is on the
     # screen of anyone who can run `assign show`, an agent with a shell
     # included, and with --yes it used to be an approval. It is refused,
     # before the text is printed, and no flag stands in for the person.
@@ -303,6 +303,9 @@ def test_the_forge_package_imports_little_and_only_the_cli_imports_it():
         "checkout.py": core,
         "files.py": {"vanthor.memory.forge"},
         "diff.py": set(),
+        # ADR-0026: the file that runs the Claude Code CLI. The file walk
+        # and the pure rules: no store, no tool, no settings, no client.
+        "coder_process.py": {"vanthor.forge", "vanthor.forge.files", "vanthor.memory.forge"},
         "changeset.py": {"vanthor.forge.diff", "vanthor.forge.files", "vanthor.memory.forge"},
         # Slice 5: the GitHub client. The types and an error, nothing else:
         # no store, no tool, no settings, and nothing of the other modules.
@@ -730,7 +733,7 @@ GATES = {
 
 
 def test_the_four_gates_take_a_yes_only_from_a_person_at_a_terminal():
-    """ADR-0025, decision 13. `forge assign approve`, `forge plan approve`,
+    """ADR-0026, decision 13. `forge assign approve`, `forge plan approve`,
     `forge push` and `forge fix` each took ``--yes`` with a hash that the
     matching ``show`` prints, so anything with a shell could pass one. Read
     from the source: no value of the command line can be a gate's answer."""

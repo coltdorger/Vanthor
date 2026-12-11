@@ -14,7 +14,7 @@ Two rules for everything here:
   VANTHOR (a coding assistant driving it, for one) can type a flag as well
   as a person can. The four gates of Forge and its sandbox mark therefore
   ask through :func:`confirm_in_person`, which takes no yes from the command line at
-  all (ADR-0025, decision 13). What this can't tell is a person at a
+  all (ADR-0026, decision 13). What this can't tell is a person at a
   terminal from a program that made itself a terminal (a pty): see there.
 
 What is shown comes from two kinds of source and is kept visibly apart. The
@@ -93,7 +93,7 @@ def confirm(question: str, *, stdin: TextIO, err: TextIO, assume_yes: bool) -> t
 def confirm_in_person(question: str, *, stdin: TextIO, err: TextIO) -> tuple[bool, str]:
     """Ask a yes/no question that only a person at a terminal can answer.
 
-    For a gate (ADR-0025, decision 13). There is deliberately no
+    For a gate (ADR-0026, decision 13). There is deliberately no
     ``assume_yes`` here and no other way to hand in an answer: nothing a
     command line says reaches this function as a yes. With no terminal on
     both ``stdin`` and ``err`` the answer is no, and nothing is asked. The

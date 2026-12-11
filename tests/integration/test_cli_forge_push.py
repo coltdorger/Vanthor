@@ -318,7 +318,7 @@ def test_a_ready_change_set_becomes_one_commit_and_one_draft_pull_request(
         "forge.pr.opened",
     ]
     started, pushed, opened = push_records()
-    # Gate 3 is answered at a terminal, and in no other way (ADR-0025, decision 13).
+    # Gate 3 is answered at a terminal, and in no other way (ADR-0026, decision 13).
     assert started["data"]["confirmation"] == "interactive"
     assert started["data"]["patch_sha256"] == PATCH_HASH
     assert pushed["data"]["commit"] == commit

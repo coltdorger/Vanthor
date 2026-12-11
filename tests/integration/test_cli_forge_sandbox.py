@@ -71,7 +71,7 @@ def local(monkeypatch) -> None:
 
 def mark(name: str = NAME) -> str:
     """Marked by a person at a terminal: the mark takes a yes in no other
-    way (ADR-0025, decision 13)."""
+    way (ADR-0026, decision 13)."""
     return in_person_ok("forge", "repo", "sandbox", name)
 
 

@@ -131,6 +131,7 @@ from vanthor.gateway.accounting import PriceTable
 from vanthor.gateway.factory import (
     DEFAULT_MOCK_MODEL,
     PROVIDER_NAMES_SHOWN,
+    NoModel,
     build_provider,
     provider_name,
 )
@@ -299,6 +300,7 @@ def _dispatch(
             err,
             sources=(forge_cli.waiting, proposals_cli.waiting),
             stopped=stop_cli.stop_check(settings.stop_file_path()),
+            noting=(forge_cli.coder_note,),
         )
     if args.command == "chat":
         # The assistant (ADR-0024, section 14). It is handed how a run's
@@ -628,7 +630,15 @@ def _open_background_run(
         # Unattended work reads an endpoint's key from the environment only,
         # never from .env (ADR-0022, decision 123; ADR-0024, section 4.4).
         provider_config = endpoints_cli.provider_config(settings, dot_env=False)
-        provider, model = build_provider(provider_config), provider_config.resolved_model()
+        provider: ModelProvider
+        if settings.provider == NoModel.name:
+            # An agent whose provider word names the Claude Code CLI
+            # (ADR-0026). No provider is built for it: the worker runs its
+            # coder's stage as one process, and refuses every other task of
+            # it before anything is called.
+            provider, model = NoModel(), settings.model or ""
+        else:
+            provider, model = build_provider(provider_config), provider_config.resolved_model()
         prices = settings.prices()
         retriever = _open_knowledge(nothing, settings, err, announce=announce)
         registry, policy, audit, audit_key, broker = _open_security(

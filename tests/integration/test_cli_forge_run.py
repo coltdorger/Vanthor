@@ -64,7 +64,7 @@ def ok(*argv: str) -> str:
 
 def in_person(*argv: str, answer: str = "y\n"):
     """The command on a terminal, with a person typing ``answer``. The four
-    gates take a yes in no other way (ADR-0025, decision 13)."""
+    gates take a yes in no other way (ADR-0026, decision 13)."""
     out, err = io.StringIO(), Tty()
     code = main(list(argv), stdout=out, stderr=err, stdin=Tty(answer))
     return code, out.getvalue(), err.getvalue()

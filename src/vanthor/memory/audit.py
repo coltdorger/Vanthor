@@ -216,6 +216,19 @@ FORGE_PR_OPENED = "forge.pr.opened"
 FORGE_CHECKS_READ = "forge.checks.read"
 FORGE_SYNC_FAILED = "forge.sync.failed"
 FORGE_FIX_QUEUED = "forge.fix.queued"
+# v0.8: the Claude Code coder bridge (ADR-0026, section 11). A coder's stage
+# that is run by one process of the Claude Code CLI leaves two records.
+# ``forge.coder_process.started``, written under the store's write lock
+# before the process starts, in the write that counts the run against the
+# workspace's limit per UTC day: the assignment, the task and its run, the
+# model's name, how many files and bytes were copied into the working
+# directory, and which run of the day it is. ``forge.coder_process.ended``:
+# one word for how it ended, the CLI's version as its init event said it,
+# the turns and token counts of its result event, how many files it changed,
+# how many of those were written and refused, and how many deletions were
+# ignored. Never a path, the prompt or anything the process printed.
+FORGE_CODER_STARTED = "forge.coder_process.started"
+FORGE_CODER_ENDED = "forge.coder_process.ended"
 # v0.8 slice 4: the assistant (ADR-0024, sections 14 and 19). A record
 # holds counts, IDs, a kind and a keyed digest of a text, never the text:
 # a fact, a summary and a handed-off objective are a person's or a model's

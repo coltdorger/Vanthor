@@ -17,7 +17,7 @@ by ``tests/security/test_status_gate.py``:
   look does not repair.
 * **Nothing is decided.** There is no flag that approves, retries, releases
   or cancels, and no "approve all". Each gate keeps its own command and its
-  own question, which only a person at a terminal answers (ADR-0025,
+  own question, which only a person at a terminal answers (ADR-0026,
   decision 13): the inbox names that command and stops there.
 * **Nothing listens and nothing is sent.** No socket, no server, no web page
   (decision 7). ``--json`` is the seam for whatever reads this later.
@@ -121,6 +121,10 @@ class Waiting:
 # A function of the command that owns a gate: what waits there, for one
 # workspace, read without changing anything.
 Source = Callable[[Path, Scope], tuple[Waiting, ...]]
+# A function of a command that owns a store: lines for the screen's notes,
+# for one workspace, read without changing anything. In the harness's words
+# and with counts only (the Claude Code coder's runs of today, ADR-0026).
+Noting = Callable[[Path, Scope], tuple[str, ...]]
 # Why runs are stopped, or None: the stop command's own question. The view
 # is handed it and uses only whether there is an answer. The answer's words
 # name the stop file's path, so they are not printed here and are not in the
@@ -197,11 +201,12 @@ def run(
     sources: Sequence[Source],
     stopped: Stopped,
     sleep: Callable[[float], None] = time.sleep,
+    noting: Sequence[Noting] = (),
 ) -> int:
     try:
         if args.command == "inbox":
             return _inbox(args, settings, out, err, sources)
-        return _status(args, settings, out, err, sources, stopped, sleep)
+        return _status(args, settings, out, err, sources, stopped, sleep, noting)
     except StorageError as exc:
         print(terminal_safe(f"error: {exc.message}"), file=err)
         return EXIT_FAILED
@@ -308,10 +313,18 @@ def _known_version(path: Path) -> int | None:
 
 
 def _look(
-    settings: Settings, scope: Scope, sources: Sequence[Source], stopped: Stopped, *, limit: int
+    settings: Settings,
+    scope: Scope,
+    sources: Sequence[Source],
+    stopped: Stopped,
+    *,
+    limit: int,
+    noting: Sequence[Noting] = (),
 ) -> _Snapshot:
     path, now = settings.database_path(), budget_cli.now()
     notes: list[str] = []
+    for note in noting:
+        notes.extend(note(path, scope))
     try:
         size: int | None = path.stat().st_size if path.is_file() else None
     except OSError:
@@ -686,12 +699,14 @@ def _screen(
     settings: Settings,
     sources: Sequence[Source],
     stopped: Stopped,
+    noting: Sequence[Noting] = (),
 ) -> list[str]:
     """One draw, as lines. Everything is read before a line exists, so a
     read that fails leaves nothing half drawn."""
     scopes, unreadable = _scopes(args, settings)
     snapshots = [
-        _look(settings, scope, sources, stopped, limit=DEFAULT_INBOX_LIMIT) for scope in scopes
+        _look(settings, scope, sources, stopped, limit=DEFAULT_INBOX_LIMIT, noting=noting)
+        for scope in scopes
     ]
     if args.json:
         documents = [_json(snapshot) for snapshot in snapshots]
@@ -719,9 +734,10 @@ def _status(
     sources: Sequence[Source],
     stopped: Stopped,
     sleep: Callable[[float], None],
+    noting: Sequence[Noting] = (),
 ) -> int:
     if args.watch is None:
-        for line in _screen(args, settings, sources, stopped):
+        for line in _screen(args, settings, sources, stopped, noting):
             print(line, file=out)
         return EXIT_OK
     if not 1 <= args.watch <= MAX_WATCH_SECONDS:
@@ -733,7 +749,7 @@ def _status(
         print("error: --watch draws a screen: it does not go with --json", file=err)
         return EXIT_USAGE
     try:
-        return _watch(args, settings, out, sources, stopped, sleep)
+        return _watch(args, settings, out, sources, stopped, sleep, noting)
     except KeyboardInterrupt:
         # Ctrl-C is how a watch ends: not an error.
         print(file=out)
@@ -757,6 +773,7 @@ def _watch(
     sources: Sequence[Source],
     stopped: Stopped,
     sleep: Callable[[float], None],
+    noting: Sequence[Noting] = (),
 ) -> int:
     """Draw, wait, draw again. Left only by an exception.
 
@@ -772,7 +789,7 @@ def _watch(
     drawn = False
     while True:
         try:
-            lines = _screen(args, settings, sources, stopped)
+            lines = _screen(args, settings, sources, stopped, noting)
         except StorageError as exc:
             if not drawn:
                 raise

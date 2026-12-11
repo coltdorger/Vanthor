@@ -240,6 +240,15 @@ class Settings(BaseModel):
     # workspace's policy and named in VANTHOR_ALLOWED_TOOLS, and
     # `repo_write` approved for the coder beforehand.
     forge_runs: bool = False
+    # The Claude Code coder bridge (ADR-0026, section 8, founder decision of
+    # 2026-12-11). The absolute path of the Claude Code CLI on this machine.
+    # **Unset by default, and nothing starts it while it is unset.** It is
+    # used only for the coder's stage of an approved assignment on the
+    # sandbox repository, for an agent whose provider is ``claude_code``,
+    # and only where VANTHOR_FORGE_RUNS is set too. The path is checked when
+    # a run is about to start (absolute, a file, an .exe on Windows, outside
+    # the checkout and VANTHOR's data directory).
+    claude_code_path: str | None = Field(default=None, min_length=1, max_length=1000)
 
     @model_validator(mode="after")
     def _max_cost_needs_prices(self) -> Self:

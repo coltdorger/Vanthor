@@ -315,7 +315,7 @@ The settings of step 3 are `export NAME=value` lines, and `vanthor budget set` n
 That holds for the commands of this runbook, which has no Forge gate in it. The gates of
 Forge (`forge assign approve`, `forge plan approve`, `forge push`, `forge fix`, and
 marking the sandbox) take no `--yes` at all: they need a person at a terminal
-([ADR-0025](../decisions/0025-claude-code-coder-bridge.md), decision 13).
+([ADR-0026](../decisions/0026-claude-code-coder-bridge.md), decision 13).
 
 ## When you are done
 

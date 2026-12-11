@@ -19,9 +19,14 @@ import pytest
 
 from vanthor.cli.main import build_parser
 from vanthor.config.settings import Settings, env_name
+from vanthor.forge.coder_process import FLAGS, TESTED_VERSIONS, model_problem
 from vanthor.gateway.accounting import load_price_table
 from vanthor.gateway.openai_compat import endpoint_of, load_endpoints
-from vanthor.memory.forge import TOKEN_VARIABLE_PATTERN
+from vanthor.memory.forge import (
+    CODER_PROCESS_PROVIDER,
+    MAX_CODER_PROCESS_RUNS_PER_DAY,
+    TOKEN_VARIABLE_PATTERN,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNBOOK = ROOT / "docs" / "runbooks" / "forge-with-claude-code.md"
@@ -124,7 +129,11 @@ def test_every_vanthor_command_in_it_is_one_the_command_line_has(command):
     # A command the parser refuses raises SystemExit, and fails this test.
     parsed = build_parser().parse_args(arguments)
     provider = getattr(parsed, "provider", None)
-    if provider is not None:
+    if provider == CODER_PROCESS_PROVIDER:
+        # The section "Claude Code as the coder": not a model provider, and
+        # only ever the word of the one agent that section creates.
+        assert arguments[:3] == ["agents", "create", "cc-coder"]
+    elif provider is not None:
         assert endpoint_of(provider) == "openrouter"
 
 
@@ -227,7 +236,17 @@ def test_the_files_and_the_model_it_names_load():
     endpoints = load_endpoints(ROOT / values["VANTHOR_ENDPOINTS_FILE"].replace("\\", "/"))
     table = load_price_table(ROOT / values["VANTHOR_PRICE_TABLE"].replace("\\", "/"))
     created = [command for command in TYPED if command.startswith("agents create ")]
-    assert len(created) == 3
+    bridged = [command for command in created if f"--provider {CODER_PROCESS_PROVIDER}" in command]
+    created = [command for command in created if command not in bridged]
+    assert len(created) == 3 and len(bridged) == 1
+    # The Claude Code coder: a named model the bridge would start with, no
+    # tool of VANTHOR's, and a price a person wrote as exactly zero.
+    parsed = build_parser().parse_args(shlex.split(bridged[0]))
+    assert model_problem(parsed.model) is None
+    assert not parsed.tool and not parsed.approve
+    price = table.price_for(CODER_PROCESS_PROVIDER, parsed.model)
+    assert price is not None
+    assert (price.input_per_million, price.output_per_million) == (0, 0)
     for command in created:
         parsed = build_parser().parse_args(shlex.split(command))
         assert parsed.provider in {each.provider for each in endpoints}
@@ -259,3 +278,20 @@ def test_the_runbook_holds_nothing_shaped_like_a_real_key_or_token():
     assert not re.search(r"github_pat_[A-Za-z0-9_]{20,}", TEXT)
     assert not re.search(r"\bgh[pousr]_[A-Za-z0-9]{20,}", TEXT)
     assert "PASTE-THE-KEY-HERE" in TEXT and "PASTE-THE-TOKEN-HERE" in TEXT
+
+
+def test_the_coder_section_shows_the_flags_the_bridge_really_uses():
+    """The check of section C1 is only worth doing with the bridge's own
+    command line, and the numbers a person reads must be the code's."""
+    section = TEXT.split("## Claude Code as the coder")[1].split("## Letting Claude Code drive")[0]
+    (check,) = [line for line in POWERSHELL if "| claude -p " in line]
+    typed = shlex.split(check.split("| claude ")[1])
+    assert typed == [*FLAGS, "--model", "sonnet"]
+    low, high = (".".join(str(part) for part in version) for version in TESTED_VERSIONS)
+    assert f"{low} to {high}" in section
+    assert f"at most {MAX_CODER_PROCESS_RUNS_PER_DAY} runs a day" in section
+    assert "$env:VANTHOR_CLAUDE_CODE_PATH = (Get-Command claude.exe).Source" in POWERSHELL
+    assert "Remove-Item Env:VANTHOR_CLAUDE_CODE_PATH" in POWERSHELL
+    assert "--coder cc-coder" in section and "consumer subscription" in section
+    # Nothing in it signs in for anyone or carries a credential.
+    assert "ANTHROPIC_API_KEY" not in section and "setup-token" not in section

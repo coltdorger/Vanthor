@@ -54,7 +54,8 @@ Legend: ✅ done · 🟡 in progress · ⬜ not started
 7. FastAPI app with `/health` and `POST /executions` (local only, no public exposure).
 8. A Docker / Compose development environment (once Docker is installed).
 9. Experimental only: a CLI bridge to a signed-in Claude Code or Codex CLI, outside the product
-   package and off by default. ✅ (ADR-0015)
+   package and off by default. ✅ (ADR-0015) Removed on 2026-12-11 (ADR-0026, decision 14: Forge's coder
+   bridge is its successor).
 
 ## v0.3 Persistent memory: progress
 

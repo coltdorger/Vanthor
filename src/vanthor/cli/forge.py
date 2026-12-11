@@ -66,7 +66,7 @@ What holds for every command here:
   create nothing and migrate nothing. A command that changes something
   looks with the same store for its checks, and opens the store that
   writes after its question.
-* **A gate needs a person at a terminal** (ADR-0025, decision 13). The four
+* **A gate needs a person at a terminal** (ADR-0026, decision 13). The four
   gates (``assign approve``, ``plan approve``, ``push``, ``fix``) and the
   sandbox mark (``repo sandbox NAME``, when it sets the mark) ask their
   question only where both the input and the error stream are a terminal,
@@ -126,10 +126,12 @@ from vanthor.forge.checkout import (
 )
 from vanthor.memory.agents import AgentRecord
 from vanthor.memory.forge import (
+    CODER_PROCESS_PROVIDER,
     FINE_GRAINED_TOKEN_PATTERN,
     GIT_SHA_PATTERN,
     MAX_ASSIGNMENT_BYTES,
     MAX_CHECKOUT_PATH_CHARS,
+    MAX_CODER_PROCESS_RUNS_PER_DAY,
     MAX_FILE_BYTES,
     MAX_FILES,
     MAX_FIX_ROUNDS,
@@ -331,7 +333,7 @@ def _add_repo_parser(groups: argparse._SubParsersAction[argparse.ArgumentParser]
     sandbox.add_argument(
         "--yes",
         action="store_true",
-        help="not accepted when marking: this gate needs a person at a terminal (ADR-0025, "
+        help="not accepted when marking: this gate needs a person at a terminal (ADR-0026, "
         "decision 13). --clear asks nothing",
     )
 
@@ -422,7 +424,7 @@ def _add_assign_parser(groups: argparse._SubParsersAction[argparse.ArgumentParse
     approve.add_argument(
         "--yes",
         action="store_true",
-        help="not accepted: this gate needs a person at a terminal (ADR-0025, decision 13)",
+        help="not accepted: this gate needs a person at a terminal (ADR-0026, decision 13)",
     )
     approve.add_argument(
         "--sha256",
@@ -459,7 +461,7 @@ def _add_plan_parser(groups: argparse._SubParsersAction[argparse.ArgumentParser]
     approve.add_argument(
         "--yes",
         action="store_true",
-        help="not accepted: this gate needs a person at a terminal (ADR-0025, decision 13)",
+        help="not accepted: this gate needs a person at a terminal (ADR-0026, decision 13)",
     )
     approve.add_argument(
         "--sha256",
@@ -518,7 +520,7 @@ def _add_change_parsers(groups: argparse._SubParsersAction[argparse.ArgumentPars
     push.add_argument(
         "--yes",
         action="store_true",
-        help="not accepted: this gate needs a person at a terminal (ADR-0025, decision 13)",
+        help="not accepted: this gate needs a person at a terminal (ADR-0026, decision 13)",
     )
     sync = groups.add_parser(
         "sync",
@@ -552,7 +554,7 @@ def _add_change_parsers(groups: argparse._SubParsersAction[argparse.ArgumentPars
     fix.add_argument(
         "--yes",
         action="store_true",
-        help="not accepted: this gate needs a person at a terminal (ADR-0025, decision 13)",
+        help="not accepted: this gate needs a person at a terminal (ADR-0026, decision 13)",
     )
 
 
@@ -711,6 +713,21 @@ def waiting(path: Path, scope: Scope) -> tuple[Waiting, ...]:
     return tuple(found)
 
 
+def coder_note(path: Path, scope: Scope) -> tuple[str, ...]:
+    """For ``vanthor status``: how many runs of the Claude Code coder this
+    workspace has started today, against the day's limit (ADR-0026,
+    section 10). A count, read without changing anything, and no line at
+    all for a workspace that never started one today."""
+    store = read_store(path)
+    started = 0 if store is None else store.coder_process_runs_today(scope)
+    if not started:
+        return ()
+    return (
+        f"Claude Code as Forge's coder: {started} of {MAX_CODER_PROCESS_RUNS_PER_DAY} run(s) "
+        "of today (UTC) started. They run on a subscription, which no budget here meters",
+    )
+
+
 def open_store(path: Path) -> SQLiteForgeStore:
     """The store a change is written with. Opening it brings an older
     database up to date, so it is opened after the checks and the question."""
@@ -738,7 +755,7 @@ def _confirmed(question: str, args: argparse.Namespace, stdin: TextIO, err: Text
     return None
 
 
-# The gates of Forge (ADR-0025, decision 13): the requirement, the plan, the
+# The gates of Forge (ADR-0026, decision 13): the requirement, the plan, the
 # push, a fix round, and the sandbox mark. What they have in common is that
 # a yes lets a model's work go on, or lets text leave the machine, with
 # nobody asked again.
@@ -755,7 +772,7 @@ def _refuse_yes(args: argparse.Namespace, command: str) -> None:
         raise _UsageError(
             f"{NEEDS_PERSON}: `vanthor forge {command}` takes no --yes. A flag can be "
             "typed by a script or by an agent with a shell as well as by a person, so it "
-            "is not an answer here (ADR-0025, decision 13). Type the command without "
+            "is not an answer here (ADR-0026, decision 13). Type the command without "
             "--yes in your own terminal, read what it prints and answer its question. "
             "Nothing was changed"
         )
@@ -988,7 +1005,7 @@ def _repo_sandbox(
     is the founder's decision 5 made concrete: "yes, sandbox repo only".
 
     Setting it widens what may leave the machine, so it shows what it
-    means and asks. It asks as a gate does (ADR-0025, decision 13): only a
+    means and asks. It asks as a gate does (ADR-0026, decision 13): only a
     person at a terminal answers, and ``--yes`` is refused. The mark is the
     consent to a repository's text being sent to a hosted model provider,
     and setting it again after a ``--clear`` lets an assignment that was
@@ -1984,6 +2001,19 @@ def _list(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
 
 
 def _agent_line(role: str, agent: AgentRecord) -> str:
+    if agent.config.provider == CODER_PROCESS_PROVIDER:
+        # ADR-0026, section 7: the sheet says what this coder is. A yes is
+        # to this line too.
+        model = agent.config.model or "(none named: it will not start)"
+        return (
+            f"  {role + ':':<13} agent {agent.id}: the Claude Code CLI on this machine, model "
+            f"{model}. It has no VANTHOR tool: it edits a copy of the checkout with its own "
+            "(Read, Edit, Write, Glob, Grep), and a file it changed is kept only if every "
+            "changed file passes the path rules of this repository. What it is shown is sent "
+            "to Anthropic under the account the CLI is signed in to, with that account's "
+            "data settings: a consumer subscription, not API terms. No budget here meters "
+            f"it: at most {MAX_CODER_PROCESS_RUNS_PER_DAY} runs a day"
+        )
     tools = ", ".join(agent.config.tools) or "none"
     approved = ", ".join(agent.config.preapproved)
     return f"  {role + ':':<13} agent {agent.id}: tools {tools}" + (
@@ -3133,7 +3163,7 @@ def _push(
        message, the pull request's title and body, the reviewer's verdict
        as a word, the patch's hash and the diff. Then the question.
        Only a person at a terminal answers it: ``--yes`` is refused
-       (ADR-0025, decision 13). ``--sha256`` pins the hash ``forge show``
+       (ADR-0026, decision 13). ``--sha256`` pins the hash ``forge show``
        printed.
     3. **The intent is recorded** (``forge.push.started``), by the store,
        under its write lock, with everything compared again.
@@ -3762,7 +3792,7 @@ def _fix(
     Speaks to nobody: what CI reported was read and stored by `forge
     sync`, and this command shows that stored text, whole, before it
     asks, and only a person at a terminal answers: ``--yes`` is refused
-    (ADR-0025, decision 13). The round is started for the text that was
+    (ADR-0026, decision 13). The round is started for the text that was
     shown, and the store compares it again under its lock.
     """
     _refuse_yes(args, "fix")

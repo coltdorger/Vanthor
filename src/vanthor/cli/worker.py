@@ -213,6 +213,15 @@ class SpecialistOverBudget(AgentOverBudget):
     not of the tree: none of its tasks would be admitted."""
 
 
+class _CoderRan(Exception):
+    """A coder's stage was run by the Claude Code CLI and not by a model's
+    run (ADR-0026): how it ended, carried past the code that builds one."""
+
+    def __init__(self, outcome: TaskOutcome) -> None:
+        super().__init__(outcome.state)
+        self.outcome = outcome
+
+
 class _NothingToCheck(Exception):
     """A task that checks an answer, and there is no answer to check."""
 
@@ -1516,6 +1525,19 @@ def _run_claim(
             unrunnable, unrunnable_code = str(exc), exc.code
             stage_refused, checking = not exc.hand_back, exc.checking
             handed_back = exc.hand_back
+    if (
+        not unrunnable
+        and forge_run.runs_coder_process(claim.agent)
+        and (stage is None or stage.coder is None)
+    ):
+        # ADR-0026, section 8. An agent that names the Claude Code CLI has
+        # no model: it is the coder of an assignment's stage and runs
+        # nothing else. Refused here, for good, before anything is called.
+        unrunnable = (
+            f"agent {claim.agent.id} names the Claude Code CLI instead of a model, which "
+            "runs only the coder's stage of an engineering assignment: this task was not run"
+        )
+        unrunnable_code, stage_refused = forge_run.CODER_ONLY_CODE, True
     if stage is not None and stage.checking:
         # A check (ADR-0021, section 17, and ADR-0022, section 18): no
         # tool, no approval and nobody to delegate to, whatever the agent
@@ -1576,6 +1598,24 @@ def _run_claim(
         try:
             if unrunnable:
                 raise _Unrunnable(unrunnable)
+            if stage is not None and stage.coder is not None:
+                # The coder's stage of an assignment whose coder is the
+                # Claude Code CLI (ADR-0026): one process in place of a
+                # model's run. Everything about it is ``forge_run``'s.
+                raise _CoderRan(
+                    forge_run.run_coder(
+                        settings,
+                        scope,
+                        claim,
+                        stage,
+                        spending=parts.spending,
+                        prices=parts.prices,
+                        clean=redactor(parts.stored_text_secrets()),
+                        stop_reason=stop_reason,
+                        cancelled=lambda: token.cancelled,
+                        say=say,
+                    )
+                )
             runtime = AgentRuntime(
                 provider=parts.provider,
                 registry=parts.registry,
@@ -1624,6 +1664,8 @@ def _run_claim(
                 outcome = _with_proposable(
                     outcome, tuple(parts.stored_text_secrets()), parts.audit_key
                 )
+        except _CoderRan as ran:
+            outcome = ran.outcome
         except _Unrunnable as exc:
             # Nothing ran. A counted attempt: it would end the same way
             # next time, and a person has to look.

@@ -753,7 +753,7 @@ vanthor forge show ID                      # what it wrote, as a diff
   assignment. **Each gate needs you at a terminal**: `forge assign approve`, `forge plan
   approve`, `forge push`, `forge fix` and marking the sandbox ask their question only on a
   real terminal and refuse `--yes`, so a script or a coding agent with a shell can't pass
-  one with a flag (ADR-0025, decision 13). What that can't stop is a program that fakes a
+  one with a flag (ADR-0026, decision 13). What that can't stop is a program that fakes a
   terminal: the audit log's `confirmation=interactive` then says a terminal answered,
   not that you did.
 - **What you approve is what you were shown.** The store compares the text's hash, the
@@ -790,6 +790,19 @@ vanthor forge show ID                      # what it wrote, as a diff
   add to the list with `--protected` and can't take from it.
 - One assignment per checkout at a time. A pattern is relative, with plain characters and
   `*`: `../x`, an absolute path, anything under `.git` and "everything" (`**`) are refused.
+
+**Claude Code as the coder (a sandbox experiment, off by default).** Since 2026-12-11 the
+coder's stage can be run by your own Claude Code CLI on your subscription instead of a
+model provider ([ADR-0026](docs/decisions/0026-claude-code-coder-bridge.md)). Set
+`VANTHOR_CLAUDE_CODE_PATH` to the absolute path of the program, create an agent with
+`vanthor agents create NAME --provider claude_code --model MODEL`, and name it as an
+assignment's `--coder`. VANTHOR then starts the CLI headless in a temporary **copy** of the
+checkout, with edit tools only and none of VANTHOR's variables, and takes back what it
+changed through the same path rules as any write. The gates are the same. It works for
+the sandbox repository only, at most 6 runs a day, and your code is sent to Anthropic under
+your consumer account. VANTHOR does not sandbox the CLI, and **no signed-in CLI has run
+this yet**: the steps are in
+[the runbook](docs/runbooks/forge-with-claude-code.md#claude-code-as-the-coder).
 
 ### Quality checks (the same ones CI runs)
 
