@@ -48,6 +48,7 @@ from vanthor.memory.knowledge import (
     chunk_text,
     content_hash,
 )
+from vanthor.memory.members import same_account
 from vanthor.memory.proposals import (
     Proposal,
     ProposalStatus,
@@ -63,13 +64,24 @@ from vanthor.memory.sqlite_agents import (
     _now,
     _optional_moment,
     _stamp,
+    queued_by,
     readable_version,
 )
 from vanthor.memory.sqlite_knowledge import find_document, store_document
+from vanthor.memory.sqlite_members import four_eyes
 from vanthor.memory.sqlite_security import append_record
 from vanthor.memory.store import Scope
 
 MAX_LIST_LIMIT = 1000
+
+
+class FourEyesRefused(StorageError):
+    """A workspace's four-eyes rule kept a proposal from being accepted by
+    the account that queued the task it answers. Nothing was written."""
+
+    code = "four_eyes"
+
+
 _HASH = re.compile(r"[0-9a-f]{64}")
 _SQL_COLUMNS = (
     "id, task_id, agent_id, parent_task_id, parent_agent_id, root_task_id, text, "
@@ -211,6 +223,21 @@ class SQLiteProposalStore:
         with self._database.transaction(write=True) as connection:
             now = self._clock()
             proposal = self._pending(connection, scope, proposal_id)
+            # The four-eyes rule (ADR-0024, section 9.2): where the
+            # workspace has it on, the account that queued the task this
+            # answer was given for does not accept it as knowledge. Asked
+            # of the task that asked and of the first task of its tree: a
+            # person queued one of the two. A task that is gone, or that no
+            # account queued, compares with nobody.
+            if four_eyes(connection, scope):
+                for asked in sorted({proposal.parent_task_id, proposal.root_task_id}):
+                    by = queued_by(connection, scope, asked)
+                    if same_account(actor, by):
+                        raise FourEyesRefused(
+                            f"proposal {proposal_id} answers task {asked}, which {by} "
+                            "queued, and this workspace has the four-eyes rule on: another "
+                            "account accepts it. Nothing was stored"
+                        )
             text = proposal.text
             actual = content_hash(text)
             if actual != proposal.content_hash:
