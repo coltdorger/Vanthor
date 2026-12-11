@@ -654,7 +654,8 @@ vanthor forge show ID                      # what it wrote, as a diff
   loopback address. With any other provider both approvals refuse, and so does the
   worker. No setting switches this off.
 - **Except for the sandbox.** `vanthor forge repo sandbox NAME` marks one repository of
-  the workspace as the sandbox (it says what that means and asks first). An assignment
+  the workspace as the sandbox (it says what that means and asks first, at a terminal:
+  `--yes` is refused). An assignment
   approved on it afterwards may run with a hosted provider, and every file its agents
   read there is then sent to that provider. Mark only a throwaway repository with nothing
   of value in it. `vanthor forge repo sandbox NAME --clear` takes the mark away. That
@@ -673,8 +674,8 @@ vanthor forge show ID                      # what it wrote, as a diff
   `forge push` makes one commit on a new branch `vanthor/ID`, whose parent is the commit
   you approved, and opens one **draft** pull request against the branch the checkout was
   on. It can't merge, force, delete or touch any other branch: its code has a short
-  pinned list of calls, and none of them does. Nothing is sent before your yes (`--yes` needs `--sha256`, the
-  patch hash `forge show` prints), and the worker and the agents never see the token.
+  pinned list of calls, and none of them does. Nothing is sent before your yes, which you type at a terminal: `--yes` is refused
+  (`--sha256`, the patch hash `forge show` prints, pins what you looked at), and the worker and the agents never see the token.
   **Only the repository you marked as the sandbox is pushed from**, and the GitHub
   repository must be private.
   **The token** is a fine-grained GitHub token for that one repository (Contents and
@@ -749,8 +750,12 @@ vanthor forge show ID                      # what it wrote, as a diff
   `--cost-limit` only the agents' and the workspace's budgets apply.
 
 - **Only you approve.** No tool and no model can create, approve, cancel or change an
-  assignment. Without a terminal, `approve` needs `--yes` and `--sha256` with all 64
-  characters that `show` printed with the text.
+  assignment. **Each gate needs you at a terminal**: `forge assign approve`, `forge plan
+  approve`, `forge push`, `forge fix` and marking the sandbox ask their question only on a
+  real terminal and refuse `--yes`, so a script or a coding agent with a shell can't pass
+  one with a flag (ADR-0025, decision 13). What that can't stop is a program that fakes a
+  terminal: the audit log's `confirmation=interactive` then says a terminal answered,
+  not that you did.
 - **What you approve is what you were shown.** The store compares the text's hash, the
   registration and each agent again under its write lock, and the commit is read once
   more after your answer. If anything changed, nothing is approved and the audit log says why

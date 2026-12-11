@@ -4560,5 +4560,14 @@ Numbered on from 138 (21.12 has what was wrong in each case).
   speaks to a second host, GitHub's log storage, never with the token (decision 125,
   the founder's). The scrubbing of credential shapes is a filter, so the sandbox's
   workflow must hold no secret.
+- **The gates take no `--yes` since 2026-12-09** (ADR-0025, decision 13, built as
+  recommended and revertible). Sections 10, 15, 17, 20 and 21 and decisions 32, 55 and
+  132 above describe `--yes` with `--sha256` as the way to pass a gate without a
+  terminal. That way is closed: `forge assign approve`, `forge plan approve`, `forge
+  push`, `forge fix` and `forge repo sandbox NAME` (setting the mark) refuse `--yes`
+  and ask only a person at a terminal. `--sha256` is still a pin at the four gates.
+  The sections are left as they were written, and this is the sentence that overrides
+  them. The limit: a program that makes itself a pseudo-terminal passes as a terminal
+  (ADR-0025, section 13.4).
 - Nothing in this plan has been tried with a real model. Slices 1 and 2 are built, and
   neither involves one.

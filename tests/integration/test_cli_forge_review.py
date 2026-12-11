@@ -44,6 +44,7 @@ from tests.integration.test_cli_forge_run import (
     draft,
     files,
     forge_trail,
+    in_person,
     ok,
     raw,
     refusals,
@@ -372,7 +373,7 @@ def test_no_command_names_the_coder_as_its_own_reviewer_and_an_edited_row_is_not
     )  # fmt: skip
     selfish = draft(tmp_path, "selfish")
     digest = shown("forge", "assign", "show", selfish)["sha256"]
-    code, _out, err = cli("forge", "assign", "approve", selfish, "--yes", "--sha256", digest)
+    code, _out, err = in_person("forge", "assign", "approve", selfish, "--sha256", digest)
     assert code != EXIT_OK and "three different agents" in " ".join(err.split())
     assert status(selfish) == "draft"
     # So the row is edited behind the commands, as a bug or a hand could.
@@ -731,9 +732,8 @@ def to_the_end(assignment: str) -> None:
     for _ in range(4):
         run_due()
         if status(assignment) == "plan_ready":
-            code, _out, _err = cli(
-                "forge", "plan", "approve", assignment, "--yes",
-                "--sha256", shown("forge", "plan", "show", assignment)["sha256"],
+            code, _out, _err = in_person(
+                "forge", "plan", "approve", assignment, "--sha256", shown("forge", "plan", "show", assignment)["sha256"],
             )  # fmt: skip
             if code != EXIT_OK:
                 return
@@ -836,7 +836,7 @@ def test_a_plan_is_not_approved_once_the_limit_is_reached(
     assert status(assignment) == "failed"
     failed = [r["data"] for r in audit() if r["type"] == "forge.stage.failed"]
     assert [(data["stage"], data["reason"]) for data in failed] == [("planning", "cost_limit")]
-    code, _out, err = cli("forge", "plan", "approve", assignment, "--yes", "--sha256", "0" * 64)
+    code, _out, err = in_person("forge", "plan", "approve", assignment, "--sha256", "0" * 64)
     assert code != EXIT_OK and PLAN not in err
 
 

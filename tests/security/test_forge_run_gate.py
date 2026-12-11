@@ -595,7 +595,11 @@ def test_only_a_persons_command_marks_the_sandbox():
     # 4. Setting it asks a person first, and binds what was shown (decision
     # 99). Clearing narrows, and asks nothing.
     command = inspect.getsource(forge_cli._repo_sandbox)
-    assert command.index("_confirmed(") < command.index("sandbox=True")
+    # It asks as a gate does: a person at a terminal, and no --yes
+    # (ADR-0025, decision 13).
+    assert command.index("_confirmed_in_person(") < command.index("sandbox=True")
+    assert command.count("_confirmed") == 1
+    assert 'if not args.clear:\n        _refuse_yes(args, "repo sandbox")' in command
     assert "expected_revision=found.revision" in command
 
     # 5. Who may name the functions that read the mark: the store, the two

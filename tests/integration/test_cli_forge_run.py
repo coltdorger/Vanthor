@@ -28,6 +28,7 @@ from pathlib import Path
 import pytest
 
 from tests.forge_helpers import COMMIT, OTHER_COMMIT, make_checkout, set_head
+from tests.plugin_helpers import Tty
 from vanthor.cli import forge as forge_cli
 from vanthor.cli import worker
 from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK, EXIT_USAGE, main
@@ -57,6 +58,20 @@ def cli(*argv: str):
 
 def ok(*argv: str) -> str:
     code, out, err = cli(*argv)
+    assert code == EXIT_OK, err
+    return out
+
+
+def in_person(*argv: str, answer: str = "y\n"):
+    """The command on a terminal, with a person typing ``answer``. The four
+    gates take a yes in no other way (ADR-0025, decision 13)."""
+    out, err = io.StringIO(), Tty()
+    code = main(list(argv), stdout=out, stderr=err, stdin=Tty(answer))
+    return code, out.getvalue(), err.getvalue()
+
+
+def in_person_ok(*argv: str) -> str:
+    code, out, err = in_person(*argv)
     assert code == EXIT_OK, err
     return out
 
@@ -145,12 +160,12 @@ def draft(tmp_path: Path, name: str = "sandbox", requirement: str = REQUIREMENT)
 
 def approve(assignment: str) -> None:
     digest = shown("forge", "assign", "show", assignment)["sha256"]
-    ok("forge", "assign", "approve", assignment, "--yes", "--sha256", digest)
+    in_person_ok("forge", "assign", "approve", assignment, "--sha256", digest)
 
 
 def approve_plan(assignment: str) -> None:
     digest = shown("forge", "plan", "show", assignment)["sha256"]
-    ok("forge", "plan", "approve", assignment, "--yes", "--sha256", digest)
+    in_person_ok("forge", "plan", "approve", assignment, "--sha256", digest)
 
 
 def status(assignment: str) -> str:
@@ -293,7 +308,7 @@ def test_a_requirement_becomes_a_plan_a_person_approves_and_then_a_change_set(
     # Gate 1. The sheet says what the yes starts, and the write that
     # approves queues the planner's task: one task, and the state `planning`.
     digest = shown("forge", "assign", "show", assignment)["sha256"]
-    code, out, err = cli("forge", "assign", "approve", assignment, "--yes", "--sha256", digest)
+    code, out, err = in_person("forge", "assign", "approve", assignment, "--sha256", digest)
     assert code == EXIT_OK, err
     assert "Approving queues one task for the planner (agent planner)" in " ".join(err.split())
     assert "No file is written before you approve that plan" in " ".join(err.split())
@@ -348,23 +363,31 @@ def test_a_requirement_becomes_a_plan_a_person_approves_and_then_a_change_set(
     listing = ok("forge", "assign", "list") + ok("forge", "assign", "show", assignment)
     assert plan_digest not in listing
 
-    # Nobody to ask: nothing. --yes alone: nothing. A wrong hash: nothing.
+    # Nobody to ask: nothing. --yes: nothing, alone or with the plan's hash,
+    # with a terminal or without one. A wrong hash: nothing.
     code, _out, err = cli("forge", "plan", "approve", assignment)
     assert code == EXIT_EXECUTION_FAILED and "Nothing was changed" in err
-    code, _out, err = cli("forge", "plan", "approve", assignment, "--yes")
-    assert code == EXIT_USAGE and "--yes needs --sha256" in err and "KVWplan" not in err
+    assert "this gate needs a person at a terminal" in err
+    code, _out, err = cli("forge", "plan", "approve", assignment, "--sha256", plan_digest)
+    assert code == EXIT_EXECUTION_FAILED and "there is no terminal to ask on" in err
+    for flags in (("--yes",), ("--yes", "--sha256", plan_digest)):
+        for run in (cli, in_person):
+            code, out, err = run("forge", "plan", "approve", assignment, *flags)
+            assert code == EXIT_USAGE and out == "", flags
+            assert "this gate needs a person at a terminal" in err and "takes no --yes" in err
+            assert "KVWplan" not in err and "[y/N]" not in err
     for typed in ("0" * 64, plan_digest[:12], digest):
-        code, _out, err = cli("forge", "plan", "approve", assignment, "--yes", "--sha256", typed)
+        code, _out, err = in_person("forge", "plan", "approve", assignment, "--sha256", typed)
         assert code == EXIT_USAGE and "is not the hash" in err
     assert status(assignment) == "plan_ready" and len(shown("agents", "tasks")["tasks"]) == 1
-    code, out, err = cli("forge", "plan", "approve", assignment, "--yes", "--sha256", plan_digest)
+    code, out, err = in_person("forge", "plan", "approve", assignment, "--sha256", plan_digest)
     assert code == EXIT_OK, err
     assert "KVWplan" in err and "may be changed, with nobody watching" in " ".join(err.split())
     assert status(assignment) == "working"
     queued = [t for t in shown("agents", "tasks")["tasks"] if t["status"] == "queued"]
     assert [t["agent"] for t in queued] == ["coder"] and queued[0]["id"] in out
     # A plan is approved once.
-    code, _out, err = cli("forge", "plan", "approve", assignment, "--yes", "--sha256", plan_digest)
+    code, _out, err = in_person("forge", "plan", "approve", assignment, "--sha256", plan_digest)
     assert code == EXIT_EXECUTION_FAILED and "approved once" in err
     # The coder is handed the requirement and the plan, each as data.
     objective = shown("agents", "task", queued[0]["id"])["objective"]
@@ -515,7 +538,7 @@ def test_a_checkout_that_moved_starts_no_run_and_writes_nothing(
     # that is somewhere else.
     set_head(checkout / ".git", commit=OTHER_COMMIT)
     digest = shown("forge", "plan", "show", assignment)["sha256"]
-    code, _out, err = cli("forge", "plan", "approve", assignment, "--yes", "--sha256", digest)
+    code, _out, err = in_person("forge", "plan", "approve", assignment, "--sha256", digest)
     assert code == EXIT_EXECUTION_FAILED and "is not at commit" in err and COMMIT in err
     assert status(assignment) == "plan_ready"
     set_head(checkout / ".git", commit=COMMIT)
@@ -719,7 +742,7 @@ def test_no_gate_is_passed_for_an_agent_whose_model_is_not_on_this_machine(
     assignment = draft(tmp_path)
     digest = shown("forge", "assign", "show", assignment)["sha256"]
     ok("agents", "update", "planner", "--yes", "--provider", "anthropic")
-    code, out, err = cli("forge", "assign", "approve", assignment, "--yes", "--sha256", digest)
+    code, out, err = in_person("forge", "assign", "approve", assignment, "--sha256", digest)
     assert code == EXIT_EXECUTION_FAILED and out == ""
     assert "agent planner would use the provider anthropic" in err and "decision 5" in err
     assert status(assignment) == "draft" and shown("agents", "tasks")["tasks"] == []
@@ -733,7 +756,7 @@ def test_no_gate_is_passed_for_an_agent_whose_model_is_not_on_this_machine(
     second = assignment
     ok("agents", "update", "coder", "--yes", "--provider", "anthropic")
     digest = shown("forge", "plan", "show", second)["sha256"]
-    code, out, err = cli("forge", "plan", "approve", second, "--yes", "--sha256", digest)
+    code, out, err = in_person("forge", "plan", "approve", second, "--sha256", digest)
     assert code == EXIT_EXECUTION_FAILED and out == ""
     assert "agent coder would use the provider anthropic" in err and "decision 5" in err
     assert status(second) == "plan_ready"
@@ -755,7 +778,7 @@ def test_a_plan_is_not_approved_for_a_coder_changed_after_it_was_shown(
         return real(path)
 
     monkeypatch.setattr(forge_cli, "open_store", changed_meanwhile)
-    code, out, err = cli("forge", "plan", "approve", assignment, "--yes", "--sha256", digest)
+    code, out, err = in_person("forge", "plan", "approve", assignment, "--sha256", digest)
     assert code == EXIT_EXECUTION_FAILED and out == ""
     assert "was changed since it was shown" in err
     assert status(assignment) == "plan_ready" and refusals() == [("plan", "agents_changed")]
@@ -818,7 +841,7 @@ def test_with_the_gate_off_nothing_is_started_and_no_tool_can_be_named(
     register(checkout)
     assignment = draft(tmp_path)
     digest = shown("forge", "assign", "show", assignment)["sha256"]
-    code, out, err = cli("forge", "assign", "approve", assignment, "--yes", "--sha256", digest)
+    code, out, err = in_person("forge", "assign", "approve", assignment, "--sha256", digest)
     assert code == EXIT_OK
     for text in (out, err):
         assert "Forge's runs are switched off here (VANTHOR_FORGE_RUNS is not set)" in text
@@ -829,7 +852,7 @@ def test_with_the_gate_off_nothing_is_started_and_no_tool_can_be_named(
     assert shown("agents", "tasks")["tasks"] == []
     code, _out, err = cli("forge", "plan", "show", assignment)
     assert code == EXIT_EXECUTION_FAILED and "no planner was asked" in err
-    code, _out, err = cli("forge", "plan", "approve", assignment, "--yes", "--sha256", "0" * 64)
+    code, _out, err = in_person("forge", "plan", "approve", assignment, "--sha256", "0" * 64)
     assert code == EXIT_EXECUTION_FAILED
     assert "Forge's runs are switched off: VANTHOR_FORGE_RUNS is not set" in err
     code, summary, _err = run_due()
@@ -862,7 +885,7 @@ def test_switching_the_gate_off_stops_an_assignment_that_was_started(
     assert status(other) == "plan_ready"
     monkeypatch.delenv("VANTHOR_FORGE_RUNS")
     digest = shown("forge", "plan", "show", other)["sha256"]
-    code, _out, err = cli("forge", "plan", "approve", other, "--yes", "--sha256", digest)
+    code, _out, err = in_person("forge", "plan", "approve", other, "--sha256", digest)
     assert code == EXIT_EXECUTION_FAILED and "switched off" in err
     assert status(other) == "plan_ready"
 
@@ -883,7 +906,7 @@ def test_a_cancelled_assignment_is_not_run_and_not_written_for(db, checkout, tmp
     assert refusals() == [("run", "stage_closed")]
     # Cancelled stays cancelled: the failed task does not make it `failed`.
     assert status(assignment) == "cancelled"
-    code, _out, err = cli("forge", "plan", "approve", assignment, "--yes", "--sha256", "0" * 64)
+    code, _out, err = in_person("forge", "plan", "approve", assignment, "--sha256", "0" * 64)
     assert code == EXIT_EXECUTION_FAILED and "approved once" in err
 
 
@@ -894,7 +917,7 @@ def test_a_removed_repository_or_a_disabled_coder_runs_nothing(db, checkout, tmp
     # A disabled coder: the plan is not approved for it.
     ok("agents", "disable", "coder")
     digest = shown("forge", "plan", "show", assignment)["sha256"]
-    code, _out, err = cli("forge", "plan", "approve", assignment, "--yes", "--sha256", digest)
+    code, _out, err = in_person("forge", "plan", "approve", assignment, "--sha256", digest)
     assert code == EXIT_EXECUTION_FAILED and "is disabled" in err
     ok("agents", "enable", "coder", "--yes")
     approve_plan(assignment)
@@ -979,7 +1002,7 @@ def test_an_answer_that_cant_be_a_plan_fails_the_stage_and_is_not_repaired(
     # It still holds its checkout until a person cancels it.
     other = draft(tmp_path)
     digest = shown("forge", "assign", "show", other)["sha256"]
-    code, _out, err = cli("forge", "assign", "approve", other, "--yes", "--sha256", digest)
+    code, _out, err = in_person("forge", "assign", "approve", other, "--sha256", digest)
     assert code == EXIT_EXECUTION_FAILED and "holds the checkout" in err
     ok("forge", "assign", "cancel", assignment)
     approve(other)

@@ -282,9 +282,17 @@ an assignment, name a state, or register a repository: never add a tool or an ar
 any of them. `forge` imports only `memory`, `tools` and `core`, and only `cli` imports it. A requirement is written once, by one `INSERT`: no
 statement changes it, and no statement is handed a status (each names the state it sets
 and the state it leaves). Approving is checked under the write lock against what the
-person was shown (the text's SHA-256, the registration's revision, each agent's revision), `--yes` needs the whole
-`--sha256`, which only `assign show` prints, with the text: never print the hash without
-the text, and never add a way to approve several. A refused approval undoes its step and
+person was shown (the text's SHA-256, the registration's revision, each agent's revision). **A gate needs a
+person at a terminal** (ADR-0025, decision 13, built 2026-12-09): `forge assign approve`,
+`forge plan approve`, `forge push`, `forge fix` and `forge repo sandbox NAME` (setting the
+mark) refuse `--yes` before they look at anything, and ask through `confirm_in_person` in
+`cli/approval.py`, which has no `assume_yes` and asks only where stdin and stderr are both
+a terminal. Never hand one of them a yes from the command line, an environment variable, a
+file or a setting, and never give `_confirmed_in_person` the parsed arguments
+(`tests/security/test_forge_gate.py`). `--sha256` is still taken by the four gates as a
+pin that can only refuse. It is the hash only `assign show` prints, with the text: never
+print the hash without the text, and never add a way to approve several. Known limit: a
+program that makes itself a pseudo-terminal is a terminal to this check. A refused approval undoes its step and
 leaves a `forge.refused` record. Nothing of Forge is deleted, audit records hold no
 requirement text, no path and no pattern, and a requirement is printed as data: through
 `terminal_safe`, behind the gutter, between delimiter lines with a fresh token. The
@@ -357,7 +365,8 @@ repository runs only with the mock provider or Ollama at a loopback address
 the sandbox it asks `memory.forge.hosted_allowed`: marked now, approved while marked,
 and the approval is of this registration (ADR-0022, section 19). The mark is written by
 `SQLiteForgeStore.mark_sandbox` and by nothing else, called only from `forge repo
-sandbox` in `cli/forge.py`, after a question when it sets; a registration never sets it,
+sandbox` in `cli/forge.py`, after a question when it sets (asked of a person at a
+terminal, `--yes` refused: ADR-0025, decision 13); a registration never sets it,
 and it does not change the registration's revision (it is read again before every run
 instead). Setting it names the revision that was shown (`expected_revision`), compared
 under the write lock. **Clearing it is an emergency stop** for every assignment approved
@@ -398,7 +407,8 @@ never pass it a status or a result, and never move an assignment from the queue'
 `finish`. A plan is the planner's stored answer, unchanged: refused if it is empty, over
 `MAX_PLAN_CHARS` or not a text a terminal draws as stored, **never cut or cleaned** (it
 was cleaned of secrets before it was stored). It is printed like a requirement
-(`_print_text`), and approved only with the whole `--sha256` that `plan show` prints.
+(`_print_text`), and approved only by a person at a terminal (`--yes` is refused, and a
+typed `--sha256` must be the whole hash `plan show` prints).
 `failed` and `ready` are final but for a cancel, and an `approved` assignment is never
 started later. `ready` needs at least one row in the change set: a coder that wrote
 nothing fails its stage (`no_changes`). Gate 2 binds the coder's revision as gate 1 binds
@@ -483,7 +493,7 @@ record, an exception or a commit message. A job's log is fetched by
 the token or the client**, connects only to the host suffixes in `LOG_HOST_SUFFIXES`,
 and follows no redirect, and the signed address is a credential that is never printed
 or stored. A fix round is started only by `vanthor forge fix` (gate 3b: the failure
-text shown, `--yes` with its `--sha256`), gives the coder no tool, path or permission
+text shown, asked at a terminal, `--yes` refused), gives the coder no tool, path or permission
 it did not have, and is pushed only by `forge push`, shown and asked like the first. It
 is not started unless the pull request was open and the branch unmoved when CI was
 read, and its commit goes only into a pull request GitHub says is still open, still a

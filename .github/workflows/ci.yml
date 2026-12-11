@@ -100,7 +100,10 @@ jobs:
   windows-smoke:
     name: Windows smoke test
     runs-on: windows-latest
-    timeout-minutes: 60
+    # The full suite on Windows took 30 to 48 minutes in early December and passed 60 on
+    # 2026-12-09 (PR #117, cancelled at the limit with every Linux job green). Raised to 90;
+    # making the Windows job faster is the real fix (issue to follow).
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6

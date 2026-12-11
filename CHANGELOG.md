@@ -19,6 +19,41 @@ All notable changes to VANTHOR are documented here. The format follows
   Its key is removed from everything a run stores. `VANTHOR_MAX_OUTPUT_TOKENS` is one
   setting, as ADR-0023 and ADR-0024 (decision 42) both defined it.
 - The message for a provider name that is none now lists `bedrock` too.
+### Security (Forge: a gate needs a person at a terminal)
+
+- **`forge assign approve`, `forge plan approve`, `forge push` and `forge fix` take no
+  `--yes` any more**, and neither does `forge repo sandbox NAME` when it sets the mark
+  (ADR-0025, decision 13: built as recommended, revertible; the founder has not
+  objected and has not yet answered in words). Each took `--yes`, the four gates
+  together with a `--sha256` that the matching `show` prints, so an agent with a shell
+  beside VANTHOR (Claude Code driving it, for one) could pass a gate in one line, and
+  the audit log said `confirmation=preapproved` afterwards. Now each refuses the flag
+  before it looks at anything (`this gate needs a person at a terminal`, exit code 2)
+  and asks through `confirm_in_person` in `cli/approval.py`, which has no way to be
+  handed a yes and asks only where stdin and stderr are both a terminal. Their audit
+  records can only say `confirmation=interactive`.
+- **Why the sandbox mark as well**: it is the consent to a repository's text being
+  sent to a hosted model provider, it took a bare `--yes` with no hash, and marking
+  again after a `--clear` (the emergency stop) lets an assignment that was approved
+  while marked go on with no other question.
+- **`--sha256` stays at the four gates, as a pin**: it never answered the question,
+  it only refuses when the text is not the one with that hash.
+- **Breaking, for scripts**: a script that passed a Forge gate with `--yes --sha256`
+  now gets exit code 2. There is no replacement, on purpose.
+- **Known limit, stated in ADR-0025 section 13.4 and SECURITY.md**: a terminal is not
+  a person. A program that makes a pseudo-terminal (`script`, `expect`, a pty) and
+  types the `y` passes, and is recorded as `interactive`. What is closed is the flag,
+  not a deliberate fake.
+- **Not changed**: every other command with `--yes` (budgets, policy rules, agents,
+  schedules, triggers, plugins, secrets, registrations, the GitHub link, knowledge
+  proposals, `chat allow`, `memory forget`, `agents prune`). ADR-0025 section 13.5
+  lists each with what it grants and a recommendation.
+- Tests: the gate tests answer on a terminal instead of passing `--yes` (two streams
+  that say they are terminals, and in `tests/security/test_forge_gate.py` the real
+  CLI on a real pseudo-terminal where the platform has one). No assertion was
+  loosened: `preapproved` became `interactive` for a gate, and "`--yes` needs
+  `--sha256`" became "`--yes` is refused, with or without the hash, with or without
+  a terminal". Three new tests hold the shape from the source.
 
 ### Added (v0.8 slice 4: the assistant, with simulated dispatch)
 

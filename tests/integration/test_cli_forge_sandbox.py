@@ -38,6 +38,8 @@ from tests.integration.test_cli_forge_run import (
     draft,
     files,
     forge_trail,
+    in_person,
+    in_person_ok,
     ok,
     refusals,
     register,
@@ -47,7 +49,7 @@ from tests.integration.test_cli_forge_run import (
     team,
 )
 from vanthor.cli import forge as forge_cli
-from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK, main
+from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK, EXIT_USAGE, main
 from vanthor.gateway.mock import ScriptedMockProvider, final, tool_use
 from vanthor.memory.knowledge import content_hash
 
@@ -68,7 +70,9 @@ def local(monkeypatch) -> None:
 
 
 def mark(name: str = NAME) -> str:
-    return ok("forge", "repo", "sandbox", name, "--yes")
+    """Marked by a person at a terminal: the mark takes a yes in no other
+    way (ADR-0025, decision 13)."""
+    return in_person_ok("forge", "repo", "sandbox", name)
 
 
 def clear(name: str = NAME) -> str:
@@ -104,13 +108,13 @@ def test_an_assignment_on_the_sandbox_runs_every_stage_with_a_hosted_provider(
     assert is_sandbox() is False
     said = mark()
     assert f"Repository {NAME} is the sandbox" in said and is_sandbox() is True
-    assert marks() == [(True, "preapproved")]
+    assert marks() == [(True, "interactive")]
     hosted(monkeypatch)
     assignment = draft(tmp_path, NAME)
 
     # Gate 1 says what the yes lets leave the machine, and stores it.
     digest = shown("forge", "assign", "show", assignment)["sha256"]
-    code, _out, err = cli("forge", "assign", "approve", assignment, "--yes", "--sha256", digest)
+    code, _out, err = in_person("forge", "assign", "approve", assignment, "--sha256", digest)
     assert code == EXIT_OK, err
     sheet = " ".join(err.split())
     assert "sandbox: yes: what an assignment's agents read here may be sent to a hosted" in sheet
@@ -123,7 +127,7 @@ def test_an_assignment_on_the_sandbox_runs_every_stage_with_a_hosted_provider(
     assert code == EXIT_OK, err
     assert status(assignment) == "plan_ready" and len(models.asked("planner")) > 0
     digest = shown("forge", "plan", "show", assignment)["sha256"]
-    code, _out, err = cli("forge", "plan", "approve", assignment, "--yes", "--sha256", digest)
+    code, _out, err = in_person("forge", "plan", "approve", assignment, "--sha256", digest)
     assert code == EXIT_OK, err
     assert "sandbox: yes:" in " ".join(err.split())
     code, _summary, err = run_due()
@@ -153,7 +157,7 @@ def test_a_repository_that_is_not_marked_is_refused_a_hosted_provider_at_both_ga
     assignment = draft(tmp_path)
     digest = shown("forge", "assign", "show", assignment)["sha256"]
     hosted(monkeypatch)
-    code, out, err = cli("forge", "assign", "approve", assignment, "--yes", "--sha256", digest)
+    code, out, err = in_person("forge", "assign", "approve", assignment, "--sha256", digest)
     assert code == EXIT_EXECUTION_FAILED and out == ""
     said = " ".join(err.split())
     assert "agent planner would use Ollama at a host that is not this machine" in said
@@ -168,7 +172,7 @@ def test_a_repository_that_is_not_marked_is_refused_a_hosted_provider_at_both_ga
     assert status(assignment) == "plan_ready"
     digest = shown("forge", "plan", "show", assignment)["sha256"]
     hosted(monkeypatch)
-    code, out, err = cli("forge", "plan", "approve", assignment, "--yes", "--sha256", digest)
+    code, out, err = in_person("forge", "plan", "approve", assignment, "--sha256", digest)
     assert code == EXIT_EXECUTION_FAILED and out == ""
     assert "is not marked as the sandbox" in " ".join(err.split())
     assert status(assignment) == "plan_ready" and models.asked("coder") == []
@@ -189,15 +193,15 @@ def test_the_sandbox_of_a_workspace_opens_nothing_for_its_other_repositories(
     assignment = draft(tmp_path, "other")
     digest = shown("forge", "assign", "show", assignment)["sha256"]
     hosted(monkeypatch)
-    code, _out, err = cli("forge", "assign", "approve", assignment, "--yes", "--sha256", digest)
+    code, _out, err = in_person("forge", "assign", "approve", assignment, "--sha256", digest)
     assert code == EXIT_EXECUTION_FAILED
     assert "repository other is not marked as the sandbox" in " ".join(err.split())
     # And a second sandbox is refused: the mark is not moved silently.
-    code, out, err = cli("forge", "repo", "sandbox", "other", "--yes")
+    code, out, err = in_person("forge", "repo", "sandbox", "other")
     assert code == EXIT_EXECUTION_FAILED and out == ""
     assert f"repository {NAME} is the sandbox" in " ".join(err.split())
     assert (is_sandbox(), is_sandbox("other")) == (True, False)
-    assert marks() == [(True, "preapproved")]
+    assert marks() == [(True, "interactive")]
 
 
 # ================================================================ (c) the mark is cleared
@@ -225,11 +229,11 @@ def test_clearing_the_mark_stops_the_assignment_at_the_plan_gate(
     assert "Every assignment that was approved as the sandbox's is stopped" in said
     assert "a run that is going on now is refused every further read and write" in said
     assert "What a run was already sent can't be taken back" in said
-    assert marks() == [(True, "preapproved"), (False, "not_asked")]
+    assert marks() == [(True, "interactive"), (False, "not_asked")]
     digest = shown("forge", "plan", "show", assignment)["sha256"]
     for where in (hosted, local):
         where(monkeypatch)
-        code, out, err = cli("forge", "plan", "approve", assignment, "--yes", "--sha256", digest)
+        code, out, err = in_person("forge", "plan", "approve", assignment, "--sha256", digest)
         assert code == EXIT_EXECUTION_FAILED and out == ""
         said = " ".join(err.split())
         assert "was approved as the sandbox's" in said
@@ -415,10 +419,20 @@ def test_marking_asks_a_person_and_does_nothing_without_an_answer(
     code, out, err = cli("forge", "repo", "sandbox", NAME)
     assert code == EXIT_EXECUTION_FAILED and out == ""
     said = " ".join(err.split())
-    assert "Nothing was changed" in said and "use --yes" in said
+    assert "Nothing was changed" in said and "there is no terminal to ask on" in said
+    assert "this gate needs a person at a terminal" in said and "use --yes" not in said
     # What the yes would mean was said before the question.
     assert "is then sent to that provider" in said and "Never an employer's code" in said
     assert "not VANTHOR's own repository" in said and "decision 5" in said
+    assert is_sandbox() is False and marks() == []
+    # --yes marks nothing, without a terminal or on one: the mark is the
+    # consent to text leaving the machine, and a flag is not a person.
+    for run in (cli, in_person):
+        code, out, err = run("forge", "repo", "sandbox", NAME, "--yes")
+        assert code == EXIT_USAGE and out == ""
+        assert "this gate needs a person at a terminal" in err and "takes no --yes" in err
+        assert "is then sent to that provider" not in " ".join(err.split())
+        assert "[y/N]" not in err
     assert is_sandbox() is False and marks() == []
     # A terminal's "n" marks nothing either.
 
@@ -458,16 +472,16 @@ def test_a_yes_marks_the_registration_that_was_shown_and_no_other(
     team()
     register(checkout, NAME)
     elsewhere = make_checkout((tmp_path / "a-checkout-nobody-was-shown").resolve())
-    asked = forge_cli._confirmed
+    asked = forge_cli._confirmed_in_person
 
-    def meanwhile(question, args, stdin, err):
+    def meanwhile(question, stdin, err):
         if "as the sandbox" in question:
             ok("forge", "repo", "remove", NAME)
             register(elsewhere, NAME)
-        return asked(question, args, stdin, err)
+        return asked(question, stdin, err)
 
-    monkeypatch.setattr(forge_cli, "_confirmed", meanwhile)
-    code, out, err = cli("forge", "repo", "sandbox", NAME, "--yes")
+    monkeypatch.setattr(forge_cli, "_confirmed_in_person", meanwhile)
+    code, out, err = in_person("forge", "repo", "sandbox", NAME)
     assert code == EXIT_EXECUTION_FAILED and out == ""
     assert "is not the one that was shown: nothing was marked" in " ".join(err.split())
     # The sheet named the first directory, and the row now names the other.
@@ -476,7 +490,7 @@ def test_a_yes_marks_the_registration_that_was_shown_and_no_other(
     assert is_sandbox() is False and marks() == []
     # Asked again, about the registration as it is now, it is marked, and
     # the record says which registration that was.
-    monkeypatch.setattr(forge_cli, "_confirmed", asked)
+    monkeypatch.setattr(forge_cli, "_confirmed_in_person", asked)
     mark()
     record = next(r for r in audit() if r["type"] == "forge.repo.sandbox")
     assert record["data"]["revision"] == shown("forge", "repo", "show", NAME)["revision"]
@@ -505,15 +519,15 @@ def test_the_mark_is_shown_and_does_not_outlive_its_registration(
     assert is_sandbox() is False
     assert "  sandbox:      no: " in ok("forge", "repo", "show", NAME)
     for extra in ((), ("--clear",)):
-        code, out, err = cli("forge", "repo", "sandbox", NAME, "--yes", *extra)
+        code, out, err = in_person("forge", "repo", "sandbox", NAME, *extra)
         assert code == EXIT_EXECUTION_FAILED and out == ""
         assert "not a registered repository" in " ".join(err.split())
     # Registered again, the name starts without the mark (decision 95).
     register(checkout, NAME)
     assert is_sandbox() is False
-    code, _out, err = cli("forge", "repo", "sandbox", "ghost", "--yes")
+    code, _out, err = in_person("forge", "repo", "sandbox", "ghost")
     assert code == EXIT_EXECUTION_FAILED and "no repository ghost" in err
-    assert marks() == [(True, "preapproved")]
+    assert marks() == [(True, "interactive")]
 
 
 def test_the_mark_switches_nothing_on(
