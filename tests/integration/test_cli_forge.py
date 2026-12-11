@@ -173,7 +173,7 @@ def test_from_a_registration_to_a_stored_approval(db, checkout, requirement):
     approved = audit()[-1]["data"]
     assert approved["assignment"] == assignment and approved["base_commit"] == COMMIT
     # A gate is answered by a person at a terminal, and the record says so:
-    # there is no other way to pass one (ADR-0025, decision 13).
+    # there is no other way to pass one (ADR-0026, decision 13).
     assert approved["confirmation"] == "interactive"
     whole = json.dumps(shown("audit", "list", "--limit", "200"))
     assert "ZQX" not in whole and str(checkout) not in whole and one["sha256"] not in whole

@@ -3313,7 +3313,9 @@ send the objective off the machine, and the fake should not teach a habit the re
 must refuse.
 
 **91. FOUNDER DECISION REQUIRED (later, not blocking v0.8): a real bridge.** Written
-down, not built. Each of the three would need something VANTHOR forbids today:
+down, not built. (**Update, 2026-12-11:** decided and built for one case only, Claude Code
+as the coder of a Forge stage on the sandbox: [ADR-0026](0026-claude-code-coder-bridge.md).
+The assistant's external kinds stay simulated, and Cursor and Grok are not built.) Each of the three would need something VANTHOR forbids today:
 
 - *Claude Code* and *Cursor's agent* run as programs on a machine. Starting one is a
   process, and `src/` may start a process in exactly one module

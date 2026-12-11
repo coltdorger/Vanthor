@@ -83,7 +83,8 @@ def test_the_event_carries_ids_ranks_and_scores_and_never_the_text(store):
     assert isinstance(first["score"], float)
     # Nothing of the stored text, the title or the path is in any event.
     log = "\n".join(event.model_dump_json() for event in harness.sink.events)
-    for absent in ("8443", "listens", "deploy.md", "/notes/"):
+    # "port 8443", not "8443": a random hex id can hold those four digits (issue #118).
+    for absent in ("port 8443", "listens", "deploy.md", "/notes/"):
         assert absent not in log
     assert render(event) == (
         "[KNOWLEDGE] Retrieved 2 chunk(s) by lexical search, 2 sent as untrusted reference "

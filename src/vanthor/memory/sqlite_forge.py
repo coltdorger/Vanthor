@@ -92,7 +92,7 @@ import re
 import secrets
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -105,6 +105,8 @@ from vanthor.memory.audit import (
     FORGE_ASSIGNMENT_CREATED,
     FORGE_BASE_CHECKED,
     FORGE_CHECKS_READ,
+    FORGE_CODER_ENDED,
+    FORGE_CODER_STARTED,
     FORGE_FILE_WRITTEN,
     FORGE_FIX_QUEUED,
     FORGE_PATCH_EXPORTED,
@@ -136,6 +138,7 @@ from vanthor.memory.forge import (
     FILE_TOOLS,
     GIT_SHA_PATTERN,
     LOG_WORDS,
+    MAX_CODER_PROCESS_RUNS_PER_DAY,
     MAX_DRAFT_ASSIGNMENTS,
     MAX_FILE_BYTES,
     MAX_FIX_ROUNDS,
@@ -715,6 +718,16 @@ _PULL_STATES = frozenset({"open", "closed", "merged", "unknown"})
 _BRANCH_STATES = frozenset({"same", "moved", "gone"})
 _GIT_SHA = re.compile(GIT_SHA_PATTERN[1:-1])
 _STEP = re.compile(r"[a-z_]{1,32}")
+# The coder's process (ADR-0026): its runs of a UTC day are counted from the
+# audit log, whose stamps are ISO texts in UTC and so compare as texts.
+# **Per user, over all of the user's workspaces** ("Review fixes", L3): the
+# subscription the runs spend is a person's, and a workspace is a name
+# anybody can make another of.
+_SQL_CODER_RUNS = (
+    "SELECT COUNT(*) FROM audit_log WHERE user_id = ? AND type = ? AND created_at >= ?"
+)
+_MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+_CLI_VERSION = re.compile(r"[0-9]{1,6}(\.[0-9]{1,6}){2}")
 
 
 class ForgeRefused(StorageError):
@@ -3623,6 +3636,182 @@ class SQLiteForgeStore:
             raise refusal
         return first
 
+    # ================================================================ the coder's process
+    def coder_process_runs_today(self, scope: Scope) -> int:
+        """How many runs of the Claude Code CLI this user has started on
+        the current UTC day, in every workspace (ADR-0026, section 10).
+        Only looks."""
+        with self._database.transaction(write=False) as connection:
+            if connection.execute(_SQL_TABLE_EXISTS, ("audit_log",)).fetchone() is None:
+                return 0
+            return _coder_runs(connection, scope, self._clock())
+
+    def start_coder_process(
+        self,
+        scope: Scope,
+        assignment_id: str,
+        *,
+        task_id: str,
+        lease_token: str,
+        model: str,
+        files: int,
+        total_bytes: int,
+    ) -> int:
+        """Count one run of the Claude Code CLI as the coder of the working
+        stage, and record that it starts (ADR-0026, sections 10 and 11).
+
+        Under the write lock, and before any process exists: the run that
+        holds ``lease_token`` for ``task_id`` must be the one the checkout
+        was read again for (:meth:`check_base`), and the user must have
+        started fewer than ``MAX_CODER_PROCESS_RUNS_PER_DAY`` such runs on
+        this UTC day, counted over all of the user's workspaces. The count
+        is of the
+        ``forge.coder_process.started`` records, which nothing removes:
+        the record this writes is what the next call counts. Returns which
+        run of the day this is.
+
+        Raises :class:`ForgeRefused` otherwise (``coder_process_limit``, or
+        ``stage_closed``), with a ``forge.refused`` record, and **fails the
+        assignment in the same transaction**, as a refused look at the
+        checkout does. Raises :class:`StorageError` for no such assignment.
+        """
+        refusal: ForgeRefused | None = None
+        number = 0
+        key = (scope.user_id, scope.workspace_id, assignment_id)
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            state = connection.execute(_SQL_ASSIGNMENT_STATE, key).fetchone()
+            if state is None or _ASSIGNMENT_ID.fullmatch(assignment_id) is None:
+                raise StorageError(f"there is no assignment {assignment_id} for {scope}")
+            what = f"assignment {assignment_id}"
+            try:
+                with self._database.step(connection):
+                    try:
+                        assignment = _existing(connection, scope, assignment_id)
+                        stale = (
+                            ("state", f"{what} is {assignment.status}, not working")
+                            if assignment.status not in WRITABLE_STATES
+                            else _run_refusal(
+                                connection, scope, assignment_id, "working", task_id, lease_token
+                            )
+                        )
+                        task = _get_task(connection, scope, task_id)
+                    except StorageError as exc:
+                        raise ForgeRefused("invalid", exc.message) from exc
+                    if stale is not None or task is None:
+                        raise ForgeRefused(
+                            "stage_closed",
+                            f"{what}: {stale[1] if stale else 'its task is gone'}. The Claude "
+                            "Code coder was not started",
+                        )
+                    started = _coder_runs(connection, scope, now)
+                    if started >= MAX_CODER_PROCESS_RUNS_PER_DAY:
+                        raise ForgeRefused(
+                            "coder_process_limit",
+                            f"user {scope.user_id} has started {started} run(s) of the Claude "
+                            "Code coder today (UTC, in all workspaces), and "
+                            f"{MAX_CODER_PROCESS_RUNS_PER_DAY} is the most a day has (ADR-0026, "
+                            f"decision 8): the coder of {what} was not started, and the "
+                            "assignment has failed. Create it again tomorrow",
+                        )
+                    number = started + 1
+                    append_record(
+                        connection,
+                        scope,
+                        AuditEntry(
+                            type=FORGE_CODER_STARTED,
+                            actor=FORGE_ACTOR,
+                            data={
+                                "assignment": assignment_id,
+                                "repo": assignment.repo,
+                                "task": task_id,
+                                "run": task.runs,
+                                "model": model if _MODEL_NAME.fullmatch(model) else "(not a name)",
+                                "files": max(0, int(files)),
+                                "bytes": max(0, int(total_bytes)),
+                                "run_of_day": number,
+                                "runs_per_day": MAX_CODER_PROCESS_RUNS_PER_DAY,
+                            },
+                        ),
+                        now,
+                    )
+            except ForgeRefused as exc:
+                refusal = exc
+            except StorageError as exc:
+                refusal = ForgeRefused("failed", exc.message)
+            if refusal is not None:
+                _record_refusal(
+                    self._database,
+                    connection,
+                    scope,
+                    assignment_id,
+                    refusal.reason,
+                    FORGE_ACTOR,
+                    now,
+                    what="run",
+                    task_id=task_id,
+                )
+                _fail_refused(
+                    self._database, connection, scope, assignment_id, task_id, refusal.reason, now
+                )
+        if refusal is not None:
+            raise refusal
+        return number
+
+    def end_coder_process(
+        self,
+        scope: Scope,
+        assignment_id: str,
+        *,
+        task_id: str,
+        ended: str,
+        version: str = "",
+        turns: int = 0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        changed: int = 0,
+        written: int = 0,
+        refused: int = 0,
+        deleted: int = 0,
+        outside: int = 0,
+    ) -> None:
+        """Record how a run of the Claude Code CLI ended
+        (``forge.coder_process.ended``): one word, the CLI's version as it
+        said it, and counts (``outside``: how many names changed where the
+        CLI must not write, which ends the run as ``outside_write``).
+        Changes no row. Never a path and never
+        anything the process printed: ``ended`` and ``version`` are stored
+        only in the shape of a word and of a version."""
+        if _ASSIGNMENT_ID.fullmatch(assignment_id) is None:
+            return
+        key = (scope.user_id, scope.workspace_id, assignment_id)
+        with self._database.transaction(write=True) as connection:
+            if connection.execute(_SQL_ASSIGNMENT_STATE, key).fetchone() is None:
+                return
+            append_record(
+                connection,
+                scope,
+                AuditEntry(
+                    type=FORGE_CODER_ENDED,
+                    actor=FORGE_ACTOR,
+                    data={
+                        "assignment": assignment_id,
+                        **({"task": task_id} if _TASK_ID.fullmatch(task_id) else {}),
+                        "ended": ended if _WORD.fullmatch(ended) else "invalid",
+                        "version": version if _CLI_VERSION.fullmatch(version) else "",
+                        "turns": max(0, int(turns)),
+                        "input_tokens": max(0, int(input_tokens)),
+                        "output_tokens": max(0, int(output_tokens)),
+                        "changed": max(0, int(changed)),
+                        "written": max(0, int(written)),
+                        "refused": max(0, int(refused)),
+                        "deleted": max(0, int(deleted)),
+                        "outside": max(0, int(outside)),
+                    },
+                ),
+                self._clock(),
+            )
+
     def cancel(self, scope: Scope, assignment_id: str, *, actor: str) -> bool:
         """Cancel an assignment in any state but cancelled, by its ID alone,
         with its record. False when it already was. Final: a cancelled
@@ -4088,6 +4277,19 @@ def _record_refusal(
             )
     except StorageError:
         pass
+
+
+def _coder_runs(connection: Connection, scope: Scope, now: datetime) -> int:
+    """How many ``forge.coder_process.started`` records the user of
+    ``scope`` has on the UTC day of ``now``, in every workspace. The audit
+    log is append-only, so the count can't be lowered by anything VANTHOR
+    does."""
+    day = now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    row = connection.execute(
+        _SQL_CODER_RUNS,
+        (scope.user_id, FORGE_CODER_STARTED, day.isoformat()),
+    ).fetchone()
+    return int(row[0]) if row else 0
 
 
 def _run_refusal(

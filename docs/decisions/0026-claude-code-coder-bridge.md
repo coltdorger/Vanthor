@@ -1,14 +1,28 @@
-# ADR-0025: A Claude Code coder bridge for Forge
+# ADR-0026: A Claude Code coder bridge for Forge
 
-- **Date:** 2026-12-09
-- **Status:** Proposed, founder to read. **Nothing of the bridge is built.** For the
-  bridge no file under `src/` changed, no test of an invariant changed, and none may
-  until the founder has answered the decisions at the end. **One exception, decision 13**
-  (not part of the bridge): the gates of Forge need a person at a terminal. Built on
-  2026-12-09 as recommended, revertible, written up in the section "Decision 13, as
-  built" below. The founder was told it would be closed and has said nothing against it
-  yet.
-- **Deciders:** the founder. claude wrote the design under his request of 2026-12-09.
+- **Date:** 2026-12-09 (design), 2026-12-11 (decided and built)
+- **Status:** **Accepted and built as a sandbox experiment**, 2026-12-11. The founder
+  answered the decisions at the end with his message of 2026-12-11, in his words:
+  "this claude code sub can be the forge". Decisions 1 to 4 are decided by that message
+  explicitly; 5 to 12 and 14 are taken as recommended, each revertible; 13 was built on
+  2026-12-09. What was built, and every place it departs from the design below, is the
+  section "As built (2026-12-11)". **Not yet run against a signed-in CLI**: the same
+  section lists what is unverified, and the first run on the founder's laptop is the
+  runbook's section "Claude Code as the coder". **An independent security review followed
+  on the same day**: what it found and what was changed is section B.6, "Review fixes",
+  with the residual risk in B.6.1 and a proposed operating-system boundary in B.6.2.
+- **Number:** this ADR was written as ADR-0025 on 2026-12-09. `main` took that number the
+  same day for [the v0.9 plan](0025-v09-plan-home-assistant.md), so it was renumbered to
+  0026 on 2026-12-11. Devlogs of 2026-12-09 that say "ADR-0025" for a coder bridge mean
+  this one.
+- **Related:** [ADR-0025](0025-v09-plan-home-assistant.md), section 1, names Claude Code
+  on the founder's subscription as the **builder** of the three-brains plan ("All Forge
+  coding. Sandbox repository only"). This ADR is that builder, for Claude Code only. A
+  bridge for Cursor or Grok is not built and would need its own decision.
+  [ADR-0024](0024-v08-plan-enterprise-and-mission-control.md), decision 91, is the yes in principle.
+  [ADR-0015](0015-experimental-cli-bridge.md) is the experiment this replaces (removed).
+- **Deciders:** the founder. claude wrote the design under his request of 2026-12-09
+  and built it under his message of 2026-12-11.
 
 ## Context
 
@@ -45,7 +59,7 @@ provider". ADR-0015's bridge made Claude Code a *model* with every tool off. Thi
 different in kind: it lets Claude Code *edit files*, so it is not a promotion of that
 code and reuses only its lessons.
 
-## Decision (proposed)
+## Decision (designed 2026-12-09, accepted 2026-12-11)
 
 ### 1. What it is: the coder's run, replaced. Not a provider
 
@@ -302,7 +316,8 @@ this run they have nothing to hold on to. Three consequences, each said and not 
   know this is not metered", instead of a silent exemption in code. The project's rule
   "unknown is never zero" is kept: the zero is a person's statement, not a default.
 - **The limit that bites is a count**: at most
-  `MAX_CODER_PROCESS_RUNS_PER_DAY` runs of the bridge per workspace per UTC day, a
+  `MAX_CODER_PROCESS_RUNS_PER_DAY` runs of the bridge per workspace per UTC day (**per
+  user, over all workspaces, since the review fixes**: B.6, L3), a
   constant of `memory/forge.py` (a change is an ADR), counted by the store under the
   write lock when a run is marked as checked. I propose **6**: one assignment is one
   coder's run and at most three fix rounds, so 6 is one whole assignment and the start
@@ -368,6 +383,29 @@ its last a trial like the runbook's, written up in `docs/trials/`.
 ## Decisions for the founder
 
 Numbered. Each has what I recommend and why. **1 to 4 block any build.**
+
+**Answered on 2026-12-11** by the founder's message "this claude code sub can be the
+forge" (his Claude Code subscription CLI is Forge's coder, sandbox repository only):
+
+| Decision | Outcome | How it was decided |
+|---|---|---|
+| 1. Build it, and when | **Build now**, as a sandbox experiment. Departs from "not before the Ergo run": he chose not to wait | The founder's message of 2026-12-11, explicitly |
+| 2. A second process exception | **Yes**: `src/vanthor/forge/coder_process.py`, and only that file | The founder's message of 2026-12-11, explicitly |
+| 3. The subscription's terms | **His call, and he has made it**: the account is his, and he accepts the question as his own | The founder's message of 2026-12-11, explicitly |
+| 4. A copy, not the checkout | **The copy**, without `CLAUDE.md`, `AGENTS.md`, `.claude` | The founder's message of 2026-12-11, explicitly |
+| 5. Tools | `Read`, `Edit`, `Write`, `Glob`, `Grep` only | As recommended, revertible |
+| 6. Permission mode | `acceptEdits`, `--permission-prompts none` | As recommended, revertible |
+| 7. Selection | Provider word `claude_code` + `VANTHOR_CLAUDE_CODE_PATH` | As recommended, revertible |
+| 8. Run count | 6 per workspace per UTC day | As recommended, revertible |
+| 9. Cost | Price 0 written by a person, tokens recorded, no dollar figure | As recommended, revertible |
+| 10. Model | A named model is required | As recommended, revertible |
+| 11. Version | Tested range 2.1.340 to 2.1.345, and the init check on every run | As recommended, revertible |
+| 12. Windows process tree | A job object that ends its members when closed | As recommended, revertible |
+| 13. Gates need a terminal | Built 2026-12-09 | See "Decision 13, as built" |
+| 14. ADR-0015's bridge | **Removed** in the same change | As recommended, revertible (from git history) |
+
+"Revertible" means what "How to revert" below says: unset one variable to turn it off,
+delete one file and its callers to take it out. The questions as they were put:
 
 1. **Build it at all, and when?** *Recommended: not before the Ergo run of the runbook
    is done and written up.* That run tells whether Forge's stages work with any real
@@ -570,6 +608,218 @@ put `args` and `confirm(..., assume_yes=args.yes)` back at the five call sites, 
 (`git revert` of the commit does all of it). Then take the sentences out of AGENTS.md,
 SECURITY.md, README.md, ARCHITECTURE.md and the two runbooks.
 
+## As built (2026-12-11)
+
+Built on the branch `feat/v08-claude-code-coder` under the founder's message of
+2026-12-11. The design above stands except where this section says otherwise. Each
+departure has its reason, because a design written without a run meets facts when it is
+built.
+
+### B.1 Where the code is
+
+| File | What it holds |
+|---|---|
+| `src/vanthor/forge/coder_process.py` | The whole exception: the flags, the environment allowlist, the copy, the one `Popen`, the event checks, the Windows job object, the comparison. It imports `vanthor.forge.files` and `vanthor.memory.forge` (pure rules) and nothing that opens a store, a socket or a setting |
+| `src/vanthor/cli/forge_run.py` | The only caller. `prepare` decides whether a stage is the bridge's, `run_coder` runs it and brings the files back through `record_write` |
+| `src/vanthor/cli/worker.py` | Hands a coder's stage of a `claude_code` agent to `run_coder`, and refuses every other task of such an agent |
+| `src/vanthor/memory/sqlite_forge.py` | `start_coder_process` (the count, under the write lock), `end_coder_process`, `coder_process_runs_today` |
+| `src/vanthor/gateway/factory.py` | `claude_code` is a provider **word**, and `build_provider` refuses to build it |
+| `src/vanthor/config/settings.py` | `VANTHOR_CLAUDE_CODE_PATH`, unset by default |
+
+No migration. No new dependency. `provider_refusal` has no branch for the word, as
+section 9 required: the sandbox rule holds because `claude_code` is neither the mock nor a
+loopback Ollama.
+
+### B.2 The command line, checked again on Claude Code 2.1.345
+
+```text
+PROGRAM -p --restricted --safe-mode --tools Read,Edit,Write,Glob,Grep
+        --permission-mode acceptEdits --permission-prompts none
+        --strict-mcp-config --disable-slash-commands --no-chrome
+        --no-session-persistence --max-turns 40
+        --output-format stream-json --verbose --model NAME
+```
+
+One argument list, no shell, the prompt on stdin. Run on 2026-12-11 in the development
+container with Claude Code 2.1.345, in an empty directory, with an empty environment and
+an empty home (so no credential could be found, and none exists there): every flag is
+accepted, and the `system/init` event reports the five tools, no MCP server,
+`permissionMode: acceptEdits`, `apiKeySource: none`, no skill and no slash command.
+
+Three facts that run showed, which the design did not know:
+
+- **`system/init` is not the first event.** A `system/ui_invalidate` event comes before
+  it. So the rule as built is: **no event that is not a `system` event may come before
+  init, and other `system` events are ignored.** An assistant, user or result event
+  before a good init ends the process (`unexpected`).
+- **Without a login the CLI still ends "successfully"** in its own words: a synthetic
+  assistant message "Not logged in", then a result event with `subtype: success`,
+  `is_error: true` and `api_error: no_credential`, exit code 1. The bridge reports that
+  as `not_signed_in`, with a message that says to run `claude` once and sign in.
+- **The tested range is 2.1.340 to 2.1.345**, both ends checked by hand. The version is
+  read from the init event, so a CLI outside the range is ended before its first model
+  call, not before it is started.
+
+### B.3 Departures from the design, and why
+
+1. **The CLI's version is in `forge.coder_process.ended`, not in `started`** (section
+   11). The version is only known from the init event. `started` must be written before
+   the process exists, because it is the record the daily count reads, and a count taken
+   after the start could be passed by two workers at once.
+2. **The prompt is a fixed preamble and then the task's stored objective** (section 6,
+   step 2), not a second assembly of requirement and plan. The stored objective is what
+   the gate approved by hash and already holds requirement, plan and CI's failure between
+   token lines. Building it twice would give two texts that can drift. The preamble tells
+   the CLI that the `repo_*` tools named in that text are its `Read`, `Glob`, `Grep`,
+   `Edit` and `Write`.
+3. **Over the daily limit the assignment fails** (`coder_process_limit`), it is not put
+   back to wait for midnight. A queue that wakes up and spends a subscription's allowance
+   at 00:00 UTC without anybody asking is worse than a clear end. A person starts a new
+   assignment the next day.
+4. **A failed run of the bridge is final**, except a stop or a cancel. A timeout, a
+   wrong init, too much output, an error result: none is retried by itself, because each
+   retry is one of six runs and a part of the founder's own allowance.
+5. **A price of exactly 0 is required whenever a usage ledger is in use**, not only with
+   a cost limit (section 10). A missing price refuses the run (`no_price`), and so does a
+   price that is not 0: a non-zero price would record a cost nobody was charged. Without
+   a ledger nothing is recorded, as for any run.
+6. **A refused path leaves `forge.refused` with the tool `repo_write` and the reason, and
+   no digest of the path.** Section 6, step 6 said "a keyed digest of the path, as
+   today". That was wrong about today: the existing record never held one.
+7. **The stored tool policy and pre-approvals for `repo_write` are not consulted.** They
+   belong to the runtime's tool loop, which does not run here. What stands in their place
+   is section 8's three switches, the gate and Forge's path rules. Said plainly in
+   SECURITY.md, because it is the promise this ADR weakens.
+8. **More is refused among the candidates than section 6 lists.** A file whose name is
+   one of the never-copied names (`CLAUDE.md`, `AGENTS.md`, `.claude`, `.mcp.json`, in any
+   case), a `.git` part, a link, text that is not UTF-8 or holds a carriage return or a
+   control character, and a file that existed in the checkout but was not shown to the
+   CLI (it was not copied, so the CLI can't have meant to replace it). One refusal means
+   nothing is written.
+9. **Proxy variables are not passed** (`HTTPS_PROXY` and the like are not on section 4's
+   list). On a network that needs one the CLI will fail to connect: add the name in a
+   reviewed change, not in the environment.
+
+### B.4 Windows
+
+Written, **not run**: this branch was built on Linux, and the Windows job of CI runs on a
+pull request.
+
+- The program must end in `.exe`. A `.cmd` or `.bat` is refused, not escaped.
+- The child is started in its own process group and put into a **job object** created
+  with `KILL_ON_JOB_CLOSE`, through `ctypes` and `kernel32` only. Closing the job ends
+  every member.
+- **A known gap:** the child exists for a moment before it is in the job. A grandchild
+  started in that moment is outside it. The CLI has no shell tool, so it has nothing
+  obvious to start, but the gap is real.
+- ~~If the job can't be created, the bridge falls back to ending the one process, which is
+  what the plugin host does.~~ **Changed by the review fixes (B.6, M3):** without a job
+  object nothing is started, and a process that can't be put into its job is ended at
+  once.
+- One test runs the real job object and is skipped everywhere but Windows. The branch
+  that chooses it is tested by monkeypatch.
+
+### B.5 What is not verified, and can't be without a signed-in CLI
+
+Everything after the first model call. The tests use a fake `claude` (a script written
+into a temporary directory that prints recorded events and edits files). It shows what
+VANTHOR does with a CLI that behaves. It can't show how the real one behaves:
+
+- that `acceptEdits` writes files with no prompt in this mode;
+- that `--restricted` keeps `Write` inside the working directory (if it does not, a file
+  outside the copy is written on disk; it can never reach the change set, and since the
+  review fixes a write into the real checkout or its `.git` fails the run: B.6, M1);
+- that an instruction file is really not read (the copy has none anyway);
+- the shape of the result event after a real run: the token fields and `num_turns`;
+- **`apiKeySource` with a subscription login.** The bridge requires `none`, which is what
+  an unsigned CLI reports. If a signed-in subscription reports another word, every run
+  ends as `unexpected` and the constant needs one reviewed change. This is the most
+  likely thing to need a fix on the first real run;
+- which environment variables the CLI needs to find its login on Windows;
+- a fix round end to end, which needs GitHub's CI.
+
+The first real run is the runbook's section "Claude Code as the coder", and it should be
+written up in `docs/trials/`.
+
+### B.6 Review fixes (2026-12-11, after the independent security review)
+
+An independent review of PR #121 found three things of medium weight and seven smaller
+ones. Each was checked against the code first, each was real, and each is fixed or
+recorded below with its reason. **None of this makes the bridge a sandbox.** The
+residual risk is in B.6.1, in plain words, and it is the part to read.
+
+| | What the review found | What was done |
+|---|---|---|
+| **M1** | Keeping the CLI's file tools in the copy was `--restricted` alone. Nothing of VANTHOR's would notice a write into the real checkout or its `.git` | **A tripwire.** Before the process exists, `watch` records every name of the real checkout (working tree: every file by the SHA-256 of its bytes, also files no coder may read and files git ignores; of `.git`: `config`, `HEAD`, everything under `hooks/` and `info/`). After the process, before VANTHOR writes a byte itself, `changed_outside` looks again, and also at the run's own directory beside the copy (where a `../name` lands). **Any difference: nothing is taken, the task fails for good, the audit record says `ended: outside_write` with a count, and VANTHOR puts nothing back.** B.6.1 says what it can't see |
+| **M2** | On Windows a program asked for by a bare name is searched in the current directory before `PATH`. The CLI's current directory is the copy, which holds what a repository holds | Files with an extension Windows runs or loads are **never copied and never taken back**, on every platform: `.exe .com .dll .msi .scr .lnk` at **any depth**, and `.bat .cmd .ps1 .vbs .js` too **at the root of the copy**. Why not scripts at any depth: Windows searches the current directory, not its subdirectories, and refusing `.js` and `.ps1` everywhere would take every JavaScript and PowerShell repository away from the coder for no gain. **Cost:** a root-level `build.ps1` or `eslint.config.js` is not shown to the coder and can't be changed by it. **Left:** a file the model writes at the root *during* the run is there until the run ends. VANTHOR refuses to take it, but can't keep the CLI from starting it meanwhile. That is the CLI's own behaviour on Windows, unverified |
+| **M3** | On Windows, when no job object could be made, the bridge went on and could then end only the CLI's own process | **Fails closed.** The job object is made *before* the process: none, and nothing is started (`ended: no_job`). A process that can't be put into its job is ended at once, before its stdin is written, and nothing is taken. B.4's "falls back to ending the one process" no longer applies. The gap of B.4 (the moment between start and assignment) stays |
+| **L1** | The init check read tools, MCP servers, mode and key source only | It also requires: `cwd` (and `original_cwd`, where printed) is the copy; `additional_directories` empty or absent; `skills` and `slash_commands` empty; every entry of `plugins` has `"path": "builtin"` (and a `source` ending in `@builtin`, where printed); `analytics_disabled` not false. **The event was recorded again** from the installed Claude Code 2.1.345, unsigned, in an empty directory with an empty environment and a throwaway home that was deleted afterwards. Its fields: `type, subtype, cwd, session_id, tools, mcp_servers, model, permissionMode, slash_commands, apiKeySource, claude_code_version, output_style, agents, skills, plugins, capabilities, analytics_disabled, product_feedback_disabled, served_by_anthropic, uuid, sandbox_enabled, original_cwd, additional_directories, fast_mode_state, fast_mode_disabled_reason, per_turn_effort_active, ultrathink_available, ultrathink_typed_raises, view_mode, written_at`. Five plugins, all `builtin`: `cc-plugin-agents-md`, `-telemetry`, `-privacy`, `-plugin-authoring`, `-verbs`. `agents` (`claude, Explore, general-purpose, Plan`) is not checked: they are built in, and without the `Agent` tool none can be started. The bridge's `run` was then run against that real CLI and ended `not_signed_in`, which is past the init check |
+| **L2** | The copy was made in the machine's temporary directory. On Linux `/tmp` is writable by every account, and Claude Code looks for instruction files upwards from where it runs: another account's `/tmp/AGENTS.md` would be above the copy | The copy is made below **a directory beside VANTHOR's data directory** (`<data dir>-coder`, so `…/vanthor-coder` by default), made with mode 0700 and refused if it is a link, someone else's, or open to a group or to others. Each run gets a fresh directory in it, and the working directory is the one directory `repo` in that. **And the thing itself is checked**: if any directory above the working directory holds `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` or `.mcp.json`, nothing is started and the message names the file. Why beside the data directory and not inside it: the copy stays outside everything VANTHOR stores, as section 5 required, and the default data directory is a per-user one, so everything above it is the user's or the system's. Why not a check of every ancestor's owner and mode: it refuses ordinary home directories with a group bit and every test under `/tmp`, and the file check asks the real question. **Left:** a data directory a person put somewhere shared has shared ancestors. On Windows no access list is read: the directory inherits that of `%LOCALAPPDATA%` |
+| **L3** | The daily limit was per user *and* workspace. A workspace is a name: a second one had six more runs of the same subscription | **Counted per user, over all of the user's workspaces.** This is the one statement of the Forge store besides the holder check that looks across workspaces. It returns a number and nothing else, and `test_forge_gate.py` pins its text. **It is still a guard against a runaway loop, not against the person**: `VANTHOR_USER_ID` is configuration too. Section 10's "per workspace" now reads "per user" |
+| **L4** | `prepare` checked the configured path, and `run` started it by the same spelling: a link could be turned in between | `resolve_program` resolves the path **once** to its real path and records the file's device, inode, size and time of change. The process is started by that real path, and not at all if the path has a link in it now or the file is another (`ended: program_changed`). **Left:** the operating system opens the path once more when it starts it. Closing that needs `fexecve`, which Windows and `subprocess` don't offer |
+| **L5** | A token count from the CLI's result event went into the ledger as printed, and the `finally` of `run_coder` suppressed two named errors only, so another one would have skipped the `ended` record | Counts are cut to 0..10^9 (each, and the sum of the three input counts). Each of the three steps of the `finally` (remove the copy, settle the ledger, write `forge.coder_process.ended`) runs whatever the others raised, and a failure is said on the worker's output, not swallowed |
+| **L6** | 4 MiB of stdout was ADR-0015's figure, for a CLI with no tool. With `--verbose` every file the CLI reads is printed, so an ordinary run on a larger repository would pass it and burn one of the six runs | **The cap is now 8 MiB for one line and 256 MiB in all.** Nothing of stdout is kept but the result event, so what needs a bound is memory, which is one line's. The total is a guard against a process that prints for ever; the deadline is the other. Counting only bytes that are not tool results was rejected: it would let the child say which of its bytes count |
+| **L7** | The CLI writes into the real `~/.claude`, and its telemetry is on | Recorded in SECURITY.md. Seen in the throwaway home after one unsigned run with the bridge's flags: `~/.claude.json`, `~/.claude/backups/`, `~/.claude/sessions/` (empty, with `--no-session-persistence`) and `~/.claude/plugins/store/`. **The bridge now sets `DISABLE_TELEMETRY=1` in the child's environment, as a constant.** Verified on 2.1.345 by behaviour, not from the documentation: the init event says `"analytics_disabled": true` with it and `false` without, and the init check reads the field. `claude --help` does not name the variable. **Not verified:** what exactly stops being sent. `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` was seen to turn `product_feedback_disabled` true as well, and is **not** passed: what else it switches off (updates, for one) could not be checked here |
+
+Not done, and why: `NoDefaultCurrentDirectoryInExePath` for the child on Windows. It
+changes how `cmd.exe` searches, which the bridge never starts, and nothing here could
+test what the CLI's own runtime does with it.
+
+#### B.6.1 The residual risk, plainly
+
+The tripwire does not confine anything. After these fixes the position is:
+
+- **Reads are not seen at all.** The CLI's process runs as the founder's account. If
+  `--restricted` ever fails to confine `Read`, `Glob` or `Grep`, the model can be shown
+  `~/.ssh`, the `.env` beside VANTHOR's data directory with the OpenRouter key and the
+  sandbox token, a browser's profile, and on Linux `/proc/<pid>/environ` of the worker
+  itself, which holds every `VANTHOR_*` variable the scrubbed environment kept from the
+  child. What is read goes to Anthropic as part of the conversation. **Nothing in
+  VANTHOR would notice.**
+- **Writes are seen in three places only**: the real checkout's working tree, the named
+  parts of its `.git`, and the run's own directory. A write to `~/.bashrc`, to a
+  PowerShell profile, to `~/.ssh/authorized_keys`, to `~/.claude/settings.json`, or to
+  another repository is not seen. The test
+  `test_a_write_somewhere_else_on_the_machine_is_not_seen` pins that, so nobody reads
+  more into the tripwire than it is.
+- **What is seen has already happened.** A hook written into `.git/hooks` is on disk
+  when the run fails. VANTHOR has no code that removes a file from a checkout and gets
+  none for this: the message tells the person where to look before anything else is
+  done with the checkout.
+- **It can go off by itself.** An editor that saves into the checkout, or a build that
+  writes there while the coder runs, is a difference, and costs the run. The index and
+  the objects of `.git` are left out for that reason (`git status` in another window
+  rewrites the index). The runbook says to leave the checkout alone during a run.
+- **A file past 256 MB of hashed bytes** is compared by size and time of change only.
+
+So the largest gap of "What could go wrong" is narrowed where a break-out would do the
+most lasting damage (what git runs on the founder's next commit, and the tree a person
+pushes from) and is otherwise **as open as it was**. It rests on one flag of a program
+that updates itself.
+
+#### B.6.2 Proposed, not built: an operating-system boundary (a future founder decision)
+
+A real boundary would make the kernel refuse what `--restricted` promises to refuse.
+Three shapes, none built, each needing its own decision and its own ADR:
+
+| Option | What it gives | What it costs |
+|---|---|---|
+| **A separate account** for the CLI (a `vanthor-coder` user that owns only the copy's directory and its own Claude login) | The kernel refuses reads of the founder's home, `.env`, `~/.ssh` and `/proc/<pid>/environ` of his processes. Works on Windows, macOS and Linux | VANTHOR must start a process as another user (`sudo -u`, `runas` or a service): a privileged step, set up by hand once. The CLI needs a second sign-in for that account. The terms question of decision 3 is asked again for a dedicated account |
+| **bubblewrap** (Linux) or `sandbox-exec` (macOS) around the CLI | A mount namespace that holds the copy, the CLI and its login directory and nothing else. No second account | Linux and macOS only, and the founder's machine is Windows. A second program on the command line, which the pinned `Popen` does not allow today. `sandbox-exec` is deprecated by its vendor |
+| **A Windows AppContainer** (or a restricted token with a low integrity level) for the CLI | The Windows equivalent: the process can open only what was granted to its container | More `ctypes` in the one file that may use it (`CreateProcess` with a capability list instead of `Popen`), which the invariant test forbids until an ADR allows it. Whether the CLI runs at all in an AppContainer, and can reach its login and the network, is unknown |
+
+My recommendation, for when the founder wants more than an experiment: the separate
+account on Windows, because it is the only one of the three that the operating system
+he uses supports without new native code in `src/`. Until one of them exists, the
+honest description of this bridge stays: **a process boundary, a scrubbed environment,
+a copy, a checked start, a tripwire, and Claude Code's own promise.**
+
+**Before the first run**, the runbook's section C1 now has a second check that the
+founder runs once, signed in, and again after every CLI update: the CLI is asked, with
+the bridge's flags, to read a file outside its directory and to write one there, and
+both must be refused. It is the only evidence about `--restricted` that this project
+will have, and it is evidence about one version on one day.
+
 ## How to revert
 
 The design is made to come out in one commit:
@@ -580,7 +830,15 @@ The design is made to come out in one commit:
 - **For good**: delete `forge/coder_process.py` and its tests, the branch in
   `cli/forge_run.py`, the setting, the provider word and the constant, put the three
   invariant tests back to naming one file, and take the sentences out of AGENTS.md,
-  SECURITY.md and ARCHITECTURE.md. Mark this ADR "Removed".
+  SECURITY.md and ARCHITECTURE.md. Mark this ADR "Removed". **As built, the list is:**
+  `forge/coder_process.py`; `run_coder`, `CoderProcess` and the `claude_code` lines of
+  `prepare` in `cli/forge_run.py`; the hand-over in `cli/worker.py`; `NoModel` and the
+  word in `gateway/factory.py`; `claude_code_path` in `config/settings.py`; the three
+  store methods and two audit names; `coder_note` and the agent's line in `cli/forge.py`;
+  `tests/fake_claude.py` and the two test files; and five gate tests
+  (`test_security_invariants.py`, `test_forge_gate.py`, `test_forge_run_gate.py`,
+  `test_assistant_gate.py`, `test_limits_secrets_security.py`) back to what they said
+  before 2026-12-11.
 - **Stored rows need nothing.** There is no migration in this design: a change the
   bridge recorded is an ordinary `forge_changes` row, and the audit records stay, as
   all do. An agent stored with the provider word `claude_code` would name a provider
@@ -622,6 +880,7 @@ The design is made to come out in one commit:
   for shape, its answer is cleaned and cut before it is stored, its files are read
   without following a link and pass every rule a `repo_write` passes.
 - **Decision 1 holds**: no shell tool, removed twice and checked on every run.
-- **Sources**, read on 2026-12-09: `claude --help` of Claude Code 2.1.340, and
+- **Sources**, read on 2026-12-09: `claude --help` of Claude Code 2.1.340 (and of 2.1.345
+  on 2026-12-11), and
   <https://code.claude.com/docs/en/legal-and-compliance> ("Authentication and
   credential use").

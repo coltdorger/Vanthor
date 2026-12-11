@@ -596,7 +596,7 @@ def test_only_a_persons_command_marks_the_sandbox():
     # 99). Clearing narrows, and asks nothing.
     command = inspect.getsource(forge_cli._repo_sandbox)
     # It asks as a gate does: a person at a terminal, and no --yes
-    # (ADR-0025, decision 13).
+    # (ADR-0026, decision 13).
     assert command.index("_confirmed_in_person(") < command.index("sandbox=True")
     assert command.count("_confirmed") == 1
     assert 'if not args.clear:\n        _refuse_yes(args, "repo sandbox")' in command
@@ -894,7 +894,23 @@ def test_the_switch_is_read_in_these_places_and_set_in_none():
 def test_the_worker_knows_two_functions_of_forge_and_nothing_else():
     source = inspect.getsource(worker)
     used = set(re.findall(r"forge_run\.(\w+)", source))
-    assert used == {"prepare", "settle_stages", "NotRun", "StageRun", "TOOL_NAMES"}
+    assert used == {
+        "prepare",
+        "settle_stages",
+        "NotRun",
+        "StageRun",
+        "TOOL_NAMES",
+        # ADR-0026: whether an agent names the Claude Code CLI, the word a
+        # task of such an agent that is no coder's stage is refused with,
+        # and the one call that runs the stage. What that call does (the
+        # copy, the process, the files) is ``forge_run``'s and not spelled
+        # in the worker.
+        "runs_coder_process",
+        "CODER_ONLY_CODE",
+        "run_coder",
+    }
+    assert source.count("forge_run.run_coder(") == 1
+    assert "coder_process." not in source and "subprocess" not in source
     tree = ast.parse(source)
     imported = set()
     for node in ast.walk(tree):
