@@ -174,6 +174,9 @@ def test_the_store_has_no_way_to_change_or_remove_a_record():
         "list_records",
         "newest_with_field",
         "verify",
+        # `vanthor audit export` (ADR-0024, slice 8): it reads the records
+        # and adds one that says so. It changes and removes none.
+        "export_records",
         "get_policy",
         "put_policy",
         "path",

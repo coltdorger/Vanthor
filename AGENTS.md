@@ -121,7 +121,10 @@ src/vanthor/
                   proposals of knowledge with the conflicts between answers,
                   registered repositories with their assignments (ADR-0022), and the
                   assistant's memory (`assistant.py`, `sqlite_assistant.py`,
-                  `recall.py`) with the local-only mark (`sqlite_marks.py`):
+                  `recall.py`) with the local-only mark (`sqlite_marks.py`),
+                  the members list and what a role may do (`members.py`,
+                  `sqlite_members.py`, ADR-0024 section 9), the audit log as a
+                  file that verifies with no database (`audit_export.py`):
                   the storage protocols, their SQLite adapters (sqlite.py is the only module
                   that may import sqlite3), chunking and retrieval
   agents/         what one agent can do with another: the `delegate` tool, built for one
@@ -149,7 +152,9 @@ src/vanthor/
                   queues what schedules owe (`vanthor agents run-due`, `agents work`,
                   ADR-0020), the operator view that only looks (`vanthor status`,
                   `vanthor inbox`, ADR-0024 section 18), and the assistant
-                  (`vanthor chat`, `vanthor memory`, ADR-0024 section 19)
+                  (`vanthor chat`, `vanthor memory`, ADR-0024 section 19), the
+                  members list with the one role check (`vanthor members`,
+                  `cli/members.py`), and `vanthor report` (ADR-0024 section 9)
 tests/unit | integration | security | contract (every provider must pass tests/contract)
 ```
 
@@ -712,6 +717,54 @@ and a named endpoint are not, until an ADR says how to prove one is. Every new c
 that builds a provider or an embedder asks `provider_refusal` or `embedding_refusal`
 first. It is separate from `provider_refusal` in `cli/forge_run.py`, which this slice
 did not touch. `tests/security/test_assistant_gate.py` pins all of this.
+
+Workspaces as tenants (ADR-0024, sections 9 and 9.5): **a role is a recorded rule for
+honest use, not a security boundary**, and every text about roles says so first. Never
+describe one as access control. A workspace with no members list is not checked at all
+and must behave exactly as before: never add a default member, a default role or a
+record for it. The check is one function, `check` in `cli/members.py`, called once by
+`cli/main.py` before `_dispatch`. **Every command is a line of `NEEDS` in that file**: a
+new command gets its line in the PR that adds it (a command with no line needs an owner,
+and `tests/security/test_roles_gate.py` fails until the line exists). What a role may do
+is the table `MAY` in `memory/members.py`: a change to it, or a fifth role, is an ADR.
+**`vanthor chat` and a run that continues a stored session (`run --session`,
+`--resume`) need an owner** (decision 123): the conversation writes the assistant's
+memory and a session records no account, so never give either to a requester before a
+session says whose it is. Only `cli/members.py` changes a members list or the four-eyes
+rule, and only `cli/audit.py` the retention statement (`memory/sqlite_members.py`, each
+with its audit record in one write, each asking under the write lock whether the actor
+is an owner). **Each of those changes asks** (`confirm`, `--yes` with no terminal), on
+and off alike (decision 137). A refusal is a `role.refused` record, once for an account
+and a command in a UTC hour (decision 136): never record a repeat a minute. `vanthor
+stop` writes who set the brake and in which workspace into the stop file, **only `stop
+--clear` reads that** (`set_in`), and `members.brake_refusal` is the one other place a
+list is asked on behalf of a command: a brake set in a workspace with a list is
+released from that workspace (decision 126). Stopping, and the runtime's question,
+never read the file's content. No
+tool, no model, the runtime and nothing outside `cli/` and `memory/` reads a list.
+**Roles never give a model anything.** The role a person acts in is added to every
+record they cause by `append_record`, from what `check` set (`set_role_in_force`,
+process-wide on purpose, decision 111): never set it anywhere else, and never pass a role
+into a store. The four-eyes rule is compared **in the write that approves**
+(`_held_to_four_eyes` in `memory/sqlite_forge.py`, at four gates, and `accept` in
+`memory/sqlite_proposals.py`), from the two recorded accounts (`same_account`): a new
+gate that a person passes must call it, and must not take the rule as an argument. A
+refusal by the rule leaves a record in a write of its own after the rollback
+(`forge.refused`, `knowledge.proposal_refused`): a new gate does the same. The paths
+where one person still passes are listed in decision 135 and in `tenants.md`: a change
+that adds or closes one updates both.
+**Nothing deletes an audit record** (founder decision 9): the retention statement is a
+number that `status` reports, and no code may read it to remove anything. `audit export`
+and `report` write new files only (`cli/outfile.py`: `O_EXCL`, never through a link,
+never into the data directory or a registered checkout), as bytes with `\n` line
+endings so that a file's SHA-256 is the same on Windows. `audit verify FILE` opens no
+database. **A line of an export holds only `RECORD_KEYS` (the header `HEADER_KEYS`),
+each once** (`parse` in `memory/audit_export.py`, decision 125): a new field of the
+format is a new key in those sets and a decision about whether a hash covers it, and
+`verify` says what none covers (`HEADER_DATES`). A list in a database of a newer schema
+is never read (`read_membership`, decision 129). `cli/report.py` imports no provider and no runtime: **no model writes a
+report**, a person's or a model's text reaches one only through `_block`, and Forge's
+store stays Forge's (`forge_cli.report_facts` hands the facts over, as `waiting` does).
 
 Don't create empty packages for future subsystems (scheduler, …). Create them when
 the first real code for them lands.

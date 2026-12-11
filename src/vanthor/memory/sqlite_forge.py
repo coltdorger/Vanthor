@@ -197,6 +197,7 @@ from vanthor.memory.forge import (
     write_refusal,
 )
 from vanthor.memory.knowledge import content_hash
+from vanthor.memory.members import same_account
 from vanthor.memory.sqlite import DEFAULT_BUSY_TIMEOUT_SECONDS, Connection, SQLiteDatabase
 from vanthor.memory.sqlite_agents import (
     CHANGES_VERSION,
@@ -218,6 +219,7 @@ from vanthor.memory.sqlite_agents import (
     insert_task,
     readable_version,
 )
+from vanthor.memory.sqlite_members import four_eyes
 from vanthor.memory.sqlite_security import append_record
 from vanthor.memory.sqlite_usage import assignment_charged, limit_reached
 from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
@@ -737,6 +739,24 @@ class ForgeRefused(StorageError):
     def __init__(self, reason: RefusalReason, message: str) -> None:
         super().__init__(message)
         self.reason: RefusalReason = reason
+
+
+def _held_to_four_eyes(
+    connection: Connection, scope: Scope, assignment: Assignment, actor: str, does: str
+) -> None:
+    """The four-eyes rule at one of Forge's gates (ADR-0024, section 9.2):
+    where a workspace has it on, the account that created an assignment is
+    not the account that approves it, approves its plan, pushes it or starts
+    a fix round for it. Compared here, under the write lock of the write
+    that would approve, from the two recorded accounts. An assignment with
+    no recorded creator compares with nobody."""
+    if four_eyes(connection, scope) and same_account(actor, assignment.created_by):
+        raise ForgeRefused(
+            "four_eyes",
+            f"assignment {assignment.id} was created by {assignment.created_by}, and this "
+            f"workspace has the four-eyes rule on: another account {does}. Nothing was "
+            "written",
+        )
 
 
 def plan_hmac(key: bytes, text: str) -> str:
@@ -1329,6 +1349,7 @@ class SQLiteForgeStore:
             before = _get_push(connection, scope, assignment_id)
         except StorageError as exc:
             raise ForgeRefused("invalid", exc.message) from exc
+        _held_to_four_eyes(connection, scope, assignment, actor, "pushes it")
         approval = assignment.approval
         # Slice 6: a fix round that has not been pushed yet. Its push goes
         # on from the push before it, as one more commit on the branch.
@@ -1998,6 +2019,7 @@ class SQLiteForgeStore:
             repo = _get_repo(connection, scope, assignment.repo)
         except StorageError as exc:
             raise ForgeRefused("invalid", exc.message) from exc
+        _held_to_four_eyes(connection, scope, assignment, actor, "starts a fix round for it")
         approval = assignment.approval
         if (
             assignment.status != "checks_failed"
@@ -2367,6 +2389,7 @@ class SQLiteForgeStore:
             assignment = _existing(connection, scope, assignment_id)
         except StorageError as exc:
             raise ForgeRefused("invalid", exc.message) from exc
+        _held_to_four_eyes(connection, scope, assignment, actor, "approves it")
         if assignment.status != "draft" or not may_move(assignment.status, "approved"):
             raise ForgeRefused(
                 "not_draft",
@@ -3399,6 +3422,7 @@ class SQLiteForgeStore:
             stage = _get_stage(connection, scope, assignment_id, "planning")
         except StorageError as exc:
             raise ForgeRefused("invalid", exc.message) from exc
+        _held_to_four_eyes(connection, scope, assignment, actor, "approves its plan")
         approval = assignment.approval
         if (
             assignment.status != "plan_ready"

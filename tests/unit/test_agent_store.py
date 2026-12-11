@@ -1048,6 +1048,10 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
         "assistant_targets",
         "assistant_handoffs",
         "workspace_marks",
+        # And migration 24 (ADR-0024, slice 8): the members list and the
+        # workspace's rules. (Its column of `agent_tasks` goes with the table.)
+        "workspace_members",
+        "workspace_rules",
     ):
         connection.execute(f"DROP TABLE {table}")
     # And migration 10's column on the ledger, so that this is a version 6

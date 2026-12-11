@@ -110,6 +110,7 @@ from pydantic import ValidationError
 from vanthor.cli import security
 from vanthor.cli.approval import confirm, confirm_in_person
 from vanthor.cli.forge_run import LOCAL_ONLY, RUNS_OFF, SWITCH, provider_refusal
+from vanthor.cli.report import AssignmentFacts
 from vanthor.cli.secrets import stored_text_secrets
 from vanthor.cli.status import Waiting
 from vanthor.cli.worker import read_store as read_agents
@@ -143,6 +144,7 @@ from vanthor.memory.forge import (
     PUSH_BRANCH_PREFIX,
     ROLES,
     SANDBOX_CLEARED,
+    STAGES,
     Assignment,
     AssignmentConfig,
     AssignmentStatus,
@@ -727,6 +729,86 @@ def coder_note(path: Path, scope: Scope) -> tuple[str, ...]:
         f"of today (UTC) started by user {scope.user_id}, in all workspaces. They run on a "
         "subscription, which no budget here meters",
     )
+
+
+def report_facts(settings: Settings, assignment_id: str) -> AssignmentFacts | None:
+    """One assignment for ``vanthor report`` (ADR-0024, section 9.3 and
+    decision 120): stored names and times, and the lines `forge show`
+    prints about the review, the push and CI, which are the harness's words.
+    A look. No plan, no diff, no reviewer's reason and no CI log is handed
+    over: each is a model's text or output of code that ran elsewhere. The
+    review is said without comparing it with the checkout as it is now
+    (`forge show` does that): a report reads rows and opens no checkout."""
+    store, scope = read_store(settings.database_path()), settings.scope()
+    assignment = None if store is None else store.get_assignment(scope, assignment_id)
+    if assignment is None:
+        return None
+    tasks: list[tuple[str, str]] = []
+    for name in STAGES:
+        stage = _stage(settings, assignment_id, name)
+        if stage is not None:
+            tasks.append((f"the {name} stage", stage.task_id))
+    review = _review(settings, assignment_id)
+    if isinstance(review, Review) and review.task_id:
+        tasks.append(("the review", review.task_id))
+    try:
+        rounds: tuple[FixRound, ...] | None = _rounds_of(settings, assignment_id)
+    except StorageError:
+        rounds = None
+    for fix in rounds or ():
+        tasks.append((f"fix round {fix.round}", fix.task_id))
+    seen: set[str] = set()
+    unique = [
+        (what, task)
+        for what, task in tasks
+        if not (task in seen or seen.add(task))  # type: ignore[func-returns-value]
+    ]
+    push = _push_of(settings, assignment_id)
+    stored = None
+    if isinstance(review, Review) and review.fully_shown:
+        # The word as it is stored, with the hash the reviewer was shown
+        # taken as the change set's: nothing on disk is read here.
+        stored = review.shown_sha256 or None
+    lines = [
+        *_review_lines(review, stored),
+        *_push_lines(push),
+        *_checks_lines(assignment, push, _checks_of(settings, assignment_id), rounds),
+    ]
+    if isinstance(review, Review) and review.outcome == "verdict":
+        lines.insert(
+            1,
+            "the verdict is as it is stored: this report did not compare the change set on "
+            f"disk with what the reviewer was shown (`vanthor forge show {assignment.id}` does)",
+        )
+    approval = assignment.approval
+    return AssignmentFacts(
+        id=assignment.id,
+        repo=assignment.repo,
+        title=assignment.title,
+        requirement=assignment.requirement,
+        requirement_sha256=assignment.requirement_sha256,
+        status=assignment.status,
+        created_at=assignment.created_at,
+        created_by=assignment.created_by,
+        approved_at=assignment.approved_at,
+        approved_by=assignment.approved_by,
+        cancelled_at=assignment.cancelled_at,
+        cancelled_by=assignment.cancelled_by,
+        base_commit="" if approval is None else approval.base_commit,
+        tasks=tuple(unique),
+        facts=tuple(line.strip() for line in lines if line.strip()),
+    )
+
+
+def checkouts(path: Path, scope: Scope) -> tuple[str, ...]:
+    """The registered checkouts of a workspace, for a command that writes a
+    file a person named and must not write it into one (``vanthor audit
+    export``, ``vanthor report``: ADR-0024, decision 121). A look. The
+    store stays this module's: the caller is handed paths."""
+    store = read_store(path)
+    if store is None:
+        return ()
+    return tuple(repo.path for repo in store.list_repos(scope) if not isinstance(repo, InvalidRow))
 
 
 def open_store(path: Path) -> SQLiteForgeStore:

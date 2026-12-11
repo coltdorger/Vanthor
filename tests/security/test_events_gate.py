@@ -345,7 +345,9 @@ def test_only_the_workers_sink_writes_a_run_log():
     readers = {
         relative(path) for path in sources() if "read_log(" in path.read_text(encoding="utf-8")
     }
-    assert readers == {"cli/runlog.py", "cli/agents.py"}
+    # And `vanthor report` (ADR-0024, slice 8, decision 118): it reads which
+    # model answered from a stored run's events when the ledger has no row.
+    assert readers == {"cli/runlog.py", "cli/agents.py", "cli/report.py"}
     # What it stores has been through the function that cleans and then cuts.
     sink = (SRC / "cli" / "runlog.py").read_text(encoding="utf-8")
     assert sink.count("stored_data(") == 1 and "redactor" in sink

@@ -84,8 +84,10 @@ def summarise(store: SQLiteAssistantStore, scope: Scope, session: str, word: str
 # ------------------------------------------------------------------ migration
 def test_migration_22_adds_the_assistants_tables_and_changes_no_other(db, monkeypatch):
     assert MIGRATIONS[21].version == 22 == ASSISTANT_VERSION
-    assert MIGRATIONS[22].version == 23 == ANCHOR_VERSION == LATEST_VERSION
-    assert {21, 22, 23} <= READABLE_VERSIONS
+    # Migration 24 (slice 8, the members list) came after: this test and the
+    # next stop at 23, which is what they are about.
+    assert MIGRATIONS[22].version == 23 == ANCHOR_VERSION and LATEST_VERSION == 24
+    assert {21, 22, 23, 24} <= READABLE_VERSIONS
     with monkeypatch.context() as older:
         older.setattr("vanthor.memory.sqlite.MIGRATIONS", MIGRATIONS[:21])
         older.setattr("vanthor.memory.sqlite.LATEST_VERSION", 21)
@@ -98,7 +100,10 @@ def test_migration_22_adds_the_assistants_tables_and_changes_no_other(db, monkey
     assert read_local_only(db, ME) is False
     assert raw(db, "PRAGMA user_version") == [(21,)]
 
-    SQLiteAssistantStore(db)
+    with monkeypatch.context() as older:
+        older.setattr("vanthor.memory.sqlite.MIGRATIONS", MIGRATIONS[:23])
+        older.setattr("vanthor.memory.sqlite.LATEST_VERSION", 23)
+        SQLiteAssistantStore(db)
     assert raw(db, "PRAGMA user_version") == [(23,)]
     after = dict(raw(db, "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
     assert {name: sql for name, sql in after.items() if name in before} == before
@@ -140,7 +145,12 @@ def test_migration_23_adds_two_columns_and_a_version_22_database_is_read_as_it_i
     assert raw(db, "PRAGMA user_version") == [(22,)]
     before = dict(raw(db, "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
 
-    store = SQLiteAssistantStore(db)
+    # Up to migration 23 and no further: migration 24 (slice 8) adds tables
+    # of its own, and this is about what 23 changed.
+    with monkeypatch.context() as older:
+        older.setattr("vanthor.memory.sqlite.MIGRATIONS", MIGRATIONS[:23])
+        older.setattr("vanthor.memory.sqlite.LATEST_VERSION", 23)
+        store = SQLiteAssistantStore(db)
     assert raw(db, "PRAGMA user_version") == [(23,)]
     after = dict(raw(db, "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
     assert after.keys() == before.keys()
