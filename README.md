@@ -654,7 +654,8 @@ vanthor forge show ID                      # what it wrote, as a diff
   loopback address. With any other provider both approvals refuse, and so does the
   worker. No setting switches this off.
 - **Except for the sandbox.** `vanthor forge repo sandbox NAME` marks one repository of
-  the workspace as the sandbox (it says what that means and asks first). An assignment
+  the workspace as the sandbox (it says what that means and asks first, at a terminal:
+  `--yes` is refused). An assignment
   approved on it afterwards may run with a hosted provider, and every file its agents
   read there is then sent to that provider. Mark only a throwaway repository with nothing
   of value in it. `vanthor forge repo sandbox NAME --clear` takes the mark away. That
@@ -673,8 +674,8 @@ vanthor forge show ID                      # what it wrote, as a diff
   `forge push` makes one commit on a new branch `vanthor/ID`, whose parent is the commit
   you approved, and opens one **draft** pull request against the branch the checkout was
   on. It can't merge, force, delete or touch any other branch: its code has a short
-  pinned list of calls, and none of them does. Nothing is sent before your yes (`--yes` needs `--sha256`, the
-  patch hash `forge show` prints), and the worker and the agents never see the token.
+  pinned list of calls, and none of them does. Nothing is sent before your yes, which you type at a terminal: `--yes` is refused
+  (`--sha256`, the patch hash `forge show` prints, pins what you looked at), and the worker and the agents never see the token.
   **Only the repository you marked as the sandbox is pushed from**, and the GitHub
   repository must be private.
   **The token** is a fine-grained GitHub token for that one repository (Contents and
@@ -749,8 +750,12 @@ vanthor forge show ID                      # what it wrote, as a diff
   `--cost-limit` only the agents' and the workspace's budgets apply.
 
 - **Only you approve.** No tool and no model can create, approve, cancel or change an
-  assignment. Without a terminal, `approve` needs `--yes` and `--sha256` with all 64
-  characters that `show` printed with the text.
+  assignment. **Each gate needs you at a terminal**: `forge assign approve`, `forge plan
+  approve`, `forge push`, `forge fix` and marking the sandbox ask their question only on a
+  real terminal and refuse `--yes`, so a script or a coding agent with a shell can't pass
+  one with a flag (ADR-0026, decision 13). What that can't stop is a program that fakes a
+  terminal: the audit log's `confirmation=interactive` then says a terminal answered,
+  not that you did.
 - **What you approve is what you were shown.** The store compares the text's hash, the
   registration and each agent again under its write lock, and the commit is read once
   more after your answer. If anything changed, nothing is approved and the audit log says why
@@ -785,6 +790,20 @@ vanthor forge show ID                      # what it wrote, as a diff
   add to the list with `--protected` and can't take from it.
 - One assignment per checkout at a time. A pattern is relative, with plain characters and
   `*`: `../x`, an absolute path, anything under `.git` and "everything" (`**`) are refused.
+
+**Claude Code as the coder (a sandbox experiment, off by default).** Since 2026-12-11 the
+coder's stage can be run by your own Claude Code CLI on your subscription instead of a
+model provider ([ADR-0026](docs/decisions/0026-claude-code-coder-bridge.md)). Set
+`VANTHOR_CLAUDE_CODE_PATH` to the absolute path of the program, create an agent with
+`vanthor agents create NAME --provider claude_code --model MODEL`, and name it as an
+assignment's `--coder`. VANTHOR then starts the CLI headless in a **copy** of the
+checkout, with edit tools only and none of VANTHOR's variables, and takes back what it
+changed through the same path rules as any write. The gates are the same. It works for
+the sandbox repository only, at most 6 runs a day, and your code is sent to Anthropic under
+your consumer account. VANTHOR does not sandbox the CLI (it only notices, afterwards, a
+write into the real checkout, and then keeps nothing), and **no signed-in CLI has run
+this yet**: the steps are in
+[the runbook](docs/runbooks/forge-with-claude-code.md#claude-code-as-the-coder).
 
 ### Quality checks (the same ones CI runs)
 

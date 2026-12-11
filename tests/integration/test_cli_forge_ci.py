@@ -47,6 +47,8 @@ from tests.integration.test_cli_forge_run import (
     draft,
     files,
     forge_trail,
+    in_person,
+    in_person_ok,
     ok,
     raw,
     register,
@@ -109,7 +111,7 @@ def pushed(tmp_path: Path, root: Path, monkeypatch) -> tuple[str, Models]:
     models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
     team()
     register(root, REPO)
-    ok("forge", "repo", "sandbox", REPO, "--yes")
+    in_person_ok("forge", "repo", "sandbox", REPO)
     link()
     assignment = draft(tmp_path, REPO)
     approve(assignment)
@@ -173,7 +175,7 @@ def patch_hash(calc: str) -> str:
 
 def start_fix(assignment: str):
     digest = checks_of(assignment)["failure_sha256"]
-    return cli("forge", "fix", assignment, "--yes", "--sha256", digest)
+    return in_person("forge", "fix", assignment, "--sha256", digest)
 
 
 # ================================================================ sync
@@ -187,7 +189,7 @@ def test_nothing_is_read_for_an_assignment_that_was_never_pushed(
     Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
     team()
     register(checkout, REPO)
-    ok("forge", "repo", "sandbox", REPO, "--yes")
+    in_person_ok("forge", "repo", "sandbox", REPO)
     link()
     assignment = draft(tmp_path, REPO)
     monkeypatch.setenv(VARIABLE, TOKEN)
@@ -195,7 +197,7 @@ def test_nothing_is_read_for_an_assignment_that_was_never_pushed(
     assert code == EXIT_EXECUTION_FAILED and out == ""
     assert "was never pushed" in err and "GitHub was not contacted" in err
     assert hub.seen == []
-    code, _out, err = cli("forge", "fix", assignment, "--yes", "--sha256", "0" * 64)
+    code, _out, err = in_person("forge", "fix", assignment, "--sha256", "0" * 64)
     assert code == EXIT_EXECUTION_FAILED and "No fix round was started" in err
     assert hub.seen == []
 
@@ -435,7 +437,7 @@ def test_a_sync_records_a_push_whose_last_answer_was_lost_and_writes_nothing(
     Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
     team()
     register(checkout, REPO)
-    ok("forge", "repo", "sandbox", REPO, "--yes")
+    in_person_ok("forge", "repo", "sandbox", REPO)
     link()
     assignment = draft(tmp_path, REPO)
     approve(assignment)
@@ -485,7 +487,7 @@ def test_a_sync_finishes_no_push_and_says_who_does(
     Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
     team()
     register(checkout, REPO)
-    ok("forge", "repo", "sandbox", REPO, "--yes")
+    in_person_ok("forge", "repo", "sandbox", REPO)
     link()
     assignment = draft(tmp_path, REPO)
     approve(assignment)
@@ -528,7 +530,7 @@ def test_a_fix_round_is_started_by_a_person_and_pushed_as_one_more_commit(
     first = head(hub, assignment)
     fail_ci(hub, first, job=f"tests {HOSTILE}")
     # Before CI was read as failed there is no round to start.
-    code, _out, err = cli("forge", "fix", assignment, "--yes", "--sha256", "0" * 64)
+    code, _out, err = in_person("forge", "fix", assignment, "--sha256", "0" * 64)
     assert code == EXIT_EXECUTION_FAILED and "No fix round was started" in err
     view = synced(assignment)["checks"]
     assert status(assignment) == "checks_failed"
@@ -541,16 +543,27 @@ def test_a_fix_round_is_started_by_a_person_and_pushed_as_one_more_commit(
     assert "Fix round 1 of at most 3" in err and digest in err
     assert "----- CI FAILURE " in err and "came from outside this machine" in err
     assert status(assignment) == "checks_failed"
-    # --yes needs the hash of the text, and the right one.
-    code, _out, err = cli("forge", "fix", assignment, "--yes")
-    assert code == EXIT_USAGE and "--sha256" in err
-    code, _out, err = cli("forge", "fix", assignment, "--yes", "--sha256", "0" * 64)
+    assert "this gate needs a person at a terminal" in err
+    # --yes starts nothing: not alone, not with the hash of the text that
+    # `forge show` prints, not on a terminal. And a pinned hash must be the
+    # right one.
+    for flags in (("--yes",), ("--yes", "--sha256", digest)):
+        for run in (cli, in_person):
+            code, out, err = run("forge", "fix", assignment, *flags)
+            assert code == EXIT_USAGE and out == "", flags
+            assert "this gate needs a person at a terminal" in err and "takes no --yes" in err
+            assert "CI FAILURE" not in err and "[y/N]" not in err
+    assert status(assignment) == "checks_failed"
+    code, _out, err = cli("forge", "fix", assignment, "--sha256", digest)
+    assert code != EXIT_OK and "there is no terminal to ask on" in err
+    assert status(assignment) == "checks_failed"
+    code, _out, err = in_person("forge", "fix", assignment, "--sha256", "0" * 64)
     assert code == EXIT_USAGE and status(assignment) == "checks_failed"
     # A push now has nothing to send: the commit is pushed, no round is open.
     push(assignment)
     assert hub.seen == [] and status(assignment) == "checks_failed"
 
-    code, out, err = cli("forge", "fix", assignment, "--yes", "--sha256", digest)
+    code, out, err = in_person("forge", "fix", assignment, "--sha256", digest)
     assert code == EXIT_OK, err
     assert "Started fix round 1" in out and status(assignment) == "working"
     # Starting a round and running it speak to nobody.
@@ -584,7 +597,7 @@ def test_a_fix_round_is_started_by_a_person_and_pushed_as_one_more_commit(
     # The hash of the first push does not push the round.
     code, _out, err = push(assignment)
     assert code == EXIT_USAGE and head(hub, assignment) == first
-    code, out, err = cli("forge", "push", assignment, "--yes", "--sha256", patch_hash(fixed(1)))
+    code, out, err = in_person("forge", "push", assignment, "--sha256", patch_hash(fixed(1)))
     assert code == EXIT_OK, err
     second = head(hub, assignment)
     assert second != first and hub.commits[second][1] == (first,)
@@ -633,7 +646,7 @@ def test_a_fix_round_is_not_started_with_the_switch_off_or_for_another_text(
     # was shown before is not the text any more.
     fail_ci(hub, commit, job="lint")
     synced(assignment)
-    code, _out, err = cli("forge", "fix", assignment, "--yes", "--sha256", stale)
+    code, _out, err = in_person("forge", "fix", assignment, "--sha256", stale)
     assert code == EXIT_USAGE and status(assignment) == "checks_failed"
     monkeypatch.setenv("VANTHOR_FORGE_RUNS", "false")
     code, _out, err = start_fix(assignment)
@@ -659,7 +672,7 @@ def test_a_round_whose_coder_wrote_nothing_fails_and_nothing_is_pushed(
     run_due()
     assert status(assignment) == "failed"
     hub.seen.clear()
-    code, _out, _err = cli("forge", "push", assignment, "--yes", "--sha256", PATCH_HASH)
+    code, _out, _err = in_person("forge", "push", assignment, "--sha256", PATCH_HASH)
     assert code != EXIT_OK and hub.seen == [] and head(hub, assignment) == first
 
 
@@ -682,7 +695,7 @@ def test_a_round_is_not_pushed_onto_a_branch_or_a_pull_request_that_changed(
 
     # A person merged the pull request meanwhile.
     hub.pulls[0]["state"] = "closed"
-    code, _out, err = cli("forge", "push", assignment, "--yes", "--sha256", digest)
+    code, _out, err = in_person("forge", "push", assignment, "--sha256", digest)
     assert code == EXIT_EXECUTION_FAILED and "pull_mismatch" in err
     assert head(hub, assignment) == first
     hub.pulls[0]["state"] = "open"
@@ -693,7 +706,7 @@ def test_a_round_is_not_pushed_onto_a_branch_or_a_pull_request_that_changed(
     hub.refs[f"refs/heads/vanthor/{assignment}"] = theirs
     hub.pulls[0]["head"]["sha"] = theirs
     hub.seen.clear()
-    code, _out, err = cli("forge", "push", assignment, "--yes", "--sha256", digest)
+    code, _out, err = in_person("forge", "push", assignment, "--sha256", digest)
     assert code == EXIT_EXECUTION_FAILED and "branch_moved" in err and "never forces" in err
     assert not [seen for seen in hub.seen if seen.method != "GET"]
     assert head(hub, assignment) == theirs and status(assignment) == "ready"
@@ -717,8 +730,8 @@ def test_after_three_rounds_no_more_is_started(
         models.scripts["coder"] = fix_script(before, fixed(number))
         run_due()
         assert status(assignment) == "ready"
-        code, _out, err = cli(
-            "forge", "push", assignment, "--yes", "--sha256", patch_hash(fixed(number))
+        code, _out, err = in_person(
+            "forge", "push", assignment, "--sha256", patch_hash(fixed(number))
         )
         assert code == EXIT_OK, err
         before = fixed(number)
@@ -919,7 +932,7 @@ def test_a_round_is_not_pushed_into_a_pull_request_that_is_no_longer_a_draft(
     hub.pulls[0]["draft"] = False
     hub.pulls[0]["auto_merge"] = {"merge_method": "squash"}
     hub.seen.clear()
-    code, out, err = cli("forge", "push", assignment, "--yes", "--sha256", patch_hash(fixed(1)))
+    code, out, err = in_person("forge", "push", assignment, "--sha256", patch_hash(fixed(1)))
     assert code == EXIT_EXECUTION_FAILED and "pull_not_draft" in err
     assert head(hub, assignment) == first and status(assignment) == "ready"
     assert {seen.method for seen in hub.seen} == {"GET"}
@@ -932,7 +945,7 @@ def test_a_round_is_not_pushed_into_a_pull_request_that_is_no_longer_a_draft(
     ]
     # A draft again: the same command goes on.
     hub.pulls[0]["draft"], hub.pulls[0]["auto_merge"] = True, None
-    code, _out, err = cli("forge", "push", assignment, "--yes", "--sha256", patch_hash(fixed(1)))
+    code, _out, err = in_person("forge", "push", assignment, "--sha256", patch_hash(fixed(1)))
     assert code == EXIT_OK, err
     assert hub.commits[head(hub, assignment)][1] == (first,)
 
@@ -960,7 +973,7 @@ def test_a_pull_request_closed_under_the_push_leaves_a_push_that_is_recorded(
             hub.pulls[0]["state"] = "closed"
 
     hub.before = meanwhile
-    code, out, err = cli("forge", "push", assignment, "--yes", "--sha256", patch_hash(fixed(1)))
+    code, out, err = in_person("forge", "push", assignment, "--sha256", patch_hash(fixed(1)))
     hub.before = None
     assert code == EXIT_OK, err
     second = head(hub, assignment)
@@ -995,7 +1008,7 @@ def test_a_started_push_whose_checkout_changed_is_the_stores_error_and_not_a_syn
     Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
     team()
     register(checkout, REPO)
-    ok("forge", "repo", "sandbox", REPO, "--yes")
+    in_person_ok("forge", "repo", "sandbox", REPO)
     link()
     assignment = draft(tmp_path, REPO)
     approve(assignment)

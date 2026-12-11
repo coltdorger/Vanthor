@@ -19,6 +19,123 @@ All notable changes to VANTHOR are documented here. The format follows
   Its key is removed from everything a run stores. `VANTHOR_MAX_OUTPUT_TOKENS` is one
   setting, as ADR-0023 and ADR-0024 (decision 42) both defined it.
 - The message for a provider name that is none now lists `bedrock` too.
+### Security (the Claude Code coder: fixes after the independent review, ADR-0026 B.6)
+
+- **A tripwire on the real checkout (M1).** Before the CLI starts, every file of the
+  checkout (by SHA-256) and what git runs or is configured by (`.git/config`, `HEAD`,
+  `hooks/`, `info/`) is recorded. After it ended, and before VANTHOR writes anything, it
+  is compared, with the run's own directory beside the copy. Any difference: nothing is
+  taken, the task fails for good, `forge.coder_process.ended` says `outside_write` with
+  a new count `outside`. **Not a confinement**: a read outside the copy and a write
+  anywhere else on the machine are still seen by nothing. ADR-0026, B.6.1, says so in
+  plain words, and B.6.2 proposes an operating-system boundary that is not built.
+- **Windows: nothing runnable in the CLI's directory (M2).** `.exe .com .dll .msi .scr
+  .lnk` at any depth and `.bat .cmd .ps1 .vbs .js` at the root of the copy are never
+  copied and never taken back.
+- **Windows: no start without a job object (M3).** The job is made before the process.
+  None, or a process that can't be put into it: `ended: no_job`, nothing taken.
+- **The init check reads more (L1)**: the copy as the only directory, no skill, no
+  command, only built-in plugins, telemetry off. Recorded again from Claude Code 2.1.345.
+- **The copy is below a private directory beside the data directory (L2)**, mode 0700,
+  not in the machine's temporary directory, and nothing starts below a `CLAUDE.md`,
+  `AGENTS.md` or `.mcp.json`.
+- **The daily limit is per user, over all workspaces (L3).**
+- **The program is resolved once (L4)** and started by its real path, and not if the
+  file changed since `prepare` (`program_changed`).
+- **Token counts from the CLI are cut to 0..10^9, and the `ended` record is written
+  whatever else fails (L5).**
+- **Changed: the output cap (L6)** is 8 MiB for one line and 256 MiB in all, was 4 MiB
+  in all. With `--verbose` every file the CLI reads is printed, and an ordinary run on
+  a larger repository would have burned one of the six runs. Nothing of it is kept.
+- **`DISABLE_TELEMETRY=1` is set for the child (L7)**, and SECURITY.md says that the CLI
+  writes into the real `~/.claude`.
+- **The runbook's check C1** has a second part the founder runs once, signed in: the
+  CLI is asked to read and to write outside its directory, and both must be refused.
+
+### Added (Forge: Claude Code as the coder, ADR-0026, a sandbox experiment)
+
+- **The founder's decision of 2026-12-11** ("this claude code sub can be the forge"): the
+  coder's stage of a Forge assignment on the **sandbox repository** can be run by the
+  Claude Code CLI, signed in to his own subscription. Off unless a person sets the new
+  setting `VANTHOR_CLAUDE_CODE_PATH`, has `VANTHOR_FORGE_RUNS` on and creates an agent
+  with the provider word `claude_code` and a named model. `claude_code` is not a model
+  provider: `vanthor run --provider claude_code` and every task that is not a coder's
+  stage are refused.
+- **`src/vanthor/forge/coder_process.py`, the second recorded `subprocess` exception**
+  (AGENTS.md §2). One `Popen`, an argument list, no shell, the prompt on stdin:
+  `-p --restricted --safe-mode --tools Read,Edit,Write,Glob,Grep --permission-mode
+  acceptEdits --permission-prompts none --strict-mcp-config --disable-slash-commands
+  --no-chrome --no-session-persistence --max-turns 40 --output-format stream-json
+  --verbose --model NAME`. Flags checked against Claude Code 2.1.340 and 2.1.345, the
+  tested range; another version is ended before its first model call.
+- **A copy, a scrubbed environment, a checked start.** The CLI works in a temporary copy
+  of what the coder may read (no `.git`, `CLAUDE.md`, `AGENTS.md`, `.claude`,
+  `.mcp.json`; at most 2,000 files and 20 MB). It gets no `VANTHOR_*` variable, no key,
+  token, AWS or GitHub variable. Its `system/init` event must report exactly the five
+  tools, no MCP server, `acceptEdits` and no API key, or the process is ended. 15 minutes
+  and 4 MB of output at most, the process tree ended (a job object on Windows).
+- **Its edits become a change set only through `record_write`**, with Forge's path rules
+  and bounds. One refused path (outside the writable patterns, protected, a link, `.git`,
+  not UTF-8, a file it was never shown) means nothing is kept. Deletions are ignored.
+- **At most 6 runs per UTC day**, counted under the write lock (per user since the
+  review fixes below). Audit
+  records `forge.coder_process.started` and `forge.coder_process.ended` (no path, no
+  prompt, no output). `vanthor status` shows the day's count, and the usage ledger has
+  the run under `claude_code` with its tokens and a cost of 0: the price table must name
+  `claude_code/MODEL` with a price of exactly 0, written by a person.
+- **The gates are unchanged**, and gate 1's sheet names the CLI, the model, the consumer
+  subscription and the daily limit.
+- **Not verified:** anything after the CLI's first model call (the development container
+  is not signed in, and the tests use a fake `claude`), and all of it on Windows. See
+  ADR-0026, "As built", and the runbook's new section "Claude Code as the coder".
+
+### Removed
+
+- **ADR-0015's experimental CLI bridge** (`experimental/`, `tests/experimental/`, its
+  containment test and its entries in `pyproject.toml`), as its exit criteria and
+  ADR-0026's decision 14 say. It is in git history.
+
+### Changed
+
+- **The bridge's ADR is ADR-0026.** It was written as ADR-0025 on 2026-12-09; `main` gave
+  that number to the v0.9 plan the same day. Every reference to the bridge or to
+  "decision 13" (the gates need a terminal) now says ADR-0026.
+
+### Security (Forge: a gate needs a person at a terminal)
+
+- **`forge assign approve`, `forge plan approve`, `forge push` and `forge fix` take no
+  `--yes` any more**, and neither does `forge repo sandbox NAME` when it sets the mark
+  (ADR-0026, decision 13: built as recommended, revertible; the founder has not
+  objected and has not yet answered in words). Each took `--yes`, the four gates
+  together with a `--sha256` that the matching `show` prints, so an agent with a shell
+  beside VANTHOR (Claude Code driving it, for one) could pass a gate in one line, and
+  the audit log said `confirmation=preapproved` afterwards. Now each refuses the flag
+  before it looks at anything (`this gate needs a person at a terminal`, exit code 2)
+  and asks through `confirm_in_person` in `cli/approval.py`, which has no way to be
+  handed a yes and asks only where stdin and stderr are both a terminal. Their audit
+  records can only say `confirmation=interactive`.
+- **Why the sandbox mark as well**: it is the consent to a repository's text being
+  sent to a hosted model provider, it took a bare `--yes` with no hash, and marking
+  again after a `--clear` (the emergency stop) lets an assignment that was approved
+  while marked go on with no other question.
+- **`--sha256` stays at the four gates, as a pin**: it never answered the question,
+  it only refuses when the text is not the one with that hash.
+- **Breaking, for scripts**: a script that passed a Forge gate with `--yes --sha256`
+  now gets exit code 2. There is no replacement, on purpose.
+- **Known limit, stated in ADR-0026 section 13.4 and SECURITY.md**: a terminal is not
+  a person. A program that makes a pseudo-terminal (`script`, `expect`, a pty) and
+  types the `y` passes, and is recorded as `interactive`. What is closed is the flag,
+  not a deliberate fake.
+- **Not changed**: every other command with `--yes` (budgets, policy rules, agents,
+  schedules, triggers, plugins, secrets, registrations, the GitHub link, knowledge
+  proposals, `chat allow`, `memory forget`, `agents prune`). ADR-0026 section 13.5
+  lists each with what it grants and a recommendation.
+- Tests: the gate tests answer on a terminal instead of passing `--yes` (two streams
+  that say they are terminals, and in `tests/security/test_forge_gate.py` the real
+  CLI on a real pseudo-terminal where the platform has one). No assertion was
+  loosened: `preapproved` became `interactive` for a gate, and "`--yes` needs
+  `--sha256`" became "`--yes` is refused, with or without the hash, with or without
+  a terminal". Three new tests hold the shape from the source.
 
 ### Added (v0.8 slice 4: the assistant, with simulated dispatch)
 
@@ -143,8 +260,8 @@ model was used: every test runs on the mock or a scripted provider.**
   passes `--yes`, that what Claude Code may run decides nothing, and that its window
   gets neither `VANTHOR_FORGE_RUNS` nor a key. Not run on Windows, with a real model or
   against the real GitHub.
-- **ADR-0025: a Claude Code coder bridge for Forge**
-  (`docs/decisions/0025-claude-code-coder-bridge.md`). **Proposed, founder to read:
+- **ADR-0026: a Claude Code coder bridge for Forge**
+  (`docs/decisions/0026-claude-code-coder-bridge.md`). **Proposed, founder to read:
   nothing is built.** A design for Forge to start the Claude Code CLI, signed in to the
   founder's subscription, as the coder of one stage on an approved sandbox assignment:
   a second named process exception in one file, the exact headless command line

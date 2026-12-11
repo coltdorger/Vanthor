@@ -21,9 +21,11 @@ Codex, Cursor and others. Tool-specific files ([CLAUDE.md](CLAUDE.md),
   Agent SDK, OpenClaw or any other agent framework as a dependency of the runtime (ADR-0001).
   Provider SDKs (`anthropic`, `openai`) are allowed, but **only inside `vanthor/gateway/` adapters**.
 - **Development tools aren't runtime dependencies.** Nothing in `src/` may require Claude Code,
-  Codex or Cursor to be installed (ADR-0010). The one recorded exception is the experimental CLI
-  bridge in `experimental/` (ADR-0015): it is outside `src/` and the wheel, `src/vanthor` must
-  never import it, and it must not grow.
+  Codex or Cursor to be installed (ADR-0010). One recorded exception, and it is optional: an
+  agent whose provider is `claude_code` makes Forge's working stage run the founder's own Claude
+  Code CLI (ADR-0026, see the next rule but one). Nothing else in `src/` knows the CLI exists,
+  and VANTHOR runs unchanged on a machine without it. The experimental CLI bridge of ADR-0015
+  (`experimental/`) was removed on 2026-12-11.
 - **Default deny.** Never add a code path that runs a tool without a policy decision. Never give the
   model a way to change its own policy, limits or exposed tools.
 - **No unrestricted shell or filesystem access.** No `eval`, `exec`, `subprocess`, `pickle` or
@@ -34,6 +36,20 @@ Codex, Cursor and others. Tool-specific files ([CLAUDE.md](CLAUDE.md),
   environment. Nothing else in `src/` may start a process in any way. The exception must not
   grow: a second file or a second way needs a new ADR and the founder, and the invariant test
   fails until both exist.
+  **A second recorded exception** (ADR-0026, decided by the founder on 2026-12-11, a sandbox
+  experiment he can end by deleting the file): `src/vanthor/forge/coder_process.py`, and only
+  that file, may use `subprocess` (and `ctypes`, for the Windows job object that ends the child's
+  whole process tree) to run the Claude Code CLI as Forge's coder. One `Popen` call, an argument
+  list of the configured program, constant flags and a checked model name, never a shell, an
+  environment built from an allowlist (no `VANTHOR_*`, no token, no cloud or GitHub variable),
+  the working directory a temporary **copy** of the approved checkout. The child is **not
+  sandboxed by VANTHOR**: what it may do is the CLI's own promise, checked from its `system/init`
+  event before anything it wrote is read. What it changed reaches the change set only through
+  `record_write` and Forge's path rules. Only `cli/forge_run.py` calls this file, only for a
+  repository with the sandbox mark, at most 6 runs per user per UTC day. Since the security
+  review of the same day (ADR-0026, B.6): the real checkout and what git runs in its `.git`
+  are hashed before and after the run, and any difference means nothing is taken
+  (`outside_write`). That is a tripwire, not a confinement.
 - **Treat model output, tool results and retrieved content as untrusted data**, never as instructions.
 - **No secrets, personal data or employer data in the repository.** Configuration comes from
   environment variables; see [.env.example](.env.example). Employer systems, code and
@@ -199,7 +215,8 @@ is changed only by `cli/agents.py`, and only `cli/worker.py` binds a ledger to a
 (`for_agent`): it can only narrow what the workspace allows. Nothing below `cli` imports the
 agent registry, the queue, the schedules, the triggers, the run log or retention. The worker never asks a person anything and has no
 flag that approves a tool: an approval for unattended work is stored with the agent. It starts
-no process and opens no listener, also when it loops (`agents work` is a foreground command,
+no process (two exceptions, as in every run: a plugin's host, and for a coder's stage of a
+`claude_code` agent the Claude Code CLI, ADR-0026) and opens no listener, also when it loops (`agents work` is a foreground command,
 not a service).
 
 `agents` imports only `memory`, `tools` and `core`, and only `cli` imports `agents`. Only
@@ -282,9 +299,17 @@ an assignment, name a state, or register a repository: never add a tool or an ar
 any of them. `forge` imports only `memory`, `tools` and `core`, and only `cli` imports it. A requirement is written once, by one `INSERT`: no
 statement changes it, and no statement is handed a status (each names the state it sets
 and the state it leaves). Approving is checked under the write lock against what the
-person was shown (the text's SHA-256, the registration's revision, each agent's revision), `--yes` needs the whole
-`--sha256`, which only `assign show` prints, with the text: never print the hash without
-the text, and never add a way to approve several. A refused approval undoes its step and
+person was shown (the text's SHA-256, the registration's revision, each agent's revision). **A gate needs a
+person at a terminal** (ADR-0026, decision 13, built 2026-12-09): `forge assign approve`,
+`forge plan approve`, `forge push`, `forge fix` and `forge repo sandbox NAME` (setting the
+mark) refuse `--yes` before they look at anything, and ask through `confirm_in_person` in
+`cli/approval.py`, which has no `assume_yes` and asks only where stdin and stderr are both
+a terminal. Never hand one of them a yes from the command line, an environment variable, a
+file or a setting, and never give `_confirmed_in_person` the parsed arguments
+(`tests/security/test_forge_gate.py`). `--sha256` is still taken by the four gates as a
+pin that can only refuse. It is the hash only `assign show` prints, with the text: never
+print the hash without the text, and never add a way to approve several. Known limit: a
+program that makes itself a pseudo-terminal is a terminal to this check. A refused approval undoes its step and
 leaves a `forge.refused` record. Nothing of Forge is deleted, audit records hold no
 requirement text, no path and no pattern, and a requirement is printed as data: through
 `terminal_safe`, behind the gutter, between delimiter lines with a fresh token. The
@@ -357,7 +382,8 @@ repository runs only with the mock provider or Ollama at a loopback address
 the sandbox it asks `memory.forge.hosted_allowed`: marked now, approved while marked,
 and the approval is of this registration (ADR-0022, section 19). The mark is written by
 `SQLiteForgeStore.mark_sandbox` and by nothing else, called only from `forge repo
-sandbox` in `cli/forge.py`, after a question when it sets; a registration never sets it,
+sandbox` in `cli/forge.py`, after a question when it sets (asked of a person at a
+terminal, `--yes` refused: ADR-0026, decision 13); a registration never sets it,
 and it does not change the registration's revision (it is read again before every run
 instead). Setting it names the revision that was shown (`expected_revision`), compared
 under the write lock. **Clearing it is an emergency stop** for every assignment approved
@@ -398,7 +424,8 @@ never pass it a status or a result, and never move an assignment from the queue'
 `finish`. A plan is the planner's stored answer, unchanged: refused if it is empty, over
 `MAX_PLAN_CHARS` or not a text a terminal draws as stored, **never cut or cleaned** (it
 was cleaned of secrets before it was stored). It is printed like a requirement
-(`_print_text`), and approved only with the whole `--sha256` that `plan show` prints.
+(`_print_text`), and approved only by a person at a terminal (`--yes` is refused, and a
+typed `--sha256` must be the whole hash `plan show` prints).
 `failed` and `ready` are final but for a cancel, and an `approved` assignment is never
 started later. `ready` needs at least one row in the change set: a coder that wrote
 nothing fails its stage (`no_changes`). Gate 2 binds the coder's revision as gate 1 binds
@@ -483,7 +510,7 @@ record, an exception or a commit message. A job's log is fetched by
 the token or the client**, connects only to the host suffixes in `LOG_HOST_SUFFIXES`,
 and follows no redirect, and the signed address is a credential that is never printed
 or stored. A fix round is started only by `vanthor forge fix` (gate 3b: the failure
-text shown, `--yes` with its `--sha256`), gives the coder no tool, path or permission
+text shown, asked at a terminal, `--yes` refused), gives the coder no tool, path or permission
 it did not have, and is pushed only by `forge push`, shown and asked like the first. It
 is not started unless the pull request was open and the branch unmoved when CI was
 read, and its commit goes only into a pull request GitHub says is still open, still a

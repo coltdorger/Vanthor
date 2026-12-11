@@ -4,9 +4,9 @@ requirement.**
 
 One test goes through the real CLI in separate processes with no terminal,
 sharing one database file: a person registers a checkout and stores a
-requirement, and the approval is refused until it is given with the hash of
-the text that was shown. After it, nothing is queued and nothing in the
-checkout has changed.
+requirement, and the approval is refused, also with ``--yes`` and the hash
+of the text (ADR-0026, decision 13), until it is answered on a terminal.
+After it, nothing is queued and nothing in the checkout has changed.
 
 The rest is read from the source: who can reach the store that approves,
 what its statements can do, and what the code that reads ``.git`` can do.
@@ -17,18 +17,23 @@ Nothing here runs git, and nothing waits for a moment of the clock.
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import inspect
+import io
 import json
 import os
 import re
 import subprocess
 import sys
 from pathlib import Path
+from unittest import mock
 
 from tests.forge_helpers import COMMIT, make_checkout
+from tests.plugin_helpers import Tty
+from vanthor.cli import approval as approval_cli
 from vanthor.cli import forge as forge_cli
-from vanthor.cli.main import build_parser
+from vanthor.cli.main import build_parser, main
 from vanthor.forge import checkout as forge_checkout
 from vanthor.memory import sqlite_forge
 from vanthor.memory.forge import FREE_OF_CHECKOUT, TRANSITIONS
@@ -83,6 +88,75 @@ class Vanthor:
     def shown(self, *argv: str) -> dict:
         return json.loads(self.ok(*argv, "--json"))
 
+    def at_terminal(self, *argv: str, answer: str = "y\n") -> subprocess.CompletedProcess[str]:
+        """The command with a terminal on its input and its error stream,
+        and ``answer`` typed once the question is on the screen.
+
+        Where the platform has pseudo-terminals this is the real CLI in a
+        process of its own, on a real one. **That it can be done is the
+        known limit of decision 13**: a program can make a terminal as this
+        test does, so the gate keeps out a flag and a pipe, not a program
+        that goes to this length. Elsewhere (Windows) the command runs in
+        this process with two streams that say they are terminals.
+        """
+        try:
+            import pty
+        except ImportError:  # no pseudo-terminal in the standard library here
+            return self._in_process(argv, answer)
+        import select
+
+        master, slave = pty.openpty()
+        process = subprocess.Popen(  # noqa: S603 - a fixed interpreter, test-chosen arguments
+            [sys.executable, "-m", "vanthor", *argv],
+            env=self.env,
+            cwd=self.cwd,
+            stdin=slave,
+            stderr=slave,
+            stdout=subprocess.PIPE,
+        )
+        os.close(slave)
+        assert process.stdout is not None
+        output = process.stdout.fileno()
+        screen, printed, typed, open_ends = b"", b"", False, {master, output}
+        try:
+            while open_ends:
+                ready, _, _ = select.select(list(open_ends), [], [], DEADLINE_SECONDS)
+                assert ready, "the command did not finish: " + screen.decode("utf-8", "replace")
+                for end in ready:
+                    try:
+                        data = os.read(end, 65536)
+                    except OSError:  # Linux: the terminal's other end was closed
+                        data = b""
+                    if not data:
+                        open_ends.discard(end)
+                    elif end == master:
+                        screen += data
+                    else:
+                        printed += data
+                # Typed after the question is shown: what is typed before
+                # it is thrown away (`discard_pending_input`).
+                if not typed and b"[y/N]" in screen:
+                    os.write(master, answer.encode())
+                    typed = True
+            code = process.wait(timeout=DEADLINE_SECONDS)
+        finally:
+            process.kill()
+            process.wait()
+            process.stdout.close()
+            os.close(master)
+        return subprocess.CompletedProcess(
+            list(argv),
+            code,
+            printed.decode("utf-8"),
+            screen.decode("utf-8").replace("\r\n", "\n"),
+        )
+
+    def _in_process(self, argv: tuple[str, ...], answer: str) -> subprocess.CompletedProcess[str]:
+        out, err = io.StringIO(), Tty()
+        with mock.patch.dict(os.environ, self.env, clear=True), contextlib.chdir(self.cwd):
+            code = main(list(argv), stdout=out, stderr=err, stdin=Tty(answer))
+        return subprocess.CompletedProcess(list(argv), code, out.getvalue(), err.getvalue())
+
 
 def _files(root: Path) -> dict[str, tuple[bytes, int]]:
     return {
@@ -121,9 +195,12 @@ def test_an_assignment_is_approved_only_by_a_person_who_was_shown_it(tmp_path):
     # Gate 1. Nobody to ask: nothing.
     refused = vanthor("forge", "assign", "approve", assignment)
     assert refused.returncode == 1 and "Nothing was changed" in refused.stderr
-    # --yes alone: nothing, and nothing of the text is even printed.
+    assert "this gate needs a person at a terminal" in refused.stderr
+    assert "use --yes" not in refused.stderr
+    # --yes: nothing, and nothing of the text is even printed.
     refused = vanthor("forge", "assign", "approve", assignment, "--yes")
-    assert refused.returncode == 2 and "--yes needs --sha256" in refused.stderr
+    assert refused.returncode == 2
+    assert "this gate needs a person at a terminal" in refused.stderr
     assert "ZQX" not in refused.stderr
     # A hash that was guessed, or taken from a list: nothing.
     listed = vanthor.ok("forge", "assign", "list", "--json") + vanthor.ok("forge", "assign", "list")
@@ -136,7 +213,26 @@ def test_an_assignment_is_approved_only_by_a_person_who_was_shown_it(tmp_path):
     shown = vanthor.shown("forge", "assign", "show", assignment)
     digest = hashlib.sha256(REQUIREMENT.strip().encode()).hexdigest()
     assert shown["sha256"] == digest and shown["requirement"] == REQUIREMENT.strip()
-    approved = vanthor("forge", "assign", "approve", assignment, "--yes", "--sha256", digest)
+    # What closed on 2026-12-09 (ADR-0026, decision 13): the hash is on the
+    # screen of anyone who can run `assign show`, an agent with a shell
+    # included, and with --yes it used to be an approval. It is refused,
+    # before the text is printed, and no flag stands in for the person.
+    refused = vanthor("forge", "assign", "approve", assignment, "--yes", "--sha256", digest)
+    assert refused.returncode == 2 and refused.stdout == ""
+    assert "this gate needs a person at a terminal" in refused.stderr
+    assert "takes no --yes" in refused.stderr and "ZQX" not in refused.stderr
+    # The hash without --yes is a pin and no answer: nobody was asked.
+    refused = vanthor("forge", "assign", "approve", assignment, "--sha256", digest)
+    assert refused.returncode == 1 and "no terminal to ask on" in refused.stderr
+    assert vanthor.shown("forge", "assign", "show", assignment)["status"] == "draft"
+    # On a terminal, --yes is refused all the same, a no is a no ...
+    refused = vanthor.at_terminal("forge", "assign", "approve", assignment, "--yes")
+    assert refused.returncode == 2 and "[y/N]" not in refused.stderr
+    declined = vanthor.at_terminal("forge", "assign", "approve", assignment, answer="n\n")
+    assert declined.returncode == 1 and "Nothing was changed (not confirmed)" in declined.stderr
+    assert vanthor.shown("forge", "assign", "show", assignment)["status"] == "draft"
+    # ... and a yes typed after the question approves what was shown.
+    approved = vanthor.at_terminal("forge", "assign", "approve", assignment)
     assert approved.returncode == 0, approved.stderr
     assert "ZQX requirement sentinel" in approved.stderr and COMMIT in approved.stderr
     after = vanthor.shown("forge", "assign", "show", assignment)
@@ -155,6 +251,9 @@ def test_an_assignment_is_approved_only_by_a_person_who_was_shown_it(tmp_path):
         ("forge.assignment.created", "os"),
         ("forge.assignment.approved", "os"),
     ]
+    # The approval's record says how it was given, and for a gate that is
+    # one word. None of the refusals above left a record of an approval.
+    assert trail[-1]["data"]["confirmation"] == "interactive"
     assert "ZQX" not in json.dumps(trail) and str(checkout) not in json.dumps(trail)
     assert digest not in json.dumps(trail)
     assert "OK:" in vanthor.ok("audit", "verify")
@@ -204,6 +303,9 @@ def test_the_forge_package_imports_little_and_only_the_cli_imports_it():
         "checkout.py": core,
         "files.py": {"vanthor.memory.forge"},
         "diff.py": set(),
+        # ADR-0026: the file that runs the Claude Code CLI. The file walk
+        # and the pure rules: no store, no tool, no settings, no client.
+        "coder_process.py": {"vanthor.forge", "vanthor.forge.files", "vanthor.memory.forge"},
         "changeset.py": {"vanthor.forge.diff", "vanthor.forge.files", "vanthor.memory.forge"},
         # Slice 5: the GitHub client. The types and an error, nothing else:
         # no store, no tool, no settings, and nothing of the other modules.
@@ -347,18 +449,19 @@ def test_no_tool_and_no_run_has_anything_of_forge():
     assert Settings.model_fields["forge_runs"].default is False
 
 
-def test_approving_needs_a_question_or_the_hash_and_binds_the_write_to_what_was_shown():
+def test_approving_needs_a_question_and_binds_the_write_to_what_was_shown():
     source = (SRC / "cli" / "forge.py").read_text(encoding="utf-8")
     approve = source[source.index("def _approve(") : source.index("def _cancel(")]
-    # The order: the hash is demanded and compared, then the sheet is
-    # printed, then the question, and only then is a writing store opened.
+    # The order: --yes is refused, a typed hash is compared, then the sheet
+    # is printed, then the question (a person's, at a terminal), and only
+    # then is a writing store opened.
     steps = [
-        approve.index("--yes needs --sha256"),
+        approve.index('_refuse_yes(args, "assign approve")'),
         approve.index("typed != shown"),
         approve.index("_print_assignment(assignment, err)"),
-        approve.index("_confirmed("),
+        approve.index("_confirmed_in_person("),
         approve.index("open_store(path)"),
-        approve.index("read_checked_out(root)", approve.index("_confirmed(")),
+        approve.index("read_checked_out(root)", approve.index("_confirmed_in_person(")),
         approve.index("store.approve("),
     ]
     assert steps == sorted(steps)
@@ -407,6 +510,16 @@ def test_the_statements_are_constants_that_name_the_scope_and_delete_nothing():
             # reads, and it says of each row whether it is the asker's.
             assert sql.startswith("SELECT CAST(id AS BLOB), CAST(checkout AS BLOB), ")
             assert "(user_id = ? AND workspace_id = ?) FROM forge_assignments WHERE" in sql
+            continue
+        if name == "_SQL_CODER_RUNS":
+            # The second one, on purpose (ADR-0026, "Review fixes", L3): a
+            # day's runs of the Claude Code coder are counted for the user
+            # over all of the user's workspaces, because the subscription
+            # they spend is a person's. It counts, and returns nothing of
+            # another workspace but that number.
+            assert sql == (
+                "SELECT COUNT(*) FROM audit_log WHERE user_id = ? AND type = ? AND created_at >= ?"
+            )
             continue
         if sql.startswith("INSERT"):
             assert "(user_id, workspace_id, " in sql, name
@@ -615,4 +728,143 @@ def test_the_forge_command_never_prints_a_hash_without_the_text():
     assert len(re.findall(r'f"  sha256:\s+\{', source)) == 2
     fix = source[source.index("def _fix(") :]
     assert fix.count('f"  sha256:') == 1
-    assert fix.index('f"  sha256:') < fix.index('"CI FAILURE",') < fix.index("_confirmed(")
+    assert (
+        fix.index('f"  sha256:') < fix.index('"CI FAILURE",') < fix.index("_confirmed_in_person(")
+    )
+
+
+# ================================================================ a gate needs a person
+GATES = {
+    "_approve": "assign approve",
+    "_plan_approve": "plan approve",
+    "_push": "push",
+    "_fix": "fix",
+}
+
+
+def test_the_four_gates_take_a_yes_only_from_a_person_at_a_terminal():
+    """ADR-0026, decision 13. `forge assign approve`, `forge plan approve`,
+    `forge push` and `forge fix` each took ``--yes`` with a hash that the
+    matching ``show`` prints, so anything with a shell could pass one. Read
+    from the source: no value of the command line can be a gate's answer."""
+    tree = ast.parse((SRC / "cli" / "forge.py").read_text(encoding="utf-8"))
+    functions = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    for name, command in GATES.items():
+        gate = functions[name]
+        body = [
+            statement
+            for statement in gate.body
+            if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant))
+        ]
+        # The first thing a gate does is refuse --yes: before a row is
+        # read, and so before anything is printed.
+        assert ast.unparse(body[0]) == f"_refuse_yes(args, {command!r})", name
+        called = [
+            node.func.id
+            for node in ast.walk(gate)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        ]
+        # One question, the one that takes no argument of the command line,
+        # and never the question that does.
+        assert called.count("_confirmed_in_person") == 1, name
+        assert "_confirmed" not in called and "confirm" not in called, name
+        assert "confirm_in_person" not in called, name
+        attributes = {
+            (node.value.id, node.attr)
+            for node in ast.walk(gate)
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+        }
+        assert ("args", "yes") not in attributes, name
+        # What the store records is what the question returned.
+        assert "confirmation=method" in ast.unparse(gate), name
+
+    # The question of a gate is handed the question and two streams.
+    asking = functions["_confirmed_in_person"]
+    assert [argument.arg for argument in asking.args.args] == ["question", "stdin", "err"]
+    assert "args" not in ast.unparse(asking) and "assume_yes" not in ast.unparse(asking)
+    in_person = inspect.signature(approval_cli.confirm_in_person)
+    assert list(in_person.parameters) == ["question", "stdin", "err"]
+    source = inspect.getsource(approval_cli.confirm_in_person)
+    code = source[source.index('"""', source.index('"""') + 3) + 3 :].strip()
+    assert code == "return confirm(question, stdin=stdin, err=err, assume_yes=False)"
+    # The four gates ask this way, and one more command: the sandbox mark,
+    # which is the consent to a repository's text leaving the machine.
+    asks = {
+        name
+        for name, node in functions.items()
+        if any(
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id == "_confirmed_in_person"
+            for call in ast.walk(node)
+        )
+    }
+    assert asks == {*GATES, "_repo_sandbox"}
+    marking = functions["_repo_sandbox"]
+    first = next(
+        statement
+        for statement in marking.body
+        if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant))
+    )
+    assert ast.unparse(first) == "if not args.clear:\n    _refuse_yes(args, 'repo sandbox')"
+    assert "_confirmed(" not in ast.unparse(marking).replace("_confirmed_in_person(", "")
+
+
+def test_a_gates_question_is_asked_only_of_two_terminals_and_is_never_preapproved():
+    """Whatever the streams, the answer of `confirm_in_person` is a typed
+    yes on a terminal or it is no, and its method is never `preapproved`."""
+    question = "Approve?"
+    for stdin, err in (
+        (io.StringIO("y\n"), io.StringIO()),  # a pipe on both
+        (Tty("y\n"), io.StringIO()),  # the question would go to a file
+        (io.StringIO("y\n"), Tty()),  # the answer comes from a pipe
+    ):
+        assert approval_cli.confirm_in_person(question, stdin=stdin, err=err) == (
+            False,
+            approval_cli.NON_INTERACTIVE,
+        )
+        assert err.getvalue() == ""  # nothing was asked
+    for answer, expected in (
+        ("y\n", True),
+        ("YES\n", True),
+        ("\n", False),
+        ("", False),
+        ("n\n", False),
+    ):
+        err = Tty()
+        assert approval_cli.confirm_in_person(question, stdin=Tty(answer), err=err) == (
+            expected,
+            approval_cli.INTERACTIVE,
+        )
+        assert "Approve? [y/N]" in err.getvalue()
+
+
+def test_every_gate_refuses_yes_before_it_looks_at_anything(tmp_path, monkeypatch):
+    """The refusal needs no database, no assignment and no terminal: it is
+    about the flag. Nothing is created by it."""
+    database = tmp_path / "state" / "vanthor.db"
+    monkeypatch.setenv("VANTHOR_DB_PATH", str(database))
+    monkeypatch.setenv("VANTHOR_WORKSPACE_ID", "ops")
+    monkeypatch.setenv("VANTHOR_FORGE_RUNS", "1")
+    for command in (
+        ("assign", "approve"),
+        ("plan", "approve"),
+        ("push",),
+        ("fix",),
+        ("repo", "sandbox"),
+    ):
+        hashes = () if command == ("repo", "sandbox") else (("--yes", "--sha256", "0" * 64),)
+        for flags in (("--yes",), *hashes):
+            for terminal in (False, True):
+                out = io.StringIO()
+                err = Tty() if terminal else io.StringIO()
+                stdin = Tty("y\n") if terminal else io.StringIO("y\n")
+                argv = ["forge", *command, "fa_ffffffffffff", *flags]
+                code = main(argv, stdout=out, stderr=err, stdin=stdin)
+                assert code == 2 and out.getvalue() == "", argv
+                said = err.getvalue()
+                assert f"{forge_cli.NEEDS_PERSON}: `vanthor forge {' '.join(command)}`" in said
+                assert "takes no --yes" in said and "[y/N]" not in said
+                assert "fa_ffffffffffff" not in said
+    assert forge_cli.NEEDS_PERSON == "this gate needs a person at a terminal"
+    assert not database.exists() and not database.parent.exists()

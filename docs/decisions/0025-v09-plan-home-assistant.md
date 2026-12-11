@@ -93,8 +93,12 @@ made right.
 
 **Claude Code is the builder, not a brain.** It runs as a separate program VANTHOR starts. That
 is a process exception like the plugin host (ADR-0019) and is ADR-0024 decision 91 (a real
-bridge for Claude Code, Cursor and Grok), which the founder has said yes to in principle and
-which is not built. v0.9 does not change its scope: Forge still touches only the sandbox
+bridge for Claude Code, Cursor and Grok), which the founder has said yes to in principle.
+**Update, 2026-12-11:** the Claude Code half is built as a sandbox experiment,
+[ADR-0026](0026-claude-code-coder-bridge.md) (`src/vanthor/forge/coder_process.py`, the second
+recorded process exception). It runs the **coder's** stage only: the planner and the reviewer
+stay ordinary agents with no tool, so "all Forge coding" in the table means the writing of the
+change, not every Forge stage. Cursor and Grok are not built. v0.9 does not change its scope: Forge still touches only the sandbox
 repository, and nothing it does is triggered by voice without the same approval the terminal
 would ask for.
 

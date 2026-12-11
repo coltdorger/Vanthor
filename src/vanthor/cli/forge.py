@@ -66,11 +66,17 @@ What holds for every command here:
   create nothing and migrate nothing. A command that changes something
   looks with the same store for its checks, and opens the store that
   writes after its question.
-* **``--yes`` needs the requirement's ``--sha256``**: all 64 characters of
-  the hash ``assign show`` printed with the text. ``list`` prints no hash,
-  so a script can't approve a requirement it was never sent, and what is
-  approved is the text that hash belongs to. The store compares it again
-  under its write lock.
+* **A gate needs a person at a terminal** (ADR-0026, decision 13). The four
+  gates (``assign approve``, ``plan approve``, ``push``, ``fix``) and the
+  sandbox mark (``repo sandbox NAME``, when it sets the mark) ask their
+  question only where both the input and the error stream are a terminal,
+  and take no ``--yes``: the flag is refused before anything is looked up
+  or shown. It used to be accepted with the ``--sha256`` that the matching
+  ``show`` prints, which an agent with a shell can read and type as well
+  as a person can. ``--sha256`` is still taken, as a pin and never as an
+  answer: the gate refuses when the text is not the one with that hash,
+  and asks its question all the same. The store compares what was shown
+  again under its write lock.
 * **A requirement is shown as data.** A person may have pasted it from an
   issue or an email. It is printed through ``terminal_safe``, behind a
   gutter, between two lines that carry a random token chosen for this
@@ -102,7 +108,7 @@ from typing import TextIO, get_args
 from pydantic import ValidationError
 
 from vanthor.cli import security
-from vanthor.cli.approval import confirm
+from vanthor.cli.approval import confirm, confirm_in_person
 from vanthor.cli.forge_run import LOCAL_ONLY, RUNS_OFF, SWITCH, provider_refusal
 from vanthor.cli.secrets import stored_text_secrets
 from vanthor.cli.status import Waiting
@@ -120,10 +126,12 @@ from vanthor.forge.checkout import (
 )
 from vanthor.memory.agents import AgentRecord
 from vanthor.memory.forge import (
+    CODER_PROCESS_PROVIDER,
     FINE_GRAINED_TOKEN_PATTERN,
     GIT_SHA_PATTERN,
     MAX_ASSIGNMENT_BYTES,
     MAX_CHECKOUT_PATH_CHARS,
+    MAX_CODER_PROCESS_RUNS_PER_DAY,
     MAX_FILE_BYTES,
     MAX_FILES,
     MAX_FIX_ROUNDS,
@@ -325,7 +333,8 @@ def _add_repo_parser(groups: argparse._SubParsersAction[argparse.ArgumentParser]
     sandbox.add_argument(
         "--yes",
         action="store_true",
-        help="confirm without being asked (needed when there is no terminal)",
+        help="not accepted when marking: this gate needs a person at a terminal (ADR-0026, "
+        "decision 13). --clear asks nothing",
     )
 
     linking = verbs.add_parser(
@@ -415,13 +424,14 @@ def _add_assign_parser(groups: argparse._SubParsersAction[argparse.ArgumentParse
     approve.add_argument(
         "--yes",
         action="store_true",
-        help="confirm without being asked (needed when there is no terminal). Needs --sha256",
+        help="not accepted: this gate needs a person at a terminal (ADR-0026, decision 13)",
     )
     approve.add_argument(
         "--sha256",
         metavar="HASH",
         help="the sha256 that `show` printed for the requirement, all 64 characters (`list` "
-        "does not print it). Needed with --yes: what is approved is the text with this hash",
+        "does not print it). A pin, not an answer: nothing is approved unless the text is "
+        "the one with this hash, and the question is asked all the same",
     )
 
     cancel = verbs.add_parser(
@@ -451,13 +461,14 @@ def _add_plan_parser(groups: argparse._SubParsersAction[argparse.ArgumentParser]
     approve.add_argument(
         "--yes",
         action="store_true",
-        help="confirm without being asked (needed when there is no terminal). Needs --sha256",
+        help="not accepted: this gate needs a person at a terminal (ADR-0026, decision 13)",
     )
     approve.add_argument(
         "--sha256",
         metavar="HASH",
-        help="the sha256 that `plan show` printed for the plan, all 64 characters. Needed "
-        "with --yes: what is approved is the text with this hash",
+        help="the sha256 that `plan show` printed for the plan, all 64 characters. A pin, "
+        "not an answer: nothing is approved unless the plan is the one with this hash, and "
+        "the question is asked all the same",
     )
 
 
@@ -503,12 +514,13 @@ def _add_change_parsers(groups: argparse._SubParsersAction[argparse.ArgumentPars
         "--sha256",
         metavar="HASH",
         help="the patch hash `forge show` printed, all 64 characters: nothing is sent "
-        "unless the change set is the one that was shown. Needed with --yes",
+        "unless the change set is the one that was shown. A pin, not an answer: the "
+        "question is asked all the same",
     )
     push.add_argument(
         "--yes",
         action="store_true",
-        help="push without being asked. Only together with --sha256",
+        help="not accepted: this gate needs a person at a terminal (ADR-0026, decision 13)",
     )
     sync = groups.add_parser(
         "sync",
@@ -536,13 +548,13 @@ def _add_change_parsers(groups: argparse._SubParsersAction[argparse.ArgumentPars
         "--sha256",
         metavar="HASH",
         help="the hash of the failure text `forge show` and `forge sync` print, all 64 "
-        "characters: the round is started only for the text that was shown. Needed with "
-        "--yes",
+        "characters: the round is started only for the text that was shown. A pin, not "
+        "an answer: the question is asked all the same",
     )
     fix.add_argument(
         "--yes",
         action="store_true",
-        help="start the fix round without being asked. Only together with --sha256",
+        help="not accepted: this gate needs a person at a terminal (ADR-0026, decision 13)",
     )
 
 
@@ -701,6 +713,22 @@ def waiting(path: Path, scope: Scope) -> tuple[Waiting, ...]:
     return tuple(found)
 
 
+def coder_note(path: Path, scope: Scope) -> tuple[str, ...]:
+    """For ``vanthor status``: how many runs of the Claude Code coder this
+    user has started today, in every workspace, against the day's limit
+    (ADR-0026, section 10). A count, read without changing anything, and
+    no line at all for a user who never started one today."""
+    store = read_store(path)
+    started = 0 if store is None else store.coder_process_runs_today(scope)
+    if not started:
+        return ()
+    return (
+        f"Claude Code as Forge's coder: {started} of {MAX_CODER_PROCESS_RUNS_PER_DAY} run(s) "
+        f"of today (UTC) started by user {scope.user_id}, in all workspaces. They run on a "
+        "subscription, which no budget here meters",
+    )
+
+
 def open_store(path: Path) -> SQLiteForgeStore:
     """The store a change is written with. Opening it brings an older
     database up to date, so it is opened after the checks and the question."""
@@ -721,6 +749,44 @@ def _confirmed(question: str, args: argparse.Namespace, stdin: TextIO, err: Text
         return method
     reason = (
         "there is no terminal to ask on: use --yes to confirm"
+        if method == "non_interactive"
+        else "not confirmed"
+    )
+    print(f"Nothing was changed ({reason}).", file=err)
+    return None
+
+
+# The gates of Forge (ADR-0026, decision 13): the requirement, the plan, the
+# push, a fix round, and the sandbox mark. What they have in common is that
+# a yes lets a model's work go on, or lets text leave the machine, with
+# nobody asked again.
+NEEDS_PERSON = "this gate needs a person at a terminal"
+
+
+def _refuse_yes(args: argparse.Namespace, command: str) -> None:
+    """Refuse ``--yes`` at a gate, before anything is looked up or shown.
+
+    The flag is still parsed, so that the refusal can say why instead of
+    argparse saying "unrecognized arguments".
+    """
+    if args.yes:
+        raise _UsageError(
+            f"{NEEDS_PERSON}: `vanthor forge {command}` takes no --yes. A flag can be "
+            "typed by a script or by an agent with a shell as well as by a person, so it "
+            "is not an answer here (ADR-0026, decision 13). Type the command without "
+            "--yes in your own terminal, read what it prints and answer its question. "
+            "Nothing was changed"
+        )
+
+
+def _confirmed_in_person(question: str, stdin: TextIO, err: TextIO) -> str | None:
+    """The question of a gate. It is handed no arguments of the command
+    line: nothing typed there can be its answer."""
+    approved, method = confirm_in_person(question, stdin=stdin, err=err)
+    if approved:
+        return method
+    reason = (
+        f"there is no terminal to ask on, and {NEEDS_PERSON}: type the command in your own terminal"
         if method == "non_interactive"
         else "not confirmed"
     )
@@ -940,8 +1006,14 @@ def _repo_sandbox(
     is the founder's decision 5 made concrete: "yes, sandbox repo only".
 
     Setting it widens what may leave the machine, so it shows what it
-    means and asks, like a registration. Clearing it only narrows, so it
-    asks nothing, like ``repo remove``."""
+    means and asks. It asks as a gate does (ADR-0026, decision 13): only a
+    person at a terminal answers, and ``--yes`` is refused. The mark is the
+    consent to a repository's text being sent to a hosted model provider,
+    and setting it again after a ``--clear`` lets an assignment that was
+    approved while it was marked go on, with no other question in between.
+    Clearing it only narrows, so it asks nothing, like ``repo remove``."""
+    if not args.clear:
+        _refuse_yes(args, "repo sandbox")
     path, scope = settings.database_path(), settings.scope()
     found = _stored_repo(settings, args.repo)
     if found is None:
@@ -1018,10 +1090,9 @@ def _repo_sandbox(
         "approved as the sandbox's.",
     ):
         print(terminal_safe(line), file=err)
-    method = _confirmed(
+    method = _confirmed_in_person(
         f"Mark repository {found.name} as the sandbox of {scope}, whose text may be sent "
         "to a hosted model provider?",
-        args,
         stdin,
         err,
     )
@@ -1342,8 +1413,8 @@ def _cost_limit(typed: str | None) -> Decimal | None:
 def _assignment_json(
     assignment: Assignment | InvalidRow, *, with_hash: bool = False
 ) -> dict[str, object]:
-    """``with_hash`` only for `show`: the hash is what `approve --yes` asks
-    for, and it is handed out only together with the text."""
+    """``with_hash`` only for `show`: the hash is what `approve --sha256`
+    pins, and it is handed out only together with the text."""
     if isinstance(assignment, InvalidRow):
         return {"id": assignment.id, "valid": False, "status": assignment.status}
     approval = assignment.approval
@@ -1931,6 +2002,19 @@ def _list(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
 
 
 def _agent_line(role: str, agent: AgentRecord) -> str:
+    if agent.config.provider == CODER_PROCESS_PROVIDER:
+        # ADR-0026, section 7: the sheet says what this coder is. A yes is
+        # to this line too.
+        model = agent.config.model or "(none named: it will not start)"
+        return (
+            f"  {role + ':':<13} agent {agent.id}: the Claude Code CLI on this machine, model "
+            f"{model}. It has no VANTHOR tool: it edits a copy of the checkout with its own "
+            "(Read, Edit, Write, Glob, Grep), and a file it changed is kept only if every "
+            "changed file passes the path rules of this repository. What it is shown is sent "
+            "to Anthropic under the account the CLI is signed in to, with that account's "
+            "data settings: a consumer subscription, not API terms. No budget here meters "
+            f"it: at most {MAX_CODER_PROCESS_RUNS_PER_DAY} runs a day for a user"
+        )
     tools = ", ".join(agent.config.tools) or "none"
     approved = ", ".join(agent.config.preapproved)
     return f"  {role + ':':<13} agent {agent.id}: tools {tools}" + (
@@ -1941,6 +2025,7 @@ def _agent_line(role: str, agent: AgentRecord) -> str:
 def _approve(
     args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
 ) -> int:
+    _refuse_yes(args, "assign approve")
     path, scope = settings.database_path(), settings.scope()
     assignment = _found(settings, args.assignment)
     if assignment.status != "draft":
@@ -1949,11 +2034,6 @@ def _approve(
             "is approved once"
         )
     typed = (args.sha256 or "").strip().lower()
-    if args.yes and not typed:
-        raise _UsageError(
-            "--yes needs --sha256 HASH: the hash `vanthor forge assign show "
-            f"{assignment.id}` prints. What is approved is the text with that hash"
-        )
     if not _intact(assignment):
         raise StorageError(_NOT_INTACT.replace("this assignment", f"assignment {assignment.id}"))
     # The hash of the text that is about to be printed, worked out here.
@@ -2036,10 +2116,9 @@ def _approve(
         *((f"  {starting}",) if start else (f"  {_NOT_BUILT}", f"  {_SWITCHED_OFF}")),
     ):
         print(terminal_safe(line), file=err)
-    method = _confirmed(
+    method = _confirmed_in_person(
         f"Approve assignment {assignment.id} for repository {repo.name} at commit "
         f"{checked.commit[:12]}, for {scope}?",
-        args,
         stdin,
         err,
     )
@@ -2218,6 +2297,7 @@ def _plan_show(args: argparse.Namespace, settings: Settings, out: TextIO, err: T
 def _plan_approve(
     args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
 ) -> int:
+    _refuse_yes(args, "plan approve")
     path, scope = settings.database_path(), settings.scope()
     assignment = _found(settings, args.assignment)
     if not settings.forge_runs:
@@ -2234,11 +2314,6 @@ def _plan_approve(
         )
     stage, plan = _plan(settings, assignment)
     typed = (args.sha256 or "").strip().lower()
-    if args.yes and not typed:
-        raise _UsageError(
-            "--yes needs --sha256 HASH: the hash `vanthor forge plan show "
-            f"{assignment.id}` prints. What is approved is the text with that hash"
-        )
     # The hash of the text that is about to be printed, worked out here: it
     # is what the typed hash is compared with and what the store is told
     # was shown.
@@ -2307,10 +2382,9 @@ def _plan_approve(
         "provider is sent.",
     ):
         print(terminal_safe(line), file=err)
-    method = _confirmed(
+    method = _confirmed_in_person(
         f"Approve the plan of assignment {assignment.id}, so that agent {coder.id} may write "
         f"files in {approval.checkout}, for {scope}?",
-        args,
         stdin,
         err,
     )
@@ -3089,7 +3163,9 @@ def _push(
     2. **What will be sent is shown**: where to, the branch, the commit
        message, the pull request's title and body, the reviewer's verdict
        as a word, the patch's hash and the diff. Then the question.
-       ``--yes`` needs ``--sha256``, the hash ``forge show`` printed.
+       Only a person at a terminal answers it: ``--yes`` is refused
+       (ADR-0026, decision 13). ``--sha256`` pins the hash ``forge show``
+       printed.
     3. **The intent is recorded** (``forge.push.started``), by the store,
        under its write lock, with everything compared again.
     4. **Only then is GitHub called**, by :func:`vanthor.forge.github.push`.
@@ -3103,6 +3179,7 @@ def _push(
     is in nothing that is printed, stored or raised: every line this
     function prints goes through a redaction that knows it.
     """
+    _refuse_yes(args, "push")
     path, scope = settings.database_path(), settings.scope()
     assignment, _rows_of, view = _change_set(settings, args.assignment)
     approval = assignment.approval
@@ -3133,11 +3210,6 @@ def _push(
             "set whose work and review are over is pushed. Nothing was sent"
         )
     typed = (args.sha256 or "").strip().lower()
-    if args.yes and not typed:
-        raise _UsageError(
-            f"--yes needs --sha256 HASH: the patch hash `vanthor forge show {assignment.id}` "
-            "prints, all 64 characters. What is pushed is the change set with that hash"
-        )
     if view.problems:
         for problem in view.problems:
             print(terminal_safe(f"error: {problem}"), file=err)
@@ -3273,7 +3345,7 @@ def _push(
         "people may be able to read, and its CI will run them. VANTHOR never merges: a "
         "person does, on GitHub."
     )
-    method = _confirmed(
+    method = _confirmed_in_person(
         f"Push the change set of assignment {assignment.id} to branch {branch} of "
         f"github.com/{remote.slug} and "
         + (
@@ -3281,7 +3353,6 @@ def _push(
             if fix is None
             else f"add it to pull request #{fix.pull_number} as one more commit?"
         ),
-        args,
         stdin,
         err,
     )
@@ -3721,9 +3792,11 @@ def _fix(
 
     Speaks to nobody: what CI reported was read and stored by `forge
     sync`, and this command shows that stored text, whole, before it
-    asks. ``--yes`` needs its ``--sha256``: the round is started for the
-    text that was shown, and the store compares it again under its lock.
+    asks, and only a person at a terminal answers: ``--yes`` is refused
+    (ADR-0026, decision 13). The round is started for the text that was
+    shown, and the store compares it again under its lock.
     """
+    _refuse_yes(args, "fix")
     path, scope = settings.database_path(), settings.scope()
     assignment = _found(settings, args.assignment)
     nothing = "No fix round was started"
@@ -3769,11 +3842,6 @@ def _fix(
             f"changed, `vanthor forge sync {assignment.id}` reads it again"
         )
     typed = (args.sha256 or "").strip().lower()
-    if args.yes and not typed:
-        raise _UsageError(
-            "--yes needs --sha256 HASH: the hash of the failure text `vanthor forge show "
-            f"{assignment.id}` prints. The round is started for the text with that hash"
-        )
     shown = content_hash(checks.failure)
     if shown != checks.failure_sha256:
         raise StorageError(
@@ -3854,10 +3922,9 @@ def _fix(
         ),
         file=err,
     )
-    method = _confirmed(
+    method = _confirmed_in_person(
         f"Start fix round {number} of assignment {assignment.id}, so that agent {coder.id} "
         f"may write files in {approval.checkout}, for {scope}?",
-        args,
         stdin,
         err,
     )

@@ -51,6 +51,12 @@ def asked(*argv: str, answer: str = "y\n"):
     return cli(*argv, stdin=Tty(answer), tty=True)
 
 
+def asked_ok(*argv: str) -> str:
+    code, out, err = asked(*argv)
+    assert code == EXIT_OK, err
+    return out
+
+
 @pytest.fixture(autouse=True)
 def db(monkeypatch, tmp_path: Path) -> Path:
     for key in list(os.environ):
@@ -139,9 +145,7 @@ def test_from_a_registration_to_a_stored_approval(db, checkout, requirement):
     assert (one["planner"], one["coder"], one["reviewer"]) == ("planner", "coder", "reviewer")
     assert one["cost_limit"] == "2.50" and one["approval"] is None
 
-    code, out, err = cli(
-        "forge", "assign", "approve", assignment, "--yes", "--sha256", one["sha256"]
-    )
+    code, out, err = asked("forge", "assign", "approve", assignment, "--sha256", one["sha256"])
     assert code == EXIT_OK, err
     assert f"Approved assignment {assignment}" in out and COMMIT in out
     assert "no task is queued" in out
@@ -168,7 +172,9 @@ def test_from_a_registration_to_a_stored_approval(db, checkout, requirement):
     ]
     approved = audit()[-1]["data"]
     assert approved["assignment"] == assignment and approved["base_commit"] == COMMIT
-    assert approved["confirmation"] == "preapproved"
+    # A gate is answered by a person at a terminal, and the record says so:
+    # there is no other way to pass one (ADR-0026, decision 13).
+    assert approved["confirmation"] == "interactive"
     whole = json.dumps(shown("audit", "list", "--limit", "200"))
     assert "ZQX" not in whole and str(checkout) not in whole and one["sha256"] not in whole
     assert "OK:" in ok("audit", "verify")
@@ -190,17 +196,28 @@ def test_a_person_at_a_terminal_reads_and_answers(db, checkout, requirement):
     assert [record["type"] for record in audit()].count("forge.refused") == 0
 
 
-def test_with_no_terminal_nothing_is_approved_without_yes_and_the_hash(db, checkout, requirement):
+def test_with_no_terminal_nothing_is_approved_and_yes_with_the_hash_is_refused(
+    db, checkout, requirement
+):
     registered(checkout)
     assignment = created(requirement)
     code, _out, err = cli("forge", "assign", "approve", assignment)
     assert code == EXIT_EXECUTION_FAILED and "there is no terminal to ask on" in err
-    code, _out, err = cli("forge", "assign", "approve", assignment, "--yes")
-    assert code == EXIT_USAGE and "--yes needs --sha256" in err
-    # The refusal comes before anything is shown.
-    assert "ZQX" not in err
+    assert "this gate needs a person at a terminal" in err and "use --yes" not in err
+    # The hash alone is a pin, not an answer: still nobody to ask.
+    code, _out, err = cli("forge", "assign", "approve", assignment, "--sha256", sha(assignment))
+    assert code == EXIT_EXECUTION_FAILED and "there is no terminal to ask on" in err
+    # --yes is refused, alone and with the right hash (which `assign show`
+    # prints to anyone with a shell), without a terminal and on one.
+    for flags in (("--yes",), ("--yes", "--sha256", sha(assignment))):
+        for run in (cli, asked):
+            code, out, err = run("forge", "assign", "approve", assignment, *flags)
+            assert code == EXIT_USAGE and out == "", flags
+            assert "this gate needs a person at a terminal" in err and "takes no --yes" in err
+            # The refusal comes before anything is shown or asked.
+            assert "ZQX" not in err and "[y/N]" not in err
     for wrong in ("0" * 64, sha(assignment)[:12], "nonsense"):
-        code, _out, err = cli("forge", "assign", "approve", assignment, "--yes", "--sha256", wrong)
+        code, _out, err = asked("forge", "assign", "approve", assignment, "--sha256", wrong)
         assert code == EXIT_USAGE and "is not the hash" in err and "ZQX" not in err
     assert shown("forge", "assign", "show", assignment)["status"] == "draft"
     assert [record["type"] for record in audit()] == [
@@ -210,8 +227,8 @@ def test_with_no_terminal_nothing_is_approved_without_yes_and_the_hash(db, check
     # A typed hash is checked on a terminal as well.
     code, _out, err = asked("forge", "assign", "approve", assignment, "--sha256", "0" * 64)
     assert code == EXIT_USAGE
-    code, _out, err = cli(
-        "forge", "assign", "approve", assignment, "--yes", "--sha256", sha(assignment).upper()
+    code, _out, err = asked(
+        "forge", "assign", "approve", assignment, "--sha256", sha(assignment).upper()
     )
     assert code == EXIT_OK, err
 
@@ -323,9 +340,7 @@ def test_removing_and_registering_again(db, checkout, requirement, tmp_path):
     assert code == EXIT_EXECUTION_FAILED and "no repository ghost" in err
     assert shown("forge", "repo", "show", "sandbox")["status"] == "removed"
     # A draft on a removed repository is not approved, and no new one is made.
-    code, _out, err = cli(
-        "forge", "assign", "approve", assignment, "--yes", "--sha256", sha(assignment)
-    )
+    code, _out, err = asked("forge", "assign", "approve", assignment, "--sha256", sha(assignment))
     assert code == EXIT_EXECUTION_FAILED and "not registered" in err
     code, _out, err = cli(
         "forge",
@@ -340,7 +355,7 @@ def test_removing_and_registering_again(db, checkout, requirement, tmp_path):
     assert code == EXIT_EXECUTION_FAILED and "no registered repository" in err
     # Registered again, the draft is approved against the new registration.
     ok("forge", "repo", "add", "sandbox", "--path", str(checkout), "--writable", "docs/**", "--yes")
-    ok("forge", "assign", "approve", assignment, "--yes", "--sha256", sha(assignment))
+    asked_ok("forge", "assign", "approve", assignment, "--sha256", sha(assignment))
     assert shown("forge", "assign", "show", assignment)["approval"]["writable"] == ["docs/**"]
     assert [record["type"] for record in audit("forge.repo.")] == [
         "forge.repo.registered",
@@ -463,40 +478,36 @@ def test_roles_and_agents_are_checked_before_the_question(db, checkout, requirem
     agents("planner", "coder", "reviewer", "other")
     ok("forge", "repo", "add", "sandbox", "--path", str(checkout), "--planner", "planner", "--yes")
     incomplete = created(requirement)
-    code, _out, err = cli(
-        "forge", "assign", "approve", incomplete, "--yes", "--sha256", sha(incomplete)
-    )
+    code, _out, err = asked("forge", "assign", "approve", incomplete, "--sha256", sha(incomplete))
     assert code == EXIT_EXECUTION_FAILED and "no agent is named as coder, reviewer" in err
     same = created(requirement, "--coder", "coder", "--reviewer", "coder")
-    code, _out, err = cli("forge", "assign", "approve", same, "--yes", "--sha256", sha(same))
+    code, _out, err = asked("forge", "assign", "approve", same, "--sha256", sha(same))
     assert code == EXIT_EXECUTION_FAILED and "three different agents" in err
     complete = created(requirement, "--coder", "coder", "--reviewer", "reviewer")
     ok("agents", "disable", "reviewer")
-    code, _out, err = cli(
-        "forge", "assign", "approve", complete, "--yes", "--sha256", sha(complete)
-    )
+    code, _out, err = asked("forge", "assign", "approve", complete, "--sha256", sha(complete))
     assert code == EXIT_EXECUTION_FAILED and "agent reviewer (the reviewer) is disabled" in err
     # None of them got as far as showing the requirement.
     assert "ZQX" not in err
     ok("agents", "enable", "reviewer", "--yes")
-    ok("forge", "assign", "approve", complete, "--yes", "--sha256", sha(complete))
+    asked_ok("forge", "assign", "approve", complete, "--sha256", sha(complete))
 
 
 def test_one_assignment_per_checkout_and_cancel_gives_it_back(db, checkout, requirement):
     registered(checkout)
     first, second = created(requirement), created(requirement)
-    ok("forge", "assign", "approve", first, "--yes", "--sha256", sha(first))
-    code, _out, err = cli("forge", "assign", "approve", second, "--yes", "--sha256", sha(second))
+    asked_ok("forge", "assign", "approve", first, "--sha256", sha(first))
+    code, _out, err = asked("forge", "assign", "approve", second, "--sha256", sha(second))
     assert code == EXIT_EXECUTION_FAILED and "one assignment per checkout" in err and first in err
     refusal = audit()[-1]
     assert refusal["type"] == "forge.refused"
     assert refusal["data"] == {"assignment": second, "what": "approve", "reason": "checkout_busy"}
-    code, _out, err = cli("forge", "assign", "approve", first, "--yes", "--sha256", sha(first))
+    code, _out, err = asked("forge", "assign", "approve", first, "--sha256", sha(first))
     assert code == EXIT_EXECUTION_FAILED and "approved once" in err
     assert "Cancelled assignment" in ok("forge", "assign", "cancel", first)
     assert "already cancelled" in ok("forge", "assign", "cancel", first)
     assert audit()[-1]["data"] == {"assignment": first, "repo": "sandbox", "was": "approved"}
-    ok("forge", "assign", "approve", second, "--yes", "--sha256", sha(second))
+    asked_ok("forge", "assign", "approve", second, "--sha256", sha(second))
     statuses = {a["id"]: a["status"] for a in shown("forge", "assign", "list")["assignments"]}
     assert statuses == {first: "cancelled", second: "approved"}
     assert [
@@ -511,7 +522,7 @@ def test_an_assignment_starts_from_the_commit_that_is_checked_out_then(db, check
     registered(checkout)
     assignment = created(requirement)
     set_head(checkout / ".git", commit=OTHER_COMMIT, branch="")
-    ok("forge", "assign", "approve", assignment, "--yes", "--sha256", sha(assignment))
+    asked_ok("forge", "assign", "approve", assignment, "--sha256", sha(assignment))
     approval = shown("forge", "assign", "show", assignment)["approval"]
     assert (approval["base_commit"], approval["base_branch"]) == (OTHER_COMMIT, "")
 
@@ -521,17 +532,15 @@ def test_a_checkout_that_moves_between_the_question_and_the_answer_approves_noth
 ):
     registered(checkout)
     assignment = created(requirement)
-    real = forge_cli.confirm
+    real = forge_cli.confirm_in_person
 
     def moving(question, **options):
         # While the person reads, somebody checks out another commit.
         set_head(checkout / ".git", commit=OTHER_COMMIT)
         return real(question, **options)
 
-    monkeypatch.setattr(forge_cli, "confirm", moving)
-    code, out, err = cli(
-        "forge", "assign", "approve", assignment, "--yes", "--sha256", sha(assignment)
-    )
+    monkeypatch.setattr(forge_cli, "confirm_in_person", moving)
+    code, out, err = asked("forge", "assign", "approve", assignment, "--sha256", sha(assignment))
     assert code == EXIT_EXECUTION_FAILED and "not at the commit that was shown" in err
     assert out == "" and COMMIT in err
     assert shown("forge", "assign", "show", assignment)["status"] == "draft"
@@ -548,7 +557,7 @@ def test_a_registration_that_changes_between_the_question_and_the_answer_approve
     registered(checkout)
     assignment = created(requirement)
     typed = sha(assignment)
-    real = forge_cli.confirm
+    real = forge_cli.confirm_in_person
 
     def widening(question, **options):
         # While the person reads, the repository is registered again, wider.
@@ -561,8 +570,8 @@ def test_a_registration_that_changes_between_the_question_and_the_answer_approve
         return real(question, **options)
 
     with monkeypatch.context() as patch:
-        patch.setattr(forge_cli, "confirm", widening)
-        code, _out, err = cli("forge", "assign", "approve", assignment, "--yes", "--sha256", typed)
+        patch.setattr(forge_cli, "confirm_in_person", widening)
+        code, _out, err = asked("forge", "assign", "approve", assignment, "--sha256", typed)
     assert code == EXIT_EXECUTION_FAILED and "not the one that was shown" in err
     assert shown("forge", "assign", "show", assignment)["status"] == "draft"
     assert audit()[-1]["data"]["reason"] == "registration_changed"
@@ -586,9 +595,7 @@ def test_a_row_changed_outside_vanthor_is_said_to_be_so_and_is_not_approved(
         document["text_matches_sha256"] is False and document["text_sha256"] != document["sha256"]
     )
     for attempt in (typed, document["text_sha256"]):
-        code, _out, err = cli(
-            "forge", "assign", "approve", assignment, "--yes", "--sha256", attempt
-        )
+        code, _out, err = asked("forge", "assign", "approve", assignment, "--sha256", attempt)
         assert code == EXIT_EXECUTION_FAILED and "changed outside VANTHOR" in err
     assert raw(db, "SELECT status FROM forge_assignments") == [("draft",)]
     ok("forge", "assign", "cancel", assignment)
@@ -609,10 +616,10 @@ def test_one_bad_row_stops_nothing(db, checkout, requirement, tmp_path):
     assert {"id": bad, "valid": False, "status": "draft"} in listing["assignments"]
     code, _out, err = cli("forge", "assign", "show", bad)
     assert code == EXIT_EXECUTION_FAILED and "not valid" in err
-    code, _out, err = cli("forge", "assign", "approve", bad, "--yes", "--sha256", "0" * 64)
+    code, _out, err = asked("forge", "assign", "approve", bad, "--sha256", "0" * 64)
     assert code == EXIT_EXECUTION_FAILED and "not valid" in err
     # The good one is approved, and the bad ones are taken away by their names.
-    ok("forge", "assign", "approve", good, "--yes", "--sha256", sha(good))
+    asked_ok("forge", "assign", "approve", good, "--sha256", sha(good))
     assert "NOT VALID" in ok("forge", "repo", "list") and "NOT VALID" in ok(
         "forge", "repo", "show", "other"
     )
@@ -631,9 +638,7 @@ def test_the_audit_key_is_needed_before_anything_is_stored(db, checkout, require
     registered(checkout)
     assignment = created(requirement)
     argument_key_path(db).write_bytes(b"short")
-    code, _out, _err = cli(
-        "forge", "assign", "approve", assignment, "--yes", "--sha256", sha(assignment)
-    )
+    code, _out, _err = asked("forge", "assign", "approve", assignment, "--sha256", sha(assignment))
     assert code == EXIT_EXECUTION_FAILED
     assert shown("forge", "assign", "show", assignment)["status"] == "draft"
     code, _out, _err = cli(
@@ -663,7 +668,7 @@ def test_commands_that_only_look_create_no_database(db):
         ("forge", "repo", "show", "ghost"),
         ("forge", "repo", "remove", "ghost"),
         ("forge", "assign", "show", "fa_ffffffffffff"),
-        ("forge", "assign", "approve", "fa_ffffffffffff", "--yes", "--sha256", "0" * 64),
+        ("forge", "assign", "approve", "fa_ffffffffffff", "--sha256", "0" * 64),
         ("forge", "assign", "cancel", "fa_ffffffffffff"),
     ):
         code, _out, err = cli(*argv)
@@ -690,7 +695,7 @@ def test_commands_that_only_look_read_a_version_14_database_and_migrate_nothing(
         ("forge", "repo", "remove", "sandbox"),
         ("forge", "assign", "show", "fa_ffffffffffff"),
         ("forge", "assign", "cancel", "fa_ffffffffffff"),
-        ("forge", "assign", "approve", "fa_ffffffffffff", "--yes", "--sha256", "0" * 64),
+        ("forge", "assign", "approve", "fa_ffffffffffff", "--sha256", "0" * 64),
         (
             "forge",
             "assign",
@@ -715,7 +720,7 @@ def test_commands_that_only_look_read_a_version_14_database_and_migrate_nothing(
     ok("forge", "repo", "add", "sandbox", "--path", str(checkout), *TEAM, "--yes")
     assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)] and LATEST_VERSION == 23
     assignment = created(requirement)
-    ok("forge", "assign", "approve", assignment, "--yes", "--sha256", sha(assignment))
+    asked_ok("forge", "assign", "approve", assignment, "--sha256", sha(assignment))
 
 
 def test_looking_at_forge_writes_nothing(db, checkout, requirement):
@@ -777,7 +782,7 @@ def test_a_cell_that_is_not_text_stops_no_command(db, checkout, requirement, tmp
     assert "Cancelled assignment" in ok("forge", "assign", "cancel", worse)
     ok("forge", "repo", "add", "other", "--path", str(other), "--yes")
     assert cli("forge", "assign", "list")[1].count("NOT VALID") == 2
-    ok("forge", "assign", "approve", good, "--yes", "--sha256", sha(good))
+    asked_ok("forge", "assign", "approve", good, "--sha256", sha(good))
     assert "OK:" in ok("audit", "verify")
 
 
@@ -893,18 +898,14 @@ def test_an_agent_that_changes_between_the_question_and_the_answer_approves_noth
     tool while the person reads is not the agent they approved."""
     registered(checkout)
     assignment = created(requirement)
-    real = forge_cli.confirm
+    real = forge_cli.confirm_in_person
 
     def changing(question, **options):
-        with monkeypatch.context() as patch:
-            patch.setattr(forge_cli, "confirm", real)
-            ok("agents", "update", "coder", "--description", "not the one shown", "--yes")
+        ok("agents", "update", "coder", "--description", "not the one shown", "--yes")
         return real(question, **options)
 
-    monkeypatch.setattr(forge_cli, "confirm", changing)
-    code, out, err = cli(
-        "forge", "assign", "approve", assignment, "--yes", "--sha256", sha(assignment)
-    )
+    monkeypatch.setattr(forge_cli, "confirm_in_person", changing)
+    code, out, err = asked("forge", "assign", "approve", assignment, "--sha256", sha(assignment))
     assert code == EXIT_EXECUTION_FAILED and "agent coder" in err
     assert "is not as it was shown" in err and out == ""
     assert shown("forge", "assign", "show", assignment)["status"] == "draft"
@@ -913,5 +914,5 @@ def test_an_agent_that_changes_between_the_question_and_the_answer_approves_noth
         "what": "approve",
         "reason": "agents_changed",
     }
-    monkeypatch.setattr(forge_cli, "confirm", real)
-    ok("forge", "assign", "approve", assignment, "--yes", "--sha256", sha(assignment))
+    monkeypatch.setattr(forge_cli, "confirm_in_person", real)
+    asked_ok("forge", "assign", "approve", assignment, "--sha256", sha(assignment))

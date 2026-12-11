@@ -52,7 +52,7 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 | `context/` | Memory (initial) | Assembles each model request: system prompt, history, tools, and retrieved knowledge as untrusted reference data. Keeps all of it within a budget | `ContextBuilder`, `ContextBudget`, `fit_to_budget`, `render_reference` |
 | `memory/` | Memory (initial) | Durable conversations and project knowledge, isolated by user and workspace: the storage protocols, their SQLite adapters with schema migrations, deterministic chunking, and retrieval (sections 7 and 8). Also workspace policies and the audit log (section 9), and registered agents with their task queue, run history, schedules, triggers and the stored event log of their runs (section 10), and delegations between agents with proposed knowledge and conflicts (section 11) | `Proposal`, `SQLiteProposalStore`, `find_conflicts`, `Delegations`, `DelegationRecord`, `Authority`, `DelegatedResult`, `SQLiteDelegationStore`, `AgentRegistry`, `TaskQueue`, `AgentConfig`, `TaskRecord`, `Claim`, `RunRecord`, `SQLiteAgentStore`, `ScheduleStore`, `ScheduleSpec`, `ScheduleRecord`, `SQLiteScheduleStore`, `TriggerStore`, `TriggerRecord`, `SQLiteTriggerStore`, `RunLog`, `EventRow`, `StoredEvent`, `stored_data`, `SQLiteRunLog`, `AuditLog`, `AuditEntry`, `AuditRecord`, `PolicyStore`, `SQLiteSecurityStore`, `SessionStore`, `Scope`, `SessionRecord`, `StoredMessage`, `SQLiteSessionStore`, `KnowledgeStore`, `DocumentRecord`, `SQLiteKnowledgeStore`, `chunk_text`, `KnowledgeRetriever`, `RetrievedChunk`, `Embedder` |
 | `agents/` | Agents (initial) | What one agent can do with another: the `delegate` tool, built for one claimed task (section 11). Imports `memory`, `tools` and `core`, and only `cli` imports it | `delegate_tool`, `DelegateArguments`, `DelegationRefused` |
-| `forge/` | Forge (initial) | Engineering assignments (section 12, ADR-0022). `checkout.py` reads which commit a registered checkout is at, from plain files under `.git`, and never runs git. Since slice 2: `files.py` (one file of a checkout, opened without following a link), `tools.py` (the four file tools, built only by `cli/forge_run.py` for one claimed task of one assignment, and only where `VANTHOR_FORGE_RUNS` is set: **off by default**, decision 7 is open), `diff.py` (a unified diff with `difflib`), `changeset.py` (the rows beside the checkout as it is). The types, the path rules and the store are in `memory/` (`forge.py`, `sqlite_forge.py`), the commands in `cli/forge.py`. Imports `memory`, `tools` and `core`, and only `cli` imports it | `read_checked_out`, `checkout_root`, `file_tools`, `read_file`, `write_file`, `file_diff`, `patch`, `assemble` |
+| `forge/` | Forge (initial) | Engineering assignments (section 12, ADR-0022). `checkout.py` reads which commit a registered checkout is at, from plain files under `.git`, and never runs git. Since slice 2: `files.py` (one file of a checkout, opened without following a link), `tools.py` (the four file tools, built only by `cli/forge_run.py` for one claimed task of one assignment, and only where `VANTHOR_FORGE_RUNS` is set: **off by default**, decision 7 is open), `diff.py` (a unified diff with `difflib`), `changeset.py` (the rows beside the checkout as it is). Since 2026-12-11: `coder_process.py`, the **second process exception** (ADR-0026): it runs the Claude Code CLI headless in a copy of the checkout (below a private directory beside the data directory) for the coder's stage of an agent whose provider word is `claude_code`, sandbox only, and hands back which files differ, and whether anything changed in the real checkout meanwhile (a tripwire: then nothing is taken); only `cli/forge_run.py` calls it, and what it found is written through `record_write` like any `repo_write`. The types, the path rules and the store are in `memory/` (`forge.py`, `sqlite_forge.py`), the commands in `cli/forge.py`. Imports `memory`, `tools` and `core`, and only `cli` imports it | `read_checked_out`, `checkout_root`, `file_tools`, `read_file`, `write_file`, `file_diff`, `patch`, `assemble` |
 | `runtime/` | Core | Execution lifecycle, explicit state machine, bounded loop, limits, cancellation | `AgentRuntime`, `Execution`, `ExecutionState`, `ExecutionLimits`, `CancellationToken` |
 | `observability/` | Sentinel / Command | Structured events and pluggable sinks | `Event`, `EventType`, `EventBus`, `ConsoleSink`, `JsonlSink`, `MemorySink` |
 | `config/` | — | Validated settings from `VANTHOR_*` environment variables | `Settings` |
@@ -325,7 +325,8 @@ variable read.
   emits can change policy, limits or exposed tools during a run. Retrieved project knowledge is
   the same kind of data: it reaches the model as a delimited reference message and reaches nothing
   else (section 8). `tests/security/` enforces these invariants, plus "no
-  eval/exec/pickle in src, and subprocess in exactly one file" (the plugin host, ADR-0019).
+  eval/exec/pickle in src, and subprocess in exactly two files" (the plugin host, ADR-0019, and
+  Forge's Claude Code coder bridge, ADR-0026).
 
 ## 6. Observability
 
@@ -549,7 +550,8 @@ vanthor run                    (cli/security.py, before the model is called)
 - **The runtime does not know.** It is handed a registry of `Tool` objects. A hosted plugin's
   tools are proxies whose handler writes the call to the child's pipe. Policy, approval, audit,
   limits and redaction are the same code paths as for a built-in.
-- **`plugins/host_process.py` is the one file in `src/` that may start a process.** One
+- **`plugins/host_process.py` is one of the two files in `src/` that may start a process**
+  (the other is `forge/coder_process.py`, section 12 and ADR-0026). One
   `Popen`, an argument list of constants, no shell. `tests/security/test_security_invariants.py`
   pins the exception.
 - **Length-prefixed JSON, both ways.** Four bytes of length, then one JSON object. Every frame
@@ -659,7 +661,8 @@ vanthor agents run-due         (cli/worker.py: started by cron, Task Scheduler o
   document. An ID is never reused and there is no delete.
 - **Background means a later process.** Nothing stays up. `run-due` runs the due tasks one
   after the other and exits, and the operating system's scheduler is what starts it. It opens
-  no listener and starts no process (plugin hosts aside, as in every run).
+  no listener and starts no process (plugin hosts aside, as in every run, and the Claude Code
+  CLI for a coder's stage of a `claude_code` agent: ADR-0026).
 - **A claim, a lease and a token.** A task is claimed in one write transaction, so two workers
   can't both get it. The claim has an end time that a living worker keeps moving and a random
   token that every later write names. A worker that died stops moving it, and the next start
@@ -921,7 +924,8 @@ vanthor forge assign approve ID                                a person         
         cli/forge.py   reads the rows with a store that can't write
                        reads the commit from DIR/.git      (forge/checkout.py)
                        prints the requirement as data, the repository, the commit,
-                       the agents, the bounds. Asks (or --yes with --sha256)
+                       the agents, the bounds. Asks a person at a terminal
+                       (--yes is refused: ADR-0026, decision 13)
                        reads the commit again
         memory/sqlite_forge.py, one write transaction:
                        compares the text's hash, the registration's revision,
@@ -1111,7 +1115,7 @@ vanthor forge sync ID [--logs]                              a person, each time
                        + forge.checks.read   (or fail_sync: + forge.sync.failed, one word)
 
 vanthor forge fix ID                                        a person: gate 3b
-        cli/forge.py   shows the stored failure text, asks (--yes needs its --sha256)
+        cli/forge.py   shows the stored failure text, asks at a terminal (--yes refused)
         memory/sqlite_forge.py   start_fix: checks_failed -> working, forge_rounds,
                        the coder's task (fix_objective)   + forge.fix.queued
 vanthor agents run-due      the coder, then the reviewer: 12.2, unchanged

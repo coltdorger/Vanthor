@@ -630,7 +630,19 @@ def test_budgets_are_changed_from_exactly_one_place():
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, ast.Attribute) and node.attr in users:
                 users[node.attr].add(path.relative_to(SRC).as_posix())
-    assert users == {"reserve": {"runtime/agent.py"}, "settle": {"runtime/agent.py"}}
+    # One more since ADR-0026: `cli/forge_run.py`, for the one run that is no
+    # model's run (the Claude Code CLI as Forge's coder). It reserves once
+    # with a cost of nothing and settles once with the tokens the CLI
+    # reported, so the run is in the ledger and a stopped workspace or a
+    # spent budget still refuses it. It changes no budget (the lines above).
+    assert users == {
+        "reserve": {"runtime/agent.py", "cli/forge_run.py"},
+        "settle": {"runtime/agent.py", "cli/forge_run.py"},
+    }
+    runner = (SRC / "cli" / "forge_run.py").read_text(encoding="utf-8")
+    assert runner.count(".reserve(") == 1 and runner.count(".settle(") == 1
+    coder = runner[runner.index("def run_coder(") :]
+    assert ".reserve(" in coder and ".settle(" in coder
 
 
 def test_the_runtime_knows_the_ledger_only_as_something_to_reserve_and_settle():
@@ -729,7 +741,19 @@ def test_the_environment_is_read_for_secrets_in_exactly_one_place():
         "cli/secrets.py",
         "cli/forge.py",
         "cli/endpoints.py",
+        "cli/forge_run.py",
     }
+    # And one since ADR-0026: `cli/forge_run.py` names the environment once,
+    # as the argument of the one call that starts the Claude Code CLI. It
+    # reads no variable of it. `forge/coder_process.py` builds the child's
+    # environment from that by an allowlist of names and reads none itself
+    # (test_security_invariants.py pins both the call and the list's rule).
+    runner = (SRC / "cli" / "forge_run.py").read_text(encoding="utf-8")
+    assert runner.count("environ") == 1
+    start = runner.index("coder_process.run(")
+    assert (
+        start < runner.index("os.environ") < runner.index(")", runner.index("should_stop=", start))
+    )
     example = Path(__file__).resolve().parents[2] / "examples" / "plugins"
     for path in example.rglob("*.py"):
         assert "environ" not in path.read_text(encoding="utf-8"), path
@@ -811,11 +835,13 @@ def test_slice_2_added_nothing_that_runs_code_or_stores_objects():
         tree = ast.parse(path.read_text(encoding="utf-8"))
         # Slice 3 added one recorded exception (ADR-0019): the plugin host
         # may import subprocess. test_security_invariants.py pins it.
-        allowed = (
-            {"subprocess"}
-            if path.relative_to(SRC).as_posix() == "plugins/host_process.py"
-            else set()
-        )
+        # And one more (ADR-0026, the founder's decision of 2026-12-11): the
+        # file that runs the Claude Code CLI, with ctypes for the Windows
+        # job object. Pinned by the same file of tests.
+        allowed = {
+            "plugins/host_process.py": {"subprocess"},
+            "forge/coder_process.py": {"subprocess", "ctypes"},
+        }.get(path.relative_to(SRC).as_posix(), set())
         assert _imports(path) & banned_modules == allowed, path
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):

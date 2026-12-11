@@ -382,7 +382,9 @@ def test_an_answer_is_taken_only_from_the_task_the_hand_off_queued(db):
     ok("agents", "run-due")
     raw(db, "UPDATE assistant_handoffs SET task_id = ?", other)
     chat("Anything back?\n", provider=provider)
-    assert "425" not in sent(provider) and "status: unreadable" in sent(provider)
+    # The planner's answer text, not the bare digits: a random hex id can hold "425".
+    reported = sent(provider)
+    assert "The result is 425" not in reported and "status: unreadable" in reported
 
 
 # ----------------------------------------------------------------- simulated dispatch
