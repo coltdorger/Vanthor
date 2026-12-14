@@ -502,6 +502,12 @@ class AgentRuntime:
                 self._finish(execution, _S.COMPLETED)
                 return
 
+            if response.stop_reason is not StopReason.TOOL_USE:
+                raise _Terminate(
+                    _S.FAILED,
+                    InvalidModelResponse.code,
+                    "model returned tool calls without a tool_use stop reason",
+                )
             self._transition(execution, _S.AWAITING_TOOL)
             results = [await self._handle_tool_call(execution, call, cancel) for call in calls]
             execution.messages.append(Message.tool(tuple(results)))

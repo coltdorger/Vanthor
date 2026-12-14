@@ -1,4 +1,4 @@
-"""End-to-end runtime behavior with deterministic mock providers (VAN-022..025)."""
+"""End-to-end runtime behavior with deterministic providers (VAN-022..025)."""
 
 import asyncio
 import json
@@ -7,9 +7,12 @@ import pytest
 from pydantic import BaseModel
 
 from tests.conftest import Harness, run
+from tests.contract import fake_ollama
+from tests.contract.fake_http import ScriptedHttpServer
 from vanthor.core.errors import InvalidModelResponse, ProviderError
 from vanthor.core.messages import Message, Role, ToolCall
 from vanthor.gateway.mock import ArithmeticMockProvider, ScriptedMockProvider, final, tool_use
+from vanthor.gateway.ollama import OllamaProvider
 from vanthor.gateway.provider import ModelRequest, ModelResponse, StopReason
 from vanthor.observability.events import EventType as E
 from vanthor.runtime.execution import CancellationToken, ExecutionLimits
@@ -375,6 +378,43 @@ def test_truncated_answer_is_not_reported_as_completed():
     assert ex.state is S.FAILED
     assert ex.error_code == "output_truncated"
     assert ex.result is None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("reason", "error"),
+    [("length", "output_truncated"), ("unexpected", InvalidModelResponse.code)],
+)
+def test_ollama_tool_call_must_wait_for_a_normal_stop(stream, reason, error):
+    # On the wire a complete, valid call can arrive before the final stream line.
+    reply = fake_ollama.tool_call_stream if stream else fake_ollama.tool_call_reply
+    final_reply = fake_ollama.text_stream if stream else fake_ollama.text_reply
+    with ScriptedHttpServer() as server:
+        server.enqueue(
+            reply({"name": "calculator", "arguments": CALC}, done_reason=reason),
+            final_reply("never asked"),
+        )
+        h = Harness(OllamaProvider(base_url=server.url), stream=stream)
+        ex = h.run()
+        assert (ex.state, ex.error_code) == (S.FAILED, error)
+        assert len(server.requests) == 1
+    assert ex.result is None and ex.tool_calls == 0
+    assert not any(e.type.value.startswith(("policy.", "tool.")) for e in h.sink.events)
+    if reason == "length":
+        assert (ex.usage.input_tokens, ex.usage.output_tokens) == (21, 7)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_end_turn_with_tool_calls_is_rejected_before_dispatch(stream):
+    response = ModelResponse(
+        message=Message.assistant(tool_calls=(calc_call(),)), stop_reason=StopReason.END_TURN
+    )
+    provider = ScriptedMockProvider([response, final("never asked")])
+    h = Harness(provider, stream=stream)
+    ex = h.run()
+    assert (ex.state, ex.error_code) == (S.FAILED, InvalidModelResponse.code)
+    assert ex.tool_calls == 0 and len(provider.requests) == 1
+    assert not any(e.type.value.startswith(("policy.", "tool.")) for e in h.sink.events)
 
 
 @pytest.mark.parametrize("stream", [False, True])

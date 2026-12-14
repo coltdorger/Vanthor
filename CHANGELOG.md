@@ -6,6 +6,13 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed (Phase 1, B01)
+
+- Ollama's output limit now takes precedence over tool calls in both whole and
+  streamed replies. A truncated response retains reported usage and ends as
+  `output_truncated` before tool dispatch. Unknown Ollama stop reasons and
+  normalized end-of-turn replies carrying calls fail as `invalid_model_response`.
+
 ### Added (v0.8 slice 8: workspaces as tenants, ADR-0024 section 9 and 9.5)
 
 **A role is a recorded rule for honest use, not a security boundary.** Whoever can read
