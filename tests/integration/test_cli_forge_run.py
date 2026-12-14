@@ -528,6 +528,49 @@ def test_a_stages_run_gets_the_file_tools_and_no_other(db, checkout, tmp_path, m
 
 
 # ================================================================ the checkout moved
+def test_legacy_stage_requires_a_new_assignment_and_approval(db, checkout, tmp_path, monkeypatch):
+    models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
+    old = planned(tmp_path, checkout, models)
+    approve_plan(old)
+    before = files(checkout)
+    raw(db, "ALTER TABLE forge_stages DROP COLUMN agent_revision")
+    raw(db, "PRAGMA user_version = 24")
+    code, summary, _err = run_due()
+    assert code == EXIT_EXECUTION_FAILED and summary["tasks"] == []
+    assert "fresh approval" in summary["problems"][0]
+    assert "coder" not in models.providers and files(checkout) == before
+    ((task,),) = raw(db, "SELECT task_id FROM forge_stages WHERE stage = 'working'")
+    ok("agents", "cancel", task)
+    ok("forge", "assign", "cancel", old)
+    new = draft(tmp_path)
+    approve(new)
+    assert run_due()[0] == EXIT_OK and status(new) == "plan_ready"
+    approve_plan(new)
+    assert run_due()[0] == EXIT_OK and status(new) == "ready"
+    assert models.asked("coder") and status(old) == "cancelled"
+
+
+def test_changed_coder_requires_fresh_approval_without_blocking_other_work(
+    db, checkout, tmp_path, monkeypatch
+):
+    models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
+    assignment = planned(tmp_path, checkout, models)
+    approve_plan(assignment)
+    before = files(checkout)
+    ok("agents", "update", "coder", "--yes", "--max-tool-calls", "99")
+    second = make_checkout((tmp_path / "second").resolve())
+    register(second, "other")
+    good = draft(tmp_path, "other")
+    approve(good)
+    code, summary, _err = run_due()
+    assert code == EXIT_EXECUTION_FAILED
+    assert len(summary["problems"]) == 1
+    assert f"assignment {assignment} needs fresh approval" in summary["problems"][0]
+    assert models.asked("coder") == [] and files(checkout) == before
+    assert status(assignment) == "working"
+    assert status(good) == "plan_ready"
+
+
 def test_a_checkout_that_moved_starts_no_run_and_writes_nothing(
     db, checkout, tmp_path, monkeypatch
 ):
@@ -910,7 +953,7 @@ def test_a_cancelled_assignment_is_not_run_and_not_written_for(db, checkout, tmp
     assert code == EXIT_EXECUTION_FAILED and "approved once" in err
 
 
-def test_a_removed_repository_or_a_disabled_coder_runs_nothing(db, checkout, tmp_path, monkeypatch):
+def test_disabled_coder_needs_fresh_approval_when_enabled(db, checkout, tmp_path, monkeypatch):
     models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
     assignment = planned(tmp_path, checkout, models)
     before = files(checkout)
@@ -928,6 +971,17 @@ def test_a_removed_repository_or_a_disabled_coder_runs_nothing(db, checkout, tmp
     assert summary["tasks"] == [] and models.asked("coder") == []
     assert status(assignment) == "working" and files(checkout) == before
     ok("agents", "enable", "coder", "--yes")
+    code, summary, _err = run_due()
+    assert code == EXIT_EXECUTION_FAILED
+    assert summary["tasks"] == [] and "fresh approval" in summary["problems"][0]
+    assert models.asked("coder") == [] and files(checkout) == before
+
+
+def test_a_removed_repository_runs_nothing(db, checkout, tmp_path, monkeypatch):
+    models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
+    assignment = planned(tmp_path, checkout, models)
+    approve_plan(assignment)
+    before = files(checkout)
     # The registration taken away: what it allowed is not acted on.
     ok("forge", "repo", "remove", "sandbox")
     code, summary, _err = run_due()

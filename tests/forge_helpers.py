@@ -18,7 +18,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sqlite3
 import tempfile
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -34,6 +36,7 @@ from vanthor.memory.forge import (
     plan_hash,
     requirement_hash,
 )
+from vanthor.memory.sqlite import MIGRATIONS
 from vanthor.memory.sqlite_agents import SQLiteAgentStore
 from vanthor.memory.sqlite_forge import SQLiteForgeStore
 from vanthor.tools import ToolContext, ToolRegistry
@@ -374,6 +377,23 @@ def refused(result: dict) -> str:
     return "" if error is None else str(error["message"])
 
 
+@contextmanager
+def historical_stages(db, monkeypatch, version):
+    """Seed a historical database with today's Forge writer, then remove
+    its temporary revision column before the compatibility test begins."""
+    with monkeypatch.context() as patch:
+        patch.setattr("vanthor.memory.sqlite.MIGRATIONS", MIGRATIONS[:version])
+        patch.setattr("vanthor.memory.sqlite.LATEST_VERSION", version)
+        patch.setattr("vanthor.memory.sqlite_agents.LATEST_VERSION", version)
+        patch.setattr("vanthor.memory.sqlite_agents.STAGE_REVISION_VERSION", version)
+        SQLiteForgeStore(db)
+        with closing(sqlite3.connect(db)) as connection:
+            connection.execute(MIGRATIONS[24].statements[0])
+        yield
+        with closing(sqlite3.connect(db)) as connection:
+            connection.execute("ALTER TABLE forge_stages DROP COLUMN agent_revision")
+
+
 def before_review(schema):
     """The rows of ``sqlite_master`` as they were before migration 18
     (ADR-0022, slice 4): without the table of reviews, without the ledger's
@@ -395,8 +415,9 @@ def before_review(schema):
     And before migration 24 (ADR-0024, slice 8, section 9.5), which adds two
     tables and one column: without the members list and the workspace's
     rules, and with the table of tasks as it was before a task said who
-    queued it."""
+    queued it. Migration 25 adds the stage's agent revision."""
     columns = {
+        "forge_stages": " agent_revision TEXT NOT NULL DEFAULT '',",
         "usage_runs": " assignment_id TEXT NOT NULL DEFAULT '',",
         "usage_models": " route TEXT NOT NULL DEFAULT '',",
         "agent_tasks": " queued_by TEXT NOT NULL DEFAULT '',",

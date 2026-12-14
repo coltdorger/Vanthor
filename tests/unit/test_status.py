@@ -916,7 +916,7 @@ def test_every_schema_version_there_has_been_is_in_the_list_below():
     assert EVERY_VERSION[-1] == LATEST_VERSION
 
 
-EVERY_VERSION = list(range(1, 25))
+EVERY_VERSION = list(range(1, 26))
 
 
 @pytest.mark.parametrize("version", EVERY_VERSION)
@@ -950,6 +950,7 @@ def test_a_version_20_database_with_things_in_it_is_read_and_left_alone(db, tmp_
     with monkeypatch.context() as older:
         older.setattr("vanthor.memory.sqlite.MIGRATIONS", MIGRATIONS[:20])
         older.setattr("vanthor.memory.sqlite.LATEST_VERSION", 20)
+        older.setattr("vanthor.memory.sqlite_agents.LATEST_VERSION", 20)
         ids = seed_queue(db)
         _store, draft = approved_assignment(
             db, make_checkout(tmp_path / "checkout"), scope=SCOPE, approve=False

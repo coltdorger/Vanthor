@@ -34,6 +34,7 @@ from tests.forge_helpers import (
     claim_task,
     complete_task,
     forget_claim,
+    historical_stages,
     make_checkout,
 )
 from vanthor.context.builder import CHANGE_GUTTER, change_frame_chars, render_delegated
@@ -222,7 +223,7 @@ def test_the_states_of_slice_4_and_the_moves_between_them():
 
 
 def test_migration_18_adds_one_table_and_one_column_of_the_ledger():
-    assert LATEST_VERSION == 24 and REVIEWS_VERSION == 18 and 18 in READABLE_VERSIONS
+    assert LATEST_VERSION == 25 and REVIEWS_VERSION == 18 and 18 in READABLE_VERSIONS
     migration = MIGRATIONS[17]
     statements = [" ".join(s.split()) for s in migration.statements]
     assert migration.version == 18 and statements[-1] == "PRAGMA user_version = 18"
@@ -398,6 +399,16 @@ def test_a_reviewer_switched_off_while_its_task_waits_ends_the_review(db, checko
     switch(db, "enabled")
     assert store.settle_stage(FORGE_SCOPE, assignment_id) is None
     assert status(store, assignment_id) == "ready"
+
+
+def test_queued_review_is_bound_to_the_original_reviewer_revision(db, checkout):
+    _store, assignment_id, task = reviewing(db, checkout)
+    switch(db, "disabled")
+    switch(db, "enabled")
+    queue = SQLiteAgentStore(db)
+    revision = queue.get_agent(FORGE_SCOPE, "reviewer").revision
+    assert queue.blocked_assignment(FORGE_SCOPE, task, revision) == assignment_id
+    assert queue.claim(FORGE_SCOPE, task, worker="w", agent_revision=revision) is None
 
 
 def test_a_running_review_is_waited_for(db, checkout):
@@ -1093,10 +1104,7 @@ def test_a_look_at_a_version_17_database_finds_no_review_and_changes_nothing(
     ledger. A version 17 database is read as it is, and a look never
     brings it up to date."""
     assert {17, 18} <= READABLE_VERSIONS
-    with monkeypatch.context() as patch_:
-        patch_.setattr("vanthor.memory.sqlite.MIGRATIONS", MIGRATIONS[:17])
-        patch_.setattr("vanthor.memory.sqlite.LATEST_VERSION", 17)
-        patch_.setattr("vanthor.memory.sqlite_agents.LATEST_VERSION", 17)
+    with historical_stages(db, monkeypatch, 17):
         _store, assignment = approved_assignment(db, checkout, working=False, start=True)
     assert raw(db, "PRAGMA user_version") == [(17,)]
     schema = raw(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name")

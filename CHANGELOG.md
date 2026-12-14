@@ -6,6 +6,12 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed (Phase 1, B02)
+
+- Forge records the agent revision on each queued stage. A changed or missing
+  revision blocks claims and retries. Stop workers before upgrading to schema
+  25. Older queued stages need [fresh approval](docs/runbooks/forge-with-claude-code.md#fresh-approval-for-a-blocked-stage).
+
 ### Fixed (Phase 1, B01)
 
 - Ollama's output limit now takes precedence over tool calls in both whole and

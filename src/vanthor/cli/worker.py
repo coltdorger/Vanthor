@@ -871,6 +871,15 @@ def _work(
         origin: DelegationRecord | None = None
         if agent is not None and agent.status == "enabled":
             try:
+                blocked = queue.blocked_assignment(scope, due.id, agent.revision)
+                if blocked is not None:
+                    skipped_tasks.add(due.id)
+                    report.problems.append(
+                        f"Forge task {due.id} for assignment {blocked} needs fresh approval "
+                        "(missing or changed agent revision). Cancel the task and assignment, "
+                        "then create and approve a new assignment."
+                    )
+                    continue
                 # Whose budget this task's run is counted against: the
                 # agent's own, or for a delegated task the budget of the
                 # agent its tree began with (ADR-0021).

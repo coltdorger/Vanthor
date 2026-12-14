@@ -1313,6 +1313,14 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 24",
         ),
     ),
+    Migration(
+        version=25,
+        name="forge: bind queued stages to agent revisions",
+        statements=(
+            "ALTER TABLE forge_stages ADD COLUMN agent_revision TEXT NOT NULL DEFAULT ''",
+            "PRAGMA user_version = 25",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

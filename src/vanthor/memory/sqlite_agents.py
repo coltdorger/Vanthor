@@ -291,9 +291,11 @@ OLDEST_READABLE_VERSION = 7
 # asks for the version first, and read by two that do the same (the
 # four-eyes rule and ``vanthor report``). A look at a version 23 database finds no
 # members list and no rule, which is true of it.
+# Before migration 25 every existing Forge stage lacks a confirmed revision.
 READABLE_VERSIONS: frozenset[int] = frozenset(
-    {7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24}
+    {7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25}
 )
+STAGE_REVISION_VERSION = 25
 # The schema version from which a task says who queued it.
 QUEUED_BY_VERSION = 24
 # The schema version from which a task can have been delegated.
@@ -1059,6 +1061,28 @@ class SQLiteAgentStore:
                 return None
             return read_task(self._database, connection, scope, found)
 
+    def blocked_assignment(self, scope: Scope, task_id: str, agent_revision: str) -> str | None:
+        """Worker preflight. The claim repeats this check under the write lock."""
+        with self._database.transaction(write=False) as connection:
+            return self._blocked_assignment(connection, scope, task_id, agent_revision)
+
+    def _blocked_assignment(
+        self, connection: Connection, scope: Scope, task_id: str, agent_revision: str
+    ) -> str | None:
+        version = readable_version(self._database, connection)
+        if version < STAGES_VERSION:
+            return None
+        sql = (
+            "SELECT assignment_id FROM forge_stages "
+            "WHERE user_id = ? AND workspace_id = ? AND task_id = ?"
+        )
+        params: tuple[str, ...] = (scope.user_id, scope.workspace_id, task_id)
+        if version >= STAGE_REVISION_VERSION:
+            sql += " AND (agent_revision = '' OR agent_revision IS NOT ?)"
+            params = (*params, agent_revision)
+        row = connection.execute(sql, params).fetchone()
+        return str(row[0]) if row else None
+
     def claim(
         self,
         scope: Scope,
@@ -1089,6 +1113,8 @@ class SQLiteAgentStore:
                 return None
             agent = _get_agent(connection, scope, task.agent_id)
             if agent is None or agent.status != "enabled" or agent.revision != agent_revision:
+                return None
+            if self._blocked_assignment(connection, scope, task_id, agent.revision) is not None:
                 return None
             if (
                 agent.config.one_at_a_time
@@ -1574,6 +1600,13 @@ class SQLiteAgentStore:
                     f"task {task_id} is {task.status}: only a failed or cancelled task can be "
                     "put back in the queue"
                 )
+            current = connection.execute(
+                "SELECT revision FROM agents WHERE user_id = ? AND workspace_id = ? AND id = ?",
+                (*key, task.agent_id),
+            ).fetchone()
+            revision = str(current[0]) if current else ""
+            if self._blocked_assignment(connection, scope, task_id, revision) is not None:
+                raise StorageError(f"Forge task {task_id} needs fresh approval before it can run")
             allowed = max(task.max_attempts, task.attempts + 1)
             # A task that was cancelled before its time still waits for it.
             connection.execute(

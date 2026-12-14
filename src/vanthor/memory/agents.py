@@ -871,8 +871,9 @@ class TaskQueue(Protocol):
         enabled or is not at ``agent_revision`` any more: whatever the
         worker prepared was prepared for a different state of the world, so
         it looks again. None too when the agent runs one task at a time and
-        one of its tasks is running. The claim and its audit record are one
-        write.
+        one of its tasks is running. A Forge stage also requires a stored
+        revision matching the agent at claim time (ADR-0027). The claim and
+        its audit record are one write.
         """
         ...
 

@@ -15,7 +15,7 @@ import inspect
 
 import pytest
 
-from tests.forge_helpers import FORGE_ACTOR, FORGE_SCOPE, before_review
+from tests.forge_helpers import FORGE_ACTOR, FORGE_SCOPE, before_review, historical_stages
 from tests.unit.test_forge_push import COMMIT_MADE, finish, ready, start
 from tests.unit.test_forge_review import (
     checkout,  # noqa: F401 - a fixture
@@ -73,7 +73,7 @@ def kinds(db) -> list[str]:  # noqa: F811
 
 # ================================================================ migration 20
 def test_migration_20_adds_two_tables_and_changes_none():
-    assert LATEST_VERSION == 24 and CHECKS_VERSION == 20 and {19, 20} <= READABLE_VERSIONS
+    assert LATEST_VERSION == 25 and CHECKS_VERSION == 20 and {19, 20} <= READABLE_VERSIONS
     migration = MIGRATIONS[19]
     statements = [" ".join(s.split()) for s in migration.statements]
     assert migration.version == 20 and statements[-1] == "PRAGMA user_version = 20"
@@ -93,10 +93,7 @@ def test_a_look_at_a_version_19_database_finds_no_ci_and_no_round(db, checkout, 
     """Section 21: migration 20 adds two tables and changes none. A
     version 19 database is read as it is, and a look never brings it up
     to date."""
-    with monkeypatch.context() as patch_:
-        patch_.setattr("vanthor.memory.sqlite.MIGRATIONS", MIGRATIONS[:19])
-        patch_.setattr("vanthor.memory.sqlite.LATEST_VERSION", 19)
-        patch_.setattr("vanthor.memory.sqlite_agents.LATEST_VERSION", 19)
+    with historical_stages(db, monkeypatch, 19):
         store, assignment_id = ready(db, checkout)
         start(store, assignment_id)
         finish(store, assignment_id)
@@ -270,7 +267,22 @@ def test_a_fix_round_follows_a_failure_that_was_read_and_shown(db, checkout):  #
     assert status(store, assignment_id) == "checks_failed"
     assert store.list_rounds(FORGE_SCOPE, assignment_id) == ()
 
+    # The new approval replaces the previous work task's revision.
+    queue = SQLiteAgentStore(db)
+    coder = queue.get_agent(FORGE_SCOPE, "coder")
+    queue.update_agent(
+        FORGE_SCOPE,
+        "coder",
+        expected_revision=coder.revision,
+        config=coder.config.model_copy(update={"max_tool_calls": 99}),
+        actor=FORGE_ACTOR,
+        confirmation="preapproved",
+    )
     working, round_ = fix(store, assignment_id)
+    revision = queue.get_agent(FORGE_SCOPE, "coder").revision
+    assert revision != coder.revision
+    assert queue.blocked_assignment(FORGE_SCOPE, round_.task_id, revision) is None
+    assert queue.blocked_assignment(FORGE_SCOPE, round_.task_id, coder.revision) == assignment_id
     assert working.status == "working"
     assert (round_.round, round_.parent_commit, round_.pull_number) == (1, COMMIT_MADE, 7)
     assert round_.failure_sha256 == content_hash(FAILURE) and round_.pushed_commit == ""

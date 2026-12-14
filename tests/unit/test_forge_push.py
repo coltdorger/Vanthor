@@ -19,6 +19,7 @@ from tests.forge_helpers import (
     Ticking,
     approved_assignment,
     before_review,
+    historical_stages,
 )
 from tests.unit.test_forge_review import (
     checkout,  # noqa: F401 - a fixture
@@ -221,7 +222,7 @@ def test_the_broker_removes_every_variable_of_that_shape_and_hands_it_to_no_plug
 
 # ================================================================ migration 19
 def test_migration_19_adds_two_tables_and_has_no_place_for_a_token():
-    assert LATEST_VERSION == 24 and PUSH_VERSION == 19 and {18, 19} <= READABLE_VERSIONS
+    assert LATEST_VERSION == 25 and PUSH_VERSION == 19 and {18, 19} <= READABLE_VERSIONS
     migration = MIGRATIONS[18]
     statements = [" ".join(s.split()) for s in migration.statements]
     assert migration.version == 19 and statements[-1] == "PRAGMA user_version = 19"
@@ -247,10 +248,7 @@ def test_a_look_at_a_version_18_database_finds_no_link_and_no_push(db, checkout,
     """Section 20.9: migration 19 adds two tables and changes none. A
     version 18 database is read as it is, and a look never brings it up
     to date."""
-    with monkeypatch.context() as patch_:
-        patch_.setattr("vanthor.memory.sqlite.MIGRATIONS", MIGRATIONS[:18])
-        patch_.setattr("vanthor.memory.sqlite.LATEST_VERSION", 18)
-        patch_.setattr("vanthor.memory.sqlite_agents.LATEST_VERSION", 18)
+    with historical_stages(db, monkeypatch, 18):
         _store, assignment = approved_assignment(db, checkout, working=False, start=True)
     assert raw(db, "PRAGMA user_version") == [(18,)]
     schema = raw(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name")

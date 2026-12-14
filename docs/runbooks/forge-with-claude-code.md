@@ -1,5 +1,22 @@
 # Runbook: Forge on the sandbox, driven from Claude Code
 
+## Fresh approval for a blocked stage
+
+Stop workers before upgrading to schema 25. If `agents run-due` reports
+that a task needs fresh approval, record the task and assignment IDs from
+the message. This happens for stages queued before migration 25 and when
+the agent changes after queueing. See [ADR-0027](../decisions/0027-forge-stage-revisions.md).
+
+1. Inspect the old assignment and checkout. Preserve any work already
+   present, especially if a review or fix round was waiting.
+2. Run `vanthor agents cancel TASK_ID` for the queued task, then
+   `vanthor forge assign cancel ASSIGNMENT_ID` to release the checkout.
+3. Review the agent configuration and the checkout base. Create a new
+   assignment and approve the requirement and resulting plan through the
+   usual gates. Retrying the original task cannot renew approval.
+
+## Sandbox trial
+
 The first Forge assignment with a real model: Ergo (`amazon/ergo-1.0`, through
 OpenRouter) plans, writes and reviews a small change in the sandbox repository, you
 approve each gate, and the result becomes a draft pull request that GitHub's CI tests.

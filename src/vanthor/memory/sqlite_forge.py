@@ -411,8 +411,8 @@ _SQL_STAGE_OF_TASK = (
 # The one statement that makes a stage: with the task queued for it.
 _SQL_INSERT_STAGE = (
     "INSERT INTO forge_stages "
-    "(user_id, workspace_id, assignment_id, stage, task_id, created_at) "
-    "VALUES (?, ?, ?, ?, ?, ?)"
+    "(user_id, workspace_id, assignment_id, stage, task_id, created_at, agent_revision) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?)"
 )
 # A plan is written once: the statement names the stage and that no plan
 # is there yet.
@@ -687,7 +687,8 @@ _SQL_FIX_WORKING = (
 # the new task's first run reads it again. Never the planning stage: a
 # plan is written once.
 _SQL_STAGE_AGAIN = (
-    "UPDATE forge_stages SET task_id = ?, checked_at = NULL, checked_run = 0, created_at = ? "
+    "UPDATE forge_stages SET task_id = ?, checked_at = NULL, checked_run = 0, "
+    "created_at = ?, agent_revision = ? "
     "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? AND stage = ? "
     "AND stage IN ('working', 'reviewing')"
 )
@@ -4652,12 +4653,13 @@ def _queue_stage(
         )
     where = (scope.user_id, scope.workspace_id, assignment_id, stage)
     if again:
-        if connection.execute(_SQL_STAGE_AGAIN, (task_id, _stamp(now), *where)).rowcount != 1:
+        values = (task_id, _stamp(now), agent.revision, *where)
+        if connection.execute(_SQL_STAGE_AGAIN, values).rowcount != 1:
             raise ForgeRefused(
                 "invalid", f"assignment {assignment_id} has no {stage} stage to go on from"
             )
         return task_id
-    connection.execute(_SQL_INSERT_STAGE, (*where, task_id, _stamp(now)))
+    connection.execute(_SQL_INSERT_STAGE, (*where, task_id, _stamp(now), agent.revision))
     return task_id
 
 
