@@ -111,6 +111,7 @@ import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -608,6 +609,28 @@ def prepare(
         commit = ""
     try:
         store.check_base(scope, assignment_id, task_id=task.id, commit=commit)
+        # A reclaimed task can inherit writes from a previous attempt.
+        # HEAD alone cannot show drift in those files. Check them before
+        # either coder sees the checkout, even if it will edit other paths.
+        if stage == "working":
+            if not store.reconcile(
+                scope,
+                assignment_id,
+                checkout=approval.checkout,
+                read=partial(files.read_file, root),
+            ):
+                raise refused(
+                    "invalid",
+                    f"partial or uncertain write batch. Inspect the checkout and run "
+                    f"forge changes {assignment_id} --reconcile",
+                )
+            view = assemble(store.list_changes(scope, assignment_id), approval)
+            if view.problems:
+                raise refused(
+                    "invalid",
+                    "the previous change set is incomplete or differs from the checkout. "
+                    "Inspect the checkout and forge changes before continuing",
+                )
     except ForgeRefused as exc:
         # The store recorded it, and failed the assignment with it.
         raise NotRun(exc.reason, exc.message) from exc
@@ -983,6 +1006,7 @@ def run_coder(
                 "forge.refused record for each",
                 execution_id=execution_id,
             )
+        batch = []
         for write in writes:
             pending = PendingWrite(
                 checkout=approval.checkout,
@@ -995,30 +1019,34 @@ def run_coder(
                 execution_id=execution_id,
                 lease_token=claim.lease_token,
             )
+            batch.append(
+                (
+                    pending,
+                    partial(files.write_file, root, write.path, write.data, expected=write.current),
+                )
+            )
+        if batch:
+            first, publish = batch[0]
             try:
                 answer = store.record_write(
                     scope,
                     assignment.id,
-                    pending,
-                    apply=lambda write=write: files.write_file(  # type: ignore[misc]
-                        root, write.path, write.data, expected=write.current
-                    ),
+                    first,
+                    apply=publish,
+                    remaining=batch[1:],
+                    read=partial(files.read_file, root),
                 )
             except StorageError as exc:
                 ended = "not_recorded"
                 return _coder_failed(CODER_FAILED_CODE, exc.message, execution_id=execution_id)
             if not answer.accepted:
-                # The store left the record. What was written before this
-                # file stays, as after any coder's run that failed halfway.
                 ended, refused_count = "refused", 1
                 return _coder_failed(
                     CODER_REFUSED_CODE,
-                    f"the Claude Code coder of {what}: a write was refused when it was "
-                    f"recorded ({answer.message}). {written} of {len(writes)} file(s) were "
-                    "written before it",
+                    f"the Claude Code coder of {what}: batch was refused ({answer.message})",
                     execution_id=execution_id,
                 )
-            written += 1
+            written = len(batch)
         if found.deleted:
             say(
                 f"The Claude Code coder of {what} removed {found.deleted} file(s) in its "

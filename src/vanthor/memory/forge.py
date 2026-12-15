@@ -1291,10 +1291,10 @@ class PendingWrite(_Frozen):
 
 class WriteAnswer(_Frozen):
     """What the store answered to a write. ``accepted``: the row, its audit
-    record and the file are written. Otherwise nothing is, and ``reason``
-    is in a ``forge.refused`` record."""
+    record and the file are written. A partial result requires inspection."""
 
     accepted: bool
+    partial: bool = False
     reason: ToolRefusal | None = None
     message: str = ""
     seq: int = 0
@@ -1338,12 +1338,12 @@ class Changes(Protocol):
         write: PendingWrite,
         *,
         apply: Callable[[], None],
+        read: Callable[[str], bytes | None],
     ) -> WriteAnswer:
         """Check ``write`` under the write lock against the assignment as
         it is then, insert the row with its audit record, and call
-        ``apply``, which writes the file. One transaction: if ``apply``
-        raises :class:`FileRefused`, the row and the record are undone and
-        a ``forge.refused`` record is written in their place."""
+        ``apply``, which writes the file. A durable intent precedes publication. Uncertain
+        results remain pending until reconciled."""
         ...
 
     def record_tool_refusal(

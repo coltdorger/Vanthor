@@ -542,6 +542,7 @@ class _FileTools:
                 # and its record: the bytes are compared again on the
                 # descriptor the write goes through.
                 apply=lambda: files.write_file(root, path, data, expected=current),
+                read=lambda name: files.read_file(root, name),
             )
         except StorageError:
             raise FileToolRefused(
@@ -549,7 +550,8 @@ class _FileTools:
                 "again before anything else"
             ) from None
         if not answer.accepted:
-            # The store left the record.
+            if answer.partial:
+                raise FileToolRefused(answer.message)
             raise FileToolRefused(f"nothing was written: {answer.message}")
         return {
             "written": True,

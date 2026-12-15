@@ -222,7 +222,7 @@ def test_the_broker_removes_every_variable_of_that_shape_and_hands_it_to_no_plug
 
 # ================================================================ migration 19
 def test_migration_19_adds_two_tables_and_has_no_place_for_a_token():
-    assert LATEST_VERSION == 25 and PUSH_VERSION == 19 and {18, 19} <= READABLE_VERSIONS
+    assert LATEST_VERSION == 26 and PUSH_VERSION == 19 and {18, 19} <= READABLE_VERSIONS
     migration = MIGRATIONS[18]
     statements = [" ".join(s.split()) for s in migration.statements]
     assert migration.version == 19 and statements[-1] == "PRAGMA user_version = 19"
@@ -583,6 +583,23 @@ def test_a_push_is_not_started_for_ever(db, checkout):  # noqa: F811
 
 
 # ================================================================ what the intent refuses
+def test_pending_batch_blocks_even_a_ready_push(db, checkout):  # noqa: F811
+    store, assignment_id = ready(db, checkout)
+    raw(
+        db,
+        "UPDATE forge_write_intents SET batch_id = 'bad', writes = '[' WHERE assignment_id = ?",
+        assignment_id,
+    )
+    assert refused(store, assignment_id).reason == "invalid"
+    assert store.get_push(FORGE_SCOPE, assignment_id) is None
+    assert not store.reconcile(
+        FORGE_SCOPE,
+        assignment_id,
+        checkout=str(checkout),
+        read=lambda _: pytest.fail("a corrupt intent must not reach the filesystem"),
+    )
+
+
 def test_only_a_ready_assignment_is_pushed(db, checkout):  # noqa: F811
     store, working = approved_assignment(db, checkout)
     mark(store)

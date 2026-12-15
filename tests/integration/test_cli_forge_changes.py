@@ -447,7 +447,7 @@ def test_looking_at_a_version_15_database_reads_it_as_it_is(db, checkout, monkey
         older.setattr("vanthor.memory.sqlite.LATEST_VERSION", 15)
         older.setattr("vanthor.memory.sqlite_agents.LATEST_VERSION", 15)
         _store, assignment = approved_assignment(db, checkout, working=False)
-    assert LATEST_VERSION == 25 and raw(db, "PRAGMA user_version") == [(15,)]
+    assert LATEST_VERSION == 26 and raw(db, "PRAGMA user_version") == [(15,)]
     schema = raw(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name")
     assert "(nothing was written for it)" in ok("forge", "changes", assignment.id)
     assert "(nothing was written for it)" in ok("forge", "show", assignment.id)
@@ -474,3 +474,40 @@ def test_a_file_written_back_to_what_it_was_is_shown_as_before(calls, approved, 
     code, _out, err = cli("forge", "export", assignment.id, "--to", str(tmp_path / "x.patch"))
     assert code == EXIT_EXECUTION_FAILED and "changes nothing" in err
     assert not (tmp_path / "x.patch").exists() and exports(db) == []
+
+
+def test_database_failure_after_publication_is_recoverable_once(
+    db, checkout, approved, calls, tmp_path
+):
+    store, assignment = approved
+    # Fail the final database step after the file was flushed and checked.
+    raw(
+        db,
+        "CREATE TRIGGER interrupt BEFORE UPDATE ON forge_write_intents "
+        "BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
+    )
+    result = calls(
+        "repo_write", path="src/calc.py", expected_sha256=content_hash(CALC), content=ADDED
+    )
+    assert "partial" in result["error"]["message"]
+    original = (checkout / "src/calc.py").read_bytes()
+    assert original == ADDED.encode()
+    assert raw(db, "SELECT * FROM forge_changes") == []
+    args = ("forge", "changes", assignment.id)
+    code, out, err = cli(*args)
+    assert code == EXIT_EXECUTION_FAILED and "PARTIAL" in out and "src/calc.py" in out
+    assert "--reconcile" in err
+    target = tmp_path / "out.patch"
+    assert cli("forge", "export", assignment.id, "--to", str(target))[0] == EXIT_EXECUTION_FAILED
+    assert not target.exists()
+    assert cli(*args, "--reconcile")[0] == EXIT_EXECUTION_FAILED
+    assert raw(db, "SELECT * FROM forge_changes") == []
+    raw(db, "DROP TRIGGER interrupt")
+    for _ in range(2):
+        output = json.loads(ok(*args, "--reconcile", "--json"))
+        assert output["unreadable"] == 0 and len(output["changes"]) == 1
+    assert (checkout / "src/calc.py").read_bytes() == original
+    (change,) = store.list_changes(FORGE_SCOPE, assignment.id)
+    assert change.original == CALC and change.after_sha256 == content_hash(ADDED)
+    assert raw(db, "SELECT count(*) FROM audit_log WHERE type='forge.file.written'") == [(1,)]
+    assert SQLiteSecurityStore(db).verify(FORGE_SCOPE).ok

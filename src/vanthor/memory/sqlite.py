@@ -1322,6 +1322,17 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 25",
         ),
     ),
+    Migration(
+        version=26,
+        name="forge: pending checkout write batches",
+        statements=(
+            "CREATE TABLE forge_write_intents ("
+            "user_id TEXT NOT NULL, workspace_id TEXT NOT NULL, assignment_id TEXT NOT NULL, "
+            "batch_id TEXT NOT NULL, writes TEXT NOT NULL, "
+            "PRIMARY KEY (user_id, workspace_id, assignment_id))",
+            "PRAGMA user_version = 26",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

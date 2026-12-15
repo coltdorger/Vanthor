@@ -179,7 +179,7 @@ def test_a_database_from_before_the_tables_has_no_list_and_is_not_migrated(db, m
 
 
 def test_migration_24_is_this_slices_and_a_version_23_database_is_still_read():
-    assert MIGRATIONS[23].version == 24 == QUEUED_BY_VERSION and LATEST_VERSION == 25
+    assert MIGRATIONS[23].version == 24 == QUEUED_BY_VERSION and LATEST_VERSION == 26
     assert {23, 24} <= READABLE_VERSIONS
     text = " ".join(MIGRATIONS[23].statements)
     assert "workspace_members" in text and "workspace_rules" in text and "queued_by" in text

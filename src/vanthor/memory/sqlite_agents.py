@@ -293,7 +293,7 @@ OLDEST_READABLE_VERSION = 7
 # members list and no rule, which is true of it.
 # Before migration 25 every existing Forge stage lacks a confirmed revision.
 READABLE_VERSIONS: frozenset[int] = frozenset(
-    {7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25}
+    {7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26}
 )
 STAGE_REVISION_VERSION = 25
 # The schema version from which a task says who queued it.

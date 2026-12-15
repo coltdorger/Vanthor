@@ -118,6 +118,7 @@ from vanthor.config.envfile import EnvFileError, read_variable
 from vanthor.config.settings import Settings, env_name
 from vanthor.core.errors import StorageError
 from vanthor.forge import ci, github, github_logs
+from vanthor.forge import files as checkout_files
 from vanthor.forge.changeset import ChangeSet, assemble
 from vanthor.forge.checkout import (
     CheckedOut,
@@ -478,6 +479,11 @@ def _add_change_parsers(groups: argparse._SubParsersAction[argparse.ArgumentPars
     changes = groups.add_parser(
         "changes",
         help="the rows of an assignment's change set: each write of a file, in order",
+    )
+    changes.add_argument(
+        "--reconcile",
+        action="store_true",
+        help="repair matching database records without editing the checkout",
     )
     show = groups.add_parser(
         "show",
@@ -2527,6 +2533,8 @@ def _change_set(
 
 def _change_json(row: Change | InvalidRow) -> dict[str, object]:
     if isinstance(row, InvalidRow):
+        if row.status == "partial":
+            return {"path": row.id, "valid": False, "status": "partial"}
         return {"seq": row.id, "valid": False}
     return {
         "seq": row.seq,
@@ -2543,6 +2551,26 @@ def _change_json(row: Change | InvalidRow) -> dict[str, object]:
 
 
 def _changes(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
+    if args.reconcile:
+        assignment = _found(settings, args.assignment)
+        approval = assignment.approval
+        if approval is None:
+            raise StorageError("assignment was never approved")
+        root = Path(approval.checkout)
+        if checkout_root(root) != root or read_checked_out(root).commit != approval.base_commit:
+            raise StorageError("checkout has moved. Inspect it before recovery")
+        path = settings.database_path()
+        store = SQLiteForgeStore(path, digest_key=security.open_argument_key(path))
+        if not store.reconcile(
+            settings.scope(),
+            assignment.id,
+            checkout=approval.checkout,
+            read=lambda name: checkout_files.read_file(root, name),
+        ):
+            raise StorageError(
+                "partial or uncertain write batch. Inspect all affected files. "
+                "Restore the original files or verify the entire intended result before retrying"
+            )
     assignment, rows, view = _change_set(settings, args.assignment)
     if args.json:
         document = {
@@ -2566,7 +2594,11 @@ def _changes(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
         print("  (nothing was written for it)", file=out)
     for row in rows:
         if isinstance(row, InvalidRow):
-            line = f"  #{_clipped(row.id, 8):<4} NOT VALID (the row can't be read)"
+            line = (
+                f"  PARTIAL batch: {row.id}"
+                if row.status == "partial"
+                else f"  #{_clipped(row.id, 8):<4} NOT VALID (the row can't be read)"
+            )
         else:
             line = (
                 f"  #{row.seq:<4} {row.created_at:%Y-%m-%d %H:%M}  "
@@ -2574,6 +2606,9 @@ def _changes(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
             )
             line += _clipped(row.path, 79 - len(line))
         print(terminal_safe(line), file=out)
+    if any(isinstance(row, InvalidRow) and row.status == "partial" for row in rows):
+        print(f"Inspect the checkout, then run forge changes {assignment.id} --reconcile", file=err)
+        return EXIT_FAILED
     if view.invalid_rows:
         print(
             f"error: {view.invalid_rows} row(s) of the change set can't be read. Nothing of "

@@ -741,6 +741,55 @@ def _coder_run(db: Path, root: Path, store, assignment, program: Path, **options
     return outcome, said
 
 
+def test_interrupted_import_cannot_export_just_the_first_candidate(approved, monkeypatch):
+    from vanthor.forge import files
+    from vanthor.forge.changeset import assemble
+
+    db, root, store, assignment = approved
+
+    def two_changes(program, model, prompt, copy, environ, **kwargs):
+        (copy.root / "src/a.py").write_bytes(b"a = 1")
+        (copy.root / "src/b.py").write_bytes(b"b = 2")
+        return coder_process.Result(ended="completed")
+
+    class Interrupted(BaseException):
+        pass
+
+    publish = files.write_file
+
+    def interrupt_second(directory, path, data, *, expected):
+        if directory == root and path == "src/b.py":
+            raise Interrupted
+        publish(directory, path, data, expected=expected)
+
+    monkeypatch.setattr(coder_process, "run", two_changes)
+    monkeypatch.setattr(files, "write_file", interrupt_second)
+    with pytest.raises(Interrupted):
+        _coder_run(db, root, store, assignment, Path(sys.executable))
+    assert (root / "src/a.py").read_bytes() == b"a = 1"
+    assert not (root / "src/b.py").exists()
+    rows = SQLiteForgeStore(db).list_changes(FORGE_SCOPE, assignment.id)
+    assert assemble(rows, assignment.approval).problems
+    assert [row.id for row in rows] == ["src/a.py", "src/b.py"]
+
+    def recover():
+        return store.reconcile(
+            FORGE_SCOPE, assignment.id, checkout=str(root), read=lambda p: files.read_file(root, p)
+        )
+
+    assert not recover()
+    assert not (root / "src/b.py").exists()
+    with pytest.raises(StorageError, match="partial"):
+        store.cancel(FORGE_SCOPE, assignment.id, actor="os:test")
+    # After human inspection, even a one-byte difference keeps the batch blocked.
+    (root / "src/b.py").write_bytes(b"b = 3")
+    assert not recover()
+    (root / "src/b.py").write_bytes(b"b = 2")
+    assert recover() and recover()
+    view = assemble(store.list_changes(FORGE_SCOPE, assignment.id), assignment.approval)
+    assert not view.problems and view.writes == 2
+
+
 @posix
 def test_a_later_run_adds_to_the_rows_an_earlier_run_left(approved, tmp_path):
     """What a fix round is to the store: one more run of the coder's task

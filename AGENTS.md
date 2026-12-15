@@ -355,9 +355,11 @@ with `O_NOFOLLOW`, then `fstat` (a regular file with one name), with the look-th
 fallback where a platform has no `dir_fd`. Never resolve a path first and open it
 afterwards, and never write by renaming: `forge/` has no call that removes, renames,
 moves, links or changes a mode, and none that starts anything (a source test reads for
-them). A write is one step of the store (`record_write`): the checks again under the write
-lock, the `forge_changes` row, the `forge.file.written` record and the file, or none of
-them and a `forge.refused` record after the rollback. A tool is handed the protocol
+them). Follow ADR-0029 for `record_write`. Commit the full batch intent first, recheck
+authority under the write lock, and verify every file before committing the rows and
+audit records and clearing the intent together. SQLite rollback cannot undo a checkout
+write. Recovery never edits files. Block mixed or unknown results for human review.
+A tool is handed the protocol
 `Changes`, never the store. Rows of the change set are inserted and never changed, audit
 records hold a keyed digest of a path and never the path, and `UNREADABLE_PATHS`,
 `MAX_WRITES` and the path's character set are constants: a change to one is an ADR.

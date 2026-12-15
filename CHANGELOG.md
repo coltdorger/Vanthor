@@ -6,6 +6,14 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed (Phase 1, B05)
+
+- Forge records the entire write batch before changing the checkout. A
+  retry checks the files before dispatch. Use `vanthor forge changes ID`
+  to inspect a partial batch and `vanthor forge changes ID --reconcile`
+  to repair matching database records without editing the checkout.
+  See [ADR-0029](docs/decisions/0029-forge-write-recovery.md).
+
 ### Security (Phase 1, B04)
 
 - Reject prompts containing known credentials before dispatch. Mask saved

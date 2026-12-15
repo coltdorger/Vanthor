@@ -389,8 +389,10 @@ def historical_stages(db, monkeypatch, version):
         SQLiteForgeStore(db)
         with closing(sqlite3.connect(db)) as connection:
             connection.execute(MIGRATIONS[24].statements[0])
+            connection.execute(MIGRATIONS[25].statements[0])
         yield
         with closing(sqlite3.connect(db)) as connection:
+            connection.execute("DROP TABLE forge_write_intents")
             connection.execute("ALTER TABLE forge_stages DROP COLUMN agent_revision")
 
 
@@ -425,7 +427,8 @@ def before_review(schema):
     return [
         (kind, name, sql.replace(columns[name], "") if name in columns and sql else sql)
         for kind, name, sql in schema
-        if "forge_reviews" not in name
+        if "forge_write_intents" not in name
+        and "forge_reviews" not in name
         and name != "usage_runs_by_assignment"
         and "forge_remotes" not in name
         and "forge_checks" not in name

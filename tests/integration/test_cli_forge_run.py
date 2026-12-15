@@ -33,10 +33,12 @@ from vanthor.cli import forge as forge_cli
 from vanthor.cli import worker
 from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK, EXIT_USAGE, main
 from vanthor.core.messages import ToolCall
+from vanthor.forge import files as checkout_files
 from vanthor.forge.diff import file_diff
 from vanthor.gateway.mock import ScriptedMockProvider, final, tool_use
 from vanthor.memory.forge import ABSENT, FILE_TOOLS, MAX_FILE_BYTES, MAX_PLAN_CHARS
 from vanthor.memory.knowledge import content_hash
+from vanthor.memory.sqlite_forge import SQLiteForgeStore
 from vanthor.security.secrets import RESERVED_VARIABLES
 from vanthor.tools.base import RiskLevel, Tool
 
@@ -533,6 +535,7 @@ def test_legacy_stage_requires_a_new_assignment_and_approval(db, checkout, tmp_p
     old = planned(tmp_path, checkout, models)
     approve_plan(old)
     before = files(checkout)
+    raw(db, "DROP TABLE forge_write_intents")
     raw(db, "ALTER TABLE forge_stages DROP COLUMN agent_revision")
     raw(db, "PRAGMA user_version = 24")
     code, summary, _err = run_due()
@@ -612,6 +615,69 @@ def test_a_checkout_that_moved_starts_no_run_and_writes_nothing(
     code, summary, _err = run_due()
     assert summary["tasks"][0]["error_code"] == "forge_stage_closed"
     assert models.asked("coder") == [] and files(checkout) == before
+
+
+@pytest.mark.parametrize("interruption", ["committed-drift", "pending-drift", "published"])
+def test_reclaimed_coder_checks_every_recorded_file_before_dispatch(
+    db, checkout, tmp_path, monkeypatch, interruption
+):
+    models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
+    team()
+    ok("agents", "update", "coder", "--yes", "--max-attempts", "3")
+    register(checkout)
+    assignment = draft(tmp_path)
+    approve(assignment)
+    run_due()
+    approve_plan(assignment)
+
+    class Interrupted(BaseException):
+        pass
+
+    record = SQLiteForgeStore.record_write
+
+    def stop_after_commit(*args, **kwargs):
+        assert record(*args, **kwargs).accepted
+        raise Interrupted
+
+    publish = checkout_files.write_file
+
+    def stop_before_commit(*args, **kwargs):
+        publish(*args, **kwargs)
+        raise Interrupted
+
+    with monkeypatch.context() as patch:
+        if interruption == "committed-drift":
+            patch.setattr(SQLiteForgeStore, "record_write", stop_after_commit)
+        else:
+            patch.setattr(checkout_files, "write_file", stop_before_commit)
+        with pytest.raises(Interrupted):
+            run_due()
+    target = checkout / "src/calc.py"
+    assert target.read_bytes() == ADDED.encode()
+    if interruption != "published":
+        target.write_bytes(b"external change")
+    else:
+        assert raw(db, "SELECT * FROM forge_changes") == []
+        models.scripts["coder"] = (final("Done"),)
+    raw(
+        db,
+        "UPDATE agent_tasks SET lease_expires_at = ? WHERE status = 'running'",
+        "2020-01-01T00:00:00.000000+00:00",
+    )
+    models.providers.clear()
+    code, summary, _err = run_due()
+    if interruption == "published":
+        assert code == EXIT_OK, summary
+        assert len(models.asked("coder")) == 1
+        assert target.read_bytes() == ADDED.encode()
+        assert forge_trail().count("forge.file.written") == 1
+        assert raw(db, "SELECT path FROM forge_changes") == [("src/calc.py",)]
+        return
+    assert models.asked("coder") == []
+    assert code == EXIT_EXECUTION_FAILED, summary
+    assert status(assignment) == "failed"
+    assert target.read_bytes() == b"external change"
+    assert not (checkout / "tests/test_calc.py").exists()
 
 
 def test_a_refused_stage_is_over_whatever_attempts_its_task_has(

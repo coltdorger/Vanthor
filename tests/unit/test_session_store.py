@@ -496,6 +496,7 @@ def test_a_new_database_is_at_the_latest_version(store, db):
         "forge_reviews",
         "forge_stages",
         "forge_changes",
+        "forge_write_intents",
         "forge_repos",
         "forge_assignments",
         "knowledge_proposals",

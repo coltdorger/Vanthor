@@ -725,6 +725,7 @@ def test_a_run_that_was_refused_fails_its_assignment_with_the_refusal(planning, 
 def test_migration_25_never_guesses_an_approved_revision(planning, db):
     store, assignment = planning
     stage = store.get_stage(FORGE_SCOPE, assignment.id, "planning")
+    raw(db, "DROP TABLE forge_write_intents")
     raw(db, "ALTER TABLE forge_stages DROP COLUMN agent_revision")
     raw(db, "PRAGMA user_version = 24")
     reader = SQLiteAgentStore(db, read_only=True)
@@ -732,7 +733,7 @@ def test_migration_25_never_guesses_an_approved_revision(planning, db):
     assert reader.blocked_assignment(FORGE_SCOPE, stage.task_id, revision) == assignment.id
     assert raw(db, "PRAGMA user_version") == [(24,)]
     queue = SQLiteAgentStore(db)
-    assert raw(db, "PRAGMA user_version") == [(25,)]
+    assert raw(db, "PRAGMA user_version") == [(26,)]
     assert raw(db, "SELECT agent_revision FROM forge_stages") == [("",)]
     assert queue.claim(FORGE_SCOPE, stage.task_id, worker="w", agent_revision=revision) is None
     assert queue.get_task(FORGE_SCOPE, stage.task_id).runs == 0

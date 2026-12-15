@@ -86,7 +86,7 @@ def test_migration_22_adds_the_assistants_tables_and_changes_no_other(db, monkey
     assert MIGRATIONS[21].version == 22 == ASSISTANT_VERSION
     # Migration 24 (slice 8, the members list) came after: this test and the
     # next stop at 23, which is what they are about.
-    assert MIGRATIONS[22].version == 23 == ANCHOR_VERSION and LATEST_VERSION == 25
+    assert MIGRATIONS[22].version == 23 == ANCHOR_VERSION and LATEST_VERSION == 26
     assert {21, 22, 23, 24} <= READABLE_VERSIONS
     with monkeypatch.context() as older:
         older.setattr("vanthor.memory.sqlite.MIGRATIONS", MIGRATIONS[:21])
