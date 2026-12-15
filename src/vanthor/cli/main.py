@@ -103,6 +103,7 @@ import json
 import os
 import sys
 from collections.abc import Callable, Sequence
+from functools import partial
 from pathlib import Path
 from typing import TextIO
 
@@ -126,7 +127,7 @@ from vanthor.cli import secrets as secrets_cli
 from vanthor.cli import sessions as sessions_cli
 from vanthor.cli import status as status_cli
 from vanthor.cli import stop as stop_cli
-from vanthor.cli.approval import ConsoleApprover
+from vanthor.cli.approval import ConsoleApprover, is_interactive
 from vanthor.cli.interrupt import EXIT_INTERRUPTED, InterruptHandler, handling_interrupts
 from vanthor.cli.scenarios import SCENARIOS, build_scenario
 from vanthor.cli.worker import RunParts, RunUnavailable
@@ -299,7 +300,7 @@ def _dispatch(
     args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, answers: TextIO
 ) -> int:
     if args.command == "tools":
-        return _cmd_tools(settings, out, err)
+        return _cmd_tools(settings, out, err, answers)
     if args.command in {"budget", "usage"}:
         return budget_cli.run(args, settings, out, err, answers)
     if args.command == "secrets":
@@ -330,7 +331,9 @@ def _dispatch(
             out,
             err,
             answers,
-            open_parts=_open_chat_run,
+            open_parts=partial(
+                _open_chat_run, plugin_input=answers if args.action is None else None
+            ),
             stop_reason=stop_cli.stop_check(settings.stop_file_path()),
             sources=(forge_cli.waiting, proposals_cli.waiting),
         )
@@ -399,7 +402,7 @@ def _make_streams_safe(*streams: object) -> None:
             stream.reconfigure(errors="backslashreplace")
 
 
-def _cmd_tools(settings: Settings, out: TextIO, err: TextIO) -> int:
+def _cmd_tools(settings: Settings, out: TextIO, err: TextIO, stdin: TextIO) -> int:
     """The tools of this workspace: built-ins and its enabled plugins' tools.
 
     This loads the enabled plugins, like a run does, because a plugin's tool
@@ -407,7 +410,9 @@ def _cmd_tools(settings: Settings, out: TextIO, err: TextIO) -> int:
     """
     try:
         document = security.load_policy(settings).document
-        registry, _plugins = security.build_registry(settings, document, environ=os.environ)
+        registry, _plugins = security.build_registry(
+            settings, document, interactive=is_interactive(stdin, err), environ=os.environ
+        )
     except (StorageError, PluginError) as exc:
         print(terminal_safe(f"error: {security.error_text(exc)}", keep="\n"), file=err)
         return EXIT_EXECUTION_FAILED
@@ -486,7 +491,7 @@ def _cmd_run(
         store, session_id = _open_session(args, settings, err, announce=verbose, clean=clean)
         retriever = _open_knowledge(args, settings, err, announce=verbose)
         registry, policy, audit, audit_key, broker = _open_security(
-            args, settings, err, announce=verbose
+            args, settings, err, announce=verbose, plugin_input=stdin
         )
         spending = _open_spending(
             args, settings, prices, provider.name, model, err, announce=verbose
@@ -652,9 +657,9 @@ def _open_background_run(
 
     The same functions as an interactive run, so a background run can't be
     given a looser policy, a missing budget or no stop check by a second
-    copy of the wiring drifting away from the first. Two things differ, both
-    in the cautious direction: nothing is approved on the command line, and
-    the audit log is always on.
+    copy of the wiring drifting away from the first. Background runs have
+    no foreground plugin input or command-line approval. The audit log is
+    always on.
     """
     nothing = argparse.Namespace(approve=[], deny_tool=[], scenario=None, knowledge=None)
     try:
@@ -672,10 +677,10 @@ def _open_background_run(
         provider_config = endpoints_cli.provider_config(settings, dot_env=False)
         provider: ModelProvider
         if settings.provider == NoModel.name:
-            # An agent whose provider word names the Claude Code CLI
-            # (ADR-0026). No provider is built for it: the worker runs its
-            # coder's stage as one process, and refuses every other task of
-            # it before anything is called.
+            # Keep existing Claude Code assignments readable. There is no
+            # fallback model. The worker refuses the stage before copying
+            # the checkout, and the bridge independently refuses launches
+            # until OS confinement is available (ADR-0030).
             provider, model = NoModel(), settings.model or ""
         else:
             provider, model = build_provider(provider_config), provider_config.resolved_model()
@@ -722,6 +727,7 @@ def _open_chat_run(
     err: TextIO,
     *,
     provider: ModelProvider | None = None,
+    plugin_input: TextIO | None = None,
     announce: bool = True,
     memory: bool = True,
     tools: bool = True,
@@ -751,7 +757,13 @@ def _open_chat_run(
         prices = settings.prices()
         retriever = _open_knowledge(nothing, settings, err, announce=announce) if memory else None
         registry, policy, audit, audit_key, broker = _open_security(
-            nothing, settings, err, announce=announce, always_audit=True, tools=tools
+            nothing,
+            settings,
+            err,
+            announce=announce,
+            always_audit=True,
+            tools=tools,
+            plugin_input=plugin_input,
         )
         spending = _open_spending(
             nothing, settings, prices, provider.name, model, err, announce=announce
@@ -783,6 +795,7 @@ def _open_security(
     err: TextIO,
     *,
     announce: bool,
+    plugin_input: TextIO | None = None,
     always_audit: bool = False,
     tools: bool = True,
 ) -> tuple[
@@ -808,9 +821,14 @@ def _open_security(
     try:
         loaded = security.load_policy(settings)
         if tools:
+            # Workers never supply a foreground stream, even when started
+            # from a terminal. Loading a plugin already executes its code.
+            interactive = plugin_input is not None and is_interactive(plugin_input, err)
             registry, plugins = security.build_registry(
-                settings, loaded.document, environ=os.environ
+                settings, loaded.document, interactive=interactive, environ=os.environ
             )
+            if announce and loaded.document.plugins and not interactive:
+                print("[PLUGIN] Disabled outside interactive foreground commands", file=err)
         else:
             # Keep policy, audit and secret masking active without loading plugin code.
             registry, plugins = ToolRegistry(), ()

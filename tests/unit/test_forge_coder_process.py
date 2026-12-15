@@ -435,6 +435,12 @@ def test_the_comparison_finds_what_is_new_or_different_and_refuses_the_rest(appr
 
 
 # ================================================================ one process
+@pytest.fixture(autouse=True)
+def synthetic_bridge(monkeypatch):
+    """Exercise the launcher below the production gate with disposable programs."""
+    monkeypatch.setattr(coder_process, "confinement_problem", lambda: None)
+
+
 def _run(program: Path, copy: coder_process.Copy, **options) -> coder_process.Result:
     return coder_process.run(str(program), "claude-sonnet-4-5", "the prompt", copy, {}, **options)
 

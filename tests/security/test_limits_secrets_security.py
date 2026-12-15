@@ -64,8 +64,11 @@ SCOPE = Scope(user_id="local", workspace_id="personal")
 
 
 def cli(*argv: str) -> tuple[int, str, str]:
-    out, err = io.StringIO(), io.StringIO()
-    code = main(list(argv), stdout=out, stderr=err, stdin=io.StringIO())
+    from tests.plugin_helpers import Tty
+
+    stream = Tty if argv[0] in {"run", "tools"} else io.StringIO
+    out, err = io.StringIO(), stream()
+    code = main(list(argv), stdout=out, stderr=err, stdin=stream())
     return code, out.getvalue(), err.getvalue()
 
 
@@ -124,7 +127,7 @@ def wired(provider: ScriptedMockProvider, **options) -> Harness:
     """A runtime wired the way ``vanthor run`` wires it for this workspace."""
     settings = Settings.from_env(os.environ)
     document = security.load_policy(settings).document
-    registry, _ = security.build_registry(settings, document, environ=os.environ)
+    registry, _ = security.build_registry(settings, document, interactive=True, environ=os.environ)
     return Harness(
         provider,
         registry=registry,
@@ -229,7 +232,9 @@ def test_a_secret_one_tool_was_handed_is_removed_from_every_later_result(leaky, 
 
     settings = Settings.from_env(os.environ)
     document = security.load_policy(settings).document
-    plugin_registry, _ = security.build_registry(settings, document, environ=os.environ)
+    plugin_registry, _ = security.build_registry(
+        settings, document, interactive=True, environ=os.environ
+    )
     seen: list[object] = []
 
     def parrot(args, ctx):
@@ -524,7 +529,7 @@ def _price_file(tmp_path: Path) -> str:
 def test_no_tool_exists_for_budgets_secrets_or_stopping(leaky, db):
     settings = Settings.from_env(os.environ)
     registry, _ = security.build_registry(
-        settings, security.load_policy(settings).document, environ=os.environ
+        settings, security.load_policy(settings).document, interactive=True, environ=os.environ
     )
     names = set(registry.names()) | set(builtin_registry().names())
     assert names == {"calculator", WORD_COUNT, REMEMBER}

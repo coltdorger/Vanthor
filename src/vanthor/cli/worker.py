@@ -235,7 +235,7 @@ class RunParts:
     """Everything one run needs that the ``run`` command already knows how
     to build: the provider and the workspace's controls. Built by
     ``cli/main.py``, once per task, so that a task meets the policy, the
-    budget and the plugins as they are when it starts."""
+    budget in force at startup. Workers omit plugins (ADR-0030)."""
 
     provider: ModelProvider
     model: str
@@ -901,8 +901,8 @@ def _work(
                 # is another (ADR-0021, section 15.4).
                 also = agent if origin is not None and billed.id != agent.id else None
                 # First what costs nothing: an agent whose budget has no
-                # room is passed over before a provider is built, a plugin
-                # is started or anything is opened for it.
+                # room is passed over before a provider is built or
+                # anything is opened for it.
                 _look_at_budget(settings, scope, billed)
                 if also is not None:
                     try:
@@ -1047,7 +1047,7 @@ def _work(
                             no_room.setdefault(origin.payer_agent_id, why)
                             _held_back(report, due.id, agent.id, why)
             finally:
-                # A task's plugin host processes end with the task (ADR-0019).
+                # Defensive cleanup. Workers never load plugins (ADR-0030).
                 security.close_plugin_hosts()
         if claim is None:
             # Another worker took it, or its agent changed since it was

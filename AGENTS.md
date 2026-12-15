@@ -36,6 +36,7 @@ Codex, Cursor and others. Tool-specific files ([CLAUDE.md](CLAUDE.md),
   environment. Nothing else in `src/` may start a process in any way. The exception must not
   grow: a second file or a second way needs a new ADR and the founder, and the invariant test
   fails until both exist.
+  **ADR-0030 disables the following bridge in production.** Keep both refusal checks.
   **A second recorded exception** (ADR-0026, decided by the founder on 2026-12-11, a sandbox
   experiment he can end by deleting the file): `src/vanthor/forge/coder_process.py`, and only
   that file, may use `subprocess` (and `ctypes`, for the Windows job object that ends the child's
@@ -219,10 +220,10 @@ audit record is appended in the same transaction. The worker never prunes. An ag
 is changed only by `cli/agents.py`, and only `cli/worker.py` binds a ledger to an agent
 (`for_agent`): it can only narrow what the workspace allows. Nothing below `cli` imports the
 agent registry, the queue, the schedules, the triggers, the run log or retention. The worker never asks a person anything and has no
-flag that approves a tool: an approval for unattended work is stored with the agent. It starts
-no process (two exceptions, as in every run: a plugin's host, and for a coder's stage of a
-`claude_code` agent the Claude Code CLI, ADR-0026) and opens no listener, also when it loops (`agents work` is a foreground command,
-not a service).
+flag that approves a tool: an approval for unattended work is stored with the agent. The worker
+loads no plugin code, launches no Claude Code process and opens no listener, even
+when started at a terminal. ADR-0030 restricts trusted plugins to foreground
+`tools`, `run` and `chat` with terminal input and terminal standard error.
 
 `agents` imports only `memory`, `tools` and `core`, and only `cli` imports `agents`. Only
 `cli/agents.py` changes the list of agents an agent may delegate to, and only `cli/worker.py`

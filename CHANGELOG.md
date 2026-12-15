@@ -6,6 +6,13 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Security (Phase 1, B06)
+
+- Workers omit all plugin code. Trusted plugins require an interactive foreground
+  terminal for `tools`, `run` and `chat`. The Claude Code bridge refuses launches
+  pending independently verified OS confinement. See
+  [ADR-0030](docs/decisions/0030-process-isolation.md).
+
 ### Fixed (Phase 1, B05)
 
 - Forge records the entire write batch before changing the checkout. A

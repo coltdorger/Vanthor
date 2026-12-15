@@ -485,9 +485,12 @@ vanthor run                    (cli/security.py, before the model is called)
   `sys.meta_path` that serves the package and its submodules from the snapshot. Python's own
   file finder, which trusts `__pycache__`, never sees an approved plugin. Links, pipes and
   devices inside a package are refused before anything is opened.
-- **A plugin's code runs in a host process** (ADR-0019, below). With
+- **Plugin execution requires a foreground terminal** (ADR-0030). Both
+  standard input and standard error must be terminals. Only `run`, `chat`
+  and `tools` can load approved plugins. The default uses a host process
+  (ADR-0019, below). With
   `VANTHOR_PLUGIN_ISOLATION=in_process` it runs inside VANTHOR instead, for debugging.
-- **In-process plugins are trusted code.** Nothing above confines what an imported package does.
+- **Both plugin modes require trusted code.** Nothing above confines what an imported package does.
   The guarantees are about the model: a plugin's tool exists only in a workspace that enabled
   the plugin, and every call goes through validation, policy, approval, limits and the audit
   log. Process isolation is a founder decision in ADR-0018.
@@ -661,8 +664,9 @@ vanthor agents run-due         (cli/worker.py: started by cron, Task Scheduler o
   document. An ID is never reused and there is no delete.
 - **Background means a later process.** Nothing stays up. `run-due` runs the due tasks one
   after the other and exits, and the operating system's scheduler is what starts it. It opens
-  no listener and starts no process (plugin hosts aside, as in every run, and the Claude Code
-  CLI for a coder's stage of a `claude_code` agent: ADR-0026).
+  no listener and starts no plugin or Claude Code process. ADR-0030 also excludes
+  in-process plugins from the worker. Only foreground `tools`, `run` and `chat`
+  with interactive input and error streams may register trusted plugin tools.
 - **A claim, a lease and a token.** A task is claimed in one write transaction, so two workers
   can't both get it. The claim has an end time that a living worker keeps moving and a random
   token that every later write names. A worker that died stops moving it, and the next start

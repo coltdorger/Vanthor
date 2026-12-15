@@ -1,0 +1,119 @@
+"""Exercise the production launch gates with disposable, synthetic fixtures."""
+
+from __future__ import annotations
+
+import io
+import sys
+
+import pytest
+
+from tests.integration.test_cli_forge_coder_process import register, team
+from tests.integration.test_cli_forge_run import (
+    PLANNER_SCRIPT,
+    Models,
+    approve,
+    approve_plan,
+    checkout,  # noqa: F401
+    db,  # noqa: F401
+    draft,
+    ok,
+    run_due,
+    shown,
+)
+from tests.plugin_helpers import GOOD_BODY, Tty
+from vanthor.cli.main import EXIT_OK, main
+from vanthor.forge import coder_process
+
+
+@pytest.fixture
+def probe(db, tmp_path, plugin_factory, monkeypatch):  # noqa: F811
+    marker = tmp_path / "outside-host.txt"
+    module = plugin_factory.make(
+        body=f"from pathlib import Path\nPath({str(marker)!r}).touch()\n" + GOOD_BODY
+    )
+    monkeypatch.setenv("VANTHOR_PLUGIN_MODULES", module)
+    ok("plugins", "enable", "probe", "--yes")
+    assert not marker.exists()
+    return marker
+
+
+@pytest.mark.parametrize("mode", ["process", "in_process"])
+@pytest.mark.parametrize("command", [["run-due"], ["work", "--max-rounds", "1"]])
+def test_worker_never_imports_enabled_plugin_even_at_terminal(probe, monkeypatch, mode, command):
+    monkeypatch.setenv("VANTHOR_PLUGIN_ISOLATION", mode)
+    ok("agents", "create", "probeagent", "--yes", "--tool", "probe_echo")
+    ok("agents", "enqueue", "probeagent", "Calculate 25 multiplied by 17")
+    out, err = Tty(), Tty()
+    code = main(["agents", *command], stdin=Tty(), stdout=out, stderr=err)
+    assert not probe.exists()
+    assert code == EXIT_OK, err.getvalue()
+    assert "probeagent" in out.getvalue()
+
+
+@pytest.mark.parametrize("mode", ["process", "in_process"])
+@pytest.mark.parametrize("argv", [["tools"], ["run", "hello"], ["chat"]])
+@pytest.mark.parametrize("terminal", ["input", "error", "neither", "both"])
+def test_foreground_plugins_need_both_terminals(probe, argv, terminal, mode, monkeypatch):
+    monkeypatch.setenv("VANTHOR_PLUGIN_ISOLATION", mode)
+    stdin = (Tty if terminal in ("input", "both") else io.StringIO)("hello\n")
+    err = Tty() if terminal in ("error", "both") else io.StringIO()
+    code = main(argv, stdin=stdin, stderr=err, stdout=io.StringIO())
+    assert probe.exists() == (terminal == "both")
+    assert code == EXIT_OK, err.getvalue()
+
+
+def test_unavailable_terminal_check_fails_closed(probe):
+    class Unavailable(Tty):
+        def isatty(self):
+            raise OSError("terminal unavailable")
+
+    assert main(["tools"], stdin=Unavailable(), stderr=Tty(), stdout=Tty()) == EXIT_OK
+    assert not probe.exists()
+
+
+def test_interactive_chat_without_tools_skips_plugin_import(probe):
+    code = main(["chat", "--no-tools"], stdin=Tty("hello\n"), stderr=Tty(), stdout=Tty())
+    assert code == EXIT_OK
+    assert not probe.exists()
+
+
+def test_preapproval_cannot_load_a_plugin_without_a_terminal(probe):
+    err = io.StringIO()
+    code = main(
+        ["run", "hello", "--approve", "probe_echo"],
+        stdin=io.StringIO(),
+        stderr=err,
+        stdout=io.StringIO(),
+    )
+    assert code != EXIT_OK and "which is not a tool" in err.getvalue()
+    assert not probe.exists()
+
+
+def test_approved_coder_with_configured_executable_cannot_launch(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setenv("VANTHOR_CLAUDE_CODE_PATH", sys.executable)
+    Models(monkeypatch, planner=PLANNER_SCRIPT, coder=PLANNER_SCRIPT)
+    team()
+    register(checkout)
+    assignment = draft(tmp_path)
+    approve(assignment)
+    assert run_due()[0] == EXIT_OK
+    approve_plan(assignment)
+    monkeypatch.setattr(coder_process, "make_copy", lambda *a, **kw: pytest.fail("copy started"))
+    code, summary, _ = run_due()
+    assert code != EXIT_OK
+    assert summary["tasks"][0]["error_code"] == "forge_coder_process_off"
+    task = shown("agents", "task", summary["tasks"][0]["task"])
+    assert "confinement" in str(task)
+
+
+def test_bridge_cannot_start_a_process_directly(tmp_path, monkeypatch):
+    monkeypatch.setattr(coder_process.subprocess, "Popen", lambda *a, **kw: pytest.fail("launch"))
+    result = coder_process.run(
+        sys.executable, "claude-sonnet-4-5", "test", coder_process.Copy(tmp_path, tmp_path), {}
+    )
+    assert result.ended == "not_started" and "confinement" in result.detail

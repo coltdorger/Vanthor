@@ -1,5 +1,5 @@
 """The Claude Code coder bridge: one process of the Claude Code CLI as the
-coder of one stage of Forge (ADR-0026).
+coder of one stage of Forge (ADR-0026). Launches disabled by ADR-0030.
 
 **This is the second, and the only other, module in ``src/`` that may start
 a process.** The first is the plugin host (``plugins/host_process.py``,
@@ -1248,6 +1248,15 @@ def _no_job(detail: str) -> Result:
     return Result(ended="no_job", detail=detail)
 
 
+def confinement_problem() -> str | None:
+    """ADR-0030. No supported platform has a verified confinement backend.
+
+    A job object, filtered environment and separate copy cannot restrict
+    access to the account's other files. There is no operator override.
+    """
+    return "Claude Code is disabled pending verified OS confinement"
+
+
 def run(
     program: str,
     model: str,
@@ -1277,6 +1286,9 @@ def run(
     """
     if model_problem(model) is not None:
         return Result(ended="not_started", detail="the model's name is not a plain name")
+    problem = confinement_problem()
+    if problem is not None:
+        return Result(ended="not_started", detail=problem)
     if found is not None and (found.path != program or program_changed(found)):
         return Result(
             ended="program_changed",

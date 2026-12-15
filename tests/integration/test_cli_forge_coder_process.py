@@ -90,6 +90,9 @@ def claude(tmp_path: Path, monkeypatch) -> Path:
 def models(monkeypatch) -> dict[str, ScriptedMockProvider]:
     """A scripted model for the planner and the reviewer. The coder gets
     none: what the worker opened for it is used as it is."""
+    # Exercise the bridge with the synthetic executable only. Production
+    # refusal is covered separately in test_process_isolation.
+    monkeypatch.setattr(coder_process, "confinement_problem", lambda: None)
     providers: dict[str, ScriptedMockProvider] = {}
     bound = worker._for_agent
 

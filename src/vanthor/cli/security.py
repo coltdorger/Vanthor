@@ -212,11 +212,13 @@ def build_registry(
     settings: Settings,
     document: WorkspacePolicy,
     *,
+    interactive: bool = False,
     environ: Mapping[str, str] | None = None,
 ) -> tuple[ToolRegistry, tuple[LoadedPlugin, ...]]:
     """The tools that exist in this workspace: built-ins and its enabled plugins.
 
-    With no plugin enabled nothing is discovered and nothing is imported: the
+    Only a foreground terminal can load trusted code (ADR-0030).
+    Otherwise nothing is discovered and nothing is imported: the
     registry is the built-in one, as before plugins existed.
 
     Raises :class:`PluginError` if an enabled plugin is missing, has changed
@@ -239,7 +241,7 @@ def build_registry(
     the bytes that run.
     """
     registry = builtin_registry()
-    if not document.plugins:
+    if not interactive or not document.plugins:
         return registry, ()
     discovery = discover(settings.plugin_modules)
     known = set(discovery.plugins) | set(document.plugins)

@@ -80,9 +80,9 @@ allows none of them: ``cli/security.load_policy``), and for
 ``repo_write`` an approval a person stored with the agent beforehand: the
 worker asks nobody.
 
-**The Claude Code coder (ADR-0026, founder decision of 2026-12-11).** A
-coder whose agent has the provider word ``claude_code`` has no model
-provider. Its stage is run by one process of the Claude Code CLI
+**ADR-0030 disables the Claude Code coder before launch.** The following
+describes the ADR-0026 bridge retained for synthetic tests. A coder named
+``claude_code`` would run one process of the Claude Code CLI
 (:mod:`vanthor.forge.coder_process`), and this module is the only one
 that calls it. :func:`prepare` checks everything it checks for any coder
 (the switch, the sandbox mark through the unchanged
@@ -552,9 +552,9 @@ def prepare(
                 "VANTHOR_PRICE_TABLE: a run whose cost can't be computed is not started. Add "
                 "a price (0 for a model that costs nothing)",
             )
-    # The Claude Code coder (ADR-0026, section 8): an agent that names the
-    # CLI is a coder and nothing else, and the bridge is off unless a
-    # person configured it on this machine.
+    # Refuse the bridge before resolving the path or preparing the copy.
+    # A configured program and an approved sandbox do not demonstrate
+    # OS confinement (ADR-0030).
     cli: CoderProcess | None = None
     if runs_coder_process(claim.agent):
         if stage != "working":
@@ -564,6 +564,9 @@ def prepare(
                 f"{CODER_PROCESS_PROVIDER}), which is the coder of an assignment and nothing "
                 f"else: the {stage} task of {what} was not run",
             )
+        confinement = coder_process.confinement_problem()
+        if confinement is not None:
+            raise refused("coder_process_off", confinement)
         program = settings.claude_code_path or ""
         problem = coder_process.program_problem(
             program, apart_from=(Path(approval.checkout), path.parent)

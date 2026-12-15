@@ -2096,7 +2096,8 @@ def _agent_line(role: str, agent: AgentRecord) -> str:
         model = agent.config.model or "(none named: it will not start)"
         return (
             f"  {role + ':':<13} agent {agent.id}: the Claude Code CLI on this machine, model "
-            f"{model}. It has no VANTHOR tool: it edits a copy of the checkout with its own "
+            f"{model}. Disabled pending verified OS confinement (ADR-0030). "
+            "An approval cannot enable it. The experimental bridge uses its own tools "
             "(Read, Edit, Write, Glob, Grep), and a file it changed is kept only if every "
             "changed file passes the path rules of this repository. What it is shown is sent "
             "to Anthropic under the account the CLI is signed in to, with that account's "

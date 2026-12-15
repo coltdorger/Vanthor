@@ -27,8 +27,9 @@ DEMO = ("run", "demo", "--scenario", "plugin-demo")
 
 
 def cli(*argv: str, stdin: io.StringIO | None = None, err: io.StringIO | None = None):
-    out, err = io.StringIO(), err or io.StringIO()
-    code = main(list(argv), stdout=out, stderr=err, stdin=stdin or io.StringIO())
+    stream = Tty if argv[0] in {"run", "tools"} else io.StringIO
+    out, err = io.StringIO(), err or stream()
+    code = main(list(argv), stdout=out, stderr=err, stdin=stdin or stream())
     return code, out.getvalue(), err.getvalue()
 
 
@@ -203,7 +204,7 @@ def test_an_enabled_plugins_tools_run_through_policy_and_approval(tmp_path):
     types = [(r["type"], r["data"].get("tool"), r["data"].get("method")) for r in audit()[1:]]
     assert types == [
         ("policy.allowed", WORD_COUNT, None),
-        ("approval.declined", REMEMBER, "non_interactive"),
+        ("approval.declined", REMEMBER, "interactive"),
     ]
     assert not any(e["type"] == "tool.completed" and REMEMBER in str(e) for e in results(events))
 
@@ -243,8 +244,9 @@ def test_approval_on_the_command_line_and_at_the_terminal(tmp_path):
 
 def test_quiet_and_json_runs_print_no_plugin_or_audit_lines():
     enable()
-    assert cli(*DEMO, "--quiet")[2] == ""
-    code, out, err = cli(*DEMO, "--json")
+    # Suppress the interactive approval question, which is independent of verbosity.
+    assert cli(*DEMO, "--quiet", "--approve", REMEMBER)[2] == ""
+    code, out, err = cli(*DEMO, "--json", "--approve", REMEMBER)
     assert code == EXIT_OK and err == "" and json.loads(out)["tool_calls"] == 2
 
 
@@ -574,7 +576,7 @@ def test_list_shows_records_and_takes_a_limit_and_a_type(monkeypatch):
     assert lines[0].startswith("#1 ") and "plugin.enabled" in lines[0] and "os:" in lines[0]
     assert "plugin=example-notes version=0.1.0 confirmation=preapproved" in lines[0]
     assert f"tool={WORD_COUNT} plugin=example-notes execution=exe_" in lines[1]
-    assert f"approval.declined  runtime        tool={REMEMBER} method=non_interactive" in lines[2]
+    assert f"approval.declined  runtime        tool={REMEMBER} method=interactive" in lines[2]
     assert len(cli("audit", "list", "--limit", "2")[1].splitlines()) == 2
     assert [r["type"] for r in audit("--type", "approval.")] == ["approval.declined"]
     for bad in ("0", "10001"):

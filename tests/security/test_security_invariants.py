@@ -904,10 +904,14 @@ def test_only_one_module_calls_the_coder_bridge():
         "program_problem", "model_problem", "make_copy", "CopyRefused", "run", "compare",
         "Copy", "Found", "Result", "COMPLETED", "DEADLINE_SECONDS",
         "resolve_program", "Program", "watch", "changed_outside", "Outside",
+        "confinement_problem",
     }  # fmt: skip
     # The process is started by the resolved path, with what the file was
     # then, and the checkout is looked at again before anything is decided.
     assert "cli.program.path,\n" in runner and "found=cli.program,\n" in runner
+    assert runner.index("coder_process.confinement_problem(") < runner.index(
+        "coder_process.make_copy("
+    )
     start = runner.index("coder_process.run(")
     look = runner.index("coder_process.changed_outside(")
     assert runner.index("coder_process.watch(") < start < look

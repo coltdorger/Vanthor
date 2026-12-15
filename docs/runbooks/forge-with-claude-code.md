@@ -467,6 +467,10 @@ revoke the token on GitHub and the key at OpenRouter, and
 
 ## Claude Code as the coder
 
+> **Disabled by [ADR-0030](../decisions/0030-process-isolation.md).** The following
+> experiment is historical. Do not follow its launch instructions. Forge refuses
+> the coder even with a configured executable and an approved assignment.
+
 **New on 2026-12-11, and not run by anyone yet with a signed-in CLI.** Everything above
 has Ergo as the coder. This section swaps one thing: **the coder's stage is run by your
 own Claude Code CLI, on your subscription**
