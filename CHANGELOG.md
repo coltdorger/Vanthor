@@ -6,6 +6,13 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed (Phase 1, B03)
+
+- Chat's `--no-tools` disables all model tools and skips plugin loading.
+  `--no-memory` withholds optional context, including status and hand-off
+  reports. Pending reports remain available when memory is enabled again.
+  The dispatch evaluation rejects `--no-tools` except when listing cases.
+
 ### Fixed (Phase 1, B02)
 
 - Forge records the agent revision on each queued stage. A changed or missing

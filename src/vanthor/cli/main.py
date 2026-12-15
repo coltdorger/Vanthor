@@ -714,6 +714,8 @@ def _open_chat_run(
     *,
     provider: ModelProvider | None = None,
     announce: bool = True,
+    memory: bool = True,
+    tools: bool = True,
 ) -> RunParts:
     """What a turn of ``vanthor chat`` is made of (ADR-0024, section 14):
     the chat provider and the workspace's controls, opened by the functions
@@ -738,9 +740,9 @@ def _open_chat_run(
         else:
             model = settings.model or DEFAULT_MOCK_MODEL
         prices = settings.prices()
-        retriever = _open_knowledge(nothing, settings, err, announce=announce)
+        retriever = _open_knowledge(nothing, settings, err, announce=announce) if memory else None
         registry, policy, audit, audit_key, broker = _open_security(
-            nothing, settings, err, announce=announce, always_audit=True
+            nothing, settings, err, announce=announce, always_audit=True, tools=tools
         )
         spending = _open_spending(
             nothing, settings, prices, provider.name, model, err, announce=announce
@@ -773,6 +775,7 @@ def _open_security(
     *,
     announce: bool,
     always_audit: bool = False,
+    tools: bool = True,
 ) -> tuple[
     ToolRegistry,
     WorkspacePermissionPolicy,
@@ -795,7 +798,13 @@ def _open_security(
     path, scope = settings.database_path(), settings.scope()
     try:
         loaded = security.load_policy(settings)
-        registry, plugins = security.build_registry(settings, loaded.document, environ=os.environ)
+        if tools:
+            registry, plugins = security.build_registry(
+                settings, loaded.document, environ=os.environ
+            )
+        else:
+            # Keep policy, audit and secret masking active without loading plugin code.
+            registry, plugins = ToolRegistry(), ()
         audited = always_audit or loaded.stored is not None or settings.audit
         audit = security.open_store(path) if audited else None
         audit_key = security.open_argument_key(path) if audited else None

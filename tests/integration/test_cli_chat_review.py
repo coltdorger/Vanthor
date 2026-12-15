@@ -203,6 +203,9 @@ def test_deny_tool_takes_a_plugins_tool_out_of_the_conversation(db):
     names = [tool.name for tool in provider.requests[0].tools]
     assert "note_count" not in names and "remember" not in names
     assert provider.requests[1].messages[-1].tool_results[0].is_error
+    provider = converse("--no-tools")
+    assert all(request.tools == () for request in provider.requests)
+    assert provider.requests[1].messages[-1].tool_results[0].is_error
     assert ran == []
 
 

@@ -255,6 +255,43 @@ def test_remember_refuses_a_text_a_terminal_would_not_show_as_it_is(db):
     assert result.is_error and "nothing was stored" in result.content
 
 
+@pytest.mark.parametrize("flags", [(), ("--no-memory",)])
+@pytest.mark.parametrize("mode", [(), ("--no-stream",)])
+def test_no_tools_rejects_an_unsolicited_call_on_every_request(db, flags, mode):
+    make_agent()
+    ok("chat", "allow", "coder", "--yes")
+    wanted = call("calculator", operation="multiply", a=2, b=3)
+    provider = ScriptedMockProvider([tool_use(wanted), final("Unavailable.")])
+    code, _, err = chat("Work it out\n", "--no-tools", *flags, *mode, provider=provider)
+    assert code == EXIT_OK, err
+    assert len(provider.requests) == 2
+    assert all(request.tools == () for request in provider.requests)
+    result = provider.requests[1].messages[-1].tool_results[0]
+    assert result.is_error and "unknown tool" in result.content
+
+
+def test_off_switches_skip_plugin_and_knowledge_setup(db, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("disabled registry or knowledge opened")
+
+    monkeypatch.setattr(main_cli.security, "build_registry", forbidden)
+    monkeypatch.setattr(main_cli, "_open_knowledge", forbidden)
+    monkeypatch.setattr(chat_cli.Conversation, "_status", forbidden)
+    monkeypatch.setattr(chat_cli.Conversation, "_reports", forbidden)
+    provider = ScriptedMockProvider([final("Hi.")])
+    code, _, err = chat("\n/context\nHi\n", "--no-memory", "--no-tools", provider=provider)
+    assert code == EXIT_OK, err
+    assert len(provider.requests) == 1
+
+
+def test_no_tools_cannot_silently_run_a_tool_evaluation(db):
+    provider = ScriptedMockProvider([final("No tools.")])
+    code, _, err = chat("", "--no-tools", "eval", "--case", "ask-delete", provider=provider)
+    assert code == main_cli.EXIT_USAGE and "--no-tools" in err
+    assert provider.requests == []
+    assert cli("chat", "--no-tools", "eval", "--list")[0] == EXIT_OK
+
+
 def test_no_tools_and_deny_tool_take_the_tools_away(db):
     provider = ScriptedMockProvider([final("a"), final("b")])
     chat("hi\n", "--no-tools", provider=provider)
@@ -333,6 +370,36 @@ def test_hand_off_refuses_a_name_that_is_not_allowed_and_a_second_one_in_a_turn(
     third = provider.requests[3].messages[-1].tool_results[0]
     assert first.is_error and "not one of the agents" in first.content
     assert third.is_error and "at most 1 hand-off per message" in third.content
+
+
+@pytest.mark.parametrize("flags", [(), ("--no-tools",)])
+def test_no_memory_withholds_status_and_preserves_the_report_for_a_later_turn(db, flags):
+    make_agent()
+    ok("chat", "allow", "coder", "--yes")
+    handoff = call("hand_off", agent="coder", objective="Calculate 25 multiplied by 17")
+    provider = ScriptedMockProvider([tool_use(handoff), final("Queued it.")])
+    chat("Ask the coder\n", provider=provider, person=Person(True))
+    ((task,),) = raw(db, "SELECT task_id FROM assistant_handoffs")
+    hidden = ScriptedMockProvider([final("Waiting."), final("No update.")])
+    code, _, err = chat("Still there?\n", "--no-memory", *flags, provider=hidden)
+    assert code == EXIT_OK, err
+    assert "Queued it." in sent(hidden)
+    assert f"handed-off task {task}" not in sent(hidden)
+    assert MEMORY_MARKER not in sent(hidden)
+    if not flags:
+        assert "calculator" in {tool.name for tool in hidden.requests[0].tools}
+    ok("agents", "run-due")
+    code, _, err = chat("\n/context\nFinished?\n", "--no-memory", *flags, provider=hidden)
+    assert code == EXIT_OK, err
+    assert "[HANDOFF] task" not in err and "looked up for the line" not in err
+    assert "HANDED-OFF RESULTS (untrusted)" not in sent(hidden)
+    assert "The result is 425." not in sent(hidden)
+    assert raw(db, "SELECT reported_at FROM assistant_handoffs") == [(None,)]
+    visible = ScriptedMockProvider([final("Finished."), final("Nothing else.")])
+    chat("Finished?\nAgain?\n", "--no-tools", provider=visible)
+    assert "The result is 425." in sent(visible, 0)
+    assert "HANDED-OFF RESULTS (untrusted)" not in sent(visible, 1)
+    assert raw(db, "SELECT reported_at IS NOT NULL FROM assistant_handoffs") == [(1,)]
 
 
 def test_the_answer_of_a_handed_off_task_is_reported_once_as_data(db):

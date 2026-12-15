@@ -210,10 +210,12 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     chat.add_argument(
         "--no-memory",
         action="store_true",
-        help="send only the recent turns that fit: no notes, no summaries, no retrieval, "
-        "and nothing is summarised",
+        help="send only recent turns, without notes, summaries, retrieval, task reports "
+        "or status. Leave reports pending and skip summarisation",
     )
-    chat.add_argument("--no-tools", action="store_true", help="without remember and hand_off")
+    chat.add_argument(
+        "--no-tools", action="store_true", help="disable all model tools, including plugins"
+    )
     chat.add_argument(
         "--deny-tool",
         action="append",
@@ -310,6 +312,8 @@ def run(
             return _targets(args, settings, out, err, stdin)
         chosen = chat_settings(args, settings)
         if args.action == "eval":
+            if args.no_tools and not args.list:
+                raise ConfigurationError("chat eval requires hand_off and cannot use --no-tools")
             return chat_eval.run(
                 args,
                 chosen,
@@ -882,6 +886,8 @@ class Conversation:
         if not self.tools:
             return set()
         names = set(CHAT_TOOLS) - self.denied
+        if not self.memory:
+            names.discard(REMEMBER_TOOL)
         # A plugin's tool of the same name is the plugin's: no chat tool
         # is built beside it.
         return {name for name in names if self.parts.registry.get(name) is None}
@@ -995,6 +1001,8 @@ class Conversation:
 
     def _registry(self) -> tuple[ToolRegistry, frozenset[str]]:
         registry = ToolRegistry()
+        if not self.tools:
+            return registry, frozenset()
         for name in self.parts.registry.names():
             tool = self.parts.registry.get(name)
             # --deny-tool takes any tool out of the turn: the model is not
@@ -1003,7 +1011,7 @@ class Conversation:
                 registry.register(tool)
         names = self._tool_names()
         built: list[Tool] = []
-        if REMEMBER_TOOL in names and self.memory:
+        if REMEMBER_TOOL in names:
             built.append(remember_tool(self._store_fact, clean=self._clean()))
         if HAND_OFF_TOOL in names:
             targets = self._targets()
@@ -1108,9 +1116,9 @@ class Conversation:
     ) -> tuple[ChatLayers, dict[str, str], tuple[tuple[str, int | None, int | None], ...]]:
         """The layers for a turn that sends ``line`` (None: no line is
         known yet, so nothing is retrieved)."""
-        reports, owners = self._reports(announce=announce)
         if not self.memory:
-            return ChatLayers(reports=reports, status=self._status()), owners, ()
+            return ChatLayers(), {}, ()
+        reports, owners = self._reports(announce=announce)
         pinned = tuple(
             MemoryItem("pinned", fact.id, f"pinned note, {fact.created_at:%Y-%m-%d}", fact.text)
             for fact in reversed(self.store.list_facts(self.scope))
@@ -1450,7 +1458,7 @@ class Conversation:
             )
             for chunk in request.knowledge:
                 self.say(f"    {chunk.ref}  {chunk.title}")
-        elif line is None or line:
+        elif self.memory and (line is None or line):
             self.say(
                 f"  project knowledge: looked up for the line when it is sent, at most "
                 f"{caps.retrieved // 2} characters"
@@ -1644,7 +1652,7 @@ def _converse(
         return EXIT_FAILED
     memory = not args.no_memory
     embedder = build_embedder(settings) if memory else None
-    parts = open_parts(settings, err, provider=provider)
+    parts = open_parts(settings, err, provider=provider, memory=memory, tools=not args.no_tools)
     store = open_assistant(settings)
     save = not args.no_save
     stored_sessions = sessions_cli.open_store(settings.database_path())
@@ -1688,6 +1696,8 @@ def _converse(
         pasted = ahead or (interactive and input_waiting(stdin))
         line = raw.strip()
         if not line:
+            if not memory:
+                continue
             # An empty line is enough to hear about handed-off work.
             reports, _owners = conversation._reports(announce=True)
             if reports:
