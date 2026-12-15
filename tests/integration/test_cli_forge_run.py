@@ -531,6 +531,10 @@ def test_a_stages_run_gets_the_file_tools_and_no_other(db, checkout, tmp_path, m
 
 # ================================================================ the checkout moved
 def test_legacy_stage_requires_a_new_assignment_and_approval(db, checkout, tmp_path, monkeypatch):
+    """ADR-0027. A stage that was queued before migration 25 names no
+    revision of its agent. Nothing stored says what a person approved, so
+    it is not run: the assignment fails with the refusal, and a new one
+    goes through both gates."""
     models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
     old = planned(tmp_path, checkout, models)
     approve_plan(old)
@@ -539,11 +543,19 @@ def test_legacy_stage_requires_a_new_assignment_and_approval(db, checkout, tmp_p
     raw(db, "ALTER TABLE forge_stages DROP COLUMN agent_revision")
     raw(db, "PRAGMA user_version = 24")
     code, summary, _err = run_due()
-    assert code == EXIT_EXECUTION_FAILED and summary["tasks"] == []
-    assert "fresh approval" in summary["problems"][0]
-    assert "coder" not in models.providers and files(checkout) == before
-    ((task,),) = raw(db, "SELECT task_id FROM forge_stages WHERE stage = 'working'")
-    ok("agents", "cancel", task)
+    assert code == EXIT_EXECUTION_FAILED
+    (entry,) = summary["tasks"]
+    assert (entry["status"], entry["error_code"]) == ("failed", "forge_agents_changed")
+    message = shown("agents", "task", entry["task"])["error_message"]
+    assert "before agent revisions were stored" in message
+    assert models.asked("coder") == [] and files(checkout) == before
+    assert status(old) == "failed"
+    assert refusals()[-1] == ("run", "agents_changed")
+    assert forge_trail()[-2:] == ["forge.refused", "forge.stage.failed"]
+    # Nothing is left waiting: the next round has no task and no problem.
+    code, summary, _err = run_due()
+    assert code == EXIT_OK and summary["tasks"] == [] and summary["problems"] == []
+    # A failed assignment holds its checkout until a person cancels it.
     ok("forge", "assign", "cancel", old)
     new = draft(tmp_path)
     approve(new)
@@ -556,6 +568,10 @@ def test_legacy_stage_requires_a_new_assignment_and_approval(db, checkout, tmp_p
 def test_changed_coder_requires_fresh_approval_without_blocking_other_work(
     db, checkout, tmp_path, monkeypatch
 ):
+    """ADR-0027, the defect of B02: a coder approved with one limit and
+    edited to another. Its stage is not run with the edit. The assignment
+    fails with a recorded reason, other work goes on, and the next round
+    is clean (nothing is refused again and again)."""
     models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
     assignment = planned(tmp_path, checkout, models)
     approve_plan(assignment)
@@ -567,11 +583,26 @@ def test_changed_coder_requires_fresh_approval_without_blocking_other_work(
     approve(good)
     code, summary, _err = run_due()
     assert code == EXIT_EXECUTION_FAILED
-    assert len(summary["problems"]) == 1
-    assert f"assignment {assignment} needs fresh approval" in summary["problems"][0]
+    failed = [entry for entry in summary["tasks"] if entry["status"] == "failed"]
+    (entry,) = failed
+    assert entry["agent"] == "coder" and entry["error_code"] == "forge_agents_changed"
+    message = shown("agents", "task", entry["task"])["error_message"]
+    assert "agent coder was changed after the working task" in message
+    assert "new assignment" in message
     assert models.asked("coder") == [] and files(checkout) == before
-    assert status(assignment) == "working"
+    assert status(assignment) == "failed"
+    assert ("run", "agents_changed") in refusals()
+    assert "forge.file.written" not in forge_trail()
     assert status(good) == "plan_ready"
+    code, summary, _err = run_due()
+    assert code == EXIT_OK and summary["tasks"] == [] and summary["problems"] == []
+    # A failed task that is put back in the queue by hand is not run either.
+    ((task,),) = raw(db, "SELECT task_id FROM forge_stages WHERE stage = 'working'")
+    ok("agents", "retry", task)
+    code, summary, _err = run_due()
+    (entry,) = summary["tasks"]
+    assert entry["status"] == "failed" and entry["error_code"].startswith("forge_")
+    assert models.asked("coder") == [] and files(checkout) == before
 
 
 def test_a_checkout_that_moved_starts_no_run_and_writes_nothing(
@@ -1036,11 +1067,16 @@ def test_disabled_coder_needs_fresh_approval_when_enabled(db, checkout, tmp_path
     code, summary, _err = run_due()
     assert summary["tasks"] == [] and models.asked("coder") == []
     assert status(assignment) == "working" and files(checkout) == before
+    # Enabled again it is another revision than the one the plan was
+    # approved for (ADR-0027): the task is refused, and the assignment
+    # fails with the reason.
     ok("agents", "enable", "coder", "--yes")
     code, summary, _err = run_due()
     assert code == EXIT_EXECUTION_FAILED
-    assert summary["tasks"] == [] and "fresh approval" in summary["problems"][0]
+    (entry,) = summary["tasks"]
+    assert (entry["status"], entry["error_code"]) == ("failed", "forge_agents_changed")
     assert models.asked("coder") == [] and files(checkout) == before
+    assert status(assignment) == "failed"
 
 
 def test_a_removed_repository_runs_nothing(db, checkout, tmp_path, monkeypatch):

@@ -525,23 +525,24 @@ def test_a_reviewer_switched_off_before_the_work_ends_is_never_queued(
     assert [t["agent"] for t in shown("agents", "tasks")["tasks"]].count("reviewer") == 0
 
 
-def test_a_reviewer_that_was_given_tools_meanwhile_still_reviews_with_none(
+def test_a_reviewer_that_was_given_tools_still_reviews_with_none(
     db,  # noqa: F811
     checkout,  # noqa: F811
     tmp_path,
     monkeypatch,
 ):
-    """The reviewer is updated between the queueing and the run: every
-    file tool, the write approved beforehand. A review is a check, and a
-    check has no tool whatever its agent may use (ADR-0021, section 17)."""
+    """The reviewer is given every file tool, the write approved
+    beforehand, before the work ends: it is the reviewer its stage is
+    queued for (ADR-0027). A review is a check, and a check has no tool
+    whatever its agent may use (ADR-0021, section 17)."""
     reviewer = Reviewing(ACCEPT)
     models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT, reviewer=reviewer)
     assignment = written(tmp_path, checkout)
-    assert run_due("--agent", "coder")[0] == EXIT_OK
     ok(
         "agents", "update", "reviewer", "--yes", "--approve", "repo_write",
         "--tool", "repo_read", "--tool", "repo_write", "--tool", "repo_list", "--tool", "calculator",
     )  # fmt: skip
+    assert run_due("--agent", "coder")[0] == EXIT_OK
     before = files(checkout)
     code, _summary, err = run_due()
     assert code == EXIT_OK, err
@@ -549,6 +550,42 @@ def test_a_reviewer_that_was_given_tools_meanwhile_still_reviews_with_none(
     assert list(request.tools) == []
     assert status(assignment) == "ready" and review_of(assignment)["shown_as"] == "accepted"
     assert files(checkout) == before
+
+
+def test_a_reviewer_that_was_changed_while_its_task_waited_does_not_review(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """ADR-0027. The reviewer is updated between the queueing and the
+    run: it is not the agent the review was queued for, so no model is
+    asked. A review that could not be made holds nothing back (ADR-0021,
+    decision 36): the change set is ready, with no verdict and the reason,
+    and a person decides at the push."""
+    reviewer = Reviewing(ACCEPT)
+    models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT, reviewer=reviewer)
+    assignment = written(tmp_path, checkout)
+    assert run_due("--agent", "coder")[0] == EXIT_OK
+    assert status(assignment) == "reviewing"
+    ok(
+        "agents", "update", "reviewer", "--yes", "--approve", "repo_write",
+        "--tool", "repo_read", "--tool", "repo_write", "--tool", "repo_list", "--tool", "calculator",
+    )  # fmt: skip
+    before = files(checkout)
+    code, summary, _err = run_due()
+    assert code == EXIT_EXECUTION_FAILED
+    (entry,) = summary["tasks"]
+    assert (entry["agent"], entry["status"]) == ("reviewer", "failed")
+    assert entry["error_code"] == "forge_agents_changed"
+    assert models.asked("reviewer") == [] and files(checkout) == before
+    assert status(assignment) == "ready"
+    review = review_of(assignment)
+    assert (review["shown_as"], review["why_none"]) == ("none", "run_refused")
+    assert "the reviewer's task was not run" in verdict_line(assignment)
+    # Nothing is left to refuse again.
+    code, summary, _err = run_due()
+    assert code == EXIT_OK and summary["tasks"] == [] and summary["problems"] == []
 
 
 def test_a_reviewer_that_asks_for_a_tool_gets_none(db, checkout, tmp_path, monkeypatch):  # noqa: F811

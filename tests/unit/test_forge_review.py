@@ -402,13 +402,15 @@ def test_a_reviewer_switched_off_while_its_task_waits_ends_the_review(db, checko
 
 
 def test_queued_review_is_bound_to_the_original_reviewer_revision(db, checkout):
-    _store, assignment_id, task = reviewing(db, checkout)
+    store, _assignment_id, task = reviewing(db, checkout)
+    queue = SQLiteAgentStore(db)
+    queued_for = queue.get_agent(FORGE_SCOPE, "reviewer").revision
+    assert store.stage_revision(FORGE_SCOPE, task) == queued_for
     switch(db, "disabled")
     switch(db, "enabled")
-    queue = SQLiteAgentStore(db)
     revision = queue.get_agent(FORGE_SCOPE, "reviewer").revision
-    assert queue.blocked_assignment(FORGE_SCOPE, task, revision) == assignment_id
-    assert queue.claim(FORGE_SCOPE, task, worker="w", agent_revision=revision) is None
+    assert revision != queued_for
+    assert store.stage_revision(FORGE_SCOPE, task) == queued_for
 
 
 def test_a_running_review_is_waited_for(db, checkout):

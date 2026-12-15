@@ -281,8 +281,7 @@ def test_a_fix_round_follows_a_failure_that_was_read_and_shown(db, checkout):  #
     working, round_ = fix(store, assignment_id)
     revision = queue.get_agent(FORGE_SCOPE, "coder").revision
     assert revision != coder.revision
-    assert queue.blocked_assignment(FORGE_SCOPE, round_.task_id, revision) is None
-    assert queue.blocked_assignment(FORGE_SCOPE, round_.task_id, coder.revision) == assignment_id
+    assert store.stage_revision(FORGE_SCOPE, round_.task_id) == revision
     assert working.status == "working"
     assert (round_.round, round_.parent_commit, round_.pull_number) == (1, COMMIT_MADE, 7)
     assert round_.failure_sha256 == content_hash(FAILURE) and round_.pushed_commit == ""

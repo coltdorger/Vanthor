@@ -494,6 +494,29 @@ def prepare(
             "stage_closed",
             f"{what} is {now}, not {stage}: its {stage} task is not run (any more)",
         )
+    # ADR-0027. The stage is run by the agent a person was shown, at the
+    # revision Forge stored in the write that queued this task, or not at
+    # all. Compared with the agent of the claim, which is the agent this
+    # run is built from: an edit after the claim changes neither. A stage
+    # from before the revision was stored (``""``) names no agent anybody
+    # approved, and is not run either. The assignment fails with the
+    # refusal (a review ends without a verdict), so nothing waits in the
+    # queue for an approval that can't be given in place.
+    try:
+        bound = store.stage_revision(scope, task.id)
+    except StorageError as exc:
+        raise refused("invalid", exc.message) from exc
+    if not bound or bound != claim.agent.revision:
+        why = (
+            f"agent {claim.agent.id} was changed after the {stage} task of {what} was queued"
+            if bound
+            else f"the {stage} task of {what} was queued before agent revisions were stored"
+        )
+        raise refused(
+            "agents_changed",
+            f"{why}, and a person approved another state of it: the task was not run. "
+            "Create and approve a new assignment",
+        )
     if repo is None or repo.status != "registered":
         raise refused(
             "repo_removed",

@@ -6,6 +6,20 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed (Phase 1 review)
+
+- **R1.** The agent revision of a Forge stage is now checked by Forge when
+  the stage's run is prepared, and no longer by the task queue. A stage
+  whose agent changed after queueing (or that was queued before schema 25)
+  is refused with `forge_agents_changed`: a planning or working assignment
+  fails with a recorded reason, and a review ends without a verdict. Nothing
+  stays queued, so `agents run-due` no longer reports the same blocked task
+  on every round. `agents retry` accepts such a task again and the run
+  refuses it. See the amendment in
+  [ADR-0027](docs/decisions/0027-forge-stage-revisions.md).
+- **R12.** `forge push` compares the four-eyes rule before it looks at an
+  interrupted write, so an account the rule turns away is told only that.
+
 ### Security (Phase 1, B06)
 
 - Workers omit all plugin code. Trusted plugins require an interactive foreground
@@ -38,7 +52,8 @@ All notable changes to VANTHOR are documented here. The format follows
 ### Fixed (Phase 1, B02)
 
 - Forge records the agent revision on each queued stage. A changed or missing
-  revision blocks claims and retries. Stop workers before upgrading to schema
+  revision stops the stage from running (see "Phase 1 review" above for where
+  the check is made). Stop workers before upgrading to schema
   25. Older queued stages need [fresh approval](docs/runbooks/forge-with-claude-code.md#fresh-approval-for-a-blocked-stage).
 
 ### Fixed (Phase 1, B01)

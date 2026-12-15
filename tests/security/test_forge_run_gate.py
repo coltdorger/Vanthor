@@ -931,20 +931,12 @@ def test_a_stage_moves_only_in_the_store_and_never_inside_the_queues_writes():
     a worker's report ends a task, and what that means for an assignment
     is read from the stored row afterwards, by the forge store."""
     agents_tree = ast.parse((SRC / "memory" / "sqlite_agents.py").read_text(encoding="utf-8"))
-    # ADR-0027 permits one scoped read for the revision check. The queue
-    # still cannot move a stage or read plans, reviews or assignments.
-    references = [
-        node.value
-        for node in ast.walk(agents_tree)
-        if isinstance(node, ast.Constant)
-        and isinstance(node.value, str)
-        and node.value != ast.get_docstring(agents_tree)
-        and "forge_" in node.value.lower()
-    ]
-    assert references == [
-        "SELECT assignment_id FROM forge_stages "
-        "WHERE user_id = ? AND workspace_id = ? AND task_id = ?"
-    ]
+    for node in ast.walk(agents_tree):
+        # No statement of the queue names a table of Forge (a comment may).
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if ast.get_docstring(agents_tree) == node.value:
+                continue
+            assert "forge_" not in node.value, node.value[:60]
     function = next(
         node
         for node in ast.parse(inspect.getsource(forge_run)).body

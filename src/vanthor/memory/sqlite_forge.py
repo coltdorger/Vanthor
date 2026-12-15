@@ -205,6 +205,7 @@ from vanthor.memory.sqlite_agents import (
     FORGE_VERSION,
     PUSH_VERSION,
     REVIEWS_VERSION,
+    STAGE_REVISION_VERSION,
     STAGES_VERSION,
     _get_agent,
     _get_task,
@@ -406,6 +407,12 @@ _SQL_GET_STAGE = (
 # about a task it claimed: nothing else leads from a task to an assignment.
 _SQL_STAGE_OF_TASK = (
     "SELECT CAST(assignment_id AS BLOB), CAST(stage AS BLOB) FROM forge_stages "
+    "WHERE user_id = ? AND workspace_id = ? AND task_id = ?"
+)
+# The revision of its agent a stage's task was queued for (ADR-0027): what
+# the run of that task is compared with before anything of it starts.
+_SQL_STAGE_REVISION = (
+    "SELECT CAST(agent_revision AS BLOB) FROM forge_stages "
     "WHERE user_id = ? AND workspace_id = ? AND task_id = ?"
 )
 # The one statement that makes a stage: with the task queued for it.
@@ -2735,6 +2742,32 @@ class SQLiteForgeStore:
         if _ASSIGNMENT_ID.fullmatch(assignment_id) is None or stage not in STAGE_ROLE:
             raise StorageError(f"the stored stage of task {task_id} is not valid and can't be used")
         return assignment_id, stage  # type: ignore[return-value]  # checked above
+
+    def stage_revision(self, scope: Scope, task_id: str) -> str | None:
+        """The revision of its agent that the stage of ``task_id`` was
+        queued for (ADR-0027), or None for a task that is no stage's (any
+        more). ``""`` for a stage that was queued before migration 25:
+        nothing stored says which agent a person approved for it, and a
+        current agent record can't prove it afterwards, so the answer is
+        "none", and such a stage is not run.
+
+        Forge wrote the value in the write that queued the task, and a fix
+        round replaces task and value together: for one task it never
+        changes. So a run compares it once, with the agent its claim was
+        granted for, and needs no lock for that."""
+        with self._database.transaction(write=False) as connection:
+            version = readable_version(self._database, connection)
+            if version < STAGES_VERSION:
+                return None
+            if version < STAGE_REVISION_VERSION:
+                row = connection.execute(
+                    _SQL_STAGE_OF_TASK, (scope.user_id, scope.workspace_id, task_id)
+                ).fetchone()
+                return None if row is None else ""
+            row = connection.execute(
+                _SQL_STAGE_REVISION, (scope.user_id, scope.workspace_id, task_id)
+            ).fetchone()
+        return None if row is None else _shown(row[0])
 
     def open_stages(self, scope: Scope) -> tuple[str, ...]:
         """The assignments of ``scope`` whose stage's task is still open

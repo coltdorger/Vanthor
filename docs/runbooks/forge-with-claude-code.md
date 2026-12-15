@@ -2,15 +2,20 @@
 
 ## Fresh approval for a blocked stage
 
-Stop workers before upgrading to schema 25. If `agents run-due` reports
-that a task needs fresh approval, record the task and assignment IDs from
-the message. This happens for stages queued before migration 25 and when
-the agent changes after queueing. See [ADR-0027](../decisions/0027-forge-stage-revisions.md).
+Stop workers before upgrading to schema 25. A stage runs only at the agent
+revision Forge stored when it queued the task. A stage queued before
+migration 25, or one whose agent was changed after queueing (any edit,
+or disabling and enabling it), is refused when a worker claims it. See
+[ADR-0027](../decisions/0027-forge-stage-revisions.md).
 
-1. Inspect the old assignment and checkout. Preserve any work already
-   present, especially if a review or fix round was waiting.
-2. Run `vanthor agents cancel TASK_ID` for the queued task, then
-   `vanthor forge assign cancel ASSIGNMENT_ID` to release the checkout.
+What you see: `agents run-due` reports the task as failed with
+`forge_agents_changed`, and `vanthor forge show ASSIGNMENT_ID` shows the
+assignment as `failed`. A refused review is different: the assignment
+becomes `ready` with no verdict, and you decide at the push gate.
+
+1. Inspect the failed assignment and its checkout. Preserve any work already
+   present, especially if a fix round was waiting.
+2. Run `vanthor forge assign cancel ASSIGNMENT_ID` to release the checkout.
 3. Review the agent configuration and the checkout base. Create a new
    assignment and approve the requirement and resulting plan through the
    usual gates. Retrying the original task cannot renew approval.
