@@ -6,6 +6,20 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed (Phase 1 review, recovery)
+
+- **R2.** Recovery of an interrupted Forge write no longer needs the
+  sandbox mark, so a mark cleared while a batch was pending does not leave
+  an assignment that can be neither recovered nor cancelled. New:
+  `vanthor forge changes ID --abandon` ends a batch that recovery can't
+  resolve, after a yes at a terminal. It fails the assignment, records
+  `forge.batch.abandoned`, and reads and changes no file.
+- **R4.** `forge changes ID --reconcile` (and `--abandon`) now need the
+  `decide` permission, like `forge assign cancel`. The plain listing still
+  needs `read`. A batch that recovery resolves leaves a
+  `forge.batch.reconciled` record with the account that ran it.
+  See the amendment in [ADR-0029](docs/decisions/0029-forge-write-recovery.md).
+
 ### Fixed (Phase 1 review)
 
 - **R1.** The agent revision of a Forge stage is now checked by Forge when

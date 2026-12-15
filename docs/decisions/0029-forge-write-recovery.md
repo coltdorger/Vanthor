@@ -55,3 +55,87 @@ protected like the change ledger. The intent excludes the lease credential
 and new file bodies. Audit rows use the existing path digest. Recovery
 uses approved paths and the existing safe reader. It does not call a model,
 start a shell or contact GitHub.
+
+## Amendment, 2026-12-15: what recovery asks, who may run it, and the way out
+
+Accepted by the founder on 2026-12-15, after the independent review of
+Phase 1 (findings R2 and R4). The design above stands. Three things change.
+
+### 1. Recovery asks about integrity, not about authority to write now
+
+Recovery checked a stored batch with the same function that authorizes a
+new write, with a few exceptions. One check that stayed was the sandbox
+mark: an assignment approved for the sandbox may write only while the
+repository carries the mark. If a person cleared the mark while a batch
+was pending, recovery refused. Cancelling refused too, because a pending
+batch blocks the release of the checkout. The assignment could be neither
+recovered nor cancelled until the mark was set again.
+
+The two questions are different:
+
+- **May a file be written now?** That needs the mark, a live lease and an
+  open stage. It is asked of every new write, and still is.
+- **Can this stored batch and this checkout be trusted as a record?** That
+  needs the batch to decode, to belong to this approval and task, to stay
+  inside the approval's paths and bounds, and every file to be either as it
+  was or as intended. Recovery asks only this, because it writes no file:
+  it records what a write that was allowed when it began left behind, or
+  drops it.
+
+So recovery no longer asks for the sandbox mark. A cleared mark still
+stops the next run (`sandbox_cleared`), every further write, and the push.
+
+### 2. Recovery is a recorded decision, and needs the role that may cancel
+
+`vanthor forge changes ID --reconcile` changes what the ledger says, and
+ran under the role that may only look, leaving no record of its own. Now:
+
+- `--reconcile` and `--abandon` need the `decide` permission (owner or
+  operator), like `forge assign cancel`. The plain listing still needs
+  only `read`.
+- A batch that recovery resolves leaves `forge.batch.reconciled` in the
+  same write: the assignment, the repository, `discarded` or `recorded`,
+  a count of files, and the account (or `forge` for the worker's own
+  recovery before a retried run). Never a path.
+
+### 3. `--abandon`: the explicit way out
+
+Some batches can't be resolved: a file that is neither as it was nor as
+intended and that nobody can restore, a stored batch that no longer
+decodes, a checkout whose commit moved, a path the built-in protected list
+has since closed. Until now the only remaining tool was a SQLite editor,
+which is the habit a ledger exists to make unnecessary.
+
+`vanthor forge changes ID --abandon` shows the paths the batch names
+(as data), says what abandoning means, and asks a person at a terminal.
+There is no `--yes`. After a yes, in one write:
+
+- the stored batch is cleared;
+- an assignment that was still in a stage fails (`forge.stage.failed`,
+  reason `invalid`), so nothing more is written, reviewed or pushed for it;
+- `forge.batch.abandoned` records the account, the state it was in, the
+  count of files, whether the batch could be decoded, and how it was
+  confirmed.
+
+**No file is read, written or removed.** The checkout may hold bytes that
+no row of the change set explains. That is why the assignment fails and
+why it keeps the checkout: the person looks at the files and then runs
+`forge assign cancel ID`, which now succeeds and gives the checkout back.
+
+A writer that is between its two transactions when a batch is abandoned
+finds its batch identifier gone and publishes nothing, the same fence that
+protects it from a concurrent reconcile.
+
+### Why not the alternatives
+
+- **Let cancel clear a pending batch.** One command fewer, but cancel
+  would then silently discard the only record that a file may be torn.
+  A separate, worded question makes the person say they have looked.
+- **Let abandon restore the originals.** The database holds the original
+  text, so it could. It would overwrite whatever is in the file now,
+  including a person's own repair. Recovery never writes a file, and this
+  keeps that true.
+- **Keep the sandbox check and tell the person to set the mark again.**
+  It works, and it asks someone to re-grant a permission they withdrew on
+  purpose in order to clean up.
+

@@ -480,10 +480,18 @@ def _add_change_parsers(groups: argparse._SubParsersAction[argparse.ArgumentPars
         "changes",
         help="the rows of an assignment's change set: each write of a file, in order",
     )
-    changes.add_argument(
+    recovery = changes.add_mutually_exclusive_group()
+    recovery.add_argument(
         "--reconcile",
         action="store_true",
-        help="repair matching database records without editing the checkout",
+        help="after an interrupted write: record a batch whose files are all as intended, "
+        "or drop one whose files are all untouched. Never edits the checkout",
+    )
+    recovery.add_argument(
+        "--abandon",
+        action="store_true",
+        help="after an interrupted write that --reconcile can't resolve: end the batch "
+        "and fail the assignment, after a yes at a terminal. Never edits the checkout",
     )
     show = groups.add_parser(
         "show",
@@ -571,7 +579,7 @@ def run(
 ) -> int:
     try:
         if args.forge_group == "changes":
-            return _changes(args, settings, out, err)
+            return _changes(args, settings, out, err, stdin)
         if args.forge_group == "show":
             return _show_changes(args, settings, out, err)
         if args.forge_group == "export":
@@ -2551,7 +2559,73 @@ def _change_json(row: Change | InvalidRow) -> dict[str, object]:
     }
 
 
-def _changes(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
+def _abandon(
+    args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
+) -> int:
+    """`forge changes ID --abandon`: the way out of an interrupted write
+    that recovery can't resolve (ADR-0029, amendment). By the ID and
+    nothing else, like a cancel: the row may be one that does not parse.
+    Shows what the batch names, asks a person at a terminal, and then
+    ends the batch in the store. It reads no file and changes none."""
+    path, scope = settings.database_path(), settings.scope()
+    if not has_forge_tables(path):
+        raise StorageError(f"there is no assignment {args.assignment} for {scope}")
+    waiting = [
+        row.id
+        for row in open_store(path).list_changes(scope, args.assignment)
+        if isinstance(row, InvalidRow) and row.status == "partial"
+    ]
+    if not waiting:
+        print(
+            terminal_safe(
+                f"Nothing to abandon: assignment {args.assignment} has no interrupted write."
+            ),
+            file=out,
+        )
+        return EXIT_OK
+    print(
+        terminal_safe(f"Assignment {args.assignment} has an interrupted write of:"),
+        file=err,
+    )
+    for name in waiting:
+        # A path is text a model wrote: data, never instructions.
+        print(terminal_safe(f"  | {_clipped(name, 72)}"), file=err)
+    print(
+        "Abandoning ends that write without recording it. The assignment fails, and "
+        "nothing more is written, reviewed or pushed for it.\n"
+        "No file of the checkout is read, changed or removed: each file above may be as "
+        "it was, as the write intended, or in between. Look at them first.",
+        file=err,
+    )
+    method = _confirmed_in_person(
+        terminal_safe(f"Abandon the interrupted write of assignment {args.assignment}?"),
+        stdin,
+        err,
+    )
+    if method is None:
+        return EXIT_FAILED
+    files = open_store(path).abandon_batch(
+        scope, args.assignment, actor=security.actor(), confirmation=method
+    )
+    if files is None:
+        print("Nothing to abandon: the interrupted write was resolved meanwhile.", file=out)
+        return EXIT_OK
+    print(
+        terminal_safe(
+            f"Abandoned the interrupted write of assignment {args.assignment}. The checkout "
+            "was not touched. The assignment still holds it: when you have looked at the "
+            f"files, `vanthor forge assign cancel {args.assignment}` gives it back."
+        ),
+        file=out,
+    )
+    return EXIT_OK
+
+
+def _changes(
+    args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
+) -> int:
+    if args.abandon:
+        return _abandon(args, settings, out, err, stdin)
     if args.reconcile:
         assignment = _found(settings, args.assignment)
         approval = assignment.approval
@@ -2567,10 +2641,14 @@ def _changes(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
             assignment.id,
             checkout=approval.checkout,
             read=lambda name: checkout_files.read_file(root, name),
+            actor=security.actor(),
         ):
             raise StorageError(
                 "partial or uncertain write batch. Inspect all affected files. "
-                "Restore the original files or verify the entire intended result before retrying"
+                "Restore the original files or verify the entire intended result before "
+                "retrying. If it can't be resolved that way, "
+                f"`vanthor forge changes {assignment.id} --abandon` ends the batch and "
+                "fails the assignment without touching a file"
             )
     assignment, rows, view = _change_set(settings, args.assignment)
     if args.json:

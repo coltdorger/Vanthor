@@ -104,6 +104,8 @@ from vanthor.memory.audit import (
     FORGE_ASSIGNMENT_CANCELLED,
     FORGE_ASSIGNMENT_CREATED,
     FORGE_BASE_CHECKED,
+    FORGE_BATCH_ABANDONED,
+    FORGE_BATCH_RECONCILED,
     FORGE_CHECKS_READ,
     FORGE_CODER_ENDED,
     FORGE_CODER_STARTED,
@@ -4135,12 +4137,22 @@ class SQLiteForgeStore:
         *,
         checkout: str,
         read: Callable[[str], bytes | None],
+        actor: str = FORGE_ACTOR,
     ) -> bool:
         """Resolve an interruption without ever publishing checkout bytes.
 
         Recover facts even after loss of the writer lease. All untouched
         means discard, all published means commit exactly once. Otherwise
         keep the entire intent and require inspection.
+
+        What it asks is whether the stored batch and the checkout can be
+        trusted as a record (the batch decodes, belongs to this approval
+        and task, stays inside the approval's paths and bounds, and every
+        file is either as it was or as intended). It does not ask whether
+        a write would be allowed now: it makes none. A batch it resolves
+        leaves ``forge.batch.reconciled`` with ``actor``, in the same
+        write. One it can't resolve is left as it is: a person inspects
+        the files, and :meth:`abandon_batch` is the way out.
         """
         key = (scope.user_id, scope.workspace_id, assignment_id)
         with self._database.transaction(write=True) as connection:
@@ -4152,7 +4164,8 @@ class SQLiteForgeStore:
                 self._preview(connection, scope, assignment_id, writes, recovering=True)
                 if any(item.checkout != checkout for item in writes):
                     return False
-                approval = _existing(connection, scope, assignment_id).approval
+                assignment = _existing(connection, scope, assignment_id)
+                approval = assignment.approval
                 if approval is None:
                     return False
                 # Include prior writes on other paths. A batch cannot make
@@ -4173,12 +4186,108 @@ class SQLiteForgeStore:
                     return False
             except (FileRefused, OSError, ValueError, TypeError):
                 return False
+            now = self._clock()
             if published:
-                now = self._clock()
                 for item in writes:
                     self._write(connection, scope, assignment_id, item, now, recovering=True)
             connection.execute(_SQL_END_INTENT, key)
+            append_record(
+                connection,
+                scope,
+                AuditEntry(
+                    type=FORGE_BATCH_RECONCILED,
+                    actor=actor,
+                    data={
+                        "assignment": assignment_id,
+                        "repo": assignment.repo,
+                        "outcome": "recorded" if published else "discarded",
+                        "files": len(writes),
+                    },
+                ),
+                now,
+            )
             return True
+
+    def abandon_batch(
+        self, scope: Scope, assignment_id: str, *, actor: str, confirmation: str
+    ) -> int | None:
+        """End an interrupted write batch that :meth:`reconcile` can't
+        resolve, with its record, in one write (ADR-0029, amendment).
+        Returns how many files the batch named (0 for one that can't be
+        decoded), or None when no batch is pending. Raises
+        :class:`StorageError` when there is no such assignment.
+
+        **No file is read, written or removed.** The stored batch is
+        cleared, and an assignment that was still in a stage fails: its
+        checkout may now hold bytes no row of the change set explains, so
+        nothing more is written, reviewed or pushed for it. What is left
+        for a person is to look at the checkout and cancel the assignment,
+        which gives the checkout back.
+
+        A decision, not a repair: only the command line calls this, after
+        a person at a terminal said yes. A writer that is between its two
+        transactions when this runs finds its batch gone and writes
+        nothing (the same fence as for :meth:`reconcile`)."""
+        key = (scope.user_id, scope.workspace_id, assignment_id)
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            state = connection.execute(_SQL_ASSIGNMENT_STATE, key).fetchone()
+            if state is None:
+                raise StorageError(f"there is no assignment {assignment_id} for {scope}")
+            if readable_version(self._database, connection) < _INTENT_VERSION:
+                return None
+            row = connection.execute(_SQL_INTENT, key).fetchone()
+            if row is None:
+                return None
+            try:
+                files, decoded = len(_decode_batch(row[1])), True
+            except (ValueError, TypeError):
+                files, decoded = 0, False
+            before, repo = _shown(state[0]), _shown(state[1])
+            failed = (
+                before in STAGE_ROLE and connection.execute(_SQL_STAGE_FAILED, key).rowcount == 1
+            )
+            if (
+                failed
+                and before == "reviewing"
+                and readable_version(self._database, connection) >= REVIEWS_VERSION
+            ):
+                _end_review(self._database, connection, scope, assignment_id, "invalid", "", now)
+            connection.execute(_SQL_END_INTENT, key)
+            named = {
+                "assignment": (
+                    assignment_id if _ASSIGNMENT_ID.fullmatch(assignment_id) else "(not an id)"
+                ),
+                "repo": repo if _NAME.fullmatch(repo) else "(not a name)",
+            }
+            append_record(
+                connection,
+                scope,
+                AuditEntry(
+                    type=FORGE_BATCH_ABANDONED,
+                    actor=actor,
+                    data={
+                        **named,
+                        "was": before if before in _STATES else "(not a status)",
+                        "files": files,
+                        "decoded": decoded,
+                        "confirmation": confirmation,
+                    },
+                ),
+                now,
+            )
+            if failed:
+                append_record(
+                    connection,
+                    scope,
+                    AuditEntry(
+                        type=FORGE_STAGE_FAILED,
+                        actor=FORGE_ACTOR,
+                        data={**named, "stage": before, "reason": "invalid"},
+                    ),
+                    now,
+                )
+            return files
 
     def _write(
         self,
@@ -4204,10 +4313,18 @@ class SQLiteForgeStore:
             )
         if write.checkout != approval.checkout:
             raise FileRefused("state", f"{what} was approved for another checkout")
-        if approval.sandbox:
+        if approval.sandbox and not recovering:
             # Decision 98, as `why_not_open` asks it for a read: asked only
             # for an assignment approved as the sandbox's, so that nothing
             # changes for any other.
+            #
+            # Not asked by recovery (ADR-0029, amendment). The mark is
+            # permission to go on writing, and recovery writes no file: it
+            # records what a write that was allowed when it began left
+            # behind, or drops it. A mark cleared meanwhile still stops the
+            # next run and the push. Asking here made a cleared mark the
+            # one state in which an interrupted batch could be neither
+            # recovered nor cancelled.
             try:
                 repo = _get_repo(connection, scope, assignment.repo)
             except StorageError as exc:

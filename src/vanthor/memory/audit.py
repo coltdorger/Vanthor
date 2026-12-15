@@ -162,6 +162,15 @@ FORGE_REFUSED = "forge.refused"
 # reason, never the path.
 FORGE_FILE_WRITTEN = "forge.file.written"
 FORGE_PATCH_EXPORTED = "forge.patch.exported"
+# Phase 1 (ADR-0029 and its amendment): what became of an interrupted write
+# batch. ``forge.batch.reconciled``: recovery found every file of the batch
+# untouched (``discarded``) or every file as intended (``recorded``, with a
+# ``forge.file.written`` record each in the same write), and cleared it.
+# ``forge.batch.abandoned``: a person, asked at a terminal, ended a batch
+# recovery could not resolve. No file was touched by either. Both name the
+# assignment and a count of files, never a path.
+FORGE_BATCH_RECONCILED = "forge.batch.reconciled"
+FORGE_BATCH_ABANDONED = "forge.batch.abandoned"
 # v0.7 slice 3: the dry run. A stage's task is queued by the write that
 # approves (the requirement's approval names it, and ``forge.plan.approved``
 # does for the coder's). What the harness then works out from the stored row

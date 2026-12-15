@@ -144,7 +144,10 @@ NEEDS: Final[dict[tuple[str, ...], Need]] = {
     ("forge", "assign", "list"): "read",
     ("forge", "assign", "show"): "read",
     ("forge", "plan", "show"): "read",
-    ("forge", "changes"): "read",
+    # With --reconcile or --abandon it decides what becomes of an
+    # interrupted write (ADR-0029, amendment): what cancelling an assignment
+    # needs. The plain form only looks: :func:`needed`.
+    ("forge", "changes"): "decide",
     ("forge", "show"): "read",
     ("forge", "export"): "read",
     ("chat", "allowed"): "read",
@@ -238,6 +241,10 @@ def needed(args: argparse.Namespace) -> Need:
         return "read"  # without --apply it counts and removes nothing
     if command == ("stop",) and getattr(args, "status", False):
         return "read"
+    if command == ("forge", "changes") and not (
+        getattr(args, "reconcile", False) or getattr(args, "abandon", False)
+    ):
+        return "read"  # without --reconcile or --abandon it lists and changes nothing
     if command == ("policy", "providers") and getattr(args, "mode", "") == "show":
         return "read"
     if command == ("audit", "verify") and getattr(args, "file", None):

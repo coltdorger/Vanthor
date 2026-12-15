@@ -799,7 +799,22 @@ def test_the_four_gates_take_a_yes_only_from_a_person_at_a_terminal():
             for call in ast.walk(node)
         )
     }
-    assert asks == {*GATES, "_repo_sandbox"}
+    # And, since the Phase 1 review (ADR-0029, amendment), the command that
+    # ends an interrupted write recovery can't resolve: a decision about a
+    # checkout only a person can have looked at.
+    assert asks == {*GATES, "_repo_sandbox", "_abandon"}
+    abandoning = functions["_abandon"]
+    called = [
+        node.func.id
+        for node in ast.walk(abandoning)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    ]
+    assert called.count("_confirmed_in_person") == 1
+    assert "_confirmed" not in called and "confirm" not in called
+    # It has no --yes to refuse: nothing of the command line is its answer,
+    # and what the store records is what the question returned.
+    assert "args.yes" not in ast.unparse(abandoning)
+    assert "confirmation=method" in ast.unparse(abandoning)
     marking = functions["_repo_sandbox"]
     first = next(
         statement

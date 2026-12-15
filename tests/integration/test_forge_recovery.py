@@ -9,10 +9,22 @@ from contextlib import closing
 
 import pytest
 
-from tests.forge_helpers import FORGE_SCOPE, Calls, approved_assignment, lease_of, make_checkout
+from tests.forge_helpers import (
+    FORGE_ACTOR,
+    FORGE_SCOPE,
+    Calls,
+    approve_draft,
+    approved_assignment,
+    lease_of,
+    make_checkout,
+    to_working,
+)
+from vanthor.core.errors import StorageError
 from vanthor.forge import files
 from vanthor.forge.changeset import assemble
-from vanthor.memory.forge import ABSENT
+from vanthor.memory import SQLiteSecurityStore
+from vanthor.memory.forge import ABSENT, PendingWrite
+from vanthor.memory.knowledge import content_hash
 from vanthor.memory.sqlite_forge import SQLiteForgeStore
 
 # Exit the process inside the real write. No finally block, Python exception
@@ -109,3 +121,83 @@ def test_interrupted_second_write_cannot_look_like_a_complete_first_write(tmp_pa
         assert connection.execute(
             "SELECT count(*) FROM audit_log WHERE type = 'forge.file.written'"
         ).fetchone() == (view.writes,)
+
+
+def _mark(store: SQLiteForgeStore, sandbox: bool) -> None:
+    store.mark_sandbox(
+        FORGE_SCOPE,
+        "sandbox",
+        sandbox=sandbox,
+        actor=FORGE_ACTOR,
+        confirmation="interactive",
+        expected_revision=store.get_repo(FORGE_SCOPE, "sandbox").revision,
+    )
+
+
+@pytest.mark.parametrize("published", [False, True], ids=["untouched", "published"])
+def test_recovery_does_not_need_the_sandbox_mark_a_person_cleared(tmp_path, published):
+    """R2 of the Phase 1 review. An assignment approved for the sandbox,
+    a write interrupted, and then the mark cleared. Recovery writes no
+    file, so the cleared mark does not stop it: the batch is dropped or
+    recorded, and the assignment can be cancelled. (Before, recovery and
+    cancel both refused until the mark was set again.) The cleared mark
+    still stops every further write."""
+    root = make_checkout((tmp_path / "repo").resolve())
+    db = tmp_path / "data" / "vanthor.db"
+    store, draft = approved_assignment(db, root, approve=False)
+    _mark(store, True)
+    assignment = to_working(
+        db, store, approve_draft(db, store, draft, start=True, sandbox_shown=True)
+    )
+    assert assignment.approval.sandbox
+    calls = Calls(store, assignment)
+    text = "a = 1"
+
+    def interrupted() -> None:
+        if published:
+            (root / "src").mkdir(exist_ok=True)
+            (root / "src" / "a.py").write_bytes(text.encode())
+        raise KeyboardInterrupt
+
+    write = PendingWrite(
+        checkout=str(root),
+        path="src/a.py",
+        before_sha256=ABSENT,
+        before_text=None,
+        after_sha256=content_hash(text),
+        after_bytes=len(text),
+        task_id=calls.task_id,
+        execution_id="exec-1",
+        lease_token=lease_of(db, calls.task_id),
+    )
+
+    def read(name: str) -> bytes | None:
+        return files.read_file(root, name)
+
+    with pytest.raises(KeyboardInterrupt):
+        store.record_write(FORGE_SCOPE, assignment.id, write, apply=interrupted, read=read)
+    _mark(store, False)
+    with pytest.raises(StorageError, match="--reconcile"):
+        store.cancel(FORGE_SCOPE, assignment.id, actor=FORGE_ACTOR)
+    assert store.reconcile(
+        FORGE_SCOPE, assignment.id, checkout=str(root), read=read, actor="os:colt"
+    )
+    rows = store.list_changes(FORGE_SCOPE, assignment.id)
+    assert [row.path for row in rows] == (["src/a.py"] if published else [])
+    assert (root / "src" / "a.py").exists() is published
+    (record,) = SQLiteSecurityStore(db).list_records(
+        FORGE_SCOPE, limit=10, type_prefix="forge.batch."
+    )
+    assert (record.type, record.actor) == ("forge.batch.reconciled", "os:colt")
+    assert record.data["outcome"] == ("recorded" if published else "discarded")
+    # The cleared mark still stops the next write of the same run.
+    again = store.record_write(
+        FORGE_SCOPE,
+        assignment.id,
+        write.model_copy(update={"path": "src/b.py"}),
+        apply=lambda: pytest.fail("nothing is written for a sandbox whose mark was cleared"),
+        read=read,
+    )
+    assert not again.accepted and again.reason == "state"
+    assert store.cancel(FORGE_SCOPE, assignment.id, actor=FORGE_ACTOR)
+    assert SQLiteSecurityStore(db).verify(FORGE_SCOPE).ok

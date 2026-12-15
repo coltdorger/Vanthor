@@ -26,6 +26,7 @@ from tests.forge_helpers import (
     approved_assignment,
     make_checkout,
 )
+from tests.plugin_helpers import Tty
 from vanthor.cli import forge as forge_cli
 from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK, EXIT_USAGE, main
 from vanthor.forge.diff import file_diff
@@ -34,6 +35,7 @@ from vanthor.memory.audit import FORGE_PATCH_EXPORTED
 from vanthor.memory.forge import ABSENT
 from vanthor.memory.knowledge import content_hash
 from vanthor.memory.sqlite import LATEST_VERSION, MIGRATIONS
+from vanthor.memory.sqlite_forge import SQLiteForgeStore
 from vanthor.security.secrets import RESERVED_VARIABLES
 
 CALC = "def sub(a, b):\n    return a - b\n"
@@ -52,6 +54,13 @@ def ok(*argv: str) -> str:
     code, out, err = cli(*argv)
     assert code == EXIT_OK, err
     return out
+
+
+def in_person(*argv: str, answer: str = "y\n"):
+    """The command on a terminal, with a person typing ``answer``."""
+    out, err = io.StringIO(), Tty()
+    code = main(list(argv), stdout=out, stderr=err, stdin=Tty(answer))
+    return code, out.getvalue(), err.getvalue()
 
 
 @pytest.fixture(autouse=True)
@@ -511,3 +520,149 @@ def test_database_failure_after_publication_is_recoverable_once(
     assert change.original == CALC and change.after_sha256 == content_hash(ADDED)
     assert raw(db, "SELECT count(*) FROM audit_log WHERE type='forge.file.written'") == [(1,)]
     assert SQLiteSecurityStore(db).verify(FORGE_SCOPE).ok
+
+
+# ================================================================ recovery, and the way out
+def batches(db: Path, kind: str) -> list[dict]:
+    found = SQLiteSecurityStore(db).list_records(FORGE_SCOPE, limit=100, type_prefix=kind)
+    return [
+        {"actor": record.actor, **record.data} for record in sorted(found, key=lambda r: r.sequence)
+    ]
+
+
+def interrupted_after_publication(db: Path, calls: Calls) -> None:
+    """One write whose file is published and whose rows are not: the last
+    database step is failed once. The batch is left pending."""
+    raw(
+        db,
+        "CREATE TRIGGER interrupt BEFORE UPDATE ON forge_write_intents "
+        "BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
+    )
+    result = calls(
+        "repo_write", path="src/calc.py", expected_sha256=content_hash(CALC), content=ADDED
+    )
+    assert "partial" in result["error"]["message"]
+    raw(db, "DROP TRIGGER interrupt")
+
+
+def test_a_reconcile_is_recorded_with_the_account_that_ran_it(db, checkout, approved, calls):
+    """R4 of the Phase 1 review: recovery changes what is recorded, so it
+    is a record itself, with who did it, and never a path."""
+    _store, assignment = approved
+    interrupted_after_publication(db, calls)
+    assert batches(db, "forge.batch.") == []
+    ok("forge", "changes", assignment.id, "--reconcile")
+    (record,) = batches(db, "forge.batch.")
+    assert record["actor"].startswith("os:")
+    assert {key: record[key] for key in ("assignment", "repo", "outcome", "files")} == {
+        "assignment": assignment.id,
+        "repo": "sandbox",
+        "outcome": "recorded",
+        "files": 1,
+    }
+    assert "calc" not in json.dumps(record)
+    # Nothing pending: asking again records nothing.
+    ok("forge", "changes", assignment.id, "--reconcile")
+    assert len(batches(db, "forge.batch.")) == 1
+    assert SQLiteSecurityStore(db).verify(FORGE_SCOPE).ok
+
+
+@pytest.mark.parametrize("damage", ["torn_file", "unreadable_batch"])
+def test_a_batch_recovery_cant_resolve_is_abandoned_by_a_person_and_no_file_is_touched(
+    db, checkout, approved, calls, damage
+):
+    """R2 of the Phase 1 review. A file that is neither as it was nor as
+    intended, or a stored batch that can't be read: reconcile refuses, and
+    so does cancel. `--abandon` is the way out. It needs a yes at a
+    terminal, fails the assignment, leaves one record, and reads and
+    changes no file."""
+    store, assignment = approved
+    interrupted_after_publication(db, calls)
+    if damage == "torn_file":
+        (checkout / "src/calc.py").write_bytes(b"def add(a, b):\n    retur")
+    else:
+        raw(
+            db, "UPDATE forge_write_intents SET writes = '[' WHERE assignment_id = ?", assignment.id
+        )
+    before = {path.name: path.read_bytes() for path in (checkout / "src").iterdir()}
+    args = ("forge", "changes", assignment.id)
+    code, _out, err = cli(*args, "--reconcile")
+    assert code == EXIT_EXECUTION_FAILED and "--abandon" in err
+    code, _out, err = cli("forge", "assign", "cancel", assignment.id)
+    assert code == EXIT_EXECUTION_FAILED and "--reconcile" in err
+    # Not without a terminal, and not without a yes.
+    code, _out, err = cli(*args, "--abandon")
+    assert code == EXIT_EXECUTION_FAILED and "needs a person at a terminal" in err
+    code, _out, err = in_person(*args, "--abandon", answer="n\n")
+    assert code == EXIT_EXECUTION_FAILED and "not confirmed" in err
+    assert batches(db, "forge.batch.") == []
+    assert store.get_assignment(FORGE_SCOPE, assignment.id).status == "working"
+    assert cli(*args)[0] == EXIT_EXECUTION_FAILED  # still partial
+    # A person says yes.
+    code, out, err = in_person(*args, "--abandon")
+    assert code == EXIT_OK, err
+    shown_path = "unknown" if damage == "unreadable_batch" else "src/calc.py"
+    assert shown_path in err and "No file of the checkout is read, changed or removed" in err
+    assert "was not touched" in out and "forge assign cancel" in out
+    assert {path.name: path.read_bytes() for path in (checkout / "src").iterdir()} == before
+    assert store.get_assignment(FORGE_SCOPE, assignment.id).status == "failed"
+    (record,) = batches(db, "forge.batch.")
+    assert record["actor"].startswith("os:")
+    assert (record["was"], record["confirmation"]) == ("working", "interactive")
+    assert (record["files"], record["decoded"]) == (
+        (0, False) if damage == "unreadable_batch" else (1, True)
+    )
+    assert "calc" not in json.dumps(record)
+    (failed,) = batches(db, "forge.stage.failed")
+    assert (failed["stage"], failed["reason"]) == ("working", "invalid")
+    # The batch is gone, nothing of it was recorded as written, and the
+    # assignment can be cancelled: the checkout is given back.
+    assert raw(db, "SELECT * FROM forge_changes") == []
+    listing = json.loads(cli(*args, "--json")[1])
+    assert listing["changes"] == [] and listing["status"] == "failed"
+    assert "Nothing to abandon" in ok(*args, "--abandon")
+    assert len(batches(db, "forge.batch.")) == 1
+    ok("forge", "assign", "cancel", assignment.id)
+    assert store.get_assignment(FORGE_SCOPE, assignment.id).status == "cancelled"
+    assert {path.name: path.read_bytes() for path in (checkout / "src").iterdir()} == before
+    assert SQLiteSecurityStore(db).verify(FORGE_SCOPE).ok
+
+
+def test_abandon_and_reconcile_are_one_or_the_other(approved):
+    _store, assignment = approved
+    with pytest.raises(SystemExit) as stopped:
+        cli("forge", "changes", assignment.id, "--abandon", "--reconcile")
+    assert stopped.value.code == EXIT_USAGE
+
+
+def test_a_writer_that_lost_its_batch_to_an_abandon_writes_nothing(db, checkout, approved, calls):
+    """The fence. A writer between its two transactions when the batch is
+    abandoned finds it gone: no file is written and no row is recorded."""
+    store, assignment = approved
+    real = store._database.transaction
+    writes = []
+
+    def transaction(*, write: bool):
+        if write:
+            writes.append(write)
+            if len(writes) == 2:
+                # Between the writer's two transactions: the batch is
+                # stored, and nothing is published yet.
+                ended = SQLiteForgeStore(db).abandon_batch(
+                    FORGE_SCOPE, assignment.id, actor="os:colt", confirmation="interactive"
+                )
+                assert ended == 1
+        return real(write=write)
+
+    store._database.transaction = transaction
+    try:
+        result = calls(
+            "repo_write", path="src/calc.py", expected_sha256=content_hash(CALC), content=ADDED
+        )
+    finally:
+        store._database.transaction = real
+    assert len(writes) >= 2 and not result.get("written") and "error" in result
+    assert (checkout / "src/calc.py").read_text(encoding="utf-8") == CALC
+    assert raw(db, "SELECT * FROM forge_changes") == []
+    assert store.get_assignment(FORGE_SCOPE, assignment.id).status == "failed"
+    assert [record["was"] for record in batches(db, "forge.batch.abandoned")] == ["working"]
