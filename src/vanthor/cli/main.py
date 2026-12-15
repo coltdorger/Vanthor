@@ -490,7 +490,7 @@ def _cmd_run(
             raise _SessionUnavailable("prompt contains a known credential. Remove it and retry")
         store, session_id = _open_session(args, settings, err, announce=verbose, clean=clean)
         retriever = _open_knowledge(args, settings, err, announce=verbose)
-        registry, policy, audit, audit_key, broker = _open_security(
+        registry, policy, audit, audit_key, broker, _withheld = _open_security(
             args, settings, err, announce=verbose, plugin_input=stdin
         )
         spending = _open_spending(
@@ -686,7 +686,7 @@ def _open_background_run(
             provider, model = build_provider(provider_config), provider_config.resolved_model()
         prices = settings.prices()
         retriever = _open_knowledge(nothing, settings, err, announce=announce)
-        registry, policy, audit, audit_key, broker = _open_security(
+        registry, policy, audit, audit_key, broker, withheld = _open_security(
             nothing, settings, err, announce=announce, always_audit=True
         )
         spending = _open_spending(
@@ -719,6 +719,7 @@ def _open_background_run(
         stored_text_secrets=secrets_cli.stored_text_secrets(
             settings, broker, endpoints_cli.key_values(provider_config)
         ),
+        withheld_tools=withheld,
     )
 
 
@@ -756,7 +757,7 @@ def _open_chat_run(
             model = settings.model or DEFAULT_MOCK_MODEL
         prices = settings.prices()
         retriever = _open_knowledge(nothing, settings, err, announce=announce) if memory else None
-        registry, policy, audit, audit_key, broker = _open_security(
+        registry, policy, audit, audit_key, broker, _withheld = _open_security(
             nothing,
             settings,
             err,
@@ -804,8 +805,14 @@ def _open_security(
     AuditLog | None,
     bytes | None,
     EnvironmentSecretBroker | None,
+    frozenset[str],
 ]:
     """The tools, the policy and the audit log of this run's workspace (ADR-0018).
+
+    The last value names the tools of enabled plugins this run was not
+    given (:func:`vanthor.cli.security.withheld_tools`): a worker fails a
+    task whose agent names one, instead of running it without (ADR-0030,
+    amendment).
 
     All three are decided here, before the model is called, from what a
     person configured. With no stored policy and no plugin this is the
@@ -882,7 +889,8 @@ def _open_security(
                     terminal_safe(f"[SECRETS] {row['plugin']}: secret {row['name']} {why}"),
                     file=err,
                 )
-    return registry, policy, audit, audit_key, broker
+    withheld = security.withheld_tools(loaded.document, registry) if tools else frozenset()
+    return registry, policy, audit, audit_key, broker, withheld
 
 
 def _open_spending(

@@ -300,6 +300,16 @@ def _record_refusal(settings: Settings, name: str, reason: str) -> None:
         )
 
 
+def withheld_tools(document: WorkspacePolicy, registry: ToolRegistry) -> frozenset[str]:
+    """The tools of the workspace's enabled plugins that ``registry`` does
+    not have: what a person approved with a plugin and this run was not
+    given, because its plugins were not loaded (ADR-0030) or one of them
+    could not be. From the stored grants alone: no plugin is discovered,
+    read or imported to answer."""
+    approved = {name for grant in document.plugins.values() for name in grant.tools}
+    return frozenset(approved - set(registry.names()))
+
+
 def workspace_policy(
     settings: Settings, document: WorkspacePolicy, *, denied: Iterable[str] = ()
 ) -> WorkspacePermissionPolicy:

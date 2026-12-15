@@ -168,6 +168,13 @@ DELEGATION_REVOKED = "delegation_revoked"
 # to check any more (the task it checks was removed, or its row was changed).
 # A check with nothing to read gives no verdict, and is not run for one.
 NOTHING_TO_CHECK = "nothing_to_check"
+# Why a task did not run: its agent names a tool of an enabled plugin, and
+# a worker loads no plugin (ADR-0030, and its amendment). A run without the
+# tool would end as completed with an answer made without what the agent was
+# configured to use, and nothing would say so. It fails instead, for good:
+# the next attempt would meet the same worker. A person runs the work in the
+# foreground, or takes the tool from the agent, and retries.
+TOOL_UNAVAILABLE = "tool_unavailable"
 # A hand-back for one of these would meet every other task of this start too.
 _HALTING_CODES = frozenset({BUDGET_CODE, STOPPED_CODE})
 # ``agents work``: how long the loop waits between two looks, and the bounds
@@ -251,6 +258,10 @@ class RunParts:
     # (its event log, its answer): asked when something is about to be
     # stored. No default: whoever builds a run has to say.
     stored_text_secrets: Callable[[], frozenset[str]]
+    # The tools of the workspace's enabled plugins that ``registry`` does
+    # not have (ADR-0030: a worker loads no plugin). A task whose agent
+    # names one is not run without it: see ``TOOL_UNAVAILABLE``.
+    withheld_tools: frozenset[str] = frozenset()
 
 
 # Why nothing may start, or None. Built by ``cli/main.py`` over the stop
@@ -1554,6 +1565,16 @@ def _run_claim(
     # someone to delegate to: its absence is not a tool that went missing.
     # Nor is a file tool's, in a run that is no stage of an assignment.
     missing = sorted(set(config.tools) - known - {DELEGATE_TOOL} - forge_run.TOOL_NAMES)
+    withheld = sorted(set(missing) & parts.withheld_tools)
+    if withheld and not unrunnable:
+        unrunnable = (
+            f"agent {claim.agent.id} names {', '.join(withheld)}, which an enabled plugin "
+            "provides: a worker loads no plugin (ADR-0030), and the task is not run "
+            "without a tool its agent was given. Run the work in the foreground with "
+            "`vanthor run`, or take the tool from the agent, and retry the task"
+        )
+        unrunnable_code = TOOL_UNAVAILABLE
+    missing = sorted(set(missing) - set(withheld))
     if missing:
         say(
             f"Agent {claim.agent.id} names {', '.join(missing)}, which is not a tool of {scope} "
@@ -1679,7 +1700,8 @@ def _run_claim(
                 state="failed",
                 error_code=unrunnable_code,
                 error_message=str(exc)[:MAX_ERROR_CHARS],
-                final=stage_refused or unrunnable_code == "credential_in_prompt",
+                final=stage_refused
+                or unrunnable_code in {"credential_in_prompt", TOOL_UNAVAILABLE},
                 # Nothing ran. Whether that hands the task back is the
                 # queue's decision, by the code (HAND_BACK_CODES).
                 attempted=not handed_back,

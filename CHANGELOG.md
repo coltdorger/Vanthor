@@ -6,6 +6,15 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed (Phase 1 review, workers)
+
+- **R3.** A worker no longer runs a task whose agent names a tool of an
+  enabled plugin. Workers load no plugin (ADR-0030), and such a task used
+  to end as `completed` without the tool and without a word. It now fails
+  with `tool_unavailable`, asks no model, and is not retried by itself.
+  Run the work in the foreground, or take the tool from the agent. See the
+  amendment in [ADR-0030](docs/decisions/0030-process-isolation.md).
+
 ### Fixed (Phase 1 review, recovery)
 
 - **R2.** Recovery of an interrupted Forge write no longer needs the

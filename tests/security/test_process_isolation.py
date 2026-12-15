@@ -21,7 +21,7 @@ from tests.integration.test_cli_forge_run import (
     shown,
 )
 from tests.plugin_helpers import GOOD_BODY, Tty
-from vanthor.cli.main import EXIT_OK, main
+from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK, main
 from vanthor.forge import coder_process
 
 
@@ -46,8 +46,34 @@ def test_worker_never_imports_enabled_plugin_even_at_terminal(probe, monkeypatch
     out, err = Tty(), Tty()
     code = main(["agents", *command], stdin=Tty(), stdout=out, stderr=err)
     assert not probe.exists()
-    assert code == EXIT_OK, err.getvalue()
+    # And the task is not run without the tool its agent was given (R3 of
+    # the Phase 1 review): it fails with a name for why, and no model is
+    # asked. Before, it ended as completed and said nothing.
+    assert code == EXIT_EXECUTION_FAILED, err.getvalue()
     assert "probeagent" in out.getvalue()
+    (task,) = shown("agents", "tasks")["tasks"]
+    assert (task["status"], task["error_code"]) == ("failed", "tool_unavailable")
+    stored = shown("agents", "task", task["id"])
+    assert "probe_echo" in stored["error_message"] and "vanthor run" in stored["error_message"]
+    (run,) = stored["runs"]
+    assert (run["model_calls"], run["tool_calls"], run["execution_id"]) == (0, 0, None)
+    assert stored["result"] is None
+    # Not tried again by itself: the next attempt would meet the same worker.
+    out = Tty()
+    assert main(["agents", "run-due"], stdin=Tty(), stdout=out, stderr=Tty()) == EXIT_OK
+    assert shown("agents", "tasks")["tasks"][0]["status"] == "failed"
+
+
+def test_worker_still_runs_an_agent_that_names_no_plugin_tool(probe, monkeypatch):
+    """The plugin stays out, and work that does not need it goes on."""
+    ok("agents", "create", "plain", "--yes", "--tool", "calculator")
+    ok("agents", "enqueue", "plain", "Calculate 25 multiplied by 17")
+    out, err = Tty(), Tty()
+    code = main(["agents", "run-due"], stdin=Tty(), stdout=out, stderr=err)
+    assert not probe.exists()
+    assert code == EXIT_OK, err.getvalue()
+    (task,) = shown("agents", "tasks")["tasks"]
+    assert task["status"] == "completed"
 
 
 @pytest.mark.parametrize("mode", ["process", "in_process"])
