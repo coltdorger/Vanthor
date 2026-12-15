@@ -1392,12 +1392,15 @@ class SQLiteForgeStore:
             before = _get_push(connection, scope, assignment_id)
         except StorageError as exc:
             raise ForgeRefused("invalid", exc.message) from exc
+        # Who may, before what state it is in: a person the four-eyes rule
+        # turns away is told that, and nothing about the assignment's
+        # interrupted write (ADR-0029).
+        _held_to_four_eyes(connection, scope, assignment, actor, "pushes it")
         if (
             readable_version(self._database, connection) >= _INTENT_VERSION
             and connection.execute(_SQL_INTENT, key).fetchone()
         ):
             raise ForgeRefused("invalid", _PARTIAL)
-        _held_to_four_eyes(connection, scope, assignment, actor, "pushes it")
         approval = assignment.approval
         # Slice 6: a fix round that has not been pushed yet. Its push goes
         # on from the push before it, as one more commit on the branch.

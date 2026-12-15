@@ -56,6 +56,7 @@ from vanthor.memory.forge import (
 from vanthor.memory.sqlite import LATEST_VERSION, MIGRATIONS
 from vanthor.memory.sqlite_agents import PUSH_VERSION, READABLE_VERSIONS
 from vanthor.memory.sqlite_forge import ForgeRefused, SQLiteForgeStore
+from vanthor.memory.sqlite_members import put_member, set_four_eyes
 from vanthor.security.secrets import HARNESS_TOKEN_VARIABLE, harness_tokens, reserved_variable
 
 OWNER, NAME, VARIABLE = "octo-founder", "vanthor-forge-sandbox", "VANTHOR_SANDBOX_TOKEN"
@@ -598,6 +599,30 @@ def test_pending_batch_blocks_even_a_ready_push(db, checkout):  # noqa: F811
         checkout=str(checkout),
         read=lambda _: pytest.fail("a corrupt intent must not reach the filesystem"),
     )
+
+
+def test_four_eyes_is_answered_before_the_state_of_the_batch(db, checkout):  # noqa: F811
+    """Who may, then what state it is in. An account the four-eyes rule
+    turns away is told that, whether a write of the assignment was
+    interrupted or not (R12 of the Phase 1 review): the refusal names the
+    rule and says nothing of the batch. Another account is told of the
+    batch."""
+    store, assignment_id = ready(db, checkout)
+    put_member(db, FORGE_SCOPE, "test", "owner", actor=FORGE_ACTOR, confirmation="x")
+    put_member(db, FORGE_SCOPE, "other", "owner", actor=FORGE_ACTOR, confirmation="x")
+    set_four_eyes(db, FORGE_SCOPE, True, actor=FORGE_ACTOR, confirmation="x")
+    assert store.get_assignment(FORGE_SCOPE, assignment_id).created_by == FORGE_ACTOR
+    raw(
+        db,
+        "UPDATE forge_write_intents SET batch_id = 'bad', writes = '[' WHERE assignment_id = ?",
+        assignment_id,
+    )
+    held = refused(store, assignment_id)
+    assert held.reason == "four_eyes"
+    assert "four-eyes rule" in str(held) and "batch" not in str(held)
+    other = refused(store, assignment_id, actor="os:other")
+    assert other.reason == "invalid" and "Forge write batch" in str(other)
+    assert store.get_push(FORGE_SCOPE, assignment_id) is None
 
 
 def test_only_a_ready_assignment_is_pushed(db, checkout):  # noqa: F811
