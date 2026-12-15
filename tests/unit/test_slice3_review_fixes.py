@@ -560,7 +560,7 @@ def test_m1_a_cleaned_sink_hands_on_events_without_the_secrets_of_the_moment(tmp
     assert first.data == {"result": f"it is {SECRET}"}  # not a secret yet
     # Cleaned, and whole: an events file is not cut.
     assert second.data == {"result": "y" * 5000 + REDACTED, "iterations": 2}
-    assert piece.data == {"text": f"piece {REDACTED}"}
+    assert piece.type == EventType.MODEL_DELTA and piece.sequence == 2 and piece.data == {}
     # Everything else about an event is as it was.
     assert (second.type, second.sequence, second.execution_id, second.timestamp) == (
         EventType.EXECUTION_COMPLETED,

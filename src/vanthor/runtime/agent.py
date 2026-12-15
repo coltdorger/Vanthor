@@ -125,6 +125,7 @@ from vanthor.memory.audit import (
     arguments_digest,
 )
 from vanthor.memory.delegated import DelegatedResult
+from vanthor.memory.redaction import clean_message
 from vanthor.memory.retrieval import Retriever
 from vanthor.memory.store import IDENTIFIER_PATTERN, Scope, SessionRecord, SessionStore
 from vanthor.memory.usage import Reservation, RunRecord, RunUsage, SpendingLedger, UsageLine
@@ -240,6 +241,7 @@ class AgentRuntime:
         spending: SpendingLedger | None = None,
         stop_check: StopCheck | None = None,
         secrets: SecretBroker | None = None,
+        clean_context: Callable[[str], str] | None = None,
     ) -> None:
         self._provider = provider
         self._registry = registry
@@ -281,6 +283,7 @@ class AgentRuntime:
         # capability is handed what its workspace mapped. Without one no
         # tool is handed anything.
         self._secrets = secrets
+        self._clean_context = clean_context
         # Every secret value handed out during a run, per execution, so that
         # it can be removed from that run's tool results. Kept here and not
         # on the execution record, which callers print and serialize.
@@ -313,6 +316,11 @@ class AgentRuntime:
         does nothing else with it: it does not know where it came from."""
         if not objective.strip():
             raise ValueError("objective must not be empty")
+        # CLI entry points reject earlier. Embedded callers can supply the
+        # same cleaner. Never publish the rejected text in execution.created.
+        rejected = self._clean_context is not None and self._clean_context(objective) != objective
+        if rejected:
+            objective = "[prompt withheld]"
         available = frozenset(self._registry.names()) if tools is None else tools
         execution = Execution(
             objective=objective,
@@ -389,6 +397,10 @@ class AgentRuntime:
             try:
                 async with asyncio.timeout(execution.limits.timeout_seconds) as deadline:
                     self._check_cancel(execution, token, stop=True)
+                    if rejected:
+                        raise _Terminate(
+                            _S.FAILED, "credential_in_prompt", "prompt contains a known credential"
+                        )
                     await self._reserve_spending(execution)
                     await self._load_session(execution)
                     await self._retrieve_knowledge(execution)
@@ -839,7 +851,20 @@ class AgentRuntime:
             raise _Terminate(_S.FAILED, exc.code, exc.message) from exc
         if result.degraded is not None:
             self._emit(execution, EventType.KNOWLEDGE_DEGRADED, reason=result.degraded)
-        execution.knowledge = self._context.fit_knowledge(execution.messages, result.hits)
+        hits = result.hits
+        if (clean := self._clean_context) is not None:
+            # Clean before fitting, which can cut through a credential.
+            hits = tuple(
+                hit.model_copy(
+                    update={
+                        "title": clean(hit.title),
+                        "text": clean(hit.text),
+                        "source": clean(hit.source),
+                    }
+                )
+                for hit in hits
+            )
+        execution.knowledge = self._context.fit_knowledge(execution.messages, hits)
         # IDs, ranks and scores: enough to audit what the model was shown
         # and why. Never the text, which `vanthor knowledge show` can print.
         self._emit(
@@ -880,9 +905,14 @@ class AgentRuntime:
 
     # ================================================================ model
     async def _invoke_model(self, execution: Execution, cancel: CancellationToken) -> ModelResponse:
+        messages = execution.messages
+        if self._clean_context is not None:
+            # A model can echo a credential into a tool call. Keep the original
+            # for the caller and send only a clean copy on subsequent calls.
+            messages = [clean_message(m, self._clean_context) for m in messages]
         request = self._context.build(
             model=execution.model,
-            messages=execution.messages,
+            messages=messages,
             knowledge=execution.knowledge,
             delegated=execution.delegated,
             tools=[

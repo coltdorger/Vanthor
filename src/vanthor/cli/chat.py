@@ -116,6 +116,7 @@ from vanthor.memory.audit import arguments_digest
 from vanthor.memory.delegated import DelegatedResult, prepared
 from vanthor.memory.knowledge import chunk_text
 from vanthor.memory.recall import RecallView
+from vanthor.memory.redaction import clean_message
 from vanthor.memory.retrieval import Embedder, KnowledgeRetriever, RetrievedChunk
 from vanthor.memory.sqlite_agents import has_agent_tables
 from vanthor.memory.sqlite_assistant import SQLiteAssistantStore, has_assistant_tables
@@ -477,8 +478,9 @@ class EphemeralSessions:
     sees the turns before it.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, clean: Callable[[str], str] | None = None) -> None:
         self._messages: dict[str, list[StoredMessage]] = {}
+        self._clean = clean
 
     def load_session(self, scope: Scope, session_id: str) -> LoadedSession:
         return LoadedSession(messages=tuple(self._messages.get(session_id, ())))
@@ -497,12 +499,17 @@ class EphemeralSessions:
         title: str,
         expected_revision: str | None = None,
     ) -> SessionRecord:
+        if self._clean:
+            messages = tuple(clean_message(message, self._clean) for message in messages)
         held = self._messages.setdefault(session_id, [])
         now = datetime.now().astimezone()
         for message in messages:
             held.append(
                 StoredMessage(
-                    position=len(held), execution_id=execution_id, created_at=now, message=message
+                    position=len(held),
+                    execution_id=execution_id,
+                    created_at=now,
+                    message=message,
                 )
             )
         return SessionRecord(
@@ -1119,8 +1126,11 @@ class Conversation:
         if not self.memory:
             return ChatLayers(), {}, ()
         reports, owners = self._reports(announce=announce)
+        clean = self._clean()
         pinned = tuple(
-            MemoryItem("pinned", fact.id, f"pinned note, {fact.created_at:%Y-%m-%d}", fact.text)
+            MemoryItem(
+                "pinned", fact.id, f"pinned note, {fact.created_at:%Y-%m-%d}", clean(fact.text)
+            )
             for fact in reversed(self.store.list_facts(self.scope))
             if fact.pinned
         )
@@ -1129,7 +1139,7 @@ class Conversation:
         ranks: list[tuple[str, int | None, int | None]] = []
         if not self._stale:
             summaries = tuple(
-                MemoryItem("summary", item.id, _covers(item), item.text)
+                MemoryItem("summary", item.id, _covers(item), clean(item.text))
                 for item in self.store.list_summaries(self.scope, self.session_id)
             )
         if line is not None:
@@ -1146,8 +1156,8 @@ class Conversation:
                     MemoryItem(
                         "fact" if hit.document_id.startswith("fct_") else "turn",
                         hit.document_id,
-                        hit.title,
-                        hit.text,
+                        clean(hit.title),
+                        clean(hit.text),
                     )
                 )
                 ranks.append((hit.document_id, hit.lexical_rank, hit.semantic_rank))
@@ -1200,6 +1210,7 @@ class Conversation:
             spending=self.parts.spending,
             stop_check=self.stop_check,
             secrets=self.parts.broker,
+            clean_context=self._clean(),
         )
         token = CancellationToken()
         with handling_interrupts(InterruptHandler(token, self.err, announce=True)):
@@ -1289,7 +1300,9 @@ class Conversation:
             limits=self.settings.limits(),
             prices=self.parts.prices,
             context=SummaryContextBuilder(
-                text=text, what=what, max_output_tokens=self.settings.max_output_tokens
+                text=self._clean()(text),
+                what=what,
+                max_output_tokens=self.settings.max_output_tokens,
             ),
             spending=self.parts.spending,
             stop_check=self.stop_check,
@@ -1655,8 +1668,11 @@ def _converse(
     parts = open_parts(settings, err, provider=provider, memory=memory, tools=not args.no_tools)
     store = open_assistant(settings)
     save = not args.no_save
-    stored_sessions = sessions_cli.open_store(settings.database_path())
-    sessions: SessionStore | EphemeralSessions = stored_sessions if save else EphemeralSessions()
+    clean = redactor(parts.stored_text_secrets())
+    stored_sessions = sessions_cli.open_store(settings.database_path(), clean=clean)
+    sessions: SessionStore | EphemeralSessions = (
+        stored_sessions if save else EphemeralSessions(clean)
+    )
     # One reader for the prompt and for a question inside a turn, so that a
     # question left unanswered does not swallow the next line.
     typed = SharedInput(stdin)
@@ -1702,6 +1718,10 @@ def _converse(
             reports, _owners = conversation._reports(announce=True)
             if reports:
                 conversation.say("[HANDOFF] Your next line shows the assistant these answers.")
+            continue
+        if clean(line) != line:
+            conversation.say("[CHAT] Input contains a known credential. Remove it and retry.")
+            failed = True
             continue
         if line.startswith("/"):
             if not conversation.command(

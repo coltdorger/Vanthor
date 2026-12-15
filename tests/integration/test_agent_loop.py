@@ -18,6 +18,7 @@ from vanthor.observability.events import EventType as E
 from vanthor.runtime.execution import CancellationToken, ExecutionLimits
 from vanthor.runtime.state import ExecutionState as S
 from vanthor.security.policy import AllowlistPolicy, ApprovalRequest
+from vanthor.security.secrets import redactor
 from vanthor.tools.base import Tool
 from vanthor.tools.builtin import builtin_registry
 
@@ -26,6 +27,22 @@ CALC = {"operation": "multiply", "a": 25, "b": 17}
 
 def calc_call(call_id: str = "c1", **args: object) -> ToolCall:
     return ToolCall(id=call_id, name="calculator", arguments=args or CALC)
+
+
+def test_known_credential_stops_an_embedded_run_before_retrieval_or_provider():
+    secret = "syntheticSecretABCXYZ"
+    provider = ScriptedMockProvider([final("unexpected")])
+
+    class Unused:
+        def retrieve(self, scope, query):
+            pytest.fail("the rejected objective reached retrieval")
+
+    h = Harness(provider, knowledge=Unused(), clean_context=redactor([secret]))
+    execution = h.run("please use " + secret)
+    assert execution.state is S.FAILED and execution.error_code == "credential_in_prompt"
+    assert not provider.requests and not execution.session_saved
+    assert secret not in repr(h.sink.events)
+    assert secret not in execution.objective
 
 
 # ------------------------------------------------------------------ happy path

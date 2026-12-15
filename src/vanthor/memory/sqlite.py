@@ -37,6 +37,7 @@ from pydantic import ValidationError
 
 from vanthor.core.errors import SessionConflict, StorageError
 from vanthor.core.messages import Message, Role
+from vanthor.memory.redaction import clean_message
 from vanthor.memory.store import (
     IDENTIFIER_PATTERN,
     NO_REVISION,
@@ -1624,8 +1625,10 @@ class SQLiteSessionStore:
         *,
         busy_timeout_seconds: float = DEFAULT_BUSY_TIMEOUT_SECONDS,
         clock: Callable[[], datetime] = _now,
+        clean: Callable[[str], str] | None = None,
     ) -> None:
         self._database = SQLiteDatabase(path, busy_timeout_seconds=busy_timeout_seconds)
+        self._clean = clean
         self._clock = clock
         self._database.prepare()
 
@@ -1641,7 +1644,7 @@ class SQLiteSessionStore:
         row = connection.execute(
             _SQL_GET_SESSION, (scope.user_id, scope.workspace_id, sid)
         ).fetchone()
-        return None if row is None else _session_record(scope, row)
+        return None if row is None else _session_record(scope, row, self._clean)
 
     def _touch(
         self, connection: sqlite3.Connection, scope: Scope, sid: str, *, message_count: int
@@ -1675,14 +1678,16 @@ class SQLiteSessionStore:
             rows = connection.execute(
                 _SQL_LIST_SESSIONS, (scope.user_id, scope.workspace_id, limit)
             ).fetchall()
-        return tuple(_session_record(scope, row) for row in rows)
+        return tuple(_session_record(scope, row, self._clean) for row in rows)
 
     def load_messages(self, scope: Scope, session_id: str) -> tuple[StoredMessage, ...]:
         with self._transaction(write=False) as connection:
             rows = connection.execute(
                 _SQL_LOAD_MESSAGES, (scope.user_id, scope.workspace_id, session_id)
             ).fetchall()
-        return tuple(_stored_message(session_id, index, row) for index, row in enumerate(rows))
+        return tuple(
+            _stored_message(session_id, index, row, self._clean) for index, row in enumerate(rows)
+        )
 
     def load_session(self, scope: Scope, session_id: str) -> LoadedSession:
         # One transaction, so the revision is the one these messages have.
@@ -1693,12 +1698,20 @@ class SQLiteSessionStore:
             ).fetchall()
         return LoadedSession(
             messages=tuple(
-                _stored_message(session_id, index, row) for index, row in enumerate(rows)
+                _stored_message(session_id, index, row, self._clean)
+                for index, row in enumerate(rows)
             ),
             revision=NO_REVISION if record is None else record.revision,
         )
 
     # ================================================================ writing
+    def _title(self, text: str) -> str:
+        # Remove secrets before normalizing whitespace, then check the
+        # normalized text before title_from can cut through a match.
+        if self._clean is not None:
+            text = self._clean(" ".join(self._clean(text).split()))
+        return title_from(text)
+
     def append_messages(
         self,
         scope: Scope,
@@ -1722,6 +1735,8 @@ class SQLiteSessionStore:
             # builder. It is not history, and stored data must never be able
             # to speak in its place.
             raise StorageError("system messages are never stored in a session")
+        if self._clean is not None:
+            messages = tuple(clean_message(message, self._clean) for message in messages)
         key = (scope.user_id, scope.workspace_id, session_id)
         with self._transaction(write=True) as connection:
             existing = self._get(connection, scope, session_id)
@@ -1742,7 +1757,7 @@ class SQLiteSessionStore:
                 )
             now = self._clock().isoformat()
             if existing is None:
-                connection.execute(_SQL_INSERT_SESSION, (*key, title_from(title), now, now, 0))
+                connection.execute(_SQL_INSERT_SESSION, (*key, self._title(title), now, now, 0))
             connection.executemany(
                 _SQL_INSERT_MESSAGE,
                 [
@@ -1764,7 +1779,7 @@ class SQLiteSessionStore:
         return saved
 
     def rename_session(self, scope: Scope, session_id: str, title: str) -> bool:
-        cleaned = title_from(title)
+        cleaned = self._title(title)
         if not cleaned:
             raise ValueError("a session title must not be empty")
         with self._transaction(write=True) as connection:
@@ -1831,13 +1846,15 @@ def _timestamp(value: object) -> datetime:
         raise StorageError("a stored timestamp is not a valid date and time") from exc
 
 
-def _session_record(scope: Scope, row: tuple[object, ...]) -> SessionRecord:
+def _session_record(
+    scope: Scope, row: tuple[object, ...], clean: Callable[[str], str] | None
+) -> SessionRecord:
     session_id, title, created_at, updated_at, message_count, revision = row
     try:
         return SessionRecord(
             id=str(session_id),
             scope=scope,
-            title=str(title),
+            title=clean(str(title)) if clean else str(title),
             created_at=_timestamp(created_at),
             updated_at=_timestamp(updated_at),
             message_count=message_count,  # type: ignore[arg-type]  # validated by the model
@@ -1847,7 +1864,9 @@ def _session_record(scope: Scope, row: tuple[object, ...]) -> SessionRecord:
         raise StorageError("a stored session record is not valid") from exc
 
 
-def _stored_message(session_id: str, index: int, row: tuple[object, ...]) -> StoredMessage:
+def _stored_message(
+    session_id: str, index: int, row: tuple[object, ...], clean: Callable[[str], str] | None
+) -> StoredMessage:
     """Turn a row back into a message, trusting nothing about it.
 
     The file may have been edited since VANTHOR wrote it. The error names the
@@ -1867,5 +1886,5 @@ def _stored_message(session_id: str, index: int, row: tuple[object, ...]) -> Sto
         position=index,
         execution_id=str(execution_id),
         created_at=_timestamp(created_at),
-        message=message,
+        message=clean_message(message, clean) if clean else message,
     )

@@ -6,6 +6,13 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Security (Phase 1, B04)
+
+- Reject prompts containing known credentials before dispatch. Mask saved
+  replies, structured messages, session reads and memory exports. Retained
+  JSONL `model.delta` events now omit `data.text`. Consumers can read the
+  cleaned answer from the completion event. See [ADR-0028](docs/decisions/0028-credential-handling.md).
+
 ### Fixed (Phase 1, B03)
 
 - Chat's `--no-tools` disables all model tools and skips plugin loading.

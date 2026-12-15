@@ -31,7 +31,7 @@ SECRETS = (WORKSPACE_SECRET, HARNESS_SECRET)
 def workspace_with_secrets(tmp_path: Path) -> tuple[Vanthor, str]:
     """A workspace whose broker knows one secret and whose environment has
     one credential of the harness, a document that quotes the first, and the
-    question whose answer quotes the document (and names the second)."""
+    question whose answer quotes the document containing both."""
     packages = tmp_path / "plugin_packages"
     (packages / PLUGIN_MODULE).mkdir(parents=True)
     (packages / PLUGIN_MODULE / "__init__.py").write_text(LEAKY_BODY, encoding="utf-8")
@@ -49,11 +49,11 @@ def workspace_with_secrets(tmp_path: Path) -> tuple[Vanthor, str]:
     vanthor.ok("secrets", "map", EXAMPLE_PLUGIN, SECRET_NAME, "NOTES_TOKEN", "--yes")
     note = tmp_path / "rotation.md"
     note.write_text(
-        f"# Rotation\n\nThe rotation password of the vault is {WORKSPACE_SECRET} today.\n",
+        f"# Rotation\n\nThe rotation password of the vault is {WORKSPACE_SECRET} and {HARNESS_SECRET} today.\n",
         encoding="utf-8",
     )
     vanthor.ok("knowledge", "add", str(note))
-    return vanthor, f"What is the rotation password of the vault, {HARNESS_SECRET}?"
+    return vanthor, "What is the rotation password of the vault?"
 
 
 def events_of(path: Path) -> list[dict]:
@@ -76,9 +76,8 @@ def test_m1_no_secret_reaches_the_events_file_or_the_output_of_a_background_run(
         # What the worker printed (cron mails it) holds none either.
         assert secret not in worker.stderr and secret not in worker.stdout
     events = events_of(file)
-    assert events[0]["data"]["objective"] == objective.replace(HARNESS_SECRET, REMOVED)
-    # The run did have the workspace's secret in front of it: its answer
-    # quotes the document, and the place of the secret in it is marked.
+    assert events[0]["data"]["objective"] == objective
+    # The mock quotes the document with the secrets masked.
     ended = events[-1]
     assert ended["type"] == "execution.completed"
     assert "According to rotation.md" in ended["data"]["result"]
@@ -93,6 +92,10 @@ def test_m1_no_secret_reaches_the_events_file_or_the_output_of_a_background_run(
 def test_m1_the_events_file_of_a_run_at_the_terminal_holds_no_secret_either(tmp_path):
     vanthor, objective = workspace_with_secrets(tmp_path)
     file = tmp_path / "run.jsonl"
+    for secret in SECRETS:
+        refused = vanthor("run", f"Try {secret}", "--save", "--events-file", str(file))
+        assert refused.returncode != 0 and "credential" in refused.stderr
+        assert secret not in refused.stdout + refused.stderr and not file.exists()
     result = vanthor("run", objective, "--quiet", "--events-file", str(file))
     assert result.returncode == 0, result.stderr
     text = file.read_text(encoding="utf-8")

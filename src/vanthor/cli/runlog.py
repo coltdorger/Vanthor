@@ -120,9 +120,8 @@ class CleanedSink:
     once more), without the cutting: how long a line of a file may be is
     its reader's business.
 
-    A piece of streamed text (``model.delta``) is cleaned as the piece it
-    is. A secret that arrives split over two pieces is not recognised in
-    either. A background run does not stream, so its file has no pieces.
+    Retain delta positions and iteration numbers, never the text. A
+    credential can span any number of deltas (ADR-0028).
     """
 
     def __init__(self, inner: EventSink, secrets: Callable[[], frozenset[str]]) -> None:
@@ -135,7 +134,10 @@ class CleanedSink:
         values = self._secrets()
         if values != self._known:
             self._known, self._clean = values, redactor(values)
-        data = cleaned_data(event.model_dump(mode="json")["data"], self._clean)
+        payload = event.model_dump(mode="json")["data"]
+        if event.type is EventType.MODEL_DELTA:
+            payload.pop("text", None)
+        data = cleaned_data(payload, self._clean)
         self._inner.handle(event.model_copy(update={"data": data}))
 
 

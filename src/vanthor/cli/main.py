@@ -102,7 +102,7 @@ import io
 import json
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TextIO
 
@@ -480,7 +480,10 @@ def _cmd_run(
         print(terminal_safe(f"error: not started: {stopped}"), file=err)
         return EXIT_EXECUTION_FAILED
     try:
-        store, session_id = _open_session(args, settings, err, announce=verbose)
+        clean = secrets_cli.workspace_cleaner(settings, endpoint_keys)
+        if clean(args.objective) != args.objective:
+            raise _SessionUnavailable("prompt contains a known credential. Remove it and retry")
+        store, session_id = _open_session(args, settings, err, announce=verbose, clean=clean)
         retriever = _open_knowledge(args, settings, err, announce=verbose)
         registry, policy, audit, audit_key, broker = _open_security(
             args, settings, err, announce=verbose
@@ -488,7 +491,7 @@ def _cmd_run(
         spending = _open_spending(
             args, settings, prices, provider.name, model, err, announce=verbose
         )
-    except _SessionUnavailable as exc:
+    except (StorageError, _SessionUnavailable) as exc:
         print(terminal_safe(f"error: {exc}", keep="\n"), file=err)
         return EXIT_USAGE
 
@@ -533,6 +536,7 @@ def _cmd_run(
         spending=spending,
         stop_check=stop_cli.stop_check(stop_file),
         secrets=broker,
+        clean_context=clean,
     )
     if verbose:
         print(
@@ -593,7 +597,12 @@ class _SessionUnavailable(Exception):
 
 
 def _open_session(
-    args: argparse.Namespace, settings: Settings, err: TextIO, *, announce: bool
+    args: argparse.Namespace,
+    settings: Settings,
+    err: TextIO,
+    *,
+    announce: bool,
+    clean: Callable[[str], str],
 ) -> tuple[SessionStore | None, str | None]:
     """The store and session this run uses, or ``(None, None)`` when it isn't saved.
 
@@ -613,7 +622,7 @@ def _open_session(
                 if args.session is not None
                 else f"no stored session to resume {missing}"
             )
-        store = sessions_cli.open_store(path)
+        store = sessions_cli.open_store(path, clean=clean)
         session_id: str | None = None
         if args.session is not None:
             # A typo must not quietly start a new conversation. Another

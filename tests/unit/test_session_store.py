@@ -28,6 +28,7 @@ from vanthor.memory import (
     title_from,
 )
 from vanthor.memory.sqlite import LATEST_VERSION, MIGRATIONS, Migration
+from vanthor.security.secrets import REDACTED, redactor
 
 SCOPE = Scope(user_id="colt", workspace_id="vanthor")
 
@@ -78,6 +79,20 @@ def raw(db: Path, sql: str, *params: object) -> list[tuple]:
 
 
 # ---------------------------------------------------------------- protocol
+def test_titles_are_cleaned_before_shortening_and_messages_keep_their_shape(db):
+    secret = "synthetic credential with spaces"
+    store = SQLiteSessionStore(db, clean=redactor([secret]))
+    prefix = "x" * 70
+    messages = turn(answer="reply " + secret)
+    save(store, title=prefix + secret, messages=messages)
+    assert raw(db, "SELECT title FROM sessions") == [(title_from(prefix + REDACTED),)]
+    assert store.rename_session(SCOPE, "ses_1", secret.replace(" ", "  "))
+    assert raw(db, "SELECT title FROM sessions") == [(REDACTED,)]
+    saved = SQLiteSessionStore(db).load_messages(SCOPE, "ses_1")
+    assert [item.message for item in saved] == turn(answer="reply " + REDACTED)
+    assert messages[-1].text == "reply " + secret
+
+
 def test_the_sqlite_store_is_a_session_store(store):
     assert isinstance(store, SessionStore)
 

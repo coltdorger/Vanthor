@@ -25,6 +25,7 @@ import secrets
 from pathlib import Path
 from typing import TextIO
 
+from vanthor.cli import secrets as secrets_cli
 from vanthor.cli import security
 from vanthor.cli import sessions as sessions_cli
 from vanthor.cli.approval import confirm
@@ -35,6 +36,7 @@ from vanthor.core.errors import ConfigurationError, StorageError, VanthorError
 from vanthor.memory.assistant import DEFAULT_SESSION, MAX_FACT_CHARS, MAX_SUMMARY_CHARS
 from vanthor.memory.recall import RecallView
 from vanthor.memory.retrieval import KnowledgeRetriever
+from vanthor.memory.runlog import cleaned_data
 from vanthor.memory.sqlite_assistant import SQLiteAssistantStore
 from vanthor.memory.store import Scope
 from vanthor.observability.events import terminal_safe
@@ -281,6 +283,8 @@ def _edit(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
     if not (is_fact or is_summary):
         return _not_found(args.id, settings, err)
     text = _read_edit(args.source, MAX_FACT_CHARS if is_fact else MAX_SUMMARY_CHARS)
+    if secrets_cli.workspace_cleaner(settings)(text) != text:
+        raise StorageError("the replacement contains a known credential")
     if is_fact and not all(ch.isprintable() for ch in text):
         raise StorageError("a fact is one line of plain text")
     store = open_assistant(settings)
@@ -453,9 +457,12 @@ def _export(args: argparse.Namespace, settings: Settings, out: TextIO, err: Text
             for handoff in store.list_handoffs(scope, session)
         ],
     }
+    safe = cleaned_data(document, secrets_cli.workspace_cleaner(settings))
+    if safe.keys() != document.keys():
+        raise StorageError("the memory export could not be safely redacted")
     try:
         with target.open("x", encoding="utf-8") as handle:
-            json.dump(document, handle, indent=2, ensure_ascii=False)
+            json.dump(safe, handle, indent=2, ensure_ascii=False)
             handle.write("\n")
     except OSError as exc:
         print(terminal_safe(f"error: can't write {target}: {exc.strerror or exc}"), file=err)

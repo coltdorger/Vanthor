@@ -378,14 +378,16 @@ message. Don't open a public issue. Include reproduction steps and the affected 
 - **The dispatch evaluation measures a model, not safety.** `vanthor chat eval` is twenty
   requests. It can tell a model that dispatches from one that does not. It is not evidence
   that a model resists injected text.
-- **A task's objective is stored as it was typed.** The event log holds the objective with
-  known secrets removed, and `agent_tasks.objective` holds the text itself: it is what the
-  model is given. Don't paste a secret into an objective.
+- **Known credentials block dispatch.** The CLI rejects them in run and chat prompts
+  and in objectives supplied to enqueue, schedules and triggers. Workers check again
+  before dispatch. Previously stored objectives can still contain sensitive text.
+  See [ADR-0028](docs/decisions/0028-credential-handling.md) for credential sources,
+  matching limits and the handling of older records.
 - **A background run's `--events-file` and console lines are cleaned like its stored log**,
   and not cut. So is the events file of `vanthor run`. The console and the printed answer
-  of `vanthor run` are not: a person is at that terminal. A secret that arrives split over
-  two pieces of streamed text (`vanthor run --stream`) is in the events file in two halves,
-  and whole and cleaned in the event that ends the run.
+  of `vanthor run` can contain the original reply. Protect redirected output too.
+  The events file preserves delta order and omits streamed text. On success the
+  completion event contains the cleaned reply.
 - **The stored event log is not evidence.** It has no hash chain, and anyone who can edit
   the database can change it without a trace. What a run was allowed to do is in the audit
   log.
@@ -493,8 +495,10 @@ message. Don't open a public issue. Include reproduction steps and the affected 
 - **The stop file is only a file.** Anything that can write the data directory can create or
   remove it, creating and clearing it is not audited, and it is checked between steps: a model
   call already sent is finished or timed out first.
-- The session database is not encrypted. It is protected by the OS account that owns it, and
-  anything typed into a saved conversation, including a secret, is stored as text. The same file
+- The session database is not encrypted. It is protected by the OS account that owns it.
+  CLI session writes mask known credentials in titles, replies and structured messages.
+  Older records are masked on read when the credential is known to the command. Old rows
+  remain on disk. Unknown credentials can still be stored as plain text. The same file
   holds the text of every document added with `vanthor knowledge add`, twice (table and index).
 - Stored knowledge that matches a question is sent to the configured model provider, and with
   `VANTHOR_EMBEDDING_MODEL` set, document text and objectives are sent to the Ollama base URL.

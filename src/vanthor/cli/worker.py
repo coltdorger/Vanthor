@@ -1547,6 +1547,11 @@ def _run_claim(
             "runs only the coder's stage of an engineering assignment: this task was not run"
         )
         unrunnable_code, stage_refused = forge_run.CODER_ONLY_CODE, True
+    # Credentials may have been configured after the task was queued.
+    clean_context = redactor(parts.stored_text_secrets())
+    if not unrunnable and clean_context(task.objective) != task.objective:
+        unrunnable = "the queued objective contains a known credential"
+        unrunnable_code = "credential_in_prompt"
     if stage is not None and stage.checking:
         # A check (ADR-0021, section 17, and ADR-0022, section 18): no
         # tool, no approval and nobody to delegate to, whatever the agent
@@ -1650,6 +1655,7 @@ def _run_claim(
                 ),
                 stop_check=stop_reason,
                 secrets=parts.broker,
+                clean_context=clean_context,
             )
             execution = runtime.run_sync(
                 task.objective,
@@ -1682,7 +1688,7 @@ def _run_claim(
                 state="failed",
                 error_code=unrunnable_code,
                 error_message=str(exc)[:MAX_ERROR_CHARS],
-                final=stage_refused,
+                final=stage_refused or unrunnable_code == "credential_in_prompt",
                 # Nothing ran. Whether that hands the task back is the
                 # queue's decision, by the code (HAND_BACK_CODES).
                 attempted=not handed_back,

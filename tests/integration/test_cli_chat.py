@@ -105,6 +105,50 @@ def sent(provider: ScriptedMockProvider, index: int = -1) -> str:
 
 
 # ----------------------------------------------------------------- the session
+@pytest.mark.parametrize("flags", [(), ("--no-memory", "--no-tools", "--no-save")])
+def test_chat_refuses_a_credential_before_retrieval_or_dispatch(db, monkeypatch, flags):
+    secret = "syntheticSecretABCXYZ"
+    monkeypatch.setenv("OPENAI_API_KEY", secret)
+    provider = ScriptedMockProvider([final("unexpected")])
+    code, out, err = chat(f"please use {secret}\n", *flags, provider=provider)
+    assert provider.requests == []
+    assert code != EXIT_OK and "credential" in err and secret not in out + err
+    assert raw(db, "SELECT COUNT(*) FROM sessions") == [(0,)]
+
+
+@pytest.mark.parametrize("flags", [(), ("--no-save",)])
+def test_saved_chat_cleans_tool_arguments_and_replies_before_reuse(db, monkeypatch, flags):
+    secret = "syntheticSecretABCXYZ"
+    monkeypatch.setenv("OPENAI_API_KEY", secret)
+    wanted = call("unknown", nested={secret: [secret]})
+    provider = ScriptedMockProvider([tool_use(wanted), final("reply " + secret), final("ok")])
+    code, _, err = chat("hello\ncontinue\n", *flags, provider=provider)
+    assert code == EXIT_OK, err
+    assert len(provider.requests) == 3
+    assert all(secret not in str(request.messages) for request in provider.requests)
+    assert "reply [secret removed]" in sent(provider)
+    assert secret.encode() not in db.read_bytes()
+    if flags:
+        assert raw(db, "SELECT COUNT(*) FROM sessions") == [(0,)]
+        return
+    monkeypatch.delenv("OPENAI_API_KEY")
+    text = ok("sessions", "show", "assistant", "--json")
+    assert secret not in text and "reply [secret removed]" in text
+
+
+def test_retrieved_credentials_are_masked_in_the_outbound_request(db, tmp_path, monkeypatch):
+    secret = "syntheticSecretABCXYZ"
+    note = tmp_path / "rotation.md"
+    note.write_text("The rotation password is " + secret, encoding="utf-8")
+    ok("knowledge", "add", str(note))
+    monkeypatch.setenv("OPENAI_API_KEY", secret)
+    provider = ScriptedMockProvider([final("OK")])
+    code, _, err = chat("What is the rotation password?\n", provider=provider)
+    assert code == EXIT_OK, err
+    assert secret not in sent(provider)
+    assert "rotation password is [secret removed]" in sent(provider)
+
+
 def test_a_conversation_is_one_stored_session_that_a_later_command_continues(db):
     code, out, err = cli("chat", stdin="Calculate 25 multiplied by 17\n")
     assert code == EXIT_OK, err

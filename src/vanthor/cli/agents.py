@@ -40,6 +40,7 @@ from pydantic import ValidationError
 
 from vanthor.cli import budget as budget_cli
 from vanthor.cli import prune, runlog, schedules, security, triggers, worker
+from vanthor.cli import secrets as secrets_cli
 from vanthor.cli.approval import confirm
 from vanthor.cli.policy import SWITCHED_OFF_NOTE, known_tools, switched_off_tools, tool_origins
 from vanthor.cli.worker import OpenRun, indented, open_store, read_schedule_store, read_store
@@ -1268,6 +1269,8 @@ def _enqueue(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
         raise _UsageError(f"--max-attempts must be between 1 and {MAX_ATTEMPTS}")
     if not args.objective.strip():
         raise _UsageError("the objective must not be empty")
+    if secrets_cli.workspace_cleaner(settings)(args.objective) != args.objective:
+        raise _UsageError("the objective contains a known credential")
     if args.dedupe_key is not None and re.fullmatch(DEDUPE_KEY_PATTERN, args.dedupe_key) is None:
         raise _UsageError(
             "--dedupe-key must be 1 to 64 letters, digits or . _ : - and start with a letter "

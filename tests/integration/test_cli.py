@@ -330,19 +330,24 @@ def test_json_output_is_identical_with_stream():
     assert summary == plain
 
 
-def test_stream_writes_delta_events_to_the_events_file(tmp_path):
+def test_stream_keeps_delta_order_without_retaining_delta_text(tmp_path):
     path = tmp_path / "events.jsonl"
     cli("run", "Calculate 2 plus 2", "--quiet", "--stream", "--events-file", str(path))
     events = [json.loads(line) for line in path.read_text().splitlines()]
     assert [e["sequence"] for e in events] == list(range(len(events)))
-    text = "".join(e["data"]["text"] for e in events if e["type"] == "model.delta")
-    assert text == "The result is 4."
+    deltas = [e["data"] for e in events if e["type"] == "model.delta"]
+    assert deltas and all("text" not in data and "iteration" in data for data in deltas)
+    assert events[-1]["data"]["result"] == "The result is 4."
     assert events[-1]["type"] == "execution.completed"
 
 
-def test_stream_cut_scenario_fails_when_streamed_and_recovers_when_not():
-    code, out, err = cli("run", "x", "--scenario", "stream-cut", "--stream")
+def test_stream_cut_scenario_fails_when_streamed_and_recovers_when_not(tmp_path):
+    path = tmp_path / "cut.jsonl"
+    code, out, err = cli(
+        "run", "x", "--scenario", "stream-cut", "--stream", "--events-file", str(path)
+    )
     assert code == EXIT_EXECUTION_FAILED
+    assert "The answer is" not in path.read_text(encoding="utf-8")
     assert "[STREAM] The answer is \n[CORE] State: running -> failed" in err
     assert "Retrying" not in err
     assert "interrupted after output had started" in out
