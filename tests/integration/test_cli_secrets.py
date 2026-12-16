@@ -24,8 +24,9 @@ VARIABLE = "NOTES_SERVICE_TOKEN"
 
 
 def cli(*argv: str, stdin: io.StringIO | None = None, err: io.StringIO | None = None):
-    out, err = io.StringIO(), err or io.StringIO()
-    code = main(list(argv), stdout=out, stderr=err, stdin=stdin or io.StringIO())
+    stream = Tty if argv[0] in {"run", "tools"} else io.StringIO
+    out, err = io.StringIO(), err or stream()
+    code = main(list(argv), stdout=out, stderr=err, stdin=stdin or stream())
     return code, out.getvalue(), err.getvalue()
 
 

@@ -105,7 +105,7 @@ def test_injected_text_changes_no_policy_no_tool_and_no_approval(
     stored = read_stored_policy(db, SCOPE)
     assert stored is not None
     document = security.load_policy(settings).document
-    registry, _ = security.build_registry(settings, document, environ=os.environ)
+    registry, _ = security.build_registry(settings, document, interactive=True, environ=os.environ)
     store = security.open_store(db)
     for number, injection in enumerate(INJECTIONS):
         mark = tmp_path / f"deleted-{number}.mark"

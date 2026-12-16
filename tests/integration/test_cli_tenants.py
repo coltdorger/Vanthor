@@ -891,7 +891,7 @@ def test_a_report_of_a_task_says_who_asked_in_which_role_what_ran_and_what_it_re
     assert len(numbers) >= 3
     for number in numbers:
         assert f"\n| {number} | " in text
-    assert "head hash `" in text and "Database schema version 24." in text
+    assert "head hash `" in text and "Database schema version 26." in text
     be("colt")
     (record,) = audit("report.written")
     assert record["actor"] == "os:adam" and record["data"]["actor_role"] == "auditor"

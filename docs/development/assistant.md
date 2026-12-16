@@ -22,12 +22,19 @@ is one stored session called `assistant`, and the next `vanthor chat` continues 
 | `--session NAME` | Another conversation, with its own turns and its own recall. Facts are shared by the workspace |
 | `--new` | Start a new conversation under a generated name (not with `--session`). The old one is untouched |
 | `--no-save` | No turn, summary or recall of this conversation is stored: it lives in the process. A fact you approve or type with `/remember`, and a hand-off, are still stored |
-| `--no-memory` | Send only the recent turns that fit: no notes, no summaries, nothing found again |
-| `--no-tools` | The assistant only talks |
+| `--no-memory` | Keep recent turns. Omit notes, summaries, retrieval, project knowledge, task reports and status. Reports wait for a later chat with memory enabled. Disable the model's `remember` tool |
+| `--no-tools` | Give the model no tools, including built-ins, plugins, `remember` and `hand_off`. Skip loading plugins and reject unsolicited calls |
 | `--deny-tool NAME` | Take away a tool for this conversation: `remember`, `hand_off`, a built-in tool or a plugin's |
 | `--context-chars N` | The most one turn sends (default 48,000, or `VANTHOR_CHAT_CONTEXT_CHARS`) |
 | `--no-stream` | Print each answer when it is complete |
 | `--provider`, `--model` | Override `VANTHOR_CHAT_PROVIDER` and `VANTHOR_CHAT_MODEL` for this conversation |
+
+Use both switches for recent turns without model tools. Each switch works
+independently. With memory off, enabled tools can still run and return data.
+With tools off, memory can still supply context. Both modes still save the
+conversation unless you use `--no-save`. Use `--new` to start without older
+turns. The dispatch evaluation requires its simulated `hand_off` tool, so
+`chat --no-tools eval` only accepts `--list`.
 
 Inside the conversation, a line that starts with `/` is a command and is never sent to
 the model:

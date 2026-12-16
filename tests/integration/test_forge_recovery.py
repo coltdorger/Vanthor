@@ -1,0 +1,203 @@
+"""Process interruption at the boundary between checkout bytes and the change ledger."""
+
+from __future__ import annotations
+
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+
+import pytest
+
+from tests.forge_helpers import (
+    FORGE_ACTOR,
+    FORGE_SCOPE,
+    Calls,
+    approve_draft,
+    approved_assignment,
+    lease_of,
+    make_checkout,
+    to_working,
+)
+from vanthor.core.errors import StorageError
+from vanthor.forge import files
+from vanthor.forge.changeset import assemble
+from vanthor.memory import SQLiteSecurityStore
+from vanthor.memory.forge import ABSENT, PendingWrite
+from vanthor.memory.knowledge import content_hash
+from vanthor.memory.sqlite_forge import SQLiteForgeStore
+
+# Exit the process inside the real write. No finally block, Python exception
+# handler or compensating write can run. Only the disposable child exits.
+_CRASH = """
+import os
+import sys
+from pathlib import Path
+from tests.forge_helpers import FORGE_SCOPE, Calls
+from vanthor.forge import files
+from vanthor.memory.forge import ABSENT
+from vanthor.memory.sqlite_forge import SQLiteForgeStore
+
+store = SQLiteForgeStore(Path(sys.argv[1]))
+assignment = store.get_assignment(FORGE_SCOPE, sys.argv[2])
+calls = Calls(store, assignment, lease_token=sys.stdin.read())
+write_all = files._write_all
+
+def interrupted(fd, data):
+    write_all(fd, data[:int(sys.argv[3])])
+    os._exit(73)
+
+if sys.argv[3] == "0":
+    files.write_file = lambda *args, **kwargs: os._exit(73)
+else:
+    files._write_all = interrupted
+calls("repo_write", path="src/second.py", content="second = 2", expected_sha256=ABSENT)
+"""
+
+
+@pytest.mark.parametrize(
+    "count", [0, 3, 10], ids=["before-publication", "torn-file", "published-before-commit"]
+)
+def test_interrupted_second_write_cannot_look_like_a_complete_first_write(tmp_path, count):
+    root = make_checkout((tmp_path / "repo").resolve())
+    db = tmp_path / "data" / "vanthor.db"
+    store, assignment = approved_assignment(db, root)
+    calls = Calls(store, assignment)
+    first = calls("repo_write", path="src/first.py", content="first = 1", expected_sha256=ABSENT)
+    assert first["written"]
+    child = subprocess.run(  # noqa: S603 - fixed interpreter and script, no shell
+        [sys.executable, "-c", _CRASH, str(db), assignment.id, str(count)],
+        input=lease_of(db, calls.task_id),
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert child.returncode == 73
+    assert (root / "src/first.py").read_bytes() == b"first = 1"
+    if count:
+        assert (root / "src/second.py").read_bytes() == b"second = 2"[:count]
+    else:
+        assert not (root / "src/second.py").exists()
+    reopened = SQLiteForgeStore(db)
+    rows = reopened.list_changes(FORGE_SCOPE, assignment.id)
+    view = assemble(rows, assignment.approval)
+    assert view.problems and view.writes == 1
+    with closing(sqlite3.connect(db)) as connection:
+        (intent,) = connection.execute("SELECT writes FROM forge_write_intents").fetchone()
+    assert lease_of(db, calls.task_id) not in intent
+    assert "lease_token" not in intent
+
+    def recover():
+        return reopened.reconcile(
+            FORGE_SCOPE, assignment.id, checkout=str(root), read=lambda p: files.read_file(root, p)
+        )
+
+    # A matching intent alone is insufficient if another ledger file drifted.
+    (root / "src/first.py").write_bytes(b"first = 9")
+    assert not recover()
+    (root / "src/first.py").write_bytes(b"first = 1")
+    assert recover() is (count != 3)
+    if count:
+        assert (root / "src/second.py").read_bytes() == b"second = 2"[:count]
+    else:
+        assert not (root / "src/second.py").exists()
+    if count == 3:
+        assert assemble(
+            reopened.list_changes(FORGE_SCOPE, assignment.id), assignment.approval
+        ).problems
+        # A human restores the original state (the new file was absent).
+        (root / "src/second.py").unlink()
+    assert recover() and recover()
+    view = assemble(reopened.list_changes(FORGE_SCOPE, assignment.id), assignment.approval)
+    assert not view.problems
+    assert view.writes == (2 if count == 10 else 1)
+    with closing(sqlite3.connect(db)) as connection:
+        assert (
+            connection.execute(
+                "SELECT * FROM forge_write_intents WHERE writes != '' OR batch_id != ''"
+            ).fetchall()
+            == []
+        )
+        assert connection.execute(
+            "SELECT count(*) FROM audit_log WHERE type = 'forge.file.written'"
+        ).fetchone() == (view.writes,)
+
+
+def _mark(store: SQLiteForgeStore, sandbox: bool) -> None:
+    store.mark_sandbox(
+        FORGE_SCOPE,
+        "sandbox",
+        sandbox=sandbox,
+        actor=FORGE_ACTOR,
+        confirmation="interactive",
+        expected_revision=store.get_repo(FORGE_SCOPE, "sandbox").revision,
+    )
+
+
+@pytest.mark.parametrize("published", [False, True], ids=["untouched", "published"])
+def test_recovery_does_not_need_the_sandbox_mark_a_person_cleared(tmp_path, published):
+    """R2 of the Phase 1 review. An assignment approved for the sandbox,
+    a write interrupted, and then the mark cleared. Recovery writes no
+    file, so the cleared mark does not stop it: the batch is dropped or
+    recorded, and the assignment can be cancelled. (Before, recovery and
+    cancel both refused until the mark was set again.) The cleared mark
+    still stops every further write."""
+    root = make_checkout((tmp_path / "repo").resolve())
+    db = tmp_path / "data" / "vanthor.db"
+    store, draft = approved_assignment(db, root, approve=False)
+    _mark(store, True)
+    assignment = to_working(
+        db, store, approve_draft(db, store, draft, start=True, sandbox_shown=True)
+    )
+    assert assignment.approval.sandbox
+    calls = Calls(store, assignment)
+    text = "a = 1"
+
+    def interrupted() -> None:
+        if published:
+            (root / "src").mkdir(exist_ok=True)
+            (root / "src" / "a.py").write_bytes(text.encode())
+        raise KeyboardInterrupt
+
+    write = PendingWrite(
+        checkout=str(root),
+        path="src/a.py",
+        before_sha256=ABSENT,
+        before_text=None,
+        after_sha256=content_hash(text),
+        after_bytes=len(text),
+        task_id=calls.task_id,
+        execution_id="exec-1",
+        lease_token=lease_of(db, calls.task_id),
+    )
+
+    def read(name: str) -> bytes | None:
+        return files.read_file(root, name)
+
+    with pytest.raises(KeyboardInterrupt):
+        store.record_write(FORGE_SCOPE, assignment.id, write, apply=interrupted, read=read)
+    _mark(store, False)
+    with pytest.raises(StorageError, match="--reconcile"):
+        store.cancel(FORGE_SCOPE, assignment.id, actor=FORGE_ACTOR)
+    assert store.reconcile(
+        FORGE_SCOPE, assignment.id, checkout=str(root), read=read, actor="os:colt"
+    )
+    rows = store.list_changes(FORGE_SCOPE, assignment.id)
+    assert [row.path for row in rows] == (["src/a.py"] if published else [])
+    assert (root / "src" / "a.py").exists() is published
+    (record,) = SQLiteSecurityStore(db).list_records(
+        FORGE_SCOPE, limit=10, type_prefix="forge.batch."
+    )
+    assert (record.type, record.actor) == ("forge.batch.reconciled", "os:colt")
+    assert record.data["outcome"] == ("recorded" if published else "discarded")
+    # The cleared mark still stops the next write of the same run.
+    again = store.record_write(
+        FORGE_SCOPE,
+        assignment.id,
+        write.model_copy(update={"path": "src/b.py"}),
+        apply=lambda: pytest.fail("nothing is written for a sandbox whose mark was cleared"),
+        read=read,
+    )
+    assert not again.accepted and again.reason == "state"
+    assert store.cancel(FORGE_SCOPE, assignment.id, actor=FORGE_ACTOR)
+    assert SQLiteSecurityStore(db).verify(FORGE_SCOPE).ok

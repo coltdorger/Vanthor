@@ -900,16 +900,13 @@ def test_the_worker_knows_two_functions_of_forge_and_nothing_else():
         "NotRun",
         "StageRun",
         "TOOL_NAMES",
-        # ADR-0026: whether an agent names the Claude Code CLI, the word a
-        # task of such an agent that is no coder's stage is refused with,
-        # and the one call that runs the stage. What that call does (the
-        # copy, the process, the files) is ``forge_run``'s and not spelled
-        # in the worker.
+        # Whether an agent names the Claude Code CLI, and the word a task
+        # of such an agent that is no stage's task is refused with. The
+        # call that ran such a stage is gone with the bridge (ADR-0030).
         "runs_coder_process",
         "CODER_ONLY_CODE",
-        "run_coder",
     }
-    assert source.count("forge_run.run_coder(") == 1
+    assert "run_coder" not in source
     assert "coder_process." not in source and "subprocess" not in source
     tree = ast.parse(source)
     imported = set()

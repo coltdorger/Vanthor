@@ -1026,6 +1026,7 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
         "forge_repos",
         # And migration 16 (ADR-0022, slice 2): the change set of an assignment.
         "forge_changes",
+        "forge_write_intents",
         # And migration 17 (ADR-0022, slice 3): the stages of an assignment.
         "forge_stages",
         # And migration 18 (ADR-0022, slice 4): the review of an assignment.

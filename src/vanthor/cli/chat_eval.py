@@ -475,7 +475,10 @@ def run(
     if stopped is not None:
         print(terminal_safe(f"error: not started: {stopped}"), file=err)
         return EXIT_FAILED
-    parts = open_parts(settings, err, provider=provider, announce=not args.json)
+    # Evaluation supplies its own simulated hand_off and fixed prompts.
+    parts = open_parts(
+        settings, err, provider=provider, announce=not args.json, memory=False, tools=False
+    )
     models = budget_cli.priced_models(
         settings,
         scenario=provider is not None,

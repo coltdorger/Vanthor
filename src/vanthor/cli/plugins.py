@@ -285,6 +285,7 @@ def _enable(
     for line in _describe(candidate):
         print(terminal_safe(line), file=err)
     print(_TRUST[settings.plugin_isolation], file=err)
+    print("Plugin code runs only in interactive foreground commands. Workers omit it.", file=err)
     # Pinned before the question is asked: the approval is for what was on
     # disk when it was shown, not for what is there a moment later.
     grant = PluginGrant(

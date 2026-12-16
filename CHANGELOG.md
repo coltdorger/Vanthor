@@ -6,6 +6,178 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed (Phase 1, B12)
+
+- **Cancellation tests observe readiness.** The test that stops a run in
+  another process waited one second and assumed the run had started. On a
+  slow start it failed on a correct program. It now reads the run's events
+  file, and is repeated with an interpreter that starts 2.5 seconds late.
+  Four in-process tests and two of B11's tests wait for an event in place
+  of a pause. Tests only: no behavior changed.
+- **One capability matrix.** `docs/development/capability-matrix.md` says
+  what is shipped, with dated evidence and the owner of each gap, and a
+  test fails when a command has no row or a linked file is gone. README,
+  ARCHITECTURE (section 13) and SECURITY no longer say that Bedrock,
+  summaries, audit export, per-agent budgets and retention are missing, or
+  that search statistics are shared between scopes.
+
+### Fixed (Phase 1, B11)
+
+- **A file write no longer begins after its caller was told the call is
+  over.** The work of Forge's `repo_write` runs in a thread. When the
+  tool's timeout passed or the run was stopped while the write waited for
+  the database, the model was told "tool timed out" and the file was
+  written afterwards. `repo_write` is now a coroutine: a timeout or a stop
+  cancels it, its thread is told, and the thread asks under the store's
+  write lock before a byte changes. A write that had not begun is refused
+  with the new reason `abandoned` and leaves no intent. A write that had
+  begun is finished and recorded. What a tool is handed (`ToolContext`) is
+  unchanged, and Forge's tools module still starts nothing itself: the
+  new `off_loop()` of the registry module is handed to it.
+- **A `tool_timeout` no longer reads as "nothing happened".** Its message
+  now says that a change the tool had already begun may still be
+  completed, and to look before asking again.
+- A stop between two files already kept the second from being written. A
+  test pins it now.
+- The other half of B11, the import of several files after a coding
+  process had ended, no longer exists: that code was removed with the
+  Claude Code bridge (R7).
+
+### Fixed (Phase 1, B09)
+
+- **Forgetting a conversation deletes what was shown, in one write.**
+  `vanthor memory forget --session NAME` asked about a number of messages
+  and then deleted whatever the conversation held by the time of the
+  answer, in two separate writes: a turn that arrived in between was
+  deleted unseen, and an interruption between the writes left the turns
+  with their memory gone and an audit record that said "forgotten". Now
+  the turns, the summaries, recalled pieces, embeddings, hand-off records
+  and the audit record are one transaction, and it is bound to the
+  revision of the conversation that the command read. If the conversation
+  changed since, nothing is deleted, the command says what changed and
+  exits with 1, and running it again asks about the current state. This
+  holds with `--yes` too. The audit record now also carries the number of
+  messages. `SQLiteAssistantStore.forget_session` takes the revision as a
+  required argument.
+
+### Fixed (Phase 1, B08)
+
+- **Events that were not delivered are reported.** `--events-file` pointed
+  at a directory used to lose every event of a run without a word, with
+  exit code 0. A path below a file ended `vanthor run` in a traceback.
+  Now `vanthor run`, `agents run-due` and `agents work` refuse an events
+  file they can't open for appending before anything starts (exit code 2).
+  Events lost during a run are counted per sink: `vanthor run` warns on
+  standard error and lists them under `events_undelivered` in `--json`,
+  and its exit code stays the run's. The worker reports a problem (exit
+  code 1) and an `events_undelivered` count per task. No result changes
+  and nothing is run again.
+
+### Fixed (Phase 1, B07)
+
+- The plugin host's platform branches type-check for Windows.
+  `mypy --platform win32` reported 12 errors (7 in the plugin host, 5 in
+  the since removed coder bridge) because the code probed for POSIX
+  functions with `hasattr`, which a type checker cannot follow. It asks
+  `sys.platform` now. Behavior is the same on Linux, macOS and Windows.
+  CI type-checks for Windows in the Linux job and natively in the Windows
+  job, so this cannot come back unseen (review finding R6).
+
+### Removed (Phase 1 review)
+
+- **R7. The Claude Code coder bridge.** ADR-0030 had switched it off. The
+  code that copied a checkout and started the Claude Code CLI
+  (`forge/coder_process.py`), the function that called it, the count of its
+  runs per day, the line of `vanthor status` about them and its tests are
+  deleted, so the restriction no longer depends on one guard staying in
+  place. `subprocess` is allowed in one file again (the plugin host).
+  `VANTHOR_CLAUDE_CODE_PATH` is no longer a setting: it is ignored if set.
+  An agent stored with `--provider claude_code` is still read and shown,
+  and every task of it is refused (`forge_coder_process_off` for a coder's
+  stage, `forge_coder_process_only` otherwise) without asking a model. See
+  the second amendment in
+  [ADR-0030](docs/decisions/0030-process-isolation.md).
+
+### Fixed (Phase 1 review, workers)
+
+- **R3.** A worker no longer runs a task whose agent names a tool of an
+  enabled plugin. Workers load no plugin (ADR-0030), and such a task used
+  to end as `completed` without the tool and without a word. It now fails
+  with `tool_unavailable`, asks no model, and is not retried by itself.
+  Run the work in the foreground, or take the tool from the agent. See the
+  amendment in [ADR-0030](docs/decisions/0030-process-isolation.md).
+
+### Fixed (Phase 1 review, recovery)
+
+- **R2.** Recovery of an interrupted Forge write no longer needs the
+  sandbox mark, so a mark cleared while a batch was pending does not leave
+  an assignment that can be neither recovered nor cancelled. New:
+  `vanthor forge changes ID --abandon` ends a batch that recovery can't
+  resolve, after a yes at a terminal. It fails the assignment, records
+  `forge.batch.abandoned`, and reads and changes no file.
+- **R4.** `forge changes ID --reconcile` (and `--abandon`) now need the
+  `decide` permission, like `forge assign cancel`. The plain listing still
+  needs `read`. A batch that recovery resolves leaves a
+  `forge.batch.reconciled` record with the account that ran it.
+  See the amendment in [ADR-0029](docs/decisions/0029-forge-write-recovery.md).
+
+### Fixed (Phase 1 review)
+
+- **R1.** The agent revision of a Forge stage is now checked by Forge when
+  the stage's run is prepared, and no longer by the task queue. A stage
+  whose agent changed after queueing (or that was queued before schema 25)
+  is refused with `forge_agents_changed`: a planning or working assignment
+  fails with a recorded reason, and a review ends without a verdict. Nothing
+  stays queued, so `agents run-due` no longer reports the same blocked task
+  on every round. `agents retry` accepts such a task again and the run
+  refuses it. See the amendment in
+  [ADR-0027](docs/decisions/0027-forge-stage-revisions.md).
+- **R12.** `forge push` compares the four-eyes rule before it looks at an
+  interrupted write, so an account the rule turns away is told only that.
+
+### Security (Phase 1, B06)
+
+- Workers omit all plugin code. Trusted plugins require an interactive foreground
+  terminal for `tools`, `run` and `chat`. The Claude Code bridge refuses launches
+  pending independently verified OS confinement. See
+  [ADR-0030](docs/decisions/0030-process-isolation.md).
+
+### Fixed (Phase 1, B05)
+
+- Forge records the entire write batch before changing the checkout. A
+  retry checks the files before dispatch. Use `vanthor forge changes ID`
+  to inspect a partial batch and `vanthor forge changes ID --reconcile`
+  to repair matching database records without editing the checkout.
+  See [ADR-0029](docs/decisions/0029-forge-write-recovery.md).
+
+### Security (Phase 1, B04)
+
+- Reject prompts containing known credentials before dispatch. Mask saved
+  replies, structured messages, session reads and memory exports. Retained
+  JSONL `model.delta` events now omit `data.text`. Consumers can read the
+  cleaned answer from the completion event. See [ADR-0028](docs/decisions/0028-credential-handling.md).
+
+### Fixed (Phase 1, B03)
+
+- Chat's `--no-tools` disables all model tools and skips plugin loading.
+  `--no-memory` withholds optional context, including status and hand-off
+  reports. Pending reports remain available when memory is enabled again.
+  The dispatch evaluation rejects `--no-tools` except when listing cases.
+
+### Fixed (Phase 1, B02)
+
+- Forge records the agent revision on each queued stage. A changed or missing
+  revision stops the stage from running (see "Phase 1 review" above for where
+  the check is made). Stop workers before upgrading to schema
+  25. Older queued stages need [fresh approval](docs/runbooks/forge-with-claude-code.md#fresh-approval-for-a-blocked-stage).
+
+### Fixed (Phase 1, B01)
+
+- Ollama's output limit now takes precedence over tool calls in both whole and
+  streamed replies. A truncated response retains reported usage and ends as
+  `output_truncated` before tool dispatch. Unknown Ollama stop reasons and
+  normalized end-of-turn replies carrying calls fail as `invalid_model_response`.
+
 ### Added (v0.8 slice 8: workspaces as tenants, ADR-0024 section 9 and 9.5)
 
 **A role is a recorded rule for honest use, not a security boundary.** Whoever can read

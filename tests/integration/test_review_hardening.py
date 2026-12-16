@@ -213,16 +213,23 @@ def test_cancelling_the_task_is_still_a_cancellation():
     class Slow:
         name = "slow"
 
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+
         async def complete(self, request: ModelRequest) -> ModelResponse:
+            self.started.set()
             await asyncio.sleep(30)
             raise AssertionError("unreachable")
 
     sink = MemorySink()
-    runtime = runtime_for(Slow(), sink=sink)
+    provider = Slow()
+    runtime = runtime_for(provider, sink=sink)
 
     async def scenario() -> None:
         task = asyncio.create_task(runtime.run("x"))
-        await asyncio.sleep(0.05)
+        # Cancelled while the model call is in flight: the provider says
+        # when that is, and no pause stands in for it (Phase 1, B12).
+        await asyncio.wait_for(provider.started.wait(), 10)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

@@ -86,7 +86,12 @@ from vanthor.context.assistant import (
     unlabelled,
 )
 from vanthor.context.budget import ContextBudget, fit_to_budget
-from vanthor.core.errors import ConfigurationError, StorageError, VanthorError
+from vanthor.core.errors import (
+    ConfigurationError,
+    SessionConflict,
+    StorageError,
+    VanthorError,
+)
 from vanthor.core.messages import Message, Role
 from vanthor.gateway.accounting import format_money
 from vanthor.gateway.factory import PROVIDER_NAMES_SHOWN, provider_name
@@ -116,6 +121,7 @@ from vanthor.memory.audit import arguments_digest
 from vanthor.memory.delegated import DelegatedResult, prepared
 from vanthor.memory.knowledge import chunk_text
 from vanthor.memory.recall import RecallView
+from vanthor.memory.redaction import clean_message
 from vanthor.memory.retrieval import Embedder, KnowledgeRetriever, RetrievedChunk
 from vanthor.memory.sqlite_agents import has_agent_tables
 from vanthor.memory.sqlite_assistant import SQLiteAssistantStore, has_assistant_tables
@@ -210,10 +216,12 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     chat.add_argument(
         "--no-memory",
         action="store_true",
-        help="send only the recent turns that fit: no notes, no summaries, no retrieval, "
-        "and nothing is summarised",
+        help="send only recent turns, without notes, summaries, retrieval, task reports "
+        "or status. Leave reports pending and skip summarisation",
     )
-    chat.add_argument("--no-tools", action="store_true", help="without remember and hand_off")
+    chat.add_argument(
+        "--no-tools", action="store_true", help="disable all model tools, including plugins"
+    )
     chat.add_argument(
         "--deny-tool",
         action="append",
@@ -310,6 +318,8 @@ def run(
             return _targets(args, settings, out, err, stdin)
         chosen = chat_settings(args, settings)
         if args.action == "eval":
+            if args.no_tools and not args.list:
+                raise ConfigurationError("chat eval requires hand_off and cannot use --no-tools")
             return chat_eval.run(
                 args,
                 chosen,
@@ -473,8 +483,9 @@ class EphemeralSessions:
     sees the turns before it.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, clean: Callable[[str], str] | None = None) -> None:
         self._messages: dict[str, list[StoredMessage]] = {}
+        self._clean = clean
 
     def load_session(self, scope: Scope, session_id: str) -> LoadedSession:
         return LoadedSession(messages=tuple(self._messages.get(session_id, ())))
@@ -493,12 +504,17 @@ class EphemeralSessions:
         title: str,
         expected_revision: str | None = None,
     ) -> SessionRecord:
+        if self._clean:
+            messages = tuple(clean_message(message, self._clean) for message in messages)
         held = self._messages.setdefault(session_id, [])
         now = datetime.now().astimezone()
         for message in messages:
             held.append(
                 StoredMessage(
-                    position=len(held), execution_id=execution_id, created_at=now, message=message
+                    position=len(held),
+                    execution_id=execution_id,
+                    created_at=now,
+                    message=message,
                 )
             )
         return SessionRecord(
@@ -882,6 +898,8 @@ class Conversation:
         if not self.tools:
             return set()
         names = set(CHAT_TOOLS) - self.denied
+        if not self.memory:
+            names.discard(REMEMBER_TOOL)
         # A plugin's tool of the same name is the plugin's: no chat tool
         # is built beside it.
         return {name for name in names if self.parts.registry.get(name) is None}
@@ -995,6 +1013,8 @@ class Conversation:
 
     def _registry(self) -> tuple[ToolRegistry, frozenset[str]]:
         registry = ToolRegistry()
+        if not self.tools:
+            return registry, frozenset()
         for name in self.parts.registry.names():
             tool = self.parts.registry.get(name)
             # --deny-tool takes any tool out of the turn: the model is not
@@ -1003,7 +1023,7 @@ class Conversation:
                 registry.register(tool)
         names = self._tool_names()
         built: list[Tool] = []
-        if REMEMBER_TOOL in names and self.memory:
+        if REMEMBER_TOOL in names:
             built.append(remember_tool(self._store_fact, clean=self._clean()))
         if HAND_OFF_TOOL in names:
             targets = self._targets()
@@ -1108,11 +1128,14 @@ class Conversation:
     ) -> tuple[ChatLayers, dict[str, str], tuple[tuple[str, int | None, int | None], ...]]:
         """The layers for a turn that sends ``line`` (None: no line is
         known yet, so nothing is retrieved)."""
-        reports, owners = self._reports(announce=announce)
         if not self.memory:
-            return ChatLayers(reports=reports, status=self._status()), owners, ()
+            return ChatLayers(), {}, ()
+        reports, owners = self._reports(announce=announce)
+        clean = self._clean()
         pinned = tuple(
-            MemoryItem("pinned", fact.id, f"pinned note, {fact.created_at:%Y-%m-%d}", fact.text)
+            MemoryItem(
+                "pinned", fact.id, f"pinned note, {fact.created_at:%Y-%m-%d}", clean(fact.text)
+            )
             for fact in reversed(self.store.list_facts(self.scope))
             if fact.pinned
         )
@@ -1121,7 +1144,7 @@ class Conversation:
         ranks: list[tuple[str, int | None, int | None]] = []
         if not self._stale:
             summaries = tuple(
-                MemoryItem("summary", item.id, _covers(item), item.text)
+                MemoryItem("summary", item.id, _covers(item), clean(item.text))
                 for item in self.store.list_summaries(self.scope, self.session_id)
             )
         if line is not None:
@@ -1138,8 +1161,8 @@ class Conversation:
                     MemoryItem(
                         "fact" if hit.document_id.startswith("fct_") else "turn",
                         hit.document_id,
-                        hit.title,
-                        hit.text,
+                        clean(hit.title),
+                        clean(hit.text),
                     )
                 )
                 ranks.append((hit.document_id, hit.lexical_rank, hit.semantic_rank))
@@ -1192,6 +1215,7 @@ class Conversation:
             spending=self.parts.spending,
             stop_check=self.stop_check,
             secrets=self.parts.broker,
+            clean_context=self._clean(),
         )
         token = CancellationToken()
         with handling_interrupts(InterruptHandler(token, self.err, announce=True)):
@@ -1241,6 +1265,11 @@ class Conversation:
             return
         try:
             self._summarise()
+        except SessionConflict as exc:
+            # Forgotten, rewound or continued elsewhere while the model
+            # wrote. Nothing is wrong with summarising: the next turn looks
+            # at the conversation as it is then.
+            self.say(f"[MEMORY] No summary was stored ({exc.message}).")
         except VanthorError as exc:
             self._summary_failed = True
             self.say(f"[MEMORY] No summary was stored ({exc.message}). The older turns stay.")
@@ -1281,7 +1310,9 @@ class Conversation:
             limits=self.settings.limits(),
             prices=self.parts.prices,
             context=SummaryContextBuilder(
-                text=text, what=what, max_output_tokens=self.settings.max_output_tokens
+                text=self._clean()(text),
+                what=what,
+                max_output_tokens=self.settings.max_output_tokens,
             ),
             spending=self.parts.spending,
             stop_check=self.stop_check,
@@ -1304,7 +1335,10 @@ class Conversation:
         return self._clean()(execution.result or "").strip()[:MAX_SUMMARY_CHARS]
 
     def _summarise(self) -> None:
-        stored = self.sessions.load_messages(self.scope, self.session_id)
+        # With the revision these messages have: the summary is stored only
+        # if the conversation is still this one when the model is done.
+        loaded = self.sessions.load_session(self.scope, self.session_id)
+        stored = loaded.messages
         if not stored:
             return
         # What the recent-turns layer is sure to have room for: the total
@@ -1369,6 +1403,7 @@ class Conversation:
             covers_to=last.created_at,
             pieces=pieces,
             actor="assistant",
+            revision=loaded.revision,
             anchor=message_anchor(last),
         )
         self._embed("turn", [(piece.id, piece.text) for piece in kept_pieces])
@@ -1450,7 +1485,7 @@ class Conversation:
             )
             for chunk in request.knowledge:
                 self.say(f"    {chunk.ref}  {chunk.title}")
-        elif line is None or line:
+        elif self.memory and (line is None or line):
             self.say(
                 f"  project knowledge: looked up for the line when it is sent, at most "
                 f"{caps.retrieved // 2} characters"
@@ -1644,11 +1679,14 @@ def _converse(
         return EXIT_FAILED
     memory = not args.no_memory
     embedder = build_embedder(settings) if memory else None
-    parts = open_parts(settings, err, provider=provider)
+    parts = open_parts(settings, err, provider=provider, memory=memory, tools=not args.no_tools)
     store = open_assistant(settings)
     save = not args.no_save
-    stored_sessions = sessions_cli.open_store(settings.database_path())
-    sessions: SessionStore | EphemeralSessions = stored_sessions if save else EphemeralSessions()
+    clean = redactor(parts.stored_text_secrets())
+    stored_sessions = sessions_cli.open_store(settings.database_path(), clean=clean)
+    sessions: SessionStore | EphemeralSessions = (
+        stored_sessions if save else EphemeralSessions(clean)
+    )
     # One reader for the prompt and for a question inside a turn, so that a
     # question left unanswered does not swallow the next line.
     typed = SharedInput(stdin)
@@ -1688,10 +1726,16 @@ def _converse(
         pasted = ahead or (interactive and input_waiting(stdin))
         line = raw.strip()
         if not line:
+            if not memory:
+                continue
             # An empty line is enough to hear about handed-off work.
             reports, _owners = conversation._reports(announce=True)
             if reports:
                 conversation.say("[HANDOFF] Your next line shows the assistant these answers.")
+            continue
+        if clean(line) != line:
+            conversation.say("[CHAT] Input contains a known credential. Remove it and retry.")
+            failed = True
             continue
         if line.startswith("/"):
             if not conversation.command(

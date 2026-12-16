@@ -212,11 +212,13 @@ def build_registry(
     settings: Settings,
     document: WorkspacePolicy,
     *,
+    interactive: bool = False,
     environ: Mapping[str, str] | None = None,
 ) -> tuple[ToolRegistry, tuple[LoadedPlugin, ...]]:
     """The tools that exist in this workspace: built-ins and its enabled plugins.
 
-    With no plugin enabled nothing is discovered and nothing is imported: the
+    Only a foreground terminal can load trusted code (ADR-0030).
+    Otherwise nothing is discovered and nothing is imported: the
     registry is the built-in one, as before plugins existed.
 
     Raises :class:`PluginError` if an enabled plugin is missing, has changed
@@ -239,7 +241,7 @@ def build_registry(
     the bytes that run.
     """
     registry = builtin_registry()
-    if not document.plugins:
+    if not interactive or not document.plugins:
         return registry, ()
     discovery = discover(settings.plugin_modules)
     known = set(discovery.plugins) | set(document.plugins)
@@ -296,6 +298,16 @@ def _record_refusal(settings: Settings, name: str, reason: str) -> None:
                 data={"plugin": name, "reason": reason[:500]},
             ),
         )
+
+
+def withheld_tools(document: WorkspacePolicy, registry: ToolRegistry) -> frozenset[str]:
+    """The tools of the workspace's enabled plugins that ``registry`` does
+    not have: what a person approved with a plugin and this run was not
+    given, because its plugins were not loaded (ADR-0030) or one of them
+    could not be. From the stored grants alone: no plugin is discovered,
+    read or imported to answer."""
+    approved = {name for grant in document.plugins.values() for name in grant.tools}
+    return frozenset(approved - set(registry.names()))
 
 
 def workspace_policy(

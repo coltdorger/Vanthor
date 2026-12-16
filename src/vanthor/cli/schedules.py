@@ -34,6 +34,7 @@ from collections.abc import Collection
 from datetime import UTC, datetime
 from typing import TextIO
 
+from vanthor.cli import secrets as secrets_cli
 from vanthor.cli import security
 from vanthor.cli.approval import confirm
 from vanthor.cli.worker import indented, open_schedule_store, read_schedule_store, read_store
@@ -305,6 +306,8 @@ def _add(
     spec, attempts = _spec(args.when), _attempts(args)
     if not args.objective.strip():
         raise ScheduleUsageError("the objective must not be empty")
+    if secrets_cli.workspace_cleaner(settings)(args.objective) != args.objective:
+        raise ScheduleUsageError("the objective contains a known credential")
     _check_agent(settings, args.agent)
     # Looked up with the store that only reads. A database of slice 1 has no
     # schedules, and is brought up to date by the write below, after the
@@ -374,6 +377,8 @@ def _update(
     objective = existing.objective if args.objective is None else args.objective
     if not objective.strip():
         raise ScheduleUsageError("the objective must not be empty")
+    if secrets_cli.workspace_cleaner(settings)(objective) != objective:
+        raise ScheduleUsageError("the objective contains a known credential")
     new_attempts = existing.max_attempts if attempts is None else attempts
     if (spec, objective, new_attempts) == (
         existing.spec,

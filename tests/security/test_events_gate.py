@@ -207,10 +207,8 @@ def test_the_bounds_are_small():
 
 # ================================================================ no secret is stored
 def test_no_secret_reaches_the_stored_log_or_the_stored_answer(tmp_path):
-    """A workspace secret (granted to a plugin and mapped to a variable) and
-    a harness credential are both in front of the run: the first in a
-    document the mock provider quotes as its answer, the second in the
-    objective. What is stored about the run holds neither."""
+    """Refuse credentials in objectives. Clean both credential sources in
+    a document the mock provider quotes as its answer."""
     packages = tmp_path / "plugin_packages"
     (packages / PLUGIN_MODULE).mkdir(parents=True)
     (packages / PLUGIN_MODULE / "__init__.py").write_text(LEAKY_BODY, encoding="utf-8")
@@ -228,13 +226,17 @@ def test_no_secret_reaches_the_stored_log_or_the_stored_answer(tmp_path):
     vanthor.ok("secrets", "map", EXAMPLE_PLUGIN, SECRET_NAME, "NOTES_TOKEN", "--yes")
     note = tmp_path / "rotation.md"
     note.write_text(
-        f"# Rotation\n\nThe rotation password of the vault is {WORKSPACE_SECRET} today.\n",
+        f"# Rotation\n\nThe rotation password of the vault is {WORKSPACE_SECRET} and {HARNESS_SECRET} today.\n",
         encoding="utf-8",
     )
     vanthor.ok("knowledge", "add", str(note))
     agents(vanthor, "leaky", "after")
     vanthor.ok("agents", "trigger", "add", "then", "leaky", "any", "after", SUM, "--yes")
-    objective = f"What is the rotation password of the vault, {HARNESS_SECRET}?"
+    for secret in (HARNESS_SECRET, WORKSPACE_SECRET):
+        refused = vanthor("agents", "enqueue", "leaky", f"Do something with {secret}")
+        assert refused.returncode != 0 and "credential" in refused.stderr
+        assert secret not in refused.stdout + refused.stderr
+    objective = "What is the rotation password of the vault?"
     task_id = vanthor.shown("agents", "enqueue", "leaky", objective)["id"]
 
     worker = vanthor("agents", "run-due", "--json")
@@ -242,8 +244,7 @@ def test_no_secret_reaches_the_stored_log_or_the_stored_answer(tmp_path):
     leaky, after = vanthor.tasks()
     assert (leaky["id"], leaky["status"], after["status"]) == (task_id, "completed", "completed")
 
-    # The run did have the secret in front of it: its answer quotes the
-    # document, and the place of the secret in it is marked.
+    # The answer quotes the document with both secrets masked.
     answer = vanthor.shown("agents", "task", task_id)["result"]
     assert "According to rotation.md" in answer and REMOVED in answer
     assert WORKSPACE_SECRET not in answer
@@ -255,7 +256,7 @@ def test_no_secret_reaches_the_stored_log_or_the_stored_answer(tmp_path):
         # Not a part of it either: nothing was cut through the middle.
         assert secret[:12] not in log_json and secret[-12:] not in log_json
     events = json.loads(log_json)["runs"][0]["events"]
-    assert events[0]["data"]["objective"] == objective.replace(HARNESS_SECRET, REMOVED)
+    assert events[0]["data"]["objective"] == objective
     assert REMOVED in log_json and len(events) > 4
 
     # And in the file itself: the two tables a run writes about itself.

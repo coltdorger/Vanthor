@@ -9,7 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from vanthor.core.errors import StorageError
+from vanthor.core.errors import SessionConflict, StorageError
+from vanthor.core.messages import Message
 from vanthor.memory.assistant import (
     DEFAULT_TOTAL_CHARS,
     EXTERNAL_KINDS,
@@ -22,7 +23,7 @@ from vanthor.memory.assistant import (
     words_of,
 )
 from vanthor.memory.recall import RecallView
-from vanthor.memory.sqlite import LATEST_VERSION, MIGRATIONS
+from vanthor.memory.sqlite import LATEST_VERSION, MIGRATIONS, SQLiteSessionStore
 from vanthor.memory.sqlite_agents import READABLE_VERSIONS
 from vanthor.memory.sqlite_assistant import (
     ANCHOR_VERSION,
@@ -31,7 +32,7 @@ from vanthor.memory.sqlite_assistant import (
     has_assistant_tables,
 )
 from vanthor.memory.sqlite_marks import read_local_only, write_local_only
-from vanthor.memory.store import Scope
+from vanthor.memory.store import NO_REVISION, Scope
 
 ME = Scope(user_id="ada", workspace_id="home")
 OTHER = Scope(user_id="ada", workspace_id="work")
@@ -67,7 +68,16 @@ def tables(db: Path) -> set[str]:
     return {row[0] for row in raw(db, "SELECT name FROM sqlite_master WHERE type = 'table'")}
 
 
-def summarise(store: SQLiteAssistantStore, scope: Scope, session: str, word: str, at: int = 0):
+def summarise(
+    store: SQLiteAssistantStore,
+    scope: Scope,
+    session: str,
+    word: str,
+    at: int = 0,
+    revision: str = NO_REVISION,
+):
+    """A summary of a session. Most tests here store no turns, so the
+    session has no revision: the store is told so."""
     return store.store_summary(
         scope,
         session,
@@ -78,6 +88,7 @@ def summarise(store: SQLiteAssistantStore, scope: Scope, session: str, word: str
         covers_to=WHEN,
         pieces=[NewPiece(position=at, said_at=WHEN, text=f"Tell me about {word} please")],
         actor="user:test",
+        revision=revision,
     )
 
 
@@ -86,7 +97,7 @@ def test_migration_22_adds_the_assistants_tables_and_changes_no_other(db, monkey
     assert MIGRATIONS[21].version == 22 == ASSISTANT_VERSION
     # Migration 24 (slice 8, the members list) came after: this test and the
     # next stop at 23, which is what they are about.
-    assert MIGRATIONS[22].version == 23 == ANCHOR_VERSION and LATEST_VERSION == 24
+    assert MIGRATIONS[22].version == 23 == ANCHOR_VERSION and LATEST_VERSION == 26
     assert {21, 22, 23, 24} <= READABLE_VERSIONS
     with monkeypatch.context() as older:
         older.setattr("vanthor.memory.sqlite.MIGRATIONS", MIGRATIONS[:21])
@@ -181,6 +192,7 @@ def test_a_mark_keeps_the_anchor_it_was_given_and_a_piece_its_role(db):
             NewPiece(position=0, said_at=WHEN, text="Zebras have stripes", role="assistant"),
         ],
         actor="assistant",
+        revision=NO_REVISION,
         anchor="a" * 64,
     )
     assert [piece.role for piece in pieces] == ["person", "assistant"]
@@ -279,6 +291,7 @@ def test_a_summary_is_cut_to_its_bound_and_stored_with_its_pieces_and_progress(d
         covers_to=WHEN,
         pieces=[NewPiece(position=0, said_at=WHEN, text="p" * MAX_PIECE_CHARS)],
         actor="u",
+        revision=NO_REVISION,
     )
     assert len(summary.text) == MAX_SUMMARY_CHARS and summary.level == 1
     # Progress is the position the next summary starts at.
@@ -295,6 +308,7 @@ def test_a_summary_is_cut_to_its_bound_and_stored_with_its_pieces_and_progress(d
             covers_to=WHEN,
             pieces=[],
             actor="u",
+            revision=NO_REVISION,
         )
     assert store.summarised_through(ME, "assistant") == 4
 
@@ -331,13 +345,70 @@ def test_forgetting_a_conversation_removes_what_was_made_of_it_and_keeps_facts(d
     (piece,) = store.pieces(ME, "assistant")
     store.put_vector(ME, "turn", piece.id, model="m", vector=[1.0])
     fact = store.add_fact(ME, "kept", origin="person", actor="u")
-    gone = store.forget_session(ME, "assistant", actor="u")
-    assert gone["summaries"] == 1 and gone["pieces"] == 1
+    # No turns are stored here, only what was made of them.
+    gone = store.forget_session(ME, "assistant", actor="u", revision=NO_REVISION)
+    assert gone == {"messages": 0, "summaries": 1, "pieces": 1, "handoffs": 0}
     assert store.list_summaries(ME, "assistant") == () and store.pieces(ME, "assistant") == ()
     assert raw(db, "SELECT COUNT(*) FROM assistant_vectors") == [(0,)]
     assert len(store.list_summaries(ME, "work")) == 1
     assert store.get_fact(ME, fact.id) is not None
     assert store.summarised_through(ME, "assistant") == 0
+
+
+def test_forgetting_takes_the_turns_too_and_only_at_the_revision_that_was_shown(db):
+    """B09: one write for the turns and what was made of them, bound to the
+    session as it was read."""
+    sessions, store = SQLiteSessionStore(db), SQLiteAssistantStore(db)
+    turn = [Message.user("Tell me about zebras please"), Message.assistant("They have stripes.")]
+    for scope in (ME, OTHER):
+        made = sessions.append_messages(
+            scope, "assistant", execution_id="e1", messages=turn, expected_count=0, title="z"
+        )
+        # A summary is stored only of the session as it was read.
+        for stale in (NO_REVISION, "not-a-revision"):
+            with pytest.raises(SessionConflict):
+                summarise(store, scope, "assistant", "zebras", revision=stale)
+        assert store.list_summaries(scope, "assistant") == ()
+        assert store.pieces(scope, "assistant") == ()
+        summarise(store, scope, "assistant", "zebras", revision=made.revision)
+    shown = sessions.get_session(ME, "assistant").revision
+    # A second turn arrives after the session was read.
+    sessions.append_messages(
+        ME, "assistant", execution_id="e2", messages=turn, expected_count=2, title="z"
+    )
+    theirs = sessions.get_session(OTHER, "assistant").revision
+    for stale in (shown, NO_REVISION, theirs, "not-a-revision"):
+        with pytest.raises(SessionConflict):
+            store.forget_session(ME, "assistant", actor="u", revision=stale)
+    assert len(sessions.load_messages(ME, "assistant")) == 4
+    assert (
+        len(store.list_summaries(ME, "assistant")) == 1 and len(store.pieces(ME, "assistant")) == 1
+    )
+    assert store.summarised_through(ME, "assistant") == 2
+    assert raw(db, "SELECT COUNT(*) FROM audit_log WHERE type = 'assistant.memory.forgotten'") == [
+        (0,)
+    ]
+
+    now = sessions.get_session(ME, "assistant").revision
+    gone = store.forget_session(ME, "assistant", actor="u", revision=now)
+    assert gone == {"messages": 4, "summaries": 1, "pieces": 1, "handoffs": 0}
+    assert sessions.get_session(ME, "assistant") is None
+    assert sessions.load_messages(ME, "assistant") == ()
+    assert store.list_summaries(ME, "assistant") == () and store.pieces(ME, "assistant") == ()
+    # The conversation of the same name in the other workspace is whole.
+    assert len(sessions.load_messages(OTHER, "assistant")) == 2
+    assert len(store.list_summaries(OTHER, "assistant")) == 1
+    # And a run that loaded the deleted conversation can't write it back.
+    with pytest.raises(SessionConflict):
+        sessions.append_messages(
+            ME,
+            "assistant",
+            execution_id="e3",
+            messages=turn,
+            expected_count=4,
+            title="z",
+            expected_revision=now,
+        )
 
 
 # -------------------------------------------------------------- the allow list

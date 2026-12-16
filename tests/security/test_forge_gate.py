@@ -303,9 +303,6 @@ def test_the_forge_package_imports_little_and_only_the_cli_imports_it():
         "checkout.py": core,
         "files.py": {"vanthor.memory.forge"},
         "diff.py": set(),
-        # ADR-0026: the file that runs the Claude Code CLI. The file walk
-        # and the pure rules: no store, no tool, no settings, no client.
-        "coder_process.py": {"vanthor.forge", "vanthor.forge.files", "vanthor.memory.forge"},
         "changeset.py": {"vanthor.forge.diff", "vanthor.forge.files", "vanthor.memory.forge"},
         # Slice 5: the GitHub client. The types and an error, nothing else:
         # no store, no tool, no settings, and nothing of the other modules.
@@ -510,16 +507,6 @@ def test_the_statements_are_constants_that_name_the_scope_and_delete_nothing():
             # reads, and it says of each row whether it is the asker's.
             assert sql.startswith("SELECT CAST(id AS BLOB), CAST(checkout AS BLOB), ")
             assert "(user_id = ? AND workspace_id = ?) FROM forge_assignments WHERE" in sql
-            continue
-        if name == "_SQL_CODER_RUNS":
-            # The second one, on purpose (ADR-0026, "Review fixes", L3): a
-            # day's runs of the Claude Code coder are counted for the user
-            # over all of the user's workspaces, because the subscription
-            # they spend is a person's. It counts, and returns nothing of
-            # another workspace but that number.
-            assert sql == (
-                "SELECT COUNT(*) FROM audit_log WHERE user_id = ? AND type = ? AND created_at >= ?"
-            )
             continue
         if sql.startswith("INSERT"):
             assert "(user_id, workspace_id, " in sql, name
@@ -799,7 +786,22 @@ def test_the_four_gates_take_a_yes_only_from_a_person_at_a_terminal():
             for call in ast.walk(node)
         )
     }
-    assert asks == {*GATES, "_repo_sandbox"}
+    # And, since the Phase 1 review (ADR-0029, amendment), the command that
+    # ends an interrupted write recovery can't resolve: a decision about a
+    # checkout only a person can have looked at.
+    assert asks == {*GATES, "_repo_sandbox", "_abandon"}
+    abandoning = functions["_abandon"]
+    called = [
+        node.func.id
+        for node in ast.walk(abandoning)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    ]
+    assert called.count("_confirmed_in_person") == 1
+    assert "_confirmed" not in called and "confirm" not in called
+    # It has no --yes to refuse: nothing of the command line is its answer,
+    # and what the store records is what the question returned.
+    assert "args.yes" not in ast.unparse(abandoning)
+    assert "confirmation=method" in ast.unparse(abandoning)
     marking = functions["_repo_sandbox"]
     first = next(
         statement

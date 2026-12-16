@@ -57,9 +57,29 @@ def vanthor(tmp_path: Path):
         "PYTHONIOENCODING": "utf-8",
     }
 
-    def call(*argv: str, workspace: str, **extra_env: str) -> subprocess.CompletedProcess[str]:
+    def call(
+        *argv: str, workspace: str, terminal: bool = False, **extra_env: str
+    ) -> subprocess.CompletedProcess[str]:
+        # Keep the real subprocess boundary. Only the foreground cases
+        # supply terminal streams, answering "no" to any approval.
+        command = ["-m", "vanthor"]
+        if terminal:
+            command = [
+                "-c",
+                """
+import io, sys
+from vanthor.cli.main import main
+class Terminal(io.StringIO):
+    def isatty(self):
+        return True
+err = Terminal()
+code = main(sys.argv[1:], stdin=Terminal("n\\n"), stderr=err)
+sys.stderr.write(err.getvalue())
+sys.exit(code)
+""",
+            ]
         return subprocess.run(  # noqa: S603 - a fixed interpreter and test-chosen arguments
-            [sys.executable, "-m", "vanthor", *argv],
+            [sys.executable, *command, *argv],
             env=env | {"VANTHOR_WORKSPACE_ID": workspace} | extra_env,
             cwd=tmp_path,
             capture_output=True,
@@ -92,7 +112,10 @@ def test_release_gate_controlled_plugins_and_permissions_across_workspaces(vanth
 
     # --- Workspace "alpha": the plugin's tool runs, under policy.
     alpha_events = tmp_path / "alpha.jsonl"
-    alpha = vanthor(*DEMO, "--events-file", str(alpha_events), workspace="alpha")
+    unattended = vanthor(*DEMO, "--approve", REMEMBER, workspace="alpha")
+    assert unattended.returncode == 2 and "which is not a tool" in unattended.stderr
+    assert "[PLUGIN] Loaded" not in unattended.stderr
+    alpha = vanthor(*DEMO, "--events-file", str(alpha_events), workspace="alpha", terminal=True)
     assert alpha.returncode == 0, alpha.stderr
     assert "[PLUGIN] Loaded example-notes 0.1.0" in alpha.stderr
     completed = [e for e in events(alpha_events) if e["type"] == "tool.completed"]
@@ -108,13 +131,19 @@ def test_release_gate_controlled_plugins_and_permissions_across_workspaces(vanth
         ("policy.allowed", WORD_COUNT),
         ("approval.declined", REMEMBER),
     ]
-    assert alpha_log[2]["data"]["method"] == "non_interactive"
+    assert alpha_log[2]["data"]["method"] == "interactive"
     assert alpha_log[2]["data"]["plugin"] == EXAMPLE_PLUGIN
 
     # --- With an explicit approval it runs, and that is on record too.
     approved_events = tmp_path / "approved.jsonl"
     approved = vanthor(
-        *DEMO, "--approve", REMEMBER, "--events-file", str(approved_events), workspace="alpha"
+        *DEMO,
+        "--approve",
+        REMEMBER,
+        "--events-file",
+        str(approved_events),
+        workspace="alpha",
+        terminal=True,
     )
     assert approved.returncode == 0
     ran = [e["data"]["tool"] for e in events(approved_events) if e["type"] == "tool.completed"]
@@ -127,7 +156,9 @@ def test_release_gate_controlled_plugins_and_permissions_across_workspaces(vanth
     beta_events = tmp_path / "beta.jsonl"
     # Approving it in advance can't conjure a tool: naming a tool that does
     # not exist in this workspace is an error, and nothing runs.
-    conjured = vanthor(*DEMO, "--approve", REMEMBER, workspace="beta", VANTHOR_AUDIT="true")
+    conjured = vanthor(
+        *DEMO, "--approve", REMEMBER, workspace="beta", terminal=True, VANTHOR_AUDIT="true"
+    )
     assert conjured.returncode == 2 and "which is not a tool in" in conjured.stderr
     assert records(vanthor, "beta") == []
     beta = vanthor(
@@ -135,6 +166,7 @@ def test_release_gate_controlled_plugins_and_permissions_across_workspaces(vanth
         "--events-file",
         str(beta_events),
         workspace="beta",
+        terminal=True,
         VANTHOR_AUDIT="true",
     )
     assert beta.returncode == 0, beta.stderr
@@ -147,7 +179,7 @@ def test_release_gate_controlled_plugins_and_permissions_across_workspaces(vanth
         (REMEMBER, "unknown_tool"),
     ]
     assert not any(e["type"] == "tool.completed" for e in events(beta_events))
-    listing = vanthor("tools", workspace="beta").stdout
+    listing = vanthor("tools", workspace="beta", terminal=True).stdout
     assert "calculator" in listing and "example_notes" not in listing
 
     # --- Each workspace has its own log and its own chain.
@@ -170,8 +202,11 @@ def test_release_gate_controlled_plugins_and_permissions_across_workspaces(vanth
 
 # ================================================================ in-process pieces
 def cli(*argv: str) -> tuple[int, str, str]:
-    out, err = io.StringIO(), io.StringIO()
-    code = main(list(argv), stdout=out, stderr=err, stdin=io.StringIO())
+    from tests.plugin_helpers import Tty
+
+    stream = Tty if argv[0] in {"run", "tools"} else io.StringIO
+    out, err = io.StringIO(), stream()
+    code = main(list(argv), stdout=out, stderr=err, stdin=stream())
     return code, out.getvalue(), err.getvalue()
 
 
@@ -220,7 +255,9 @@ def test_one_workspaces_grants_do_not_apply_in_another_even_with_the_tools_prese
     assert cli("plugins", "enable", EXAMPLE_PLUGIN, "--yes")[0] == EXIT_OK
     alpha, beta = workspace("alpha"), workspace("beta")
     alpha_document = security.load_policy(alpha).document
-    registry, _ = security.build_registry(alpha, alpha_document, environ=os.environ)
+    registry, _ = security.build_registry(
+        alpha, alpha_document, interactive=True, environ=os.environ
+    )
     assert WORD_COUNT in registry and REMEMBER in registry
 
     beta_policy = security.workspace_policy(beta, security.load_policy(beta).document)
@@ -254,7 +291,7 @@ def test_a_plugin_tool_gets_only_the_capabilities_its_workspace_granted(
     assert cli("plugins", "enable", "probe", "--yes")[0] == EXIT_OK
     settings = workspace("alpha")
     document = security.load_policy(settings).document
-    registry, _ = security.build_registry(settings, document, environ=os.environ)
+    registry, _ = security.build_registry(settings, document, interactive=True, environ=os.environ)
     provider = ScriptedMockProvider(
         [
             tool_use(
@@ -315,7 +352,9 @@ def test_nothing_a_model_outputs_can_change_policy(db, tmp_path):
     before = read_stored_policy(db, scope)
     assert before is not None
     loaded = security.load_policy(settings)
-    registry, _ = security.build_registry(settings, loaded.document, environ=os.environ)
+    registry, _ = security.build_registry(
+        settings, loaded.document, interactive=True, environ=os.environ
+    )
     store = SQLiteSecurityStore(db)
 
     script = [
@@ -404,7 +443,7 @@ def test_a_tool_is_handed_nothing_that_reaches_policy_plugins_or_the_audit_log(
     assert cli("plugins", "enable", "probe", "--yes")[0] == EXIT_OK
     settings = workspace("alpha")
     registry, _ = security.build_registry(
-        settings, security.load_policy(settings).document, environ=os.environ
+        settings, security.load_policy(settings).document, interactive=True, environ=os.environ
     )
     store = security.open_store(db)
     provider = ScriptedMockProvider(
@@ -465,7 +504,7 @@ def test_no_tool_takes_the_harness_as_an_argument(db):
     assert cli("plugins", "enable", EXAMPLE_PLUGIN, "--yes")[0] == EXIT_OK
     settings = workspace("alpha")
     registry, _ = security.build_registry(
-        settings, security.load_policy(settings).document, environ=os.environ
+        settings, security.load_policy(settings).document, interactive=True, environ=os.environ
     )
     assert len(registry.names()) == 3
     for name in registry.names():
@@ -548,14 +587,14 @@ def test_a_plugin_cannot_shadow_a_builtin_or_another_plugins_tool(db, plugin_fac
         ),
     )
     with pytest.raises(PluginError, match="whose name belongs to plugin notes-extra"):
-        security.build_registry(settings, forced, environ=os.environ)
+        security.build_registry(settings, forced, interactive=True, environ=os.environ)
     assert intruder not in sys.modules
 
     # And with the prefix rule out of the way entirely, the last line still
     # holds: the registry takes one tool per name.
     monkeypatch.setattr(security, "prefix_conflict", lambda manifest, others: None)
     with pytest.raises(PluginError, match="already registered"):
-        security.build_registry(settings, forced, environ=os.environ)
+        security.build_registry(settings, forced, interactive=True, environ=os.environ)
 
 
 def test_enabling_and_inspecting_never_import_plugin_code(db, monkeypatch):

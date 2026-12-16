@@ -78,6 +78,26 @@ def test_the_assistants_tables_are_named_in_one_store_and_the_migration():
     assert deleting == {"memory/sqlite_assistant.py"}
 
 
+def test_a_conversation_and_its_memory_are_deleted_by_one_write_in_one_place():
+    """B09: forgetting a conversation is one transaction of the assistant's
+    store, which borrows the session store's statements for the turns. The
+    memory command does not delete in two steps, and nothing else can take
+    the turns and leave the memory through this door."""
+    callers = {name for name, text in _sources().items() if "delete_session_at" in _calls(text)}
+    assert callers == {"memory/sqlite_assistant.py"}
+    deleting = {
+        name
+        for name, text in _sources().items()
+        if re.search(r"DELETE FROM (messages|sessions)\b", text)
+    }
+    assert deleting == {"memory/sqlite.py"}
+    assert "delete_session" not in _calls(_sources()["cli/memory.py"])
+    # The one command that deletes turns alone is `vanthor sessions delete`
+    # (ADR-0024, decision 86: chat notices, and sends no stale memory).
+    alone = {name for name, text in _sources().items() if "delete_session" in _calls(text)}
+    assert alone == {"cli/sessions.py"}
+
+
 def test_the_worker_run_and_forge_name_nothing_of_the_assistant():
     """A background agent's task still starts empty (ADR-0020, decisions 6
     and 40): nothing that runs unattended, and nothing of Forge, reads what
@@ -198,23 +218,24 @@ def test_the_simulated_agents_can_start_nothing_and_reach_nothing():
 
 
 def test_no_process_is_started_anywhere_new():
-    """The assistant started none: `subprocess` is imported by the two files
-    of src/ that each have a founder's decision (ADR-0019 the plugin host,
-    ADR-0026 of 2026-12-11 Forge's coder), and the second is named by one
-    module, which is not the assistant's: its external kinds stay simulated."""
+    """The assistant started none: `subprocess` is imported by the one file
+    of src/ that has a founder's decision (ADR-0019, the plugin host). The
+    second, Forge's Claude Code coder bridge (ADR-0026), was removed on
+    2026-12-15 (ADR-0030), and nothing imports or names its module. The
+    assistant's external kinds stay simulated."""
     users = {
         name
         for name, text in _sources().items()
         if "subprocess" in {module.split(".")[0] for module in _imports(text)}
     }
-    assert users == {"plugins/host_process.py", "forge/coder_process.py"}
+    assert users == {"plugins/host_process.py"}
     importers = {
         name
         for name, text in _sources().items()
         if any("coder_process" in module for module in _imports(text))
         or "import coder_process" in text
     }
-    assert importers == {"cli/forge_run.py"}
+    assert importers == set()
 
 
 def test_the_local_only_mark_is_written_by_one_command():
