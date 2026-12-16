@@ -6,6 +6,28 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed (Phase 1, B11)
+
+- **A file write no longer begins after its caller was told the call is
+  over.** The work of Forge's `repo_write` runs in a thread. When the
+  tool's timeout passed or the run was stopped while the write waited for
+  the database, the model was told "tool timed out" and the file was
+  written afterwards. `repo_write` is now a coroutine: a timeout or a stop
+  cancels it, its thread is told, and the thread asks under the store's
+  write lock before a byte changes. A write that had not begun is refused
+  with the new reason `abandoned` and leaves no intent. A write that had
+  begun is finished and recorded. What a tool is handed (`ToolContext`) is
+  unchanged, and Forge's tools module still starts nothing itself: the
+  new `off_loop()` of the registry module is handed to it.
+- **A `tool_timeout` no longer reads as "nothing happened".** Its message
+  now says that a change the tool had already begun may still be
+  completed, and to look before asking again.
+- A stop between two files already kept the second from being written. A
+  test pins it now.
+- The other half of B11, the import of several files after a coding
+  process had ended, no longer exists: that code was removed with the
+  Claude Code bridge (R7).
+
 ### Fixed (Phase 1, B09)
 
 - **Forgetting a conversation deletes what was shown, in one write.**

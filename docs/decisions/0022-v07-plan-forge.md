@@ -1233,7 +1233,7 @@ that a model wrote it and that it should be read first.
 |---|---|
 | `forge.file.written` | The assignment, the repository's name, the row's number, created or changed, the size, both hashes of the file, how many files and bytes the change set has now, the task, and an HMAC of the path under the audit key |
 | `forge.patch.exported` | The assignment, the patch's SHA-256, the number of files, the size. Never where the file was written |
-| `forge.refused` | Now also for a tool: `what` (the tool's name), the assignment, the task, and one word of `path`, `git`, `unreadable`, `protected`, `not_writable`, `link`, `outside`, `bound`, `hash_mismatch`, `not_text`, `state`, `invalid`, `write_failed`, `failed` |
+| `forge.refused` | Now also for a tool: `what` (the tool's name), the assignment, the task, and one word of `path`, `git`, `unreadable`, `protected`, `not_writable`, `link`, `outside`, `bound`, `hash_mismatch`, `not_text`, `state`, `invalid`, `write_failed`, `failed`, and since 2026-12-16 `abandoned` (ADR-0029, amendment of that date) |
 
 Never a path, and never a file's text. The path is a model's text, so it is in the log
 only as a keyed digest: with the key a person can check "was it this path", and without

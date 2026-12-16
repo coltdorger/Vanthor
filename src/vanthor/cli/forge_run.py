@@ -145,7 +145,7 @@ from vanthor.memory.usage import (
     AssignmentSpending,
     SpendingLedger,
 )
-from vanthor.tools.registry import ToolRegistry
+from vanthor.tools.registry import ToolRegistry, off_loop
 
 # The names a stage's run may be given, and that no other run has.
 TOOL_NAMES: frozenset[str] = frozenset(FILE_TOOLS)
@@ -580,6 +580,10 @@ def prepare(
             # answers a tool only while this run holds the task.
             lease_token=claim.lease_token,
             write=stage == "working",
+            # How a write leaves the event loop, and how it learns that the
+            # run stopped waiting for it (B11). The tools module starts
+            # nothing itself, so it is handed this.
+            off_loop=off_loop,
         )
     except (ValueError, OSError) as exc:
         raise refused("invalid", f"the file tools of {what} could not be built: {exc}") from exc

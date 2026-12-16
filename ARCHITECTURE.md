@@ -95,7 +95,9 @@ Key design choices:
 - **Bounded by construction.** `max_iterations`, `max_tool_calls`, `max_total_tokens` and a
   wall-clock `timeout_seconds` (via `asyncio.timeout`) together guarantee termination. Per-tool
   timeouts sit inside the global one. `max_cost` is an optional money-denominated bound on top
-  (section 4.2).
+  (section 4.2). A synchronous tool runs in a thread that a timeout or a stop can't end, so
+  a tool that changes something is a coroutine that passes its cancellation on to its
+  blocking work through `off_loop()` (ADR-0005, amendment of 2026-12-16).
 - **Explicit state machine.** Legal transitions live in one table (`runtime/state.py`). An illegal
   transition raises, and every transition emits an event (ADR-0006).
 - **Validation before authorization.** Arguments are parsed into the tool's Pydantic model before

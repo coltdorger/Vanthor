@@ -419,11 +419,15 @@ ToolRefusal = Literal[
     "write_failed",
     # The step could not be recorded.
     "failed",
+    # The run had stopped waiting for the write (its timeout, a stop) before
+    # the write began (Phase 1, B11). Nothing was written.
+    "abandoned",
 ]
 TOOL_REFUSALS: Final[frozenset[str]] = frozenset(
     {
         *("path", "git", "unreadable", "protected", "not_writable", "link", "outside"),
         *("bound", "hash_mismatch", "not_text", "state", "invalid", "write_failed", "failed"),
+        "abandoned",
     }
 )
 

@@ -40,6 +40,7 @@ from vanthor.memory.sqlite import MIGRATIONS
 from vanthor.memory.sqlite_agents import SQLiteAgentStore
 from vanthor.memory.sqlite_forge import SQLiteForgeStore
 from vanthor.tools import ToolContext, ToolRegistry
+from vanthor.tools.registry import off_loop
 
 COMMIT = "a5288e4e87a593702a0efe596ad27beabfd9a3ce"
 OTHER_COMMIT = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c"
@@ -349,6 +350,9 @@ class Calls:
                 task_id=task_id,
                 lease_token=lease_token,
                 write=write,
+                # As the worker builds them (cli/forge_run.py): a write
+                # runs in a thread that is told when its caller left.
+                off_loop=off_loop,
             )
         )
         scope = scope or assignment.scope

@@ -3888,8 +3888,9 @@ class SQLiteForgeStore:
                         try:
                             publish()
                         except FileRefused as exc:
-                            # Descriptor preconditions fail before mutation.
-                            if index == 0 and exc.reason in {"hash_mismatch", "link"}:
+                            # Descriptor preconditions fail before mutation,
+                            # and so does a write whose run had left.
+                            if index == 0 and exc.reason in {"hash_mismatch", "link", "abandoned"}:
                                 attempted = False
                             raise
                     if not all(_matches(item, read(item.path)) for item in writes):

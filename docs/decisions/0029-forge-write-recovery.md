@@ -139,3 +139,31 @@ protects it from a concurrent reconcile.
   It works, and it asks someone to re-grant a permission they withdrew on
   purpose in order to clean up.
 
+## Amendment, 2026-12-16 (Phase 1, B11): a write whose run has left
+
+A write is one tool call. Its work blocks, so it runs in a thread, and the
+longest wait in it is the wait for the database's write lock. If the tool's
+timeout passed or the run was stopped during that wait, the caller had been
+told the call was over, and the thread still went on to publish.
+
+`repo_write` is now a coroutine (ADR-0005, amendment of the same date). A
+timeout or a stop cancels it, and that is passed on to its thread. The
+tools module starts no thread itself: `file_tools()` is handed the way to
+leave the event loop by the module that builds the tools for a run, and
+tools built without it write on the loop, where nothing overtakes them. The
+publish step begins with one question, asked under the second write lock
+and before any byte changes: has the caller left? If yes, the write is
+refused with the new word `abandoned`. It is a refusal before mutation,
+like `hash_mismatch` and `link`: the rows of the step are undone, the
+intent is closed, the batch is not partial, nothing needs recovery, and
+`forge.refused` records it. The same write asked again is made.
+
+A write that is past that question when its caller leaves is finished: the
+file, its row, its record, and the intent closed. Stopping it half way is
+exactly the torn state this ADR exists to avoid, so it is not attempted.
+The caller's `tool_timeout` says that a change that had begun may still be
+completed, and `repo_read` shows which it was.
+
+What is unchanged: a process that dies inside the publish step leaves the
+intent, and recovery deals with it as before.
+

@@ -490,7 +490,12 @@ message. Don't open a public issue. Include reproduction steps and the affected 
 - **Ctrl-C can't kill a running built-in tool.** A synchronous built-in tool (and any plugin
   tool with `in_process`) runs in a thread. The run ends and its result is discarded, but the
   tool's code runs on to its end (and the process waits for it at exit, unless you press Ctrl-C
-  again). A plugin tool in its host process is ended.
+  again). A plugin tool in its host process is ended. The same holds for a tool's own timeout
+  and for a stop, and a `tool_timeout` says so: a change the tool had begun may still be
+  completed. Since Phase 1 (B11) Forge's `repo_write` is the exception that does better: it is
+  cancelled with its caller and asks under the store's write lock, so a write that had not
+  begun is not made, and one that had begun is finished and recorded. The other in-process
+  tools that write (`delegate`, `remember`, `hand_off`) are still left running.
 - **The stop file is only a file.** Anything that can write the data directory can create or
   remove it, creating and clearing it is not audited, and it is checked between steps: a model
   call already sent is finished or timed out first.
