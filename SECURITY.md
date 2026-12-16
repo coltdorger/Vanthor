@@ -510,8 +510,9 @@ message. Don't open a public issue. Include reproduction steps and the affected 
 - A retrieved document can't change what the harness allows, but it can still mislead the model
   into a wrong answer. Check the cited source (`vanthor knowledge show <id>`) for anything that
   matters, and remove documents you don't trust.
-- Full-text ranking statistics are shared by all scopes in one database, so another scope's
-  documents can slightly change the order of your results. They can never appear in them.
+- Full-text ranking is each scope's own: the index is one table per scope (ADR-0017, review fix
+  M1), so another scope's documents change neither your results nor their order. This line said
+  the opposite until 2026-12-16, which had been untrue since 2026-11-25.
 - Synchronous built-in tool handlers can't be forcibly stopped after a timeout (a Python thread
   limitation). A plugin's tool, in its host process, is ended at its timeout.
 - The plugin host was developed and tested on Linux. Its Windows and macOS paths are written

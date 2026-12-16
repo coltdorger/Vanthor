@@ -6,9 +6,10 @@ It isn't a language model and it isn't a chatbot. It's the infrastructure *aroun
 runtime, tool layer, permissions, context and observability that let a model do bounded, useful,
 auditable work. See [FOUNDATION.md](FOUNDATION.md) for the full charter.
 
-> **Status:** `v0.1.0`, Sprint 001 "Genesis". The core harness runs end to end against a
-> deterministic mock provider, and v0.2 work has added real ones: local models through Ollama
-> and hosted models through Anthropic's API (an optional extra). See [ROADMAP.md](ROADMAP.md).
+> **Status:** the package version is still `0.1.0`, and the code is well past it. What is
+> shipped, what is off by default and what has only ever met a mock provider is in the
+> [capability matrix](docs/development/capability-matrix.md), with dated evidence. What is
+> planned is in [ROADMAP.md](ROADMAP.md).
 
 ## What works today
 

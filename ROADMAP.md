@@ -42,6 +42,8 @@ negative cases and scope limits. A row describes a target, not release status.
   records working parts of v0.1–v0.6, Forge and several later slices. Reuse
   them. The real engineering round trip remains open. Avoid rebuilding chat,
   budgets, scoped retrieval, routing, audit, task queues or operator reports.
+  What is shipped after the Phase 1 repairs, with dated evidence and the owner
+  of each gap, is in the [capability matrix](docs/development/capability-matrix.md).
 - [ADR-0024](docs/decisions/0024-v08-plan-enterprise-and-mission-control.md)
   spans several releases here. Move the interface to v0.10 and use a synthetic
   second workspace for the original enterprise exercise in v0.12. Defer

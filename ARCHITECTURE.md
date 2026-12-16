@@ -1225,19 +1225,24 @@ anything outside `cli/` and `memory/`.
 
 ## 13. Deliberately not built yet
 
-More hosted providers (Bedrock is ADR-0023, on its own branch), extended thinking, prompt caching and image input for the Anthropic
+What *is* built, with dated evidence and the owner of each gap, is in the
+[capability matrix](docs/development/capability-matrix.md). This list was checked against the
+code on 2026-12-16 (Phase 1, B12): Bedrock, the assistant's summaries, audit export, per-agent
+budgets and the retention of tasks and their events had been built and were still listed here.
+
+More hosted providers (Anthropic, Bedrock and OpenAI-compatible endpoints exist), extended thinking, prompt caching and image input for the Anthropic
 adapter (ADR-0014 section 7), retry backoff, an async HTTP client for Ollama streaming, a PostgreSQL store for sessions and knowledge, a vector index (retrieval scans every stored vector), ingestion of PDF, HTML or code, retrieval that uses the conversation as well as the objective, a knowledge tool the model can call, summarizing or
-compacting old history, session and knowledge retention and encryption at rest,
+compacting the history of a plain run (the assistant summarizes the older turns of `vanthor chat`: ADR-0024), session and knowledge retention and encryption at rest,
 an HTTP API, sandboxed code execution, spending limits
 per user across workspaces, routing with health memory. From the v0.4 plan
 (ADR-0018, ADR-0019): a file and network sandbox for the plugin host, resource limits for it, ending a plugin's process tree on Windows, a secret store other than environment variables
 (keyring), authentication, killing a built-in tool that is running, plugin event handlers and integrations, policy rules per agent or
-per argument, and audit export and anchoring. From the v0.5 plan (ADR-0020): schedules in
+per argument, and anchoring the audit log outside the machine that writes it (`vanthor audit export` exists). From the v0.5 plan (ADR-0020): schedules in
 local time or with cron syntax, an end date or a maximum number of firings for a schedule,
-passing a task's result to the task a trigger queues, a rate limit for triggers, retention
-of stored events, per-agent budgets and policy
-rules, an agent's own memory across tasks, an approval inbox for calls that need a person,
-task retention, and a check of stored agents against the audit log. From the v0.6 plan
+passing a task's result to the task a trigger queues, a rate limit for triggers, per-agent policy
+rules, an agent's own memory across tasks, an approval that waits for a person across runs
+(`vanthor inbox` shows what waits and decides nothing), and a check of stored agents against
+the audit log. From the v0.6 plan
 (ADR-0021): a share of the budget per child or a cost limit per tree, cancelling the
 children of a parent that failed, stopping a child that is running when its parent stops
 waiting, checking the final answer of the task a person queued, a verifier with tools, a

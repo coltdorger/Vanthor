@@ -14,6 +14,12 @@ All notable changes to VANTHOR are documented here. The format follows
   file, and is repeated with an interpreter that starts 2.5 seconds late.
   Four in-process tests and two of B11's tests wait for an event in place
   of a pause. Tests only: no behavior changed.
+- **One capability matrix.** `docs/development/capability-matrix.md` says
+  what is shipped, with dated evidence and the owner of each gap, and a
+  test fails when a command has no row or a linked file is gone. README,
+  ARCHITECTURE (section 13) and SECURITY no longer say that Bedrock,
+  summaries, audit export, per-agent budgets and retention are missing, or
+  that search statistics are shared between scopes.
 
 ### Fixed (Phase 1, B11)
 
