@@ -1364,6 +1364,9 @@ _SQL_RENAME_SESSION = (
     "UPDATE sessions SET title = ? WHERE user_id = ? AND workspace_id = ? AND id = ?"
 )
 _SQL_DELETE_SESSION = "DELETE FROM sessions WHERE user_id = ? AND workspace_id = ? AND id = ?"
+_SQL_SESSION_REVISION = (
+    "SELECT revision FROM sessions WHERE user_id = ? AND workspace_id = ? AND id = ?"
+)
 _SQL_LOAD_MESSAGES = (
     "SELECT position, execution_id, created_at, role, content FROM messages "
     "WHERE user_id = ? AND workspace_id = ? AND session_id = ? ORDER BY position"
@@ -1819,6 +1822,52 @@ class SQLiteSessionStore:
             # a conversation doesn't depend on a pragma being switched on.
             connection.execute(_SQL_DELETE_MESSAGES_FROM, (*key, 0))
             return connection.execute(_SQL_DELETE_SESSION, key).rowcount > 0
+
+
+def session_revision(connection: sqlite3.Connection, scope: Scope, session_id: str) -> str:
+    """The revision a session has now, read **inside the caller's
+    transaction**: :data:`~vanthor.memory.store.NO_REVISION` when there is
+    no such session.
+
+    For the stores that keep something made of a session's messages in the
+    same file. Compared inside a write transaction with the revision the
+    messages were read at, it says whether they are still those messages.
+    The statement stays here: this module is the one that names the table.
+    """
+    row = connection.execute(
+        _SQL_SESSION_REVISION, (scope.user_id, scope.workspace_id, session_id)
+    ).fetchone()
+    return NO_REVISION if row is None else str(row[0])
+
+
+def delete_session_at(
+    connection: sqlite3.Connection, scope: Scope, session_id: str, *, revision: str
+) -> int:
+    """**Inside the caller's write transaction**, delete a session and its
+    messages if the session is still at ``revision``. Returns how many
+    messages went.
+
+    For a deletion that is more than this store's rows (``vanthor memory
+    forget --session`` also deletes what the assistant made of the turns):
+    the caller owns the transaction, so both parts are committed together or
+    not at all.
+
+    ``revision`` is what the caller was shown: the token of the session it
+    read, or :data:`~vanthor.memory.store.NO_REVISION` when there was no
+    session. Anything else by now (messages added, rewound, rewritten, or a
+    session begun where there was none) raises :class:`SessionConflict`
+    before a row is touched: a yes to one conversation is not a yes to
+    another of the same name.
+    """
+    if session_revision(connection, scope, session_id) != revision:
+        raise SessionConflict(
+            f"session {session_id} is not the conversation this command read: "
+            "it was changed in the meantime"
+        )
+    key = (scope.user_id, scope.workspace_id, session_id)
+    removed = connection.execute(_SQL_DELETE_MESSAGES_FROM, (*key, 0)).rowcount
+    connection.execute(_SQL_DELETE_SESSION, key)
+    return int(removed)
 
 
 def schema_version(connection: sqlite3.Connection) -> int:

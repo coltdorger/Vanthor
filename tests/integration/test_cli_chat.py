@@ -23,6 +23,8 @@ from vanthor.context.assistant import CHAT_SYSTEM_PROMPT, MEMORY_MARKER, SUMMARY
 from vanthor.core.messages import ToolCall
 from vanthor.gateway.mock import ScriptedMockProvider, final, tool_use
 from vanthor.memory.assistant import MAX_FACT_CHARS, MAX_SUMMARY_CHARS
+from vanthor.memory.sqlite import SQLiteSessionStore
+from vanthor.memory.sqlite_assistant import SQLiteAssistantStore
 from vanthor.observability.events import Event, EventType
 from vanthor.security.policy import ApprovalRequest, ApprovalResponse
 from vanthor.security.secrets import RESERVED_VARIABLES
@@ -626,6 +628,34 @@ def test_a_summarising_call_that_returns_nothing_stores_nothing_and_the_turns_st
     assert raw(db, "SELECT COUNT(*) FROM messages") == [(6,)]
     # It is not tried again after every turn of the same conversation.
     assert len(talker.summarising) == 1
+
+
+def test_a_conversation_forgotten_while_it_is_summarised_gets_no_summary(db):
+    """B09: summarising takes a model a while. If the conversation is
+    forgotten in that time, the summary and the word-for-word pieces of the
+    deleted turns are not stored after it."""
+
+    class ForgottenMeanwhile(Talker):
+        async def complete(self, request):
+            if request.system == SUMMARY_SYSTEM_PROMPT and not self.summarising:
+                # In another terminal: `vanthor memory forget --session assistant --yes`.
+                scope = Settings.from_env().scope()
+                shown = SQLiteSessionStore(db).get_session(scope, "assistant").revision
+                SQLiteAssistantStore(db).forget_session(
+                    scope, "assistant", actor="u", revision=shown
+                )
+            return await super().complete(request)
+
+    talker = ForgottenMeanwhile()
+    _code, _out, err = chat(LINES, "--context-chars", "8000", provider=talker)
+    assert "[MEMORY] Summarising" in err and "No summary was stored" in err
+    # Said as what it is: no turns "stay", they are gone.
+    assert "changed while it was being summarised" in err and "turns stay" not in err
+    assert len(talker.summarising) == 1
+    for table in ("assistant_summaries", "assistant_pieces", "assistant_progress"):
+        assert raw(db, f"SELECT COUNT(*) FROM {table}") == [(0,)], table  # noqa: S608
+    texts = " ".join(str(row[0]) for row in raw(db, "SELECT content FROM messages"))
+    assert "zebras" not in texts
 
 
 def test_recall_is_searched_only_by_the_conversation_it_came_from(db):

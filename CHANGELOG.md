@@ -6,6 +6,23 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed (Phase 1, B09)
+
+- **Forgetting a conversation deletes what was shown, in one write.**
+  `vanthor memory forget --session NAME` asked about a number of messages
+  and then deleted whatever the conversation held by the time of the
+  answer, in two separate writes: a turn that arrived in between was
+  deleted unseen, and an interruption between the writes left the turns
+  with their memory gone and an audit record that said "forgotten". Now
+  the turns, the summaries, recalled pieces, embeddings, hand-off records
+  and the audit record are one transaction, and it is bound to the
+  revision of the conversation that the command read. If the conversation
+  changed since, nothing is deleted, the command says what changed and
+  exits with 1, and running it again asks about the current state. This
+  holds with `--yes` too. The audit record now also carries the number of
+  messages. `SQLiteAssistantStore.forget_session` takes the revision as a
+  required argument.
+
 ### Fixed (Phase 1, B08)
 
 - **Events that were not delivered are reported.** `--events-file` pointed

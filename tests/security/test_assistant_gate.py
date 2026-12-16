@@ -78,6 +78,26 @@ def test_the_assistants_tables_are_named_in_one_store_and_the_migration():
     assert deleting == {"memory/sqlite_assistant.py"}
 
 
+def test_a_conversation_and_its_memory_are_deleted_by_one_write_in_one_place():
+    """B09: forgetting a conversation is one transaction of the assistant's
+    store, which borrows the session store's statements for the turns. The
+    memory command does not delete in two steps, and nothing else can take
+    the turns and leave the memory through this door."""
+    callers = {name for name, text in _sources().items() if "delete_session_at" in _calls(text)}
+    assert callers == {"memory/sqlite_assistant.py"}
+    deleting = {
+        name
+        for name, text in _sources().items()
+        if re.search(r"DELETE FROM (messages|sessions)\b", text)
+    }
+    assert deleting == {"memory/sqlite.py"}
+    assert "delete_session" not in _calls(_sources()["cli/memory.py"])
+    # The one command that deletes turns alone is `vanthor sessions delete`
+    # (ADR-0024, decision 86: chat notices, and sends no stale memory).
+    alone = {name for name, text in _sources().items() if "delete_session" in _calls(text)}
+    assert alone == {"cli/sessions.py"}
+
+
 def test_the_worker_run_and_forge_name_nothing_of_the_assistant():
     """A background agent's task still starts empty (ADR-0020, decisions 6
     and 40): nothing that runs unattended, and nothing of Forge, reads what

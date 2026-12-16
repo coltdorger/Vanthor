@@ -86,7 +86,12 @@ from vanthor.context.assistant import (
     unlabelled,
 )
 from vanthor.context.budget import ContextBudget, fit_to_budget
-from vanthor.core.errors import ConfigurationError, StorageError, VanthorError
+from vanthor.core.errors import (
+    ConfigurationError,
+    SessionConflict,
+    StorageError,
+    VanthorError,
+)
 from vanthor.core.messages import Message, Role
 from vanthor.gateway.accounting import format_money
 from vanthor.gateway.factory import PROVIDER_NAMES_SHOWN, provider_name
@@ -1260,6 +1265,11 @@ class Conversation:
             return
         try:
             self._summarise()
+        except SessionConflict as exc:
+            # Forgotten, rewound or continued elsewhere while the model
+            # wrote. Nothing is wrong with summarising: the next turn looks
+            # at the conversation as it is then.
+            self.say(f"[MEMORY] No summary was stored ({exc.message}).")
         except VanthorError as exc:
             self._summary_failed = True
             self.say(f"[MEMORY] No summary was stored ({exc.message}). The older turns stay.")
@@ -1325,7 +1335,10 @@ class Conversation:
         return self._clean()(execution.result or "").strip()[:MAX_SUMMARY_CHARS]
 
     def _summarise(self) -> None:
-        stored = self.sessions.load_messages(self.scope, self.session_id)
+        # With the revision these messages have: the summary is stored only
+        # if the conversation is still this one when the model is done.
+        loaded = self.sessions.load_session(self.scope, self.session_id)
+        stored = loaded.messages
         if not stored:
             return
         # What the recent-turns layer is sure to have room for: the total
@@ -1390,6 +1403,7 @@ class Conversation:
             covers_to=last.created_at,
             pieces=pieces,
             actor="assistant",
+            revision=loaded.revision,
             anchor=message_anchor(last),
         )
         self._embed("turn", [(piece.id, piece.text) for piece in kept_pieces])
