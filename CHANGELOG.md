@@ -6,6 +6,16 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed (Phase 1, B07)
+
+- The plugin host's platform branches type-check for Windows.
+  `mypy --platform win32` reported 12 errors (7 in the plugin host, 5 in
+  the since removed coder bridge) because the code probed for POSIX
+  functions with `hasattr`, which a type checker cannot follow. It asks
+  `sys.platform` now. Behavior is the same on Linux, macOS and Windows.
+  CI type-checks for Windows in the Linux job and natively in the Windows
+  job, so this cannot come back unseen (review finding R6).
+
 ### Removed (Phase 1 review)
 
 - **R7. The Claude Code coder bridge.** ADR-0030 had switched it off. The

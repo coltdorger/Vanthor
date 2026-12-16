@@ -59,7 +59,7 @@ Codex, Cursor and others. Tool-specific files ([CLAUDE.md](CLAUDE.md),
 
 | Area | Standard |
 |---|---|
-| Python | 3.12+, `src/` layout, full type annotations, `mypy --strict` clean |
+| Python | 3.12+, `src/` layout, full type annotations, `mypy --strict` clean **for Linux and for Windows** (`uv run mypy --platform win32`; CI runs both). Code that differs by platform asks `sys.platform` by name, not `hasattr`: a type checker follows the first and checks each branch for its platform, and cannot follow the second. No `type: ignore` to get a platform through |
 | Style | `ruff format` and `ruff check` clean (config in `pyproject.toml`) |
 | Data types | Pydantic v2 models at boundaries. Immutable (`frozen=True`) where practical |
 | Errors | Subclass `vanthor.core.errors.VanthorError` with a stable `code`. Never swallow silently |
@@ -74,6 +74,7 @@ uv sync                          # set up / refresh the environment
 uv run ruff format .             # format
 uv run ruff check .              # lint
 uv run mypy                      # type-check (strict)
+uv run mypy --platform win32     # the same, as Windows sees the code
 uv run pytest --cov              # test with coverage
 uv run vanthor run "Calculate 25 multiplied by 17"   # smoke test
 ```

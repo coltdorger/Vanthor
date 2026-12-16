@@ -427,7 +427,11 @@ def _end_with_everything_started_here() -> NoReturn:
     group reaches the plugin's own children too. Without this a parent that
     was killed outright would leave a running tool behind.
     """
-    if hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
+    # Asked of the platform by name and not with ``hasattr``: a type checker
+    # follows ``sys.platform`` and checks each branch for the platform it
+    # runs on, and it cannot follow a ``hasattr`` (Phase 1, B07). Windows
+    # has no process group to signal: there this process just ends.
+    if sys.platform != "win32":
         with contextlib.suppress(OSError):
             os.killpg(os.getpgrp(), signal.SIGKILL)
     os._exit(0)

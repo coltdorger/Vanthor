@@ -834,6 +834,7 @@ model's answer is in one only with `--with-answers`, as marked data. The whole o
 uv run ruff format --check .
 uv run ruff check .
 uv run mypy
+uv run mypy --platform win32
 uv run pytest --cov
 ```
 
