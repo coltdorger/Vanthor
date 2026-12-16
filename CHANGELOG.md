@@ -6,6 +6,19 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed (Phase 1, B08)
+
+- **Events that were not delivered are reported.** `--events-file` pointed
+  at a directory used to lose every event of a run without a word, with
+  exit code 0. A path below a file ended `vanthor run` in a traceback.
+  Now `vanthor run`, `agents run-due` and `agents work` refuse an events
+  file they can't open for appending before anything starts (exit code 2).
+  Events lost during a run are counted per sink: `vanthor run` warns on
+  standard error and lists them under `events_undelivered` in `--json`,
+  and its exit code stays the run's. The worker reports a problem (exit
+  code 1) and an `events_undelivered` count per task. No result changes
+  and nothing is run again.
+
 ### Fixed (Phase 1, B07)
 
 - The plugin host's platform branches type-check for Windows.

@@ -45,7 +45,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -65,7 +65,14 @@ from vanthor.memory.runlog import (
 )
 from vanthor.memory.sqlite_runlog import SQLiteRunLog
 from vanthor.memory.store import Scope
-from vanthor.observability.events import Event, EventSink, EventType, render
+from vanthor.observability.events import (
+    Event,
+    EventSink,
+    EventType,
+    Undelivered,
+    event_file_problem,
+    render,
+)
 from vanthor.security.secrets import redactor
 
 # A log write waits this long for the database and no longer: it happens on
@@ -97,6 +104,40 @@ _WRITE_AT = frozenset(
 def open_log(path: Path) -> SQLiteRunLog:
     """The one place the CLI chooses the run log backend."""
     return SQLiteRunLog(path, busy_timeout_seconds=LOG_BUSY_TIMEOUT_SECONDS)
+
+
+# What the sinks outside the database are called when one of them did not
+# get an event (Phase 1, B08): in the JSON summary and in what is said.
+CONSOLE = "console"
+EVENTS_FILE = "events_file"
+
+
+def events_file_refusal(path: Path) -> str | None:
+    """Why a command must not start with ``--events-file PATH``, in words
+    for a person, or None when the file can be appended to. Asked before
+    anything is opened, built or claimed: see
+    :func:`vanthor.observability.events.event_file_problem`."""
+    problem = event_file_problem(path)
+    if problem is None:
+        return None
+    return f"--events-file {path} can't be written ({problem})"
+
+
+def loss_lines(lost: Iterable[Undelivered], whose: str, events_file: Path | None) -> list[str]:
+    """One sentence per sink that did not get every event of ``whose``
+    ("this run", "task tsk_..."): how many, where they were going, and the
+    reason of the first. Without a full stop: the caller says what follows
+    from it."""
+    lines = []
+    for entry in lost:
+        if entry.sink == EVENTS_FILE and events_file is not None:
+            where = f"written to --events-file {events_file}"
+        elif entry.sink == CONSOLE:
+            where = "printed"
+        else:
+            where = f"delivered to {entry.sink}"
+        lines.append(f"{entry.events} event(s) of {whose} were not {where} ({entry.error})")
+    return lines
 
 
 def read_log(path: Path) -> SQLiteRunLog:

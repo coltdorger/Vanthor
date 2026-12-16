@@ -98,6 +98,7 @@ written for an assignment: VANTHOR never commits, pushes or applies it.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import io
 import json
 import os
@@ -147,7 +148,12 @@ from vanthor.gateway.streaming import StreamingModelProvider
 from vanthor.memory import AuditLog, Retriever, SessionStore, count_stored_documents
 from vanthor.memory.sqlite_usage import read_budgets
 from vanthor.memory.usage import SpendingLedger
-from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink, terminal_safe
+from vanthor.observability.events import (
+    ConsoleSink,
+    EventBus,
+    JsonlSink,
+    terminal_safe,
+)
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import CancellationToken, Execution
 from vanthor.runtime.state import ExecutionState
@@ -447,6 +453,13 @@ def _cmd_run(
         print(f"error: invalid option: {exc}", file=err)
         return EXIT_USAGE
 
+    if args.events_file is not None:
+        # Asked before anything is opened or built (Phase 1, B08): a record
+        # that can't be written is a usage error, not a run without one.
+        unwritable = runlog_cli.events_file_refusal(args.events_file)
+        if unwritable:
+            print(terminal_safe(f"error: {unwritable}: nothing was started"), file=err)
+            return EXIT_USAGE
     try:
         # A workspace marked local-only starts nothing with a model that is
         # not on this machine (ADR-0024, section 9.4). Asked before a
@@ -502,7 +515,7 @@ def _cmd_run(
 
     events = EventBus()
     if verbose:
-        events.add(ConsoleSink(err, live_text=args.stream))
+        events.add(ConsoleSink(err, live_text=args.stream), name=runlog_cli.CONSOLE)
     if args.events_file:
         # The file outlives the run, so it is cleaned as a background run's
         # is: of every secret of the workspace and of the harness's own
@@ -512,7 +525,8 @@ def _cmd_run(
             runlog_cli.CleanedSink(
                 JsonlSink(args.events_file),
                 secrets_cli.stored_text_secrets(settings, broker, endpoint_keys),
-            )
+            ),
+            name=runlog_cli.EVENTS_FILE,
         )
 
     granted = [
@@ -564,6 +578,20 @@ def _cmd_run(
             cancel=token,
         )
 
+    # Events a sink did not get (B08). Said on standard error whatever the
+    # output is, and in the JSON summary. It changes nothing else: the run's
+    # result and exit code are the run's. An exit code that made a wrapper
+    # try again would run the tools a second time for a missing log line.
+    lost = events.undelivered()
+    for line in runlog_cli.loss_lines(lost, "this run", args.events_file):
+        with contextlib.suppress(OSError, ValueError):
+            print(
+                terminal_safe(
+                    f"warning: {line}. The run itself was not affected: its result stands, "
+                    "and nothing was run again"
+                ),
+                file=err,
+            )
     if args.json:
         usage = execution.usage_summary()
         del usage["model_calls"]  # reported next to iterations and tool_calls
@@ -585,6 +613,9 @@ def _cmd_run(
             "model_calls": execution.model_calls,
             "usage": usage,
             "cost": execution.cost_summary(),
+            # Empty unless a sink (the console, --events-file) did not get
+            # every event of the run. Each entry: sink, events, error.
+            "events_undelivered": [entry.model_dump() for entry in lost],
         }
         print(json.dumps(summary, indent=2), file=out)
     else:

@@ -551,6 +551,13 @@ def _usable(args: argparse.Namespace, settings: Settings, err: TextIO) -> bool:
     if not 0 <= args.retry_delay <= 7 * 24 * 3600:
         print("error: --retry-delay must be between 0 seconds and 7 days", file=err)
         return False
+    if args.events_file is not None:
+        # Before the first look (Phase 1, B08): a record that can't be
+        # written is a usage error, not tasks that ran without one.
+        unwritable = runlog.events_file_refusal(args.events_file)
+        if unwritable:
+            print(terminal_safe(f"error: {unwritable}: nothing was claimed"), file=err)
+            return False
     if args.agent is not None:
         path, scope = settings.database_path(), settings.scope()
         # The worker writes, so it repairs what a writer that stopped
@@ -1575,9 +1582,14 @@ def _run_claim(
     # A file next to the database that held the same events raw would make
     # the stored log's cleaning pointless.
     if verbose:
-        events.add(runlog.CleanedSink(ConsoleSink(err), parts.stored_text_secrets))
+        events.add(
+            runlog.CleanedSink(ConsoleSink(err), parts.stored_text_secrets), name=runlog.CONSOLE
+        )
     if args.events_file:
-        events.add(runlog.CleanedSink(JsonlSink(args.events_file), parts.stored_text_secrets))
+        events.add(
+            runlog.CleanedSink(JsonlSink(args.events_file), parts.stored_text_secrets),
+            name=runlog.EVENTS_FILE,
+        )
     # What the run publishes is also stored, cleaned of secrets, for
     # `vanthor agents log`. Always: nobody is watching this run.
     stored: runlog.RunLogSink | None = None
@@ -1714,7 +1726,22 @@ def _run_claim(
         # Also false for a claim that was lost while the run went on: the
         # store refused its events from then on, so its log is not whole.
         "events_stored": log_problem is None and not (stored is not None and stored.refused),
+        # How many events the console or --events-file did not get (B08).
+        "events_undelivered": sum(entry.events for entry in events.undelivered()),
     }
+    # Said as a problem, like a stored log that could not be written: the
+    # worker did not do all it was asked to, so its exit code says so. The
+    # task is not touched by it. Its outcome is recorded as the run ended,
+    # and a recorded task is not due again, so nothing is run twice. (Where
+    # the outcome itself could not be recorded, the problem below says what
+    # becomes of the task.)
+    kept = (
+        ". The task's outcome is recorded as it ended, and it is not run again"
+        if finished is not None and finished.accepted
+        else ""
+    )
+    for line in runlog.loss_lines(events.undelivered(), f"task {task.id}", args.events_file):
+        report.problems.append(line + kept)
     if stored is not None and stored.left_out:
         say(
             f"The stored event log of task {task.id} is cut: {stored.left_out} event(s) past "

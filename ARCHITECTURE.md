@@ -335,6 +335,19 @@ execution ID). Rendering is a sink concern. `ConsoleSink` prints the tagged line
 CLI, `JsonlSink` writes an audit log, and `MemorySink` drives tests. A failing sink can never break
 an execution. Later sinks will write to the database and feed Mission Control.
 
+**A sink's failure is swallowed, and it is not silent** (Phase 1, B08). `EventBus` counts each
+event a sink did not get, per sink, with the reason of the first, and `undelivered()` says so
+after the run. The two commands that write events outside the database report it. `vanthor run`
+prints a `warning:` on standard error and puts `events_undelivered` in its `--json` summary, and
+**keeps the run's exit code**: a completed run still exits 0, because an exit code that made a
+wrapper try again would run the tools a second time for a missing log line. `agents run-due` and
+`agents work` add a problem to their summary (exit code 1, as for a stored log they could not
+write) and an `events_undelivered` count to the task's entry. The task is recorded as it ended
+and is not due again. Both commands **refuse to start** with an `--events-file` that can't be
+opened for appending (a directory, a path below a file, no permission): exit code 2, before a
+model is asked or a task is claimed. Not covered: `vanthor chat`, whose only sink is the
+terminal a person is looking at.
+
 `model.delta` carries a piece of streamed text and only appears when streaming is on (section
 4.3). `ConsoleSink` ignores it unless asked to show live text, and strips control characters when
 it does. Every console line and the CLI's final answer go through the same sanitizer
