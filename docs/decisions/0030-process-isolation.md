@@ -91,3 +91,64 @@ Phase 1.
 person. That is the intent: a restriction that is invisible in the results
 is one nobody will remember when confinement is designed, and "completed"
 should mean the run that was asked for.
+
+## Amendment, 2026-12-15: the coder bridge is removed, not kept switched off
+
+Accepted by the founder on 2026-12-15, after the independent review of
+Phase 1 (finding R7). The decision table above stands. How its last row is
+kept changes.
+
+B06 left the whole bridge in the source: 1,408 lines that copy a checkout,
+start the Claude Code CLI and read back what it wrote, behind two checks
+that each return a constant refusal. Its tests switched one of those checks
+off with a patch and ran the rest against a fake CLI. The review's concern
+was not that the checks could be passed today. They could not. It was what
+the arrangement would become:
+
+- **Re-enabling it was a one-line change.** Deleting a guard would have
+  restored a launcher that this ADR says does not confine anything. A
+  restriction should not depend on nobody tidying up a function that
+  "always returns the same thing".
+- **The tests exercised a path production could never take**, so a green
+  suite said nothing about the product, and kept code alive that could
+  drift without anyone noticing.
+- **It kept a second process exception open** in the rules for agents
+  (`AGENTS.md`), with `ctypes`, for something that could not run.
+
+So the launcher is deleted: `forge/coder_process.py`, the function in
+`cli/forge_run.py` that called it, the store's count of runs per day, the
+setting that named the CLI's path (`VANTHOR_CLAUDE_CODE_PATH`), the line of
+`vanthor status` about those runs, and their tests and fake CLI. The
+subprocess exception is one file again (the plugin host, ADR-0019), and the
+invariant test says so.
+
+**What is kept, on purpose.** The provider word `claude_code` is still
+recognized. A person may have stored an agent or an assignment with it, and
+removing the word would either make those rows unreadable or, worse, let
+such an agent be handed to a model. So:
+
+- an agent stored with the word is read and shown as before;
+- a coder's stage of such an agent is refused with `forge_coder_process_off`
+  before anything of the checkout is read, the assignment fails, and the
+  sheet of the plan's gate says so before a person answers;
+- any other task of such an agent is refused with
+  `forge_coder_process_only`;
+- no model is asked in its place, in any of these;
+- the two audit types the bridge wrote (`forge.coder_process.started`,
+  `forge.coder_process.ended`) stay named in `memory/audit.py`, because an
+  append-only log written before the removal still holds them.
+
+**Tradeoff.** The work of ADR-0026 is not lost: it is in the history of the
+repository (the last commit that holds it is `60a0909`) and in that ADR. But
+it will not come back by reverting a commit, and it should not. The copy,
+the allowlisted environment and the tripwire on the checkout were sound
+ideas around a missing centre: an operating-system boundary. A new bridge
+starts from the last section above ("Before enabling unattended
+execution..."), with that boundary designed, approved and demonstrated
+first, and gets its own ADR.
+
+**Known rough edge.** A person can still create an agent with
+`--provider claude_code` and approve an assignment that names it, and only
+then see it refused (the gate's sheet does warn). Refusing the word when an
+agent is created or a repository is registered would be kinder. It is left
+for B12, because it changes two commands that Phase 1 has not touched.

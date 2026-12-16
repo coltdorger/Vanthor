@@ -303,9 +303,6 @@ def test_the_forge_package_imports_little_and_only_the_cli_imports_it():
         "checkout.py": core,
         "files.py": {"vanthor.memory.forge"},
         "diff.py": set(),
-        # ADR-0026: the file that runs the Claude Code CLI. The file walk
-        # and the pure rules: no store, no tool, no settings, no client.
-        "coder_process.py": {"vanthor.forge", "vanthor.forge.files", "vanthor.memory.forge"},
         "changeset.py": {"vanthor.forge.diff", "vanthor.forge.files", "vanthor.memory.forge"},
         # Slice 5: the GitHub client. The types and an error, nothing else:
         # no store, no tool, no settings, and nothing of the other modules.
@@ -510,16 +507,6 @@ def test_the_statements_are_constants_that_name_the_scope_and_delete_nothing():
             # reads, and it says of each row whether it is the asker's.
             assert sql.startswith("SELECT CAST(id AS BLOB), CAST(checkout AS BLOB), ")
             assert "(user_id = ? AND workspace_id = ?) FROM forge_assignments WHERE" in sql
-            continue
-        if name == "_SQL_CODER_RUNS":
-            # The second one, on purpose (ADR-0026, "Review fixes", L3): a
-            # day's runs of the Claude Code coder are counted for the user
-            # over all of the user's workspaces, because the subscription
-            # they spend is a person's. It counts, and returns nothing of
-            # another workspace but that number.
-            assert sql == (
-                "SELECT COUNT(*) FROM audit_log WHERE user_id = ? AND type = ? AND created_at >= ?"
-            )
             continue
         if sql.startswith("INSERT"):
             assert "(user_id, workspace_id, " in sql, name

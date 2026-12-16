@@ -240,9 +240,6 @@ class Settings(BaseModel):
     # workspace's policy and named in VANTHOR_ALLOWED_TOOLS, and
     # `repo_write` approved for the coder beforehand.
     forge_runs: bool = False
-    # Retained for configuration compatibility. ADR-0030 disables launches
-    # regardless of this path or the Forge runs setting.
-    claude_code_path: str | None = Field(default=None, min_length=1, max_length=1000)
 
     @model_validator(mode="after")
     def _max_cost_needs_prices(self) -> Self:

@@ -6,6 +6,21 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Removed (Phase 1 review)
+
+- **R7. The Claude Code coder bridge.** ADR-0030 had switched it off. The
+  code that copied a checkout and started the Claude Code CLI
+  (`forge/coder_process.py`), the function that called it, the count of its
+  runs per day, the line of `vanthor status` about them and its tests are
+  deleted, so the restriction no longer depends on one guard staying in
+  place. `subprocess` is allowed in one file again (the plugin host).
+  `VANTHOR_CLAUDE_CODE_PATH` is no longer a setting: it is ignored if set.
+  An agent stored with `--provider claude_code` is still read and shown,
+  and every task of it is refused (`forge_coder_process_off` for a coder's
+  stage, `forge_coder_process_only` otherwise) without asking a model. See
+  the second amendment in
+  [ADR-0030](docs/decisions/0030-process-isolation.md).
+
 ### Fixed (Phase 1 review, workers)
 
 - **R3.** A worker no longer runs a task whose agent names a tool of an

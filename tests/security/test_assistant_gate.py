@@ -198,23 +198,24 @@ def test_the_simulated_agents_can_start_nothing_and_reach_nothing():
 
 
 def test_no_process_is_started_anywhere_new():
-    """The assistant started none: `subprocess` is imported by the two files
-    of src/ that each have a founder's decision (ADR-0019 the plugin host,
-    ADR-0026 of 2026-12-11 Forge's coder), and the second is named by one
-    module, which is not the assistant's: its external kinds stay simulated."""
+    """The assistant started none: `subprocess` is imported by the one file
+    of src/ that has a founder's decision (ADR-0019, the plugin host). The
+    second, Forge's Claude Code coder bridge (ADR-0026), was removed on
+    2026-12-15 (ADR-0030), and nothing imports or names its module. The
+    assistant's external kinds stay simulated."""
     users = {
         name
         for name, text in _sources().items()
         if "subprocess" in {module.split(".")[0] for module in _imports(text)}
     }
-    assert users == {"plugins/host_process.py", "forge/coder_process.py"}
+    assert users == {"plugins/host_process.py"}
     importers = {
         name
         for name, text in _sources().items()
         if any("coder_process" in module for module in _imports(text))
         or "import coder_process" in text
     }
-    assert importers == {"cli/forge_run.py"}
+    assert importers == set()
 
 
 def test_the_local_only_mark_is_written_by_one_command():

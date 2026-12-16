@@ -794,10 +794,11 @@ vanthor forge show ID                      # what it wrote, as a diff
 - One assignment per checkout at a time. A pattern is relative, with plain characters and
   `*`: `../x`, an absolute path, anything under `.git` and "everything" (`**`) are refused.
 
-**Claude Code as the coder is disabled.** The worker refuses this stage even
-with an approved sandbox and a configured `VANTHOR_CLAUDE_CODE_PATH`. A copy
-of the checkout leaves files elsewhere on the account accessible. Use a
-supported model provider for the coder instead. See
+**Claude Code as the coder was removed.** For a few days an agent with
+`--provider claude_code` could run your Claude Code CLI as Forge's coder.
+Nothing confined that process, so it was switched off and the code that started
+it was deleted. Such an agent is still stored and shown, and every task of it is
+refused. Use a model provider for the coder. See
 [ADR-0030](docs/decisions/0030-process-isolation.md).
 
 ### More than one person: members, roles, the audit export and the report

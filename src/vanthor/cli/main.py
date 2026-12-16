@@ -318,7 +318,7 @@ def _dispatch(
             err,
             sources=(forge_cli.waiting, proposals_cli.waiting),
             stopped=stop_cli.stop_check(settings.stop_file_path()),
-            noting=(forge_cli.coder_note, members_cli.note, audit_cli.retention_note),
+            noting=(members_cli.note, audit_cli.retention_note),
             may_look=members_cli.may_look(settings),
         )
     if args.command == "chat":
@@ -677,10 +677,10 @@ def _open_background_run(
         provider_config = endpoints_cli.provider_config(settings, dot_env=False)
         provider: ModelProvider
         if settings.provider == NoModel.name:
-            # Keep existing Claude Code assignments readable. There is no
-            # fallback model. The worker refuses the stage before copying
-            # the checkout, and the bridge independently refuses launches
-            # until OS confinement is available (ADR-0030).
+            # Keep stored Claude Code agents and assignments readable. There
+            # is no fallback model, and nothing starts the CLI: the worker
+            # refuses every task of such an agent before anything is called
+            # (ADR-0030).
             provider, model = NoModel(), settings.model or ""
         else:
             provider, model = build_provider(provider_config), provider_config.resolved_model()

@@ -133,7 +133,6 @@ from vanthor.memory.forge import (
     GIT_SHA_PATTERN,
     MAX_ASSIGNMENT_BYTES,
     MAX_CHECKOUT_PATH_CHARS,
-    MAX_CODER_PROCESS_RUNS_PER_DAY,
     MAX_FILE_BYTES,
     MAX_FILES,
     MAX_FIX_ROUNDS,
@@ -727,22 +726,6 @@ def waiting(path: Path, scope: Scope) -> tuple[Waiting, ...]:
                 )
             )
     return tuple(found)
-
-
-def coder_note(path: Path, scope: Scope) -> tuple[str, ...]:
-    """For ``vanthor status``: how many runs of the Claude Code coder this
-    user has started today, in every workspace, against the day's limit
-    (ADR-0026, section 10). A count, read without changing anything, and
-    no line at all for a user who never started one today."""
-    store = read_store(path)
-    started = 0 if store is None else store.coder_process_runs_today(scope)
-    if not started:
-        return ()
-    return (
-        f"Claude Code as Forge's coder: {started} of {MAX_CODER_PROCESS_RUNS_PER_DAY} run(s) "
-        f"of today (UTC) started by user {scope.user_id}, in all workspaces. They run on a "
-        "subscription, which no budget here meters",
-    )
 
 
 def report_facts(settings: Settings, assignment_id: str) -> AssignmentFacts | None:
@@ -2099,18 +2082,13 @@ def _list(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
 
 def _agent_line(role: str, agent: AgentRecord) -> str:
     if agent.config.provider == CODER_PROCESS_PROVIDER:
-        # ADR-0026, section 7: the sheet says what this coder is. A yes is
-        # to this line too.
-        model = agent.config.model or "(none named: it will not start)"
+        # The sheet says what this coder is: recognized, and never run.
         return (
-            f"  {role + ':':<13} agent {agent.id}: the Claude Code CLI on this machine, model "
-            f"{model}. Disabled pending verified OS confinement (ADR-0030). "
-            "An approval cannot enable it. The experimental bridge uses its own tools "
-            "(Read, Edit, Write, Glob, Grep), and a file it changed is kept only if every "
-            "changed file passes the path rules of this repository. What it is shown is sent "
-            "to Anthropic under the account the CLI is signed in to, with that account's "
-            "data settings: a consumer subscription, not API terms. No budget here meters "
-            f"it: at most {MAX_CODER_PROCESS_RUNS_PER_DAY} runs a day for a user"
+            f"  {role + ':':<13} agent {agent.id}: names the Claude Code CLI (provider "
+            f"{CODER_PROCESS_PROVIDER}), which this build of VANTHOR never starts: the "
+            "bridge was removed until a verified confinement design exists (ADR-0030). An "
+            "approval cannot enable it, and its working task will be refused. Name an "
+            "agent with a model provider as the coder instead"
         )
     tools = ", ".join(agent.config.tools) or "none"
     approved = ", ".join(agent.config.preapproved)

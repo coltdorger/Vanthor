@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
+import subprocess
 import sys
 
 import pytest
 
-from tests.integration.test_cli_forge_coder_process import register, team
+from tests.integration.test_cli_forge_claude_code_refused import register, team
 from tests.integration.test_cli_forge_run import (
     PLANNER_SCRIPT,
     Models,
@@ -22,7 +24,6 @@ from tests.integration.test_cli_forge_run import (
 )
 from tests.plugin_helpers import GOOD_BODY, Tty
 from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK, main
-from vanthor.forge import coder_process
 
 
 @pytest.fixture
@@ -121,25 +122,27 @@ def test_approved_coder_with_configured_executable_cannot_launch(
     tmp_path,
     monkeypatch,
 ):
+    """The variable that switched the bridge on, an approved sandbox and
+    both approvals: still nothing is started, and no model is asked."""
     monkeypatch.setenv("VANTHOR_CLAUDE_CODE_PATH", sys.executable)
-    Models(monkeypatch, planner=PLANNER_SCRIPT, coder=PLANNER_SCRIPT)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("a process started"))
+    models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=PLANNER_SCRIPT)
     team()
     register(checkout)
     assignment = draft(tmp_path)
     approve(assignment)
     assert run_due()[0] == EXIT_OK
     approve_plan(assignment)
-    monkeypatch.setattr(coder_process, "make_copy", lambda *a, **kw: pytest.fail("copy started"))
     code, summary, _ = run_due()
     assert code != EXIT_OK
     assert summary["tasks"][0]["error_code"] == "forge_coder_process_off"
     task = shown("agents", "task", summary["tasks"][0]["task"])
     assert "confinement" in str(task)
+    assert models.asked("coder") == []
 
 
-def test_bridge_cannot_start_a_process_directly(tmp_path, monkeypatch):
-    monkeypatch.setattr(coder_process.subprocess, "Popen", lambda *a, **kw: pytest.fail("launch"))
-    result = coder_process.run(
-        sys.executable, "claude-sonnet-4-5", "test", coder_process.Copy(tmp_path, tmp_path), {}
-    )
-    assert result.ended == "not_started" and "confinement" in result.detail
+def test_the_bridge_that_started_a_process_is_gone():
+    """B06 made the bridge refuse. Since the Phase 1 review it does not
+    exist: there is no function left that a later change could re-enable
+    by removing one guard."""
+    assert importlib.util.find_spec("vanthor.forge.coder_process") is None

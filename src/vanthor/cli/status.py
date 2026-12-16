@@ -123,7 +123,7 @@ class Waiting:
 Source = Callable[[Path, Scope], tuple[Waiting, ...]]
 # A function of a command that owns a store: lines for the screen's notes,
 # for one workspace, read without changing anything. In the harness's words
-# and with counts only (the Claude Code coder's runs of today, ADR-0026).
+# and with counts only.
 Noting = Callable[[Path, Scope], tuple[str, ...]]
 # Why runs are stopped, or None: the stop command's own question. The view
 # is handed it and uses only whether there is an answer. The answer's words
