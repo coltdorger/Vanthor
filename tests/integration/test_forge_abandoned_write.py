@@ -102,6 +102,21 @@ def refusals(db: Path) -> list[tuple[str, str]]:
     return [(json.loads(row[0])["what"], json.loads(row[0])["reason"]) for row in rows]
 
 
+def reaches_the_store(store, monkeypatch) -> threading.Event:
+    """Set when a write's thread has got as far as the store, which is
+    where it then waits for the lock ``Held`` holds. The tests below read
+    this. They do not guess how long a thread takes to start (B12)."""
+    reached = threading.Event()
+    record_write = store.record_write
+
+    def recording(*args, **kwargs):
+        reached.set()
+        return record_write(*args, **kwargs)
+
+    monkeypatch.setattr(store, "record_write", recording)
+    return reached
+
+
 def prepared(calls: Calls, arguments: dict[str, object]):
     outcome = calls.registry.validate("repo_write", arguments, frozenset(calls.registry.names()))
     assert outcome.ok and outcome.tool is not None and outcome.arguments is not None
@@ -127,13 +142,17 @@ def test_the_tool_that_writes_is_cancelled_with_its_caller_and_the_readers_chang
     }
 
 
-def test_a_write_whose_caller_timed_out_before_it_began_writes_nothing(forge):
-    root, db, _store, _assignment, calls = forge
+def test_a_write_whose_caller_timed_out_before_it_began_writes_nothing(forge, monkeypatch):
+    root, db, store, _assignment, calls = forge
     held = Held(db)
+    reached = reaches_the_store(store, monkeypatch)
     tool, arguments = prepared(calls, SECOND)
 
     async def timed_out() -> dict:
         result = await calls.registry.execute(tool, arguments, calls.context, timeout_seconds=0.3)
+        # The timeout is what is tested, so it is a fixed time. What it
+        # assumes is said out loud: the thread was waiting at the store.
+        assert reached.is_set(), "the write had not reached the store within the tool's timeout"
         # The caller has its answer. Only now does the other writer finish,
         # and the thread that was waiting for it goes on.
         held.release()
@@ -150,16 +169,17 @@ def test_a_write_whose_caller_timed_out_before_it_began_writes_nothing(forge):
     assert ledger(db) == ["src/first.py", "src/second.py"]
 
 
-def test_a_write_whose_run_was_stopped_before_it_began_writes_nothing(forge):
+def test_a_write_whose_run_was_stopped_before_it_began_writes_nothing(forge, monkeypatch):
     """A stop cancels the wait for the tool (the runtime's ``_until_stopped``).
     The thread is not cancelled by that, and must not write after it."""
-    root, db, _store, _assignment, calls = forge
+    root, db, store, _assignment, calls = forge
     held = Held(db)
+    reached = reaches_the_store(store, monkeypatch)
     tool, arguments = prepared(calls, SECOND)
 
     async def stopped() -> None:
         waiting = asyncio.ensure_future(calls.registry.execute(tool, arguments, calls.context))
-        await asyncio.sleep(0.3)
+        assert await asyncio.to_thread(reached.wait, 10)
         waiting.cancel()
         with pytest.raises(asyncio.CancelledError):
             await waiting

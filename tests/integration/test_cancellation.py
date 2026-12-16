@@ -35,6 +35,9 @@ from vanthor.tools.base import Tool
 from vanthor.tools.registry import ToolRegistry
 
 REPO = Path(__file__).resolve().parents[2]
+#: Longer than the second the stop-file test used to wait for a start.
+SLOW_START_SECONDS = 2.5
+_SLOW_START = "import os, time\ntime.sleep(float(os.environ['SLOW_START_SECONDS']))\n"
 SCOPE = Scope(user_id="local", workspace_id="personal")
 POSIX_SIGNALS = pytest.mark.skipif(
     sys.platform == "win32",
@@ -62,6 +65,12 @@ class Slow:
         self.started.set()
         await asyncio.sleep(30)
         raise AssertionError("unreachable")
+
+
+async def under_way(provider: Slow) -> None:
+    """Until the model call has begun. The provider says so: nothing here
+    guesses how long a run takes to get there (Phase 1, B12)."""
+    assert await asyncio.to_thread(provider.started.wait, 10)
 
 
 def audit_types(db: Path) -> list[tuple[str, dict]]:
@@ -191,7 +200,7 @@ def test_a_task_cancelled_from_outside_still_raises_even_if_also_interrupted():
 
     async def scenario() -> None:
         task = asyncio.create_task(h.runtime.run("x", cancel=token))
-        await asyncio.sleep(0.05)
+        await under_way(provider)
         token.interrupt("ctrl-c")
         task.cancel()  # the caller's own cancellation must not be swallowed
         with pytest.raises(asyncio.CancelledError):
@@ -494,7 +503,7 @@ def test_the_handler_wakes_a_run_that_is_waiting():
 
     async def scenario():
         task = asyncio.create_task(h.runtime.run("x", cancel=token))
-        await asyncio.sleep(0.05)
+        await under_way(provider)
         handler(signal.SIGINT, None)  # in the loop's thread, like a real signal
         return await asyncio.wait_for(task, timeout=10)
 
@@ -704,12 +713,29 @@ def test_a_second_ctrl_c_exits_at_once_when_the_clean_ending_is_stuck(tmp_path):
 
 
 @POSIX_SIGNALS
-def test_a_stop_file_ends_a_run_in_another_process(tmp_path):
-    process = start(tmp_path, "run", "x", "--scenario", "slow", "--json")
+@pytest.mark.parametrize("start_delay", [0.0, SLOW_START_SECONDS], ids=["prompt", "slow start"])
+def test_a_stop_file_ends_a_run_in_another_process(tmp_path, start_delay):
+    """``slow start`` repeats the test with an interpreter that takes longer
+    to start than the fixed second this test used to wait (Phase 1, B12).
+    With that wait the stop file was there before the run, the run was
+    refused as "not started", and the test failed on a correct program."""
+    events_file = tmp_path / "events.jsonl"
+    process = start(
+        tmp_path,
+        "run",
+        "x",
+        "--scenario",
+        "slow",
+        "--json",
+        "--events-file",
+        str(events_file),
+        **slow_start(tmp_path, start_delay),
+    )
     try:
-        wait_for_line_or_start(process)
+        wait_for_event(process, events_file, E.MODEL_INVOKED)
         stopped = run_cli(tmp_path, "stop")
         assert stopped.returncode == 0
+        invoked_when_stopped = count_events(events_file, E.MODEL_INVOKED)
         out, _err = process.communicate(timeout=60)
     finally:
         end(process)
@@ -717,13 +743,60 @@ def test_a_stop_file_ends_a_run_in_another_process(tmp_path):
     assert process.returncode == 1
     assert (summary["state"], summary["error_code"]) == ("cancelled", "stopped")
     assert summary["cancelled_by"] == "stop_file"
-    # At most the call that was in flight, and the one tool call that may
-    # have started before the file appeared. Not the scenario's five.
-    assert summary["iterations"] <= 2
+    # No model call began once the file was there. The one that may be
+    # counted late is a call the run had decided on just before: it asks
+    # the stop file first and says "invoking" after. This is measured
+    # against what the run had done when `stop` returned, and not against
+    # a number that assumes `stop` itself was quick.
+    invoked = count_events(events_file, E.MODEL_INVOKED)
+    assert invoked <= invoked_when_stopped + 1
+    # And the summary agrees with the events: a turn the stop ended before
+    # its model call is the only one that has no "invoking".
+    assert summary["iterations"] <= invoked + 1
 
 
-def wait_for_line_or_start(process: subprocess.Popen[str]) -> None:
-    # --json prints no progress lines. Give the run a moment to be under way:
-    # the scenario's first model call alone takes three seconds.
-    time.sleep(1.0)
-    assert process.poll() is None
+def slow_start(tmp_path: Path, seconds: float) -> dict[str, str]:
+    """The environment of a child whose interpreter starts ``seconds``
+    late: a ``sitecustomize`` on its path, which Python imports before
+    anything of VANTHOR's. A loaded machine or a cold disk does the same."""
+    if not seconds:
+        return {}
+    directory = tmp_path / "slow-start"
+    directory.mkdir()
+    (directory / "sitecustomize.py").write_text(_SLOW_START, encoding="utf-8")
+    return {
+        "PYTHONPATH": f"{directory}{os.pathsep}{REPO / 'src'}",
+        "SLOW_START_SECONDS": str(seconds),
+    }
+
+
+def count_events(events_file: Path, type_: E) -> int:
+    """How many events of one type the child has written. A last line that
+    is still being written is not an event yet."""
+    try:
+        text = events_file.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return 0
+    whole = text.splitlines()[: text.count("\n")]
+    return sum(1 for line in whole if json.loads(line)["type"] == type_.value)
+
+
+def wait_for_event(
+    process: subprocess.Popen[str], events_file: Path, type_: E, *, seconds: float = 60
+) -> None:
+    """Until the child's events file holds an event of ``type_``.
+
+    ``--json`` prints no progress lines, so this is how a test knows where
+    such a run is. It reads what the run has done. It does not wait a fixed
+    time and hope: the deadline is only for a run that never gets there.
+    """
+    deadline = time.monotonic() + seconds
+    while not count_events(events_file, type_):
+        if process.poll() is not None:
+            assert process.stderr is not None
+            raise AssertionError(
+                f"the process ended with {process.returncode} before {type_.value}:\n"
+                f"{process.stderr.read()}"
+            )
+        assert time.monotonic() < deadline, f"no {type_.value} within {seconds:g}s"
+        time.sleep(0.02)

@@ -6,6 +6,15 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed (Phase 1, B12)
+
+- **Cancellation tests observe readiness.** The test that stops a run in
+  another process waited one second and assumed the run had started. On a
+  slow start it failed on a correct program. It now reads the run's events
+  file, and is repeated with an interpreter that starts 2.5 seconds late.
+  Four in-process tests and two of B11's tests wait for an event in place
+  of a pause. Tests only: no behavior changed.
+
 ### Fixed (Phase 1, B11)
 
 - **A file write no longer begins after its caller was told the call is
