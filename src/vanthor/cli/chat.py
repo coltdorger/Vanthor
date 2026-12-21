@@ -81,6 +81,7 @@ from vanthor.context.assistant import (
     Fitted,
     MemoryItem,
     SummaryContextBuilder,
+    chat_system_prompt,
     fit_layers,
     summary_objective,
     unlabelled,
@@ -1208,6 +1209,9 @@ class Conversation:
                 layers=fitted.layers,
                 caps=self.caps,
                 max_messages=self.settings.max_context_messages,
+                # The instructions name the tools this turn offers, and
+                # only those (review finding R9).
+                system_prompt=chat_system_prompt(registry.names()),
                 max_output_tokens=self.settings.max_output_tokens,
             ),
             sessions=self.sessions,

@@ -12,6 +12,13 @@ All notable changes to VANTHOR are documented here. The format follows
   was reconciled between its two transactions wrote nothing and was told
   "partial or uncertain write batch, inspect the checkout". It is now told
   that nothing was written and that the write was superseded.
+- **R9. The assistant is told only of the tools a turn offers.** With
+  `--no-tools`, `--deny-tool`, or nobody on `hand_off`'s list, the
+  instructions still explained `remember` and `hand_off`. A model told it
+  can remember, where it cannot, says so to the person and nothing is
+  stored. The instructions are now built from the turn's tools, and say in
+  one sentence what is not available. With both tools they are word for
+  word what they were.
 
 ### Changed (Phase 1, B10 part B): a tool call that ended without an answer is not repeated without a person
 

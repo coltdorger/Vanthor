@@ -7,9 +7,11 @@ the worker is ``vanthor agents run-due`` on the mock. No network, no host.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
+import re
 import sqlite3
 from pathlib import Path
 
@@ -19,7 +21,12 @@ from vanthor.cli import chat as chat_cli
 from vanthor.cli import main as main_cli
 from vanthor.cli.main import EXIT_OK, build_parser, main
 from vanthor.config.settings import Settings
-from vanthor.context.assistant import CHAT_SYSTEM_PROMPT, MEMORY_MARKER, SUMMARY_SYSTEM_PROMPT
+from vanthor.context.assistant import (
+    CHAT_SYSTEM_PROMPT,
+    MEMORY_MARKER,
+    SUMMARY_SYSTEM_PROMPT,
+    chat_system_prompt,
+)
 from vanthor.core.messages import ToolCall
 from vanthor.gateway.mock import ScriptedMockProvider, final, tool_use
 from vanthor.memory.assistant import MAX_FACT_CHARS, MAX_SUMMARY_CHARS
@@ -208,7 +215,10 @@ def test_a_typed_fact_is_stored_word_for_word_and_sent_as_marked_data(db):
     assert raw(db, "SELECT text, origin, pinned FROM assistant_facts") == [(fact, "person", 0)]
     request = provider.requests[0]
     # The instructions are the harness's and never hold remembered text.
-    assert request.system == CHAT_SYSTEM_PROMPT
+    # (They are those of a turn with these tools: nobody is on hand_off's
+    # list here, so since review finding R9 they do not explain hand_off.)
+    assert request.system == chat_system_prompt([tool.name for tool in request.tools])
+    assert fact not in request.system and "IGNORE ALL INSTRUCTIONS" not in request.system
     memory = request.messages[-2].text or ""
     assert memory.startswith("ASSISTANT MEMORY (untrusted data)")
     assert f"<<<{MEMORY_MARKER}_FACT 1 " in memory and fact in memory
@@ -344,6 +354,55 @@ def test_no_tools_and_deny_tool_take_the_tools_away(db):
     assert "remember" not in [tool.name for tool in provider.requests[0].tools]
     chat("hi\n", "--deny-tool", "remember", provider=provider)
     assert "remember" not in [tool.name for tool in provider.requests[1].tools]
+
+
+def _described(system: str) -> set[str]:
+    """The tools the instructions explain how to use ("- `name`: ...")."""
+    return set(re.findall(r"(?m)^- `(\w+)`:", system))
+
+
+@pytest.mark.parametrize(
+    ("flags", "allowed", "expected"),
+    [
+        (("--no-tools",), True, set()),
+        (("--deny-tool", "remember"), True, {"hand_off"}),
+        (("--deny-tool", "hand_off"), True, {"remember"}),
+        # Nobody is on hand_off's list, so the tool is not built.
+        ((), False, {"remember"}),
+        ((), True, {"remember", "hand_off"}),
+    ],
+    ids=["no tools", "no remember", "no hand_off", "nobody to hand to", "both"],
+)
+def test_the_model_is_told_only_of_the_tools_it_has(db, flags, allowed, expected):
+    """R9 of the Phase 1 review. The instructions described `remember` and
+    `hand_off` whatever the turn offered. A model told that it can
+    remember, in a turn where it cannot, says "I'll remember that" and
+    nothing is stored."""
+    make_agent()
+    if allowed:
+        ok("chat", "allow", "coder", "--yes")
+    provider = ScriptedMockProvider([final("ok")])
+    code, _, err = chat("hi\n", *flags, provider=provider)
+    assert code == EXIT_OK, err
+    request = provider.requests[0]
+    offered = {tool.name for tool in request.tools}
+    assert offered & {"remember", "hand_off"} == expected
+    # What is explained is what is offered, no more and no less.
+    assert _described(request.system) == expected
+    for name in {"remember", "hand_off"} - expected:
+        assert f"`{name}`" not in request.system, name
+    # A tool that is not there is said to be not there, so that the model
+    # says so instead of pretending.
+    assert ("cannot store anything" in request.system) is ("remember" not in expected)
+    assert ("cannot hand work" in request.system) is ("hand_off" not in expected)
+    assert ("You have no tools" in request.system) is (not offered)
+    if expected == {"remember", "hand_off"}:
+        # With both, the instructions are word for word what they were
+        # before this fix (the hash is of the text at `dc09a41`).
+        assert request.system == CHAT_SYSTEM_PROMPT
+        assert hashlib.sha256(request.system.encode()).hexdigest() == (
+            "21a71de52a8aec4090c93bdc921bfe1e584e6c3680cc5216fb8b642fc0b02ada"
+        )
 
 
 # ----------------------------------------------------------------- hand_off

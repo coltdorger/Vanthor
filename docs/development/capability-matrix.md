@@ -75,8 +75,7 @@ again since the review.
 
 | Finding | What | Owner |
 | --- | --- | --- |
-| R9 | With tools off, the chat prompt still describes `remember` and `hand_off` | Assistant. Approved, next |
-| R10 | A write of several files does not check every file before it publishes the first. That path has had no caller since the coder bridge was removed | Forge. Remove the path or fix it (F2) |
+| R10 | A write of several files does not check every file before it publishes the first. That path has had no caller since the coder bridge was removed | Forge. Approved, next |
 | S7 | The database's write lock is held while a file is written | Forge. Accepted for now: it is what makes B05 and B11 simple |
 | Smaller | `forge assign` does not check for the credential it will need. An agent can still be created with the provider word `claude_code`. A tool that is missing for a reason other than an unloaded plugin does not fail the task as `tool_unavailable` | Forge and agents. Approved, after R9, R10 and S7 |
 
