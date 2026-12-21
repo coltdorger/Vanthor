@@ -7,6 +7,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+import threading
 from contextlib import closing
 
 import pytest
@@ -25,7 +26,8 @@ from tests.forge_helpers import (
 from vanthor.core.errors import StorageError
 from vanthor.forge import files
 from vanthor.forge.changeset import assemble
-from vanthor.memory import SQLiteSecurityStore
+from vanthor.memory import Scope, SQLiteSecurityStore
+from vanthor.memory.audit import AuditEntry
 from vanthor.memory.forge import ABSENT, PendingWrite
 from vanthor.memory.knowledge import content_hash
 from vanthor.memory.sqlite_forge import SQLiteForgeStore
@@ -351,3 +353,93 @@ def test_a_write_is_one_file_and_no_batch_of_several_can_be_published(tmp_path):
         read=lambda name: files.read_file(root, name),
     )
     assert store.list_changes(FORGE_SCOPE, assignment.id) == ()
+
+
+def test_while_a_file_is_written_no_other_writer_of_the_database_gets_in(tmp_path, monkeypatch):
+    """Review finding S7, kept on purpose and held here.
+
+    The publish step writes the file under the database's write lock. That
+    lock is what keeps a reconcile of another process from looking at a
+    file that is half written, and it is given up by the operating system
+    when the writer dies. Its price is this test: while the file is being
+    written, every other writer of the same database waits, and one that
+    waits longer than its busy timeout is refused, whatever it wanted to
+    write. A reader is not held up, and sees the write as not yet settled.
+
+    Whoever moves the write out of the lock changes this test, and has to
+    say what then keeps a reconcile away from a write that is going on
+    (ADR-0029, amendment of 2026-12-21).
+    """
+    root = make_checkout((tmp_path / "repo").resolve())
+    db = tmp_path / "data" / "vanthor.db"
+    store, assignment = approved_assignment(db, root)
+    calls = Calls(store, assignment)
+    another = Scope(user_id="local", workspace_id="another")
+    on_disk, go_on = threading.Event(), threading.Event()
+    write_file = files.write_file
+
+    def held_up(*args, **kwargs):
+        # The disk took its time after the bytes were there.
+        write_file(*args, **kwargs)
+        on_disk.set()
+        assert go_on.wait(60)
+
+    monkeypatch.setattr(files, "write_file", held_up)
+    answers: list[dict] = []
+    writer = threading.Thread(
+        target=lambda: answers.append(
+            calls("repo_write", path="src/a.py", content="a = 1\n", expected_sha256=ABSENT)
+        )
+    )
+    writer.start()
+    patient = threading.Thread(
+        target=lambda: SQLiteSecurityStore(db, busy_timeout_seconds=60).append(
+            FORGE_SCOPE, AuditEntry(type="test.waited", actor=FORGE_ACTOR, data={})
+        )
+    )
+    try:
+        assert on_disk.wait(60)
+        assert (root / "src" / "a.py").read_bytes() == b"a = 1\n"
+
+        # A reader gets in, and is shown the write as it is: begun, not settled.
+        looking = SQLiteForgeStore(db, read_only=True)
+        assert [
+            (row.id, row.status) for row in looking.list_changes(FORGE_SCOPE, assignment.id)
+        ] == [("src/a.py", "partial")]
+
+        # A reconcile from elsewhere is the writer the lock is there for.
+        # Let in now, it would judge a file that is being written: half
+        # there, it would call the batch torn and block the assignment.
+        # Whole, it would record the write itself, and the writer would be
+        # told that it was superseded and had written nothing.
+        elsewhere = SQLiteForgeStore(db, busy_timeout_seconds=0.2)
+        with pytest.raises(StorageError, match="locked"):
+            elsewhere.reconcile(
+                FORGE_SCOPE,
+                assignment.id,
+                checkout=str(root),
+                read=lambda name: files.read_file(root, name),
+                actor=FORGE_ACTOR,
+            )
+        # And so is everybody else, in any workspace: that is the price.
+        impatient = SQLiteSecurityStore(db, busy_timeout_seconds=0.2)
+        with pytest.raises(StorageError, match="locked"):
+            impatient.append(another, AuditEntry(type="test.refused", actor=FORGE_ACTOR, data={}))
+        patient.start()
+    finally:
+        go_on.set()
+        writer.join(60)
+    patient.join(60)
+
+    assert answers and answers[0].get("written") is True, answers
+    changes = store.list_changes(FORGE_SCOPE, assignment.id)
+    assert [(change.path, change.created) for change in changes] == [("src/a.py", True)]
+    # The write ended whole: its row, and no intent left for anybody to resolve.
+    with closing(sqlite3.connect(db)) as connection:
+        open_intents = "SELECT * FROM forge_write_intents WHERE writes != '' OR batch_id != ''"
+        assert connection.execute(open_intents).fetchall() == []
+    log = SQLiteSecurityStore(db)
+    assert not log.list_records(FORGE_SCOPE, limit=10, type_prefix="forge.batch.")
+    # Who waited was served afterwards. Who gave up wrote nothing.
+    assert [record.type for record in log.list_records(FORGE_SCOPE, limit=1)] == ["test.waited"]
+    assert not log.list_records(another, limit=10)

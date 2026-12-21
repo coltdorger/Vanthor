@@ -70,13 +70,13 @@ real account or real money.** Where that exists, it is listed as "Reported".
 Found by the review of 2026-12-15 at `e74b477`, rated P3, and outside what
 the founder first approved for Phase 1. On 2026-12-21 the founder approved
 repairing them before Phase 2, one at a time. A row leaves this table with
-the commit that repairs it. The rows that are left have not been checked
-again since the review.
+the commit that repairs it. S7 was measured on 2026-12-21 and its row says
+what is left. The row below it has not been checked again since the review.
 
 | Finding | What | Owner |
 | --- | --- | --- |
-| S7 | The database's write lock is held while a file is written | Forge. Approved, next. Was accepted until now: it is what makes B05 and B11 simple |
-| Smaller | `forge assign` does not check for the credential it will need. An agent can still be created with the provider word `claude_code`. A tool that is missing for a reason other than an unloaded plugin does not fail the task as `tool_unavailable` | Forge and agents. Approved, after S7 |
+| S7, what is left of it | `audit export` reads, renders and writes the log under the database's write lock: about 1.1 s per 100,000 records (measured 2026-12-21), so another writer is refused near 450,000. The Forge write under the same lock was measured (5 ms) and is kept: ADR-0029, amendment of 2026-12-21 | Operations. Measure again at 100,000 records or with a second worker |
+| Smaller | `forge assign` does not check for the credential it will need. An agent can still be created with the provider word `claude_code`. A tool that is missing for a reason other than an unloaded plugin does not fail the task as `tool_unavailable` | Forge and agents. Approved, next |
 
 ## What changed since the baseline
 

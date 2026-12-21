@@ -199,3 +199,94 @@ ADR-0030). So:
 - Whoever brings back a write of several files adds the publish path with
   it, and its first rule is: every precondition of every file is checked
   before the first byte changes.
+
+## Amendment, 2026-12-21 (review finding S7): the write lock stays held while a file is written
+
+The review rated this P3 and said: measure it, do not redesign it. It was
+measured, and it stays. This amendment says why, what it costs in numbers,
+and what would have to be true before it is changed.
+
+### What the lock does there
+
+The second transaction of a write holds the database's write lock from the
+check of the batch identifier to the commit of the row, and writes the file
+in between. Two properties come from that, and neither is about speed.
+
+- **Nobody judges a file that is being written.** `reconcile` compares a
+  file with what the intent says it was and should become. Let in during
+  the write, it would find the file half there and call the batch torn, or
+  find it whole, record it, and leave the writer to be told it was
+  superseded. It needs the write lock, so it waits.
+- **The lock is given up when its holder dies.** The operating system
+  releases it with the process. That is why a crash inside the write needs
+  no timeout and no "is the writer still alive" question: an intent that
+  can be read under the write lock belongs to nobody who is still writing.
+
+Anything that takes the lock's place has to do both. A lease with a time
+on it does the first and not the second (how long is a stalled disk?). A
+lock of the operating system on a file per checkout does both, and is new
+code for each platform inside the modules whose imports the security tests
+pin. Writing a temporary file first and renaming under the lock shortens
+the hold to a rename, and leaves a second kind of leftover in the checkout
+for recovery to explain.
+
+### What it costs, measured
+
+Linux, ext4 on a virtual disk, 4 cores, Python 3.13, 2026-12-21. Sixty
+`repo_write` calls one after another, with a second writer on the same
+database asking for the lock every 2 ms. The scripts and their output are
+in the project files (`phase1-review/s7/`).
+
+| File | Lock held, intent | Lock held, publish | Other writer waited |
+| --- | --- | --- | --- |
+| 2 kB | 2 ms median, 38 ms at most | 3 ms median, 5 ms at most | 9 ms median, 0.63 s at most |
+| 199 kB (the limit is 200,000 bytes) | 3 ms median, 7 ms at most | 5 ms median, 11 ms at most | 11 ms median, 39 ms at most |
+
+Nobody was refused. The busy timeout is 5 seconds, about 500 times the
+longest hold. The hold cannot grow: a write is one file (R10) of at most
+200,000 bytes, read once, written once, synced once and read back.
+
+The 0.63 s is not one hold. SQLite does not hand its lock out in turn: a
+writer that waits sleeps a little longer after each refusal, and writes
+that follow each other at once keep getting in first. Sixty writes with
+nothing between them is what the measurement did and what no run does,
+because a model call lies between two writes of a run.
+
+What is not bounded is a file system that stops answering. Then every
+writer of the database is refused after 5 seconds until it answers again.
+A worker's heartbeat allows for three refusals and the report of a run for
+about 45 seconds (ADR-0020), and a command a person typed says that the
+database is locked. The write itself ends whole when the disk returns, or
+leaves its intent if the process is ended.
+
+### One more holder, found by looking for all of them
+
+Three places write a file under the write lock: this one, `forge export`
+(a patch, bounded by the assignment's 1,000,000 bytes), and `audit export`
+(ADR-0024, decision 117), which reads, renders and writes the log under
+it so that the file is the log at one moment. That one grows with the log:
+
+| Audit records | File | Write lock held |
+| --- | --- | --- |
+| 10,000 | 3.6 MB | 0.11 s |
+| 50,000 | 18.3 MB | 0.56 s |
+| 100,000 | 36.7 MB | 1.09 s |
+
+That is about 11 ms per 1,000 records on this disk, so the busy timeout of
+another writer is reached near 450,000 records, sooner on a slow target.
+No workspace is near that. It is listed in the capability matrix with this
+number, and it is the place to change first: an export can read its rows
+in a read transaction and take the write lock only to append its record,
+because the log is only ever appended to.
+
+### Decision
+
+The write stays under the lock. `test_forge_recovery.py::test_while_a_file_is_written_no_other_writer_of_the_database_gets_in`
+holds the behavior, price included: a reconcile and a writer of another
+workspace are refused while a file is being written, a reader is not, and
+a writer that waits is served afterwards. A change of the mechanism has to
+change that test and say what keeps a reconcile away instead.
+
+Measure again when a second worker runs on the always-on machine, or when
+a workspace's audit log passes 100,000 records.
+
