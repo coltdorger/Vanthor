@@ -6,6 +6,29 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed (Phase 1, B10 part B): a tool call that ended without an answer is not repeated without a person
+
+- **In a run, the same tool is not run again on the model's word.** After a
+  call of a tool that changes something timed out or failed unexpectedly, a
+  later call of that tool needs a yes typed at a terminal. An approval
+  given beforehand does not count. In a background run the call is refused
+  with `effect_unknown`. It used to run, and a tool that sends something
+  could deliver twice.
+- **A task is not tried again by itself after such a call.** With attempts
+  left, a task whose run failed after an unanswered call, or whose worker
+  died inside one, is `failed (effect_unknown)`. **This changes behavior:**
+  such tasks used to go back in the queue.
+- **`vanthor agents retry` asks.** It refuses a task with such calls until
+  it is given `--effects-reviewed`, which lists them and asks at a
+  terminal. There is no `--yes` for it. `vanthor agents task` shows the
+  calls, and its JSON has `effects_unknown`.
+- **A later run of the task is told** what earlier runs left without an
+  answer, in a note the harness adds to the objective.
+- A tool can declare `repeat_safe`. Forge's `repo_write` does. A plugin's
+  declaration is ignored.
+- Migration 27 adds the table `agent_task_effects`. A version 26 database
+  is still read. [ADR-0031](docs/decisions/0031-effects-with-an-unknown-outcome.md).
+
 ### Changed (Phase 1, B10 part A): a cost limit is asked before a model call
 
 - **A model call that could pass a cost limit is not made.** `max_cost`, a

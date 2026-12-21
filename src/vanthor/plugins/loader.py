@@ -693,7 +693,9 @@ def _checked_tools(manifest: PluginManifest, tools: list[object]) -> tuple[Tool,
             raise PluginError(f"plugin {name}: tool {tool.name!r} {problem}")
         # Built again from its fields, so Tool's own checks run on what is
         # there now, and stamped by the loader, whatever the plugin wrote.
-        checked[tool.name] = replace(tool, plugin=name)
+        # "Safe to repeat" is not a plugin's to say (ADR-0031): it would
+        # take the tool out of a rule that exists for the workspace.
+        checked[tool.name] = replace(tool, plugin=name, repeat_safe=False)
     missing = sorted(set(declared) - set(checked))
     if missing:
         raise PluginError(

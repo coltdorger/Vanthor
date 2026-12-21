@@ -61,6 +61,7 @@ from pydantic import ValidationError
 
 from vanthor.agents.delegation import delegate_tool
 from vanthor.cli import budget as budget_cli
+from vanthor.cli import effects as effects_cli
 from vanthor.cli import forge_run, runlog, security
 from vanthor.cli.approval import NON_INTERACTIVE, PREAPPROVED
 from vanthor.cli.interrupt import (
@@ -109,6 +110,7 @@ from vanthor.memory.delegation import (
     DelegationRecord,
     narrowed_by_tree,
 )
+from vanthor.memory.effects import EFFECT_UNKNOWN
 from vanthor.memory.proposals import proposal_text
 from vanthor.memory.schedules import ScheduleStore
 from vanthor.memory.sqlite import recover
@@ -296,6 +298,10 @@ class BackgroundApprover:
         if (
             request.tool_name in self._preapproved
             and self._origins.get(request.tool_name) == origin
+            # Not an approval to run a tool again after a call of it ended
+            # without an answer (ADR-0031): that takes a person, and here
+            # there is none.
+            and not request.unknown_outcome
         ):
             return ApprovalResponse(approved=True, method=PREAPPROVED)
         return ApprovalResponse(approved=False, method=NON_INTERACTIVE)
@@ -818,6 +824,9 @@ def _work(
                 if lost.requeued
                 else f"cancelled, not queued again: {_orphan_text(lost.orphaned)}"
                 if lost.orphaned
+                else "failed, not queued again: a tool call of its run has no known outcome. "
+                f"`vanthor agents task {lost.task.id}` shows it"
+                if lost.task.error_code == EFFECT_UNKNOWN
                 else "failed: it has no attempts left"
             )
             say(
@@ -1624,6 +1633,15 @@ def _run_claim(
         try:
             if unrunnable:
                 raise _Unrunnable(unrunnable)
+            # The tool calls of this task that may change something are
+            # written down under this claim before they start (ADR-0031).
+            # And what earlier runs of the task left without an answer is
+            # read now: this run is told, and is refused the tools no
+            # person has looked at. If that can't be read, the run does not
+            # start (the error below): it must not go on as if there were
+            # nothing to know.
+            effects = effects_cli.open_effects(settings.database_path())
+            earlier = effects.list_effects(scope, task.id)
             runtime = AgentRuntime(
                 provider=parts.provider,
                 registry=parts.registry,
@@ -1650,9 +1668,10 @@ def _run_claim(
                 stop_check=stop_reason,
                 secrets=parts.broker,
                 clean_context=clean_context,
+                effects=effects_cli.claimed(effects, scope, claim),
             )
             execution = runtime.run_sync(
-                task.objective,
+                task.objective + effects_cli.note(earlier),
                 agent_id=claim.agent.id,
                 user_id=scope.user_id,
                 workspace_id=scope.workspace_id,
@@ -1663,6 +1682,7 @@ def _run_claim(
                 ),
                 cancel=token,
                 delegated=shown,
+                unknown_outcomes=effects_cli.told(earlier),
             )
             # The answer and the error message are stored with the task, so
             # they are cleaned like the log is, and before they are cut.
@@ -2149,6 +2169,13 @@ def _ending(task: TaskRecord, outcome: TaskOutcome, *, handed_back: bool = False
             f"Task {task.id} failed: it was handed back {task.hand_backs} times before a first "
             f"model call ({why}) and is not tried again by itself. "
             f"`vanthor agents retry {task.id}` puts it back in the queue"
+        )
+    if task.status == "failed" and task.error_code == EFFECT_UNKNOWN:
+        return (
+            f"Task {task.id} did not complete ({why}) and is not tried again by itself: a "
+            "tool call of this run ended without an answer, so what it changed is not known. "
+            f"`vanthor agents task {task.id}` shows the call. After looking, `vanthor agents "
+            f"retry {task.id} --effects-reviewed` puts the task back in the queue"
         )
     if task.status == "queued" and handed_back:
         return (

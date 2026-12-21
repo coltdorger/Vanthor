@@ -477,8 +477,10 @@ def test_a_new_database_is_at_the_latest_version(store, db):
     # a pushed commit with the fix rounds (migration 20, ADR-0022, slice 6),
     # and the assistant's memory, allow list and hand-offs with the
     # local-only mark (migration 22, ADR-0024, slice 4), and the members list
-    # with the workspace's rules (migration 24, ADR-0024, slice 8).
+    # with the workspace's rules (migration 24, ADR-0024, slice 8), and the
+    # recorded tool calls of a task (migration 27, ADR-0031).
     assert tables == {
+        "agent_task_effects",
         "workspace_members",
         "workspace_rules",
         "assistant_facts",

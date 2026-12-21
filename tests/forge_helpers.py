@@ -421,7 +421,10 @@ def before_review(schema):
     And before migration 24 (ADR-0024, slice 8, section 9.5), which adds two
     tables and one column: without the members list and the workspace's
     rules, and with the table of tasks as it was before a task said who
-    queued it. Migration 25 adds the stage's agent revision."""
+    queued it. Migration 25 adds the stage's agent revision.
+
+    And before migration 27 (ADR-0031), which only adds: without the table
+    of a task's recorded tool calls."""
     columns = {
         "forge_stages": " agent_revision TEXT NOT NULL DEFAULT '',",
         "usage_runs": " assignment_id TEXT NOT NULL DEFAULT '',",
@@ -432,6 +435,7 @@ def before_review(schema):
         (kind, name, sql.replace(columns[name], "") if name in columns and sql else sql)
         for kind, name, sql in schema
         if "forge_write_intents" not in name
+        and "agent_task_effects" not in name
         and "forge_reviews" not in name
         and name != "usage_runs_by_assignment"
         and "forge_remotes" not in name

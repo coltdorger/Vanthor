@@ -702,6 +702,17 @@ vanthor agents run-due         (cli/worker.py: started by cron, Task Scheduler o
   before its first model call because of the budget, the stop file or a cancellation did
   nothing and is handed back without using an attempt, at most 8 times, waiting twice as long
   each time. Any other early end is a counted attempt.
+- **Attempts left are not enough when a tool call has no known outcome** (ADR-0031). The
+  runtime hands every call of a tool that is not read-only to an `EffectLog` before the
+  handler starts and closes it after. The worker's log writes to `agent_task_effects`
+  (`memory/sqlite_effects.py`), bound to its claim like every other write to a task. The
+  queue reads those rows inside the write that ends a run (`finish`) or takes a task back
+  (`recover_expired`): a row that is open, or closed as `tool_timeout` or `tool_crashed`, of a
+  tool that is not `repeat_safe`, makes the task `failed (effect_unknown)` instead of queued.
+  `retry_task` refuses such a task until a person said they looked. The rows belong to the
+  queue and not to the run log because they decide something: the log is evidence that may be
+  cut and pruned on its own terms. The runtime keeps the same rule inside one run with no
+  store at all: after such a call, the tool needs an approval whose method is `interactive`.
 - **The runtime is unchanged.** It already took `agent_id`, `tools`, `limits` and an approver.
   A background run is built by `cli/main.py` from the functions `vanthor run` uses, so there is
   one wiring of policy, plugins, budget and stop check, not two.

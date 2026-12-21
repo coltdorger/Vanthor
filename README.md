@@ -550,6 +550,14 @@ vanthor agents update lead --no-propose-knowledge
   task has one attempt, so it is then shown as `failed (lease_expired)` and waits for
   `vanthor agents retry TASK_ID`: nobody knows how far the dead run got. `--max-attempts N` on
   an agent or a task says that running it again is safe.
+- **A tool call that ended without an answer is not repeated by itself** (ADR-0031). When a
+  tool that changes something times out, fails unexpectedly or is cut off, nobody knows what it
+  changed. The same tool is then not run again in that run without a yes typed at a terminal
+  (an approval given beforehand does not count, and a worker has nobody to ask). A task whose
+  run failed after such a call is `failed (effect_unknown)` even with attempts left.
+  `vanthor agents task TASK_ID` shows the call. After you have looked at what it may have
+  changed, `vanthor agents retry TASK_ID --effects-reviewed` asks you at a terminal and puts
+  the task back. VANTHOR can't find out for you whether the change happened.
 - **A run that never reached a model call is handed back**, not counted, when what stopped it
   passes by itself (the workspace budget, the stop file, Ctrl-C): when the day's budget is used
   up, the remaining tasks wait instead of failing. Each hand-back doubles the wait, and after

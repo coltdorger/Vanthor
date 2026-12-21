@@ -942,10 +942,25 @@ class TaskQueue(Protocol):
         down."""
         ...
 
-    def retry_task(self, scope: Scope, task_id: str, *, actor: str) -> TaskRecord:
+    def retry_task(
+        self,
+        scope: Scope,
+        task_id: str,
+        *,
+        actor: str,
+        effects_reviewed: bool = False,
+        confirmation: str = "",
+    ) -> TaskRecord:
         """Put a failed or cancelled task back in the queue with one more
         attempt, and its hand-backs counted from zero again. A person's
-        decision that running it again is safe."""
+        decision that running it again is safe.
+
+        A task with a recorded tool call whose outcome nobody knows
+        (ADR-0031) is put back only with ``effects_reviewed``: without it
+        this raises :class:`~vanthor.memory.effects.EffectsUnreviewed` and
+        changes nothing. With it, those calls are marked as looked at by
+        ``actor``, in the same write, and the audit record says how many
+        and how the person said so (``confirmation``)."""
         ...
 
     def list_runs(

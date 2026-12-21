@@ -45,7 +45,7 @@ from collections.abc import Iterable
 from typing import TextIO
 
 from vanthor.observability.events import terminal_safe
-from vanthor.security.policy import ApprovalRequest, ApprovalResponse
+from vanthor.security.policy import INTERACTIVE, ApprovalRequest, ApprovalResponse
 
 AFFIRMATIVE = frozenset({"y", "yes"})
 SHOW_ALL = frozenset({"show", "s", "all"})
@@ -58,7 +58,6 @@ MAX_ARGUMENTS_SHOWN = 40
 # marked as a continuation, so no terminal has to wrap one enormous line.
 FULL_VIEW_LINE_CHARS = 2000
 
-INTERACTIVE = "interactive"
 PREAPPROVED = "preapproved"
 NON_INTERACTIVE = "non_interactive"
 
@@ -121,7 +120,10 @@ class ConsoleApprover:
         self._preapproved = frozenset(preapproved)
 
     async def request(self, request: ApprovalRequest) -> ApprovalResponse:
-        if request.tool_name in self._preapproved:
+        # An approval given before the run was for the tool's calls, not
+        # for running it again after one of them ended without an answer
+        # (ADR-0031): that question goes to a person or is declined.
+        if request.tool_name in self._preapproved and not request.unknown_outcome:
             return ApprovalResponse(approved=True, method=PREAPPROVED)
         if not is_interactive(self._stdin, self._err):
             return ApprovalResponse(approved=False, method=NON_INTERACTIVE)
@@ -151,12 +153,17 @@ class ConsoleApprover:
         return await _read_line(self._stdin)
 
 
-def _header(request: ApprovalRequest) -> str:
+def _header(request: ApprovalRequest) -> list[str]:
     origin = f"plugin {request.plugin}" if request.plugin else "built-in"
-    return (
+    asked = (
         f"[APPROVAL] The model wants to call {request.tool_name} ({origin}, risk: "
         f"{request.risk or 'unknown'})"
     )
+    if not request.unknown_outcome:
+        return [asked]
+    # The harness's own sentence about the earlier call, before anything
+    # the model wrote: it is what this question is about.
+    return [f"[APPROVAL] AGAIN, AFTER AN UNKNOWN OUTCOME: {request.unknown_outcome}", asked]
 
 
 def _encoded(value: object) -> str:
@@ -170,7 +177,7 @@ def describe(request: ApprovalRequest) -> tuple[list[str], bool]:
     sanitized: the caller prints each line through ``terminal_safe``, which
     also keeps a newline inside a value from starting a line of its own.
     """
-    lines = [_header(request)]
+    lines = _header(request)
     cut = False
     names = sorted(request.arguments)
     if not names:
@@ -196,7 +203,7 @@ def describe(request: ApprovalRequest) -> tuple[list[str], bool]:
 
 def describe_in_full(request: ApprovalRequest) -> list[str]:
     """Every argument, complete. A long value continues on marked lines."""
-    lines = [_header(request), "[APPROVAL] All of its arguments, in full:"]
+    lines = [*_header(request), "[APPROVAL] All of its arguments, in full:"]
     for name in sorted(request.arguments):
         text = f"{_encoded(name)}: {_encoded(request.arguments[name])}"
         pieces = [

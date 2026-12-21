@@ -105,6 +105,19 @@ class ApprovalRequest:
     # unlike the arguments, which the model chose.
     plugin: str | None = None
     risk: str = ""
+    # Set when an earlier call of this tool ended without an answer, so
+    # what it changed is not known (ADR-0031): the harness's sentence about
+    # that call. A request that carries it is a different question, "run it
+    # again, knowing that?", and only a person answers it: the runtime
+    # counts a yes only with the method ``interactive``. An approval given
+    # before the run does not answer it, and an approver that asks nobody
+    # declines it.
+    unknown_outcome: str = ""
+
+
+# How an approval was reached, as an approver reports it. ``interactive``: a
+# person was shown the request and typed the answer.
+INTERACTIVE = "interactive"
 
 
 @dataclass(frozen=True, slots=True)

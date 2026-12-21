@@ -540,6 +540,7 @@ def test_legacy_stage_requires_a_new_assignment_and_approval(db, checkout, tmp_p
     approve_plan(old)
     before = files(checkout)
     raw(db, "DROP TABLE forge_write_intents")
+    raw(db, "DROP TABLE agent_task_effects")
     raw(db, "ALTER TABLE forge_stages DROP COLUMN agent_revision")
     raw(db, "PRAGMA user_version = 24")
     code, summary, _err = run_due()

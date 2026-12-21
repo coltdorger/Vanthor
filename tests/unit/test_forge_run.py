@@ -731,6 +731,7 @@ def test_migration_25_never_guesses_an_approved_revision(planning, db):
     revision = SQLiteAgentStore(db).get_agent(FORGE_SCOPE, "planner").revision
     assert store.stage_revision(FORGE_SCOPE, stage.task_id) == revision
     raw(db, "DROP TABLE forge_write_intents")
+    raw(db, "DROP TABLE agent_task_effects")
     raw(db, "ALTER TABLE forge_stages DROP COLUMN agent_revision")
     raw(db, "PRAGMA user_version = 24")
     reader = SQLiteForgeStore(db, read_only=True)
