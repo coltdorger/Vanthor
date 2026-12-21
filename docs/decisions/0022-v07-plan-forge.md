@@ -2128,6 +2128,21 @@ by its runs", and "REACHED" when it is), and the JSON has `cost_counted`.
    with, as `max_cost` has always worked. So an assignment with a limit of 135 whose
    reviewer's one answer costs 15 when 5 was left ends at 145, failed. The bound on the
    overshoot is one call, per run.
+
+   *Amended 2026-12-21 (Phase 1, B10 part A): the limit is not passed.* `max_cost` is asked
+   before each model call, with the most the call can cost (ADR-0012, amendment of that
+   date). The assignment above ends at 130, failed, and the reviewer's call is not made.
+   Two things follow. An assignment now fails for its limit with some of it left, when
+   what is left is less than the next call can cost, so "reached" on `forge assign show`
+   is only printed when the charges are the limit or more, and a failed assignment with
+   money left is told the rule on that line. And the run that is stopped ends with
+   `forge_cost_limit`, before its first call or a later one: what is left of an
+   assignment's limit does not grow back, so its task is not tried again and the stage
+   fails with `cost_limit`. (Without this the run would end with `max_cost`, the charges
+   would be under the limit, and the stage would fail as `task_failed`: the limit would
+   have done it and nothing would say so.) The one remainder that does grow back is what
+   another run of the same assignment holds: a first call it leaves no room for ends as
+   `forge_cost_held`, and the task waits (18.12, M1).
 3. **A cost limit needs a price for every model that may answer** (`no_price`). A run
    whose cost can't be computed can't be held to a limit of money, so it is not started,
    and the assignment fails saying which model has no price. With the mock provider that
@@ -3925,7 +3940,8 @@ answer to decision 61, and it contains choices only the founder should confirm.
     assignment that reaches it fails with `cost_limit`, in every stage, the review
     included.** Three choices are inside this, each explained in 18.6: (a) the limit
     fails an assignment in `reviewing` too, the one exception to decision 75; (b) it can
-    be passed by one model call per run, because cost is known after a call; (c) a limit
+    be passed by one model call per run, because cost is known after a call (no longer:
+    amended 2026-12-21 in 18.6, the call that could pass it is not made); (c) a limit
     needs a price for every model that may answer, and a run without one is not started
     (`no_price`). **Recommendation:** confirm all three. If you would rather keep a
     change set whose review did not fit, say so and (a) becomes "`ready`, verdict

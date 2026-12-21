@@ -201,7 +201,11 @@ VANTHOR_PRICE_TABLE=docs/examples/price-table.json uv run vanthor run "Calculate
 ```
 
 A model that isn't in the table makes the cost **unknown** (`null` in JSON), never `0`.
-`VANTHOR_MAX_COST` stops a run once it has cost more than that amount.
+`VANTHOR_MAX_COST` is the most a run may cost. It is asked before each model call: a call that
+could take the run past it is not made, and the run ends as `budget_exhausted` and says what the
+call could have cost. "Could" is an upper bound (the request's size and the whole output limit,
+at the model's price), several times what a typical call costs, so leave room for it: a limit
+below one call's bound makes no call at all.
 
 To choose between several models, set `VANTHOR_PROVIDER=router` and list the routes in a file
 ([docs/examples/routes.json](docs/examples/routes.json)) named by `VANTHOR_ROUTES_FILE`. The first
@@ -407,6 +411,10 @@ vanthor secrets list                                  # names, and whether each 
   Without a `run` budget (or `VANTHOR_MAX_COST`) a run reserves everything that is left, so set
   one. A model with no price is not started under a budget, and a cost that can't be computed
   counts as the whole reservation until you run `vanthor budget release RUN_ID`.
+- **A budget is not passed by the call that reaches it.** Before each model call the most it can
+  cost is compared with what the run may still spend, and a call that does not fit is not made.
+  A background task whose first call does not fit what the day has left is handed back and
+  waits. It is not failed.
 - **Setting, raising or clearing a budget asks first** (or takes `--yes`) and is written to the
   audit log. Lowering one is not asked about.
 - **Ctrl-C ends the run as `cancelled`**: events, usage and an audit record are written, no
@@ -750,7 +758,9 @@ vanthor forge show ID                      # what it wrote, as a diff
   (`cost_limit`), in whatever stage. What a run that has not ended holds as its
   reservation is not spent: the next run waits for it, and `forge assign show` prints
   the two amounts apart. It needs a price in `VANTHOR_PRICE_TABLE` for every model that may
-  answer (0 is a price), and it can be passed by the cost of one model call. Without
+  answer (0 is a price). A model call that could cost more than what is left of it is not
+  made: the assignment then fails with some of the limit left, so set it with room for one
+  call's upper bound (the request's size and the whole output limit, at the model's price). Without
   `--cost-limit` only the agents' and the workspace's budgets apply.
 
 - **Only you approve.** No tool and no model can create, approve, cancel or change an

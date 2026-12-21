@@ -427,32 +427,59 @@ def prices(tmp_path: Path, per_million: str) -> str:
 
 
 def test_the_cost_cap_stops_the_evaluation_and_the_rest_is_not_run(db, monkeypatch, tmp_path):
-    """The second line: what a request really cost, checked after it. (The
-    first line, the estimate before a request is sent, is the next test:
-    it is left out here by calling ``evaluate`` without one, since the mock
-    counts far fewer tokens than the estimate must allow for.)"""
+    """The second line: each request runs with what is left of the cap as
+    its own cost limit. (The first line, the estimate of a whole case before
+    it is sent, is the next test: it is left out here by calling
+    ``evaluate`` without one.)
+
+    Before B10 a run's limit was looked at after each model call, and this
+    test held a cap of 0.10 that was passed by the one call that crossed
+    it. The limit is now asked before each call, with the most the call can
+    cost, so a cap of 0.10 at this price sends nothing at all. The cap here
+    is what one call can cost at most, and 0.10 on top."""
     # 1000 per million tokens: a hand-off and its report cost 0.035.
     monkeypatch.setenv("VANTHOR_PRICE_TABLE", prices(tmp_path, "1000"))
-    provider = Dispatcher()
     settings = Settings.from_env()
-    parts = main_cli._open_chat_run(settings, io.StringIO(), provider=provider, announce=False)
-    results, spent, stopped = chat_eval.evaluate(
-        chat_eval.CASES,
-        settings=settings,
-        parts=parts,
-        cost_cap=Decimal("0.10"),
-        stop_check=lambda: None,
-        err=io.StringIO(),
-    )
+
+    def evaluate(provider: Dispatcher, cap: Decimal | None):
+        parts = main_cli._open_chat_run(settings, io.StringIO(), provider=provider, announce=False)
+        return chat_eval.evaluate(
+            chat_eval.CASES,
+            settings=settings,
+            parts=parts,
+            cost_cap=cap,
+            stop_check=lambda: None,
+            err=io.StringIO(),
+        )
+
+    # What one call of the evaluation can cost at most, from the requests
+    # of one that nothing caps: a token for every byte, 2,048 for what a
+    # host adds, and the whole output limit.
+    uncapped = Dispatcher()
+    results, _spent, stopped = evaluate(uncapped, None)
+    assert stopped == "" and all(result.ran for result in results)
+    most = max(
+        Decimal(len(request.model_dump_json().encode("utf-8")) + 2048 + request.max_output_tokens)
+        for request in uncapped.requests
+    ) / Decimal(1000)
+
+    provider = Dispatcher()
+    cap = most + Decimal("0.10")
+    results, spent, stopped = evaluate(provider, cap)
     ran = sum(1 for result in results if result.ran)
     assert stopped != "" and 0 < ran < 20
     states = [result.state for result in results]
-    assert "not_run" in states and states.index("not_run") <= 5
+    assert "not_run" in states
     assert all(state == "not_run" for state in states[states.index("not_run") :])
-    # A request never starts with nothing left, so the overshoot is at most
-    # the one model call that crossed the line.
-    assert Decimal("0.10") <= spent <= Decimal("0.12")
-    assert len(provider.requests) < 10
+    # At least the cases that 0.10 pays for ran, and the cap was not passed:
+    # the call that could have passed it was not made.
+    assert Decimal("0.07") <= spent <= cap
+    assert len(provider.requests) < len(uncapped.requests)
+    # A cap under what one call can cost sends nothing.
+    provider = Dispatcher()
+    results, spent, stopped = evaluate(provider, Decimal("0.10"))
+    assert stopped != "" and spent == 0 and provider.requests == []
+    assert not any(result.ran for result in results)
     # A cap that covers everything changes nothing (at a price where the
     # estimate before each request fits too).
     monkeypatch.setenv("VANTHOR_PRICE_TABLE", prices(tmp_path, "1"))

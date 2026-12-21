@@ -79,6 +79,8 @@ RESERVATION_GRACE_SECONDS = 60.0
 # is no budget) and not settled yet. ``settled``: the run reported what it
 # used. ``released``: a person replaced an estimated charge by the known one.
 RunStatus = Literal["open", "settled", "released"]
+# Whose remainder a reservation's cap is (``Reservation.lowered_by``).
+CapSource = Literal["", "workspace", "agent", "assignment", "assignment_held"]
 
 Amount = Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
 # The periods an agent can have a budget of its own for. Not ``run``: an
@@ -217,6 +219,21 @@ class Reservation(_Frozen):
     # by the ledger.
     cap: Amount | None
     currency: str
+    # Whose remainder the cap is, when a budget lowered it below what holds
+    # for every run alike (the run's own limit, the workspace's budget per
+    # run). "workspace": what a day's or a month's budget had left.
+    # "agent": what the budget of ``agent_id`` had left. "assignment": what
+    # the cost limit of the run's engineering assignment had left, and
+    # "assignment_held" when part of that is held by another of its runs
+    # that has not ended. "" when no budget lowered it.
+    #
+    # The runtime reads it at one moment: when the cap turns out to be less
+    # than the first model call of the run can cost (B10). A remainder
+    # grows back (the day ends, a reservation settles), so that run is "not
+    # admitted", with the code the ledger's own refusal would have had, and
+    # a limit that is the same for every run is not.
+    lowered_by: CapSource = ""
+    agent_id: str = ""
 
 
 class RunRecord(_Frozen):

@@ -60,6 +60,7 @@ from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK
 from vanthor.config.settings import Settings
 from vanthor.context.builder import CHANGE_GUTTER
 from vanthor.core.errors import StorageError
+from vanthor.core.messages import Usage
 from vanthor.gateway.mock import final, tool_use
 from vanthor.memory.forge import ABSENT, MAX_REVIEW_DIFF_CHARS, REVIEW_OBJECTIVE
 from vanthor.memory.knowledge import content_hash
@@ -731,14 +732,28 @@ def test_a_review_whose_model_is_not_on_this_machine_is_not_run(
 
 
 # ================================================================ the cost limit (decision 61)
+# The most one model call of these runs can cost at the prices below: its
+# whole output limit, at one unit per token.
+ONE_CALL = 1024
+
+
 def priced(tmp_path: Path, monkeypatch, per_million: str = "1000000") -> None:
-    """A price for every model of these runs: one unit per token, so a
-    scripted step that asks for a tool costs 20 and a final answer 15."""
+    """A price for every model of these runs: one unit per token of an
+    answer, and nothing for what is sent. A scripted step that asks for a
+    tool costs 10 and a final answer 5.
+
+    What is sent is free here since B10. A cost limit is asked about before
+    each model call, with the most the call can cost: every byte of the
+    request as a token, and the whole output limit. With a price on what is
+    sent, that amount depends on the length of a temporary folder's name.
+    Without one it is the output limit, ``ONE_CALL``, for every call, and a
+    limit can be set to the unit. (Before B10 both were priced, a tool step
+    cost 20 and an answer 15, and the limits below were 30 to 1000.)"""
     entries = [
         {
             "provider": "mock",
             "model": model,
-            "input_per_million": per_million,
+            "input_per_million": "0",
             "output_per_million": per_million,
         }
         for model in ("mock-arithmetic-1", "mock-scripted-1")
@@ -776,14 +791,21 @@ def to_the_end(assignment: str) -> None:
                 return
 
 
-# The scripts cost: planner 55 (two tools and an answer), coder 75 (three
-# tools and an answer), reviewer 15 (an answer).
+# The scripts cost: planner 25 (two tools and an answer), coder 35 (three
+# tools and an answer), reviewer 5 (an answer). A call is made when what is
+# spent and ONE_CALL fit the limit. So the planner's third call needs 1044,
+# the coder's fourth 1079, and the reviewer's one 1084.
+#
+# Before B10 the limits were 30, 100 and 135, each was passed by the call
+# that crossed it, and that call is in the old counts: the planner's second
+# and the coder's third were made and paid for, and so was the reviewer's
+# one. The call that could pass the limit is now not made.
 @pytest.mark.parametrize(
-    ("limit", "stage", "ran"),
+    ("limit", "stage", "ran", "spent"),
     [
-        ("30", "planning", {"planner": 2, "coder": 0, "reviewer": 0}),
-        ("100", "working", {"planner": 3, "coder": 3, "reviewer": 0}),
-        ("135", "reviewing", {"planner": 3, "coder": 4, "reviewer": 1}),
+        ("1043", "planning", {"planner": 2, "coder": 0, "reviewer": 0}, 20),
+        ("1078", "working", {"planner": 3, "coder": 3, "reviewer": 0}, 55),
+        ("1083", "reviewing", {"planner": 3, "coder": 4, "reviewer": 0}, 60),
     ],
 )
 def test_an_assignment_that_reaches_its_cost_limit_fails_in_whatever_stage(
@@ -794,6 +816,7 @@ def test_an_assignment_that_reaches_its_cost_limit_fails_in_whatever_stage(
     limit,
     stage,
     ran,
+    spent,
 ):
     priced(tmp_path, monkeypatch)
     models = Models(
@@ -806,10 +829,14 @@ def test_an_assignment_that_reaches_its_cost_limit_fails_in_whatever_stage(
     failed = [r["data"] for r in audit() if r["type"] == "forge.stage.failed"]
     assert [(data["stage"], data["reason"]) for data in failed] == [(stage, "cost_limit")]
     document = shown("forge", "assign", "show", assignment)
-    (spent,) = document["cost_counted"].values()
-    assert float(spent) >= float(limit) and document["cost_limit"] == limit
+    # The limit is not passed, and what is left of it is less than one more
+    # model call can cost.
+    assert document["cost_counted"] == {"USD": str(spent)} and document["cost_limit"] == limit
+    assert 0 < int(limit) - spent < ONE_CALL
     text = ok("forge", "assign", "show", assignment)
-    assert f"cost limit:   {limit}" in text and "REACHED, nothing more of it runs" in text
+    assert f"cost limit:   {limit}" in text and f"{spent} USD spent by its runs" in text
+    assert "REACHED" not in text
+    assert "a model call that could cost more than what is left of the limit is not made" in text
     if stage == "reviewing":
         # The one exception to "a review holds nothing back": the limit.
         assert review_of(assignment)["shown_as"] == "none"
@@ -827,15 +854,14 @@ def test_an_assignment_within_its_cost_limit_runs_to_its_verdict(
 ):
     priced(tmp_path, monkeypatch)
     Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT, reviewer=Reviewing(ACCEPT))
-    assignment = limited(tmp_path, checkout, "500")
+    # Enough for the last call of all, the reviewer's, which needs 1084.
+    assignment = limited(tmp_path, checkout, "1084")
     to_the_end(assignment)
     assert status(assignment) == "ready" and review_of(assignment)["shown_as"] == "accepted"
     document = shown("forge", "assign", "show", assignment)
-    assert (
-        document["cost_counted"] == {"USD": "145"} or float(document["cost_counted"]["USD"]) == 145
-    )
+    assert document["cost_counted"] == {"USD": "65"} or float(document["cost_counted"]["USD"]) == 65
     text = ok("forge", "assign", "show", assignment)
-    assert "145 USD spent by its runs" in text and "REACHED" not in text
+    assert "65 USD spent by its runs" in text and "REACHED" not in text
     # Nothing is held once every run has settled (18.12, M1).
     assert "held by a run" not in text and document["cost_held"] == {}
     # Every run of it is in the ledger under its name, and no other run is.
@@ -863,11 +889,19 @@ def test_a_plan_is_not_approved_once_the_limit_is_reached(
     monkeypatch,
 ):
     priced(tmp_path, monkeypatch)
-    models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
+    # A planner whose answer uses the whole of its output limit: the most
+    # its third call was allowed to cost. (Before B10: a limit of 55, which
+    # the planner's three calls cost exactly, and which no call fits now.)
+    long_answer = PLANNER_SCRIPT[-1].model_copy(
+        update={"usage": Usage(input_tokens=10, output_tokens=ONE_CALL)}
+    )
+    models = Models(monkeypatch, planner=(*PLANNER_SCRIPT[:-1], long_answer), coder=CODER_SCRIPT)
     # Exactly what the planner costs: its run completes at the limit.
-    assignment = limited(tmp_path, checkout, "55")
+    assignment = limited(tmp_path, checkout, str(20 + ONE_CALL))
     run_due()
     assert len(models.asked("planner")) == 3
+    assert shown("forge", "assign", "show", assignment)["cost_counted"] == {"USD": "1044"}
+    assert "REACHED, nothing more of it runs" in ok("forge", "assign", "show", assignment)
     # The stage ends as failed, and says the limit was why: a plan nobody
     # could carry out is not put before a person.
     assert status(assignment) == "failed"
@@ -887,18 +921,23 @@ def test_the_cost_limit_only_lowers_what_the_workspaces_budget_admits(
     and the assignment's limit is one more check in that same ledger: the
     smaller of the two holds, and the run is in the ledger once."""
     priced(tmp_path, monkeypatch)
-    ok("budget", "set", "day", "60", "--yes")
+    ok("budget", "set", "day", "1050", "--yes")
     models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
-    assignment = limited(tmp_path, checkout, "500")
+    assignment = limited(tmp_path, checkout, "5000")
     run_due()
-    # The planner's 55 fit the day's 60, and are counted against both.
+    # The planner's three calls fit the day's 1050 (the third needs 1044),
+    # and its 25 are counted against both.
     assert status(assignment) == "plan_ready" and len(models.asked("planner")) == 3
     assert raw(db, "SELECT assignment_id, count(*) FROM usage_runs GROUP BY 1") == [(assignment, 1)]
     approve_plan(assignment)
     run_due()
-    # 5 are left of the day and 445 of the assignment: the coder's run is
-    # admitted with 5 and stopped at its first call. That is the
+    # 1025 are left of the day and 4975 of the assignment: the coder's run
+    # is admitted with 1025, makes one call, and is stopped before its
+    # second, which could cost more than the 1015 then left. That is the
     # workspace's budget, and the record does not blame the assignment's.
+    # (Before B10: a day of 60 and a limit of 500, and the coder's run was
+    # stopped after the first call, which had passed the 5 that were left.)
+    assert len(models.asked("coder")) == 1
     assert status(assignment) == "failed"
     failed = [r["data"] for r in audit() if r["type"] == "forge.stage.failed"]
     assert [(data["stage"], data["reason"]) for data in failed] == [("working", "task_failed")]
@@ -970,9 +1009,10 @@ def test_a_dead_runs_reservation_makes_the_reviewer_wait_and_fails_nothing(
     models = Models(
         monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT, reviewer=Reviewing(ACCEPT)
     )
-    assignment = under_review(tmp_path, checkout, "1000")
+    # (The amounts were 1000, 130 and 870 before B10: see ``priced``.)
+    assignment = under_review(tmp_path, checkout, "2000")
     ledger = SQLiteUsageStore(db).for_assignment(
-        AssignmentAllowance(assignment_id=assignment, limit=D("1000"))
+        AssignmentAllowance(assignment_id=assignment, limit=D("2000"))
     )
     dead = ledger.reserve(
         Settings.from_env().scope(),
@@ -982,7 +1022,7 @@ def test_a_dead_runs_reservation_makes_the_reviewer_wait_and_fails_nothing(
         timeout_seconds=60,
         spends_nothing=False,
     )
-    assert dead.cap == D("870")
+    assert dead.cap == D("1940")
     _code, summary, _err = run_due()
     assert [(task["agent"], task["status"], task["error_code"]) for task in summary["tasks"]] == [
         ("reviewer", "queued", "forge_cost_held")
@@ -991,9 +1031,9 @@ def test_a_dead_runs_reservation_makes_the_reviewer_wait_and_fails_nothing(
     assert "forge.stage.failed" not in forge_trail()
     assert review_of(assignment)["status"] == "pending"
     document = shown("forge", "assign", "show", assignment)
-    assert (document["cost_counted"], document["cost_held"]) == ({"USD": "130"}, {"USD": "870"})
+    assert (document["cost_counted"], document["cost_held"]) == ({"USD": "60"}, {"USD": "1940"})
     text = ok("forge", "assign", "show", assignment)
-    assert "130 USD spent by its runs; 870 USD more is held by a run that has not ended" in text
+    assert "60 USD spent by its runs; 1940 USD more is held by a run that has not ended" in text
     assert "REACHED" not in text
     # The attempt was not counted: the task has every attempt it had.
     assert raw(db, "SELECT attempts, hand_backs FROM agent_tasks WHERE status = 'queued'") == [

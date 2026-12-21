@@ -380,31 +380,45 @@ def test_after_an_answer_a_lost_call_counts_the_answer_and_the_worst_case(ledger
     assert day(ledger)[0] == worst_case(provider.requests[1]) + answered
 
 
-def test_a_worst_case_above_the_reservation_is_charged_as_the_reservation(ledger):
+def test_a_call_whose_worst_case_is_above_the_reservation_is_not_made(ledger):
+    """Until B10 the call was made, was lost, and was charged as the whole
+    reservation (this test was ``test_a_worst_case_above_the_reservation_is_
+    charged_as_the_reservation``). The worst case is now asked before the
+    call, so no call that could be lost above its reservation goes out. That
+    the ledger charges the smaller of the two is held by the test of the
+    ledger below."""
+    limits = ExecutionLimits(timeout_seconds=LOST_CALL_TIMEOUT)
+    # At a dollar a token the worst case is thousands: read from a run that
+    # no budget holds.
+    unheld = Slow()
+    assert Harness(unheld, limits=limits, prices=PAID, model=MODEL).run().state is S.TIMED_OUT
+    assert worst_case(unheld.requests[0], "1000000") > D(100)
+
     budget(ledger, "day", "100")
     provider = Slow()
-    # At a dollar a token the worst case is thousands. The run reserved 100.
-    h = harness(
-        provider, ledger, prices=PAID, limits=ExecutionLimits(timeout_seconds=LOST_CALL_TIMEOUT)
-    )
-    assert h.run().state is S.TIMED_OUT
-    assert worst_case(provider.requests[0], "1000000") > D(100)
-    assert day(ledger) == (D(100), D(0), D(0))
+    execution = harness(provider, ledger, prices=PAID, limits=limits).run()
+    # The run reserved the 100 that were left, and could not pay for a call.
+    assert (execution.state, execution.error_code) == (S.BUDGET_EXHAUSTED, "workspace_budget")
+    assert provider.requests == [] and not provider.started.is_set()
+    assert day(ledger) == (D(0), D(0), D(100))
 
 
-def test_a_lost_call_with_no_price_is_still_charged_the_whole_reservation(ledger):
-    """Fail closed: where nothing bounds the call, nothing is assumed."""
+def test_a_model_with_no_price_is_not_called_so_no_call_to_it_is_lost(ledger):
+    """Fail closed: where nothing bounds the call, nothing is assumed. Until
+    B10 that meant a lost call to such a model was charged the whole
+    reservation (``test_a_lost_call_with_no_price_is_still_charged_the_whole_
+    reservation``). It now means the call is not made."""
     budget(ledger, "day", "100")
     provider = Slow()
-    h = harness(
+    execution = harness(
         provider,
         ledger,
         prices=table(("another-model", "1")),
         limits=ExecutionLimits(timeout_seconds=LOST_CALL_TIMEOUT),
-    )
-    assert h.run().state is S.TIMED_OUT
-    assert provider.started.is_set(), "the run timed out before its model call"
-    assert day(ledger) == (D(100), D(0), D(0))
+    ).run()
+    assert (execution.state, execution.error_code) == (S.BUDGET_EXHAUSTED, "cost_unknown")
+    assert provider.requests == [] and not provider.started.is_set()
+    assert day(ledger) == (D(0), D(0), D(100))
 
 
 def test_a_router_interrupted_before_any_route_answered_is_bounded_by_its_dearest_route(ledger):
@@ -429,10 +443,13 @@ def test_a_router_interrupted_before_any_route_answered_is_bounded_by_its_deares
     cheap = harness(routes(), ledger, prices=table((MODEL, "1"), ("dear", "1")), limits=limits)
     assert cheap.run().state is S.TIMED_OUT
     assert day(ledger)[0] - spent == spent / 5
-    # One route without a price: no bound, the whole of what was left.
-    unknown = harness(routes(), ledger, prices=table((MODEL, "1")), limits=limits)
-    assert unknown.run().state is S.TIMED_OUT
-    assert day(ledger)[2] == D(0)
+    # One route without a price: no bound, so under a budget no call. (Until
+    # B10: the call was made, and its loss took the whole of what was left.)
+    before, asked = day(ledger), len(slow.requests)
+    unknown = harness(routes(), ledger, prices=table((MODEL, "1")), limits=limits).run()
+    assert (unknown.state, unknown.error_code) == (S.BUDGET_EXHAUSTED, "cost_unknown")
+    assert "no price for mock/dear" in (unknown.error_message or "")
+    assert len(slow.requests) == asked and day(ledger) == before
 
 
 def usage(cost: str | None, known: str = "0", ceiling: str | None = None) -> RunUsage:

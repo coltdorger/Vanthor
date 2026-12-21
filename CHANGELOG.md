@@ -6,6 +6,29 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed (Phase 1, B10 part A): a cost limit is asked before a model call
+
+- **A model call that could pass a cost limit is not made.** `max_cost`, a
+  workspace's budgets, an agent's budget and an engineering assignment's
+  cost limit were looked at after each model call, so each could be passed
+  by the call that reached it. Before each call the runtime now computes
+  the most it can cost (the request's size and the whole output limit, at
+  the dearest price among the models that may answer) and does not make a
+  call that does not fit. **This changes behavior:** a run stops earlier,
+  with money left; a limit below one call's upper bound makes no call; a
+  model with no price is not called under a limit (it used to be called
+  once).
+- **A task at the end of a budget waits.** A background task whose first
+  model call does not fit what the day's or the agent's budget has left is
+  handed back, as a task the budget did not admit. It used to make the
+  call, pass the budget and fail.
+- **An assignment fails for its cost limit without passing it.** The run
+  that is stopped ends with `forge_cost_limit`, and `forge assign show`
+  says the rule where "REACHED" would not be true.
+- ADR-0012, ADR-0018, ADR-0020 and ADR-0022 are amended. 42 existing tests
+  stated the old rule and have new expectations, listed in
+  `docs/devlogs/2026-12-21.md`.
+
 ### Fixed (Phase 1, B12)
 
 - **Cancellation tests observe readiness.** The test that stops a run in
