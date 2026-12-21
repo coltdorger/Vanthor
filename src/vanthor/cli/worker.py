@@ -170,12 +170,16 @@ DELEGATION_REVOKED = "delegation_revoked"
 # to check any more (the task it checks was removed, or its row was changed).
 # A check with nothing to read gives no verdict, and is not run for one.
 NOTHING_TO_CHECK = "nothing_to_check"
-# Why a task did not run: its agent names a tool of an enabled plugin, and
-# a worker loads no plugin (ADR-0030, and its amendment). A run without the
+# Why a task did not run: its agent names a tool this worker does not have.
+# Either an enabled plugin provides it and a worker loads no plugin
+# (ADR-0030, and its amendment), or it is no tool of the workspace any more
+# (its plugin was disabled or removed). A tool the policy does not grant is
+# neither: the run has it, and each call is refused there. A run without the
 # tool would end as completed with an answer made without what the agent was
 # configured to use, and nothing would say so. It fails instead, for good:
-# the next attempt would meet the same worker. A person runs the work in the
-# foreground, or takes the tool from the agent, and retries.
+# the next attempt would meet the same worker. A person makes the tool
+# available, runs the work in the foreground, or takes the tool from the
+# agent, and retries.
 TOOL_UNAVAILABLE = "tool_unavailable"
 # A hand-back for one of these would meet every other task of this start too.
 _HALTING_CODES = frozenset({BUDGET_CODE, STOPPED_CODE})
@@ -1579,11 +1583,18 @@ def _run_claim(
         )
         unrunnable_code = TOOL_UNAVAILABLE
     missing = sorted(set(missing) - set(withheld))
-    if missing:
-        say(
-            f"Agent {claim.agent.id} names {', '.join(missing)}, which is not a tool of {scope} "
-            "any more: the run goes on without it"
+    if missing and not unrunnable:
+        # The same rule for a tool that is missing for any other reason
+        # (review of Phase 1, 2026-12-21). Until then the run went on
+        # without it, with one line on the error stream.
+        unrunnable = (
+            f"agent {claim.agent.id} names {', '.join(missing)}, which is not a tool of {scope} "
+            "any more (its plugin was disabled or removed, or this version has no such tool): "
+            "the task is not run without a tool its agent was given. Make the tool "
+            "available again, or take it from the agent with `vanthor agents update`, and "
+            "then `vanthor agents retry` the task"
         )
+        unrunnable_code = TOOL_UNAVAILABLE
     events = EventBus()
     # Nobody is watching this run, so what it writes about itself outside
     # the database is cleaned like what it stores in it: the console lines

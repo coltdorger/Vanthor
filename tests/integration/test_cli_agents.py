@@ -869,14 +869,59 @@ def _edit_config(db: Path, **changes: object) -> None:
         connection.close()
 
 
-def test_a_tool_that_is_gone_is_left_out_and_said_so(db):
+def test_a_task_is_not_run_without_a_tool_its_agent_was_given(db):
+    """Until 2026-12-21 this test was `test_a_tool_that_is_gone_is_left_out_and_said_so`:
+    the run went on without the tool, one line on the error stream said so,
+    and the task ended as completed. A worker's error stream is rarely
+    read, and "completed" then meant "answered without what the agent was
+    configured to use". Since the Phase 1 review (R3) a tool that a plugin
+    provides fails the task instead. This is the same rule for a tool that
+    is missing for any other reason."""
     create()
     task_id = enqueue()
     _edit_config(db, tools=["calculator", "ghost_tool"])
-    code, _out, err = cli("agents", "run-due")
-    assert code == EXIT_OK
-    assert "names ghost_tool, which is not a tool of" in err
+    code, summary, err = run_due()
+    assert code == EXIT_EXECUTION_FAILED
+    (ran,) = summary["tasks"]
+    assert (ran["status"], ran["error_code"]) == ("failed", "tool_unavailable")
+    stored = task(task_id)
+    assert "names ghost_tool, which is not a tool of" in stored["error_message"]
+    assert "calculator" not in stored["error_message"]
+    assert "agents retry" in stored["error_message"]
+    # Nothing ran: no model was asked, and there is no answer.
+    (run,) = stored["runs"]
+    assert (run["model_calls"], run["tool_calls"], run["execution_id"]) == (0, 0, None)
+    assert stored["result"] is None
+    # Final: the next attempt would meet the same worker.
+    code, summary, _err = run_due()
+    assert code == EXIT_OK and summary["tasks"] == []
+    assert task(task_id)["status"] == "failed"
+
+    # A person takes the tool from the agent and retries: the work is done.
+    ok("agents", "update", "reporter", "--tool", "calculator", "--yes")
+    ok("agents", "retry", task_id)
+    code, _summary, err = run_due()
+    assert code == EXIT_OK, err
     assert "425" in task(task_id)["result"]
+
+
+def test_a_tool_the_policy_does_not_grant_is_not_a_tool_that_is_missing(db, monkeypatch):
+    """Where the rule ends. A tool that `VANTHOR_ALLOWED_TOOLS` leaves out
+    is still a tool: the run has it, each call is put to the policy, and
+    the refusal is in the log and in the audit record. That is a decision
+    about a call, which can depend on its arguments, and it stays where it
+    is made. (Unchanged: this passes before and after 2026-12-21.)"""
+    create()
+    task_id = enqueue()
+    monkeypatch.setenv("VANTHOR_ALLOWED_TOOLS", "current_time")
+    code, summary, _err = run_due()
+    assert code == EXIT_OK
+    (ran,) = summary["tasks"]
+    assert ran["status"] == "completed"
+    stored = task(task_id)
+    assert stored["runs"][0]["tool_calls"] == 1
+    assert "not granted by policy" in stored["result"]
+    assert "Denied: tool 'calculator' is not granted by policy" in ok("agents", "log", task_id)
 
 
 def test_a_stored_provider_that_does_not_exist_stops_the_start_before_a_claim(db):

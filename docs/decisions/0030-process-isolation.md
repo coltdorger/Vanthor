@@ -87,6 +87,21 @@ plugin that was disabled) keeps the old rule. That case is left for B12:
 it deserves the same treatment, and it changes behavior that predates
 Phase 1.
 
+*(Added 2026-12-21.)* It has the same treatment now: a task whose agent
+names a tool the worker's registry does not have fails with
+`tool_unavailable`, final, before a model is asked, whatever the reason
+the tool is gone (its plugin was disabled or removed, or a version has no
+such tool). The message says which of the two cases it is.
+
+The sentence above was wrong about one of its examples, and the fix did
+not follow it. A tool that `VANTHOR_ALLOWED_TOOLS` leaves out is not
+missing: the run has it, each call is put to the policy and refused, and
+the refusal is in the run's log and in the audit record. That is a
+decision about a call (a rule can depend on the arguments), so it cannot
+be made before the run, and it is recorded where it is made. It is
+unchanged, and a test now marks where the one rule ends and the other
+begins.
+
 **Tradeoff.** Work that used to finish, degraded, now stops and waits for a
 person. That is the intent: a restriction that is invisible in the results
 is one nobody will remember when confinement is designed, and "completed"

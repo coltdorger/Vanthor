@@ -41,6 +41,14 @@ All notable changes to VANTHOR are documented here. The format follows
   used to store it and print the agent like any other, and every task of
   that agent then failed. An agent that has the word from before is still
   shown, and `agents update NAME --provider ...` gives it a model.
+- **A task is not run without a tool its agent was given, whatever the
+  reason the tool is gone.** A task whose agent names a tool that is no
+  tool of the workspace any more (its plugin was disabled or removed)
+  fails with `tool_unavailable` before a model is asked, and is not tried
+  again by itself. It used to run without the tool, with one line on the
+  worker's error stream, and end as completed. A tool the policy does not
+  grant is a different case and unchanged: its calls are refused in the
+  run.
 
 ### Changed (Phase 1, B10 part B): a tool call that ended without an answer is not repeated without a person
 
