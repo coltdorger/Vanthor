@@ -49,3 +49,15 @@ across unrelated records, or erase prior copies. The terminal, process
 arguments, shell history, redirected output, backups and original knowledge
 documents remain sensitive. Rotate exposed credentials. The operator must
 still decide which existing copies to remove.
+
+## Amendment, 2026-12-21 (review finding S3): a Forge requirement is typed text too
+
+The decision names the objective that is queued, scheduled or triggered. A
+Forge assignment's title and requirement are the same kind of text: a
+person types them, they are stored, and a stage's task sends them to a
+model. They were left out, so a requirement was stored, printed for
+approval and approved before the worker's second look refused it.
+`forge assign create` now checks both before anything is stored, with the
+same sources and the same limits. The worker's look stays, for the reason
+above: credentials can become known while work waits.
+

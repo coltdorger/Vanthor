@@ -111,7 +111,7 @@ from vanthor.cli import security
 from vanthor.cli.approval import confirm, confirm_in_person
 from vanthor.cli.forge_run import LOCAL_ONLY, RUNS_OFF, SWITCH, provider_refusal
 from vanthor.cli.report import AssignmentFacts
-from vanthor.cli.secrets import stored_text_secrets
+from vanthor.cli.secrets import stored_text_secrets, workspace_cleaner
 from vanthor.cli.status import Waiting
 from vanthor.cli.worker import read_store as read_agents
 from vanthor.config.envfile import EnvFileError, read_variable
@@ -1530,6 +1530,20 @@ def _create(args: argparse.Namespace, settings: Settings, out: TextIO, err: Text
     if problem is not None:
         raise _UsageError(f"--title {problem}")
     requirement = _requirement_file(args.requirement_file)
+    # Typed text is checked where it is typed, as an objective is: the
+    # worker's look at a stage's task comes after the text was stored,
+    # shown and approved (review finding S3). The worker still looks, for
+    # a credential that was configured later.
+    clean = workspace_cleaner(settings)
+    for flag, word, text in (
+        ("--title", "title", title),
+        ("--requirement-file", "requirement", requirement),
+    ):
+        if clean(text) != text:
+            raise _UsageError(
+                f"{flag}: the {word} contains a known credential. Remove it and retry: "
+                "nothing was stored"
+            )
     try:
         config = AssignmentConfig(
             roles=_roles(args, settings), cost_limit=_cost_limit(args.cost_limit)

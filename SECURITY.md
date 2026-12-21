@@ -381,9 +381,12 @@ message. Don't open a public issue. Include reproduction steps and the affected 
 - **The dispatch evaluation measures a model, not safety.** `vanthor chat eval` is twenty
   requests. It can tell a model that dispatches from one that does not. It is not evidence
   that a model resists injected text.
-- **Known credentials block dispatch.** The CLI rejects them in run and chat prompts
-  and in objectives supplied to enqueue, schedules and triggers. Workers check again
-  before dispatch. Previously stored objectives can still contain sensitive text.
+- **Known credentials block dispatch.** The CLI rejects them in run and chat prompts,
+  in objectives supplied to enqueue, schedules and triggers, and in the title and the
+  requirement of `forge assign create` (since 2026-12-21: until then a requirement was
+  stored, shown and approved first, and refused only by the worker). Workers check again
+  before dispatch. Previously stored objectives and requirements can still contain
+  sensitive text.
   See [ADR-0028](docs/decisions/0028-credential-handling.md) for credential sources,
   matching limits and the handling of older records.
 - **A background run's `--events-file` and console lines are cleaned like its stored log**,

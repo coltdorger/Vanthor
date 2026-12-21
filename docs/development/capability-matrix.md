@@ -72,11 +72,14 @@ the founder first approved for Phase 1. On 2026-12-21 the founder approved
 repairing them before Phase 2, one at a time. A row leaves this table with
 the commit that repairs it. S7 was measured on 2026-12-21 and its row says
 what is left. The row below it has not been checked again since the review.
+It named a third item until 2026-12-21, and named it wrongly: the finding
+was a credential *inside* a requirement's text (review S3), not a
+credential an assignment needs. That one is repaired.
 
 | Finding | What | Owner |
 | --- | --- | --- |
 | S7, what is left of it | `audit export` reads, renders and writes the log under the database's write lock: about 1.1 s per 100,000 records (measured 2026-12-21), so another writer is refused near 450,000. The Forge write under the same lock was measured (5 ms) and is kept: ADR-0029, amendment of 2026-12-21 | Operations. Measure again at 100,000 records or with a second worker |
-| Smaller | `forge assign` does not check for the credential it will need. An agent can still be created with the provider word `claude_code`. A tool that is missing for a reason other than an unloaded plugin does not fail the task as `tool_unavailable` | Forge and agents. Approved, next |
+| Smaller | An agent can still be created with the provider word `claude_code`. A tool that is missing for a reason other than an unloaded plugin does not fail the task as `tool_unavailable` | Forge and agents. Approved, next |
 
 ## What changed since the baseline
 

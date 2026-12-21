@@ -27,6 +27,8 @@ from vanthor.security.secrets import RESERVED_VARIABLES
 
 REQUIREMENT = "ZQX requirement sentinel.\n\nAdd a function `add(a, b)` to src/calc.py, with a test."
 TEAM = ("--planner", "planner", "--coder", "coder", "--reviewer", "reviewer")
+# A value that is a credential only where a test puts it into the environment.
+CANARY = "ZQXcanaryJKVsecretWYP"
 
 
 def cli(*argv: str, stdin: io.StringIO | None = None, tty: bool = False):
@@ -430,6 +432,37 @@ def test_a_requirement_that_can_not_be_read_as_stored_is_refused_not_tidied(
     )
     assert code == EXIT_USAGE and said in err
     assert shown("forge", "assign", "list")["assignments"] == []
+
+
+@pytest.mark.parametrize("where", ["requirement", "title"])
+def test_a_known_credential_in_a_requirement_or_a_title_is_refused_before_it_is_stored(
+    db, checkout, tmp_path, monkeypatch, where
+):
+    """Review finding S3, its small part: a requirement was checked for a
+    credential of this machine by the worker, after it had been stored,
+    shown and approved. Typed text is checked where it is typed, as an
+    objective is (`agents enqueue`), and nothing of it reaches the
+    database or the terminal."""
+    registered(checkout)
+    path = tmp_path / "req.md"
+    path.write_text(
+        f"Call the API with {CANARY}." if where == "requirement" else REQUIREMENT, encoding="utf-8"
+    )
+    title = f"Use {CANARY}" if where == "title" else "Add add()"
+    create = ("forge", "assign", "create", "sandbox", "--title", title, "--requirement-file", str(path))  # fmt: skip
+    monkeypatch.setenv("OPENAI_API_KEY", CANARY)
+    for more in ((), ("--json",)):
+        code, out, err = cli(*create, *more)
+        assert code == EXIT_USAGE, (code, out, err)
+        assert "contains a known credential" in err and where in err
+        assert CANARY not in out + err
+    assert raw(db, "SELECT COUNT(*) FROM forge_assignments") == [(0,)]
+    for name in (db, *db.parent.glob(db.name + "-*")):
+        assert CANARY.encode() not in name.read_bytes()
+
+    # The same text is stored where the value is no credential of this machine.
+    monkeypatch.delenv("OPENAI_API_KEY")
+    assert shown(*create)["status"] == "draft"
 
 
 def test_the_requirement_file_must_be_a_file_and_the_other_arguments_plain(

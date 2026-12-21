@@ -31,6 +31,11 @@ All notable changes to VANTHOR are documented here. The format follows
   that behavior and its price, and ADR-0029 has the numbers. Found on the
   way: `audit export` holds the same lock for about a second per 100,000
   records.
+- **A credential in a Forge requirement is refused before it is stored.**
+  `forge assign create` now refuses a title or a requirement that contains
+  a credential this machine knows, as `agents enqueue` refuses an
+  objective. Until now the text was stored, printed by `assign show`,
+  approved, and refused only when the worker took the stage's task.
 
 ### Changed (Phase 1, B10 part B): a tool call that ended without an answer is not repeated without a person
 
