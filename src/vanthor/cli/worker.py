@@ -168,6 +168,13 @@ DELEGATION_REVOKED = "delegation_revoked"
 # to check any more (the task it checks was removed, or its row was changed).
 # A check with nothing to read gives no verdict, and is not run for one.
 NOTHING_TO_CHECK = "nothing_to_check"
+# Why a task did not run: its agent names a tool of an enabled plugin, and
+# a worker loads no plugin (ADR-0030, and its amendment). A run without the
+# tool would end as completed with an answer made without what the agent was
+# configured to use, and nothing would say so. It fails instead, for good:
+# the next attempt would meet the same worker. A person runs the work in the
+# foreground, or takes the tool from the agent, and retries.
+TOOL_UNAVAILABLE = "tool_unavailable"
 # A hand-back for one of these would meet every other task of this start too.
 _HALTING_CODES = frozenset({BUDGET_CODE, STOPPED_CODE})
 # ``agents work``: how long the loop waits between two looks, and the bounds
@@ -213,15 +220,6 @@ class SpecialistOverBudget(AgentOverBudget):
     not of the tree: none of its tasks would be admitted."""
 
 
-class _CoderRan(Exception):
-    """A coder's stage was run by the Claude Code CLI and not by a model's
-    run (ADR-0026): how it ended, carried past the code that builds one."""
-
-    def __init__(self, outcome: TaskOutcome) -> None:
-        super().__init__(outcome.state)
-        self.outcome = outcome
-
-
 class _NothingToCheck(Exception):
     """A task that checks an answer, and there is no answer to check."""
 
@@ -235,7 +233,7 @@ class RunParts:
     """Everything one run needs that the ``run`` command already knows how
     to build: the provider and the workspace's controls. Built by
     ``cli/main.py``, once per task, so that a task meets the policy, the
-    budget and the plugins as they are when it starts."""
+    budget in force at startup. Workers omit plugins (ADR-0030)."""
 
     provider: ModelProvider
     model: str
@@ -251,6 +249,10 @@ class RunParts:
     # (its event log, its answer): asked when something is about to be
     # stored. No default: whoever builds a run has to say.
     stored_text_secrets: Callable[[], frozenset[str]]
+    # The tools of the workspace's enabled plugins that ``registry`` does
+    # not have (ADR-0030: a worker loads no plugin). A task whose agent
+    # names one is not run without it: see ``TOOL_UNAVAILABLE``.
+    withheld_tools: frozenset[str] = frozenset()
 
 
 # Why nothing may start, or None. Built by ``cli/main.py`` over the stop
@@ -549,6 +551,13 @@ def _usable(args: argparse.Namespace, settings: Settings, err: TextIO) -> bool:
     if not 0 <= args.retry_delay <= 7 * 24 * 3600:
         print("error: --retry-delay must be between 0 seconds and 7 days", file=err)
         return False
+    if args.events_file is not None:
+        # Before the first look (Phase 1, B08): a record that can't be
+        # written is a usage error, not tasks that ran without one.
+        unwritable = runlog.events_file_refusal(args.events_file)
+        if unwritable:
+            print(terminal_safe(f"error: {unwritable}: nothing was claimed"), file=err)
+            return False
     if args.agent is not None:
         path, scope = settings.database_path(), settings.scope()
         # The worker writes, so it repairs what a writer that stopped
@@ -892,8 +901,8 @@ def _work(
                 # is another (ADR-0021, section 15.4).
                 also = agent if origin is not None and billed.id != agent.id else None
                 # First what costs nothing: an agent whose budget has no
-                # room is passed over before a provider is built, a plugin
-                # is started or anything is opened for it.
+                # room is passed over before a provider is built or
+                # anything is opened for it.
                 _look_at_budget(settings, scope, billed)
                 if also is not None:
                     try:
@@ -1038,7 +1047,7 @@ def _work(
                             no_room.setdefault(origin.payer_agent_id, why)
                             _held_back(report, due.id, agent.id, why)
             finally:
-                # A task's plugin host processes end with the task (ADR-0019).
+                # Defensive cleanup. Workers never load plugins (ADR-0030).
                 security.close_plugin_hosts()
         if claim is None:
             # Another worker took it, or its agent changed since it was
@@ -1525,19 +1534,21 @@ def _run_claim(
             unrunnable, unrunnable_code = str(exc), exc.code
             stage_refused, checking = not exc.hand_back, exc.checking
             handed_back = exc.hand_back
-    if (
-        not unrunnable
-        and forge_run.runs_coder_process(claim.agent)
-        and (stage is None or stage.coder is None)
-    ):
-        # ADR-0026, section 8. An agent that names the Claude Code CLI has
-        # no model: it is the coder of an assignment's stage and runs
-        # nothing else. Refused here, for good, before anything is called.
+    if not unrunnable and forge_run.runs_coder_process(claim.agent):
+        # An agent that names the Claude Code CLI has no model, and nothing
+        # starts that CLI (ADR-0030). A stage's task of such an agent was
+        # refused by ``forge_run.prepare`` above. This is every other task
+        # of it: refused here, for good, before anything is called.
         unrunnable = (
             f"agent {claim.agent.id} names the Claude Code CLI instead of a model, which "
-            "runs only the coder's stage of an engineering assignment: this task was not run"
+            "this build of VANTHOR never starts (ADR-0030): this task was not run"
         )
         unrunnable_code, stage_refused = forge_run.CODER_ONLY_CODE, True
+    # Credentials may have been configured after the task was queued.
+    clean_context = redactor(parts.stored_text_secrets())
+    if not unrunnable and clean_context(task.objective) != task.objective:
+        unrunnable = "the queued objective contains a known credential"
+        unrunnable_code = "credential_in_prompt"
     if stage is not None and stage.checking:
         # A check (ADR-0021, section 17, and ADR-0022, section 18): no
         # tool, no approval and nobody to delegate to, whatever the agent
@@ -1549,6 +1560,16 @@ def _run_claim(
     # someone to delegate to: its absence is not a tool that went missing.
     # Nor is a file tool's, in a run that is no stage of an assignment.
     missing = sorted(set(config.tools) - known - {DELEGATE_TOOL} - forge_run.TOOL_NAMES)
+    withheld = sorted(set(missing) & parts.withheld_tools)
+    if withheld and not unrunnable:
+        unrunnable = (
+            f"agent {claim.agent.id} names {', '.join(withheld)}, which an enabled plugin "
+            "provides: a worker loads no plugin (ADR-0030), and the task is not run "
+            "without a tool its agent was given. Run the work in the foreground with "
+            "`vanthor run`, or take the tool from the agent, and retry the task"
+        )
+        unrunnable_code = TOOL_UNAVAILABLE
+    missing = sorted(set(missing) - set(withheld))
     if missing:
         say(
             f"Agent {claim.agent.id} names {', '.join(missing)}, which is not a tool of {scope} "
@@ -1561,9 +1582,14 @@ def _run_claim(
     # A file next to the database that held the same events raw would make
     # the stored log's cleaning pointless.
     if verbose:
-        events.add(runlog.CleanedSink(ConsoleSink(err), parts.stored_text_secrets))
+        events.add(
+            runlog.CleanedSink(ConsoleSink(err), parts.stored_text_secrets), name=runlog.CONSOLE
+        )
     if args.events_file:
-        events.add(runlog.CleanedSink(JsonlSink(args.events_file), parts.stored_text_secrets))
+        events.add(
+            runlog.CleanedSink(JsonlSink(args.events_file), parts.stored_text_secrets),
+            name=runlog.EVENTS_FILE,
+        )
     # What the run publishes is also stored, cleaned of secrets, for
     # `vanthor agents log`. Always: nobody is watching this run.
     stored: runlog.RunLogSink | None = None
@@ -1598,24 +1624,6 @@ def _run_claim(
         try:
             if unrunnable:
                 raise _Unrunnable(unrunnable)
-            if stage is not None and stage.coder is not None:
-                # The coder's stage of an assignment whose coder is the
-                # Claude Code CLI (ADR-0026): one process in place of a
-                # model's run. Everything about it is ``forge_run``'s.
-                raise _CoderRan(
-                    forge_run.run_coder(
-                        settings,
-                        scope,
-                        claim,
-                        stage,
-                        spending=parts.spending,
-                        prices=parts.prices,
-                        clean=redactor(parts.stored_text_secrets()),
-                        stop_reason=stop_reason,
-                        cancelled=lambda: token.cancelled,
-                        say=say,
-                    )
-                )
             runtime = AgentRuntime(
                 provider=parts.provider,
                 registry=parts.registry,
@@ -1641,6 +1649,7 @@ def _run_claim(
                 ),
                 stop_check=stop_reason,
                 secrets=parts.broker,
+                clean_context=clean_context,
             )
             execution = runtime.run_sync(
                 task.objective,
@@ -1664,8 +1673,6 @@ def _run_claim(
                 outcome = _with_proposable(
                     outcome, tuple(parts.stored_text_secrets()), parts.audit_key
                 )
-        except _CoderRan as ran:
-            outcome = ran.outcome
         except _Unrunnable as exc:
             # Nothing ran. A counted attempt: it would end the same way
             # next time, and a person has to look.
@@ -1673,7 +1680,8 @@ def _run_claim(
                 state="failed",
                 error_code=unrunnable_code,
                 error_message=str(exc)[:MAX_ERROR_CHARS],
-                final=stage_refused,
+                final=stage_refused
+                or unrunnable_code in {"credential_in_prompt", TOOL_UNAVAILABLE},
                 # Nothing ran. Whether that hands the task back is the
                 # queue's decision, by the code (HAND_BACK_CODES).
                 attempted=not handed_back,
@@ -1718,7 +1726,22 @@ def _run_claim(
         # Also false for a claim that was lost while the run went on: the
         # store refused its events from then on, so its log is not whole.
         "events_stored": log_problem is None and not (stored is not None and stored.refused),
+        # How many events the console or --events-file did not get (B08).
+        "events_undelivered": sum(entry.events for entry in events.undelivered()),
     }
+    # Said as a problem, like a stored log that could not be written: the
+    # worker did not do all it was asked to, so its exit code says so. The
+    # task is not touched by it. Its outcome is recorded as the run ended,
+    # and a recorded task is not due again, so nothing is run twice. (Where
+    # the outcome itself could not be recorded, the problem below says what
+    # becomes of the task.)
+    kept = (
+        ". The task's outcome is recorded as it ended, and it is not run again"
+        if finished is not None and finished.accepted
+        else ""
+    )
+    for line in runlog.loss_lines(events.undelivered(), f"task {task.id}", args.events_file):
+        report.problems.append(line + kept)
     if stored is not None and stored.left_out:
         say(
             f"The stored event log of task {task.id} is cut: {stored.left_out} event(s) past "

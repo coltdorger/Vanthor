@@ -722,6 +722,62 @@ def test_a_run_that_was_refused_fails_its_assignment_with_the_refusal(planning, 
     assert not store.refuse_run(FORGE_SCOPE, "not an id", reason, task_id=stage.task_id)
 
 
+def test_migration_25_never_guesses_an_approved_revision(planning, db):
+    """ADR-0027. A stage from before the column has no revision, before
+    and after the migration: the store answers "none", never the revision
+    its agent happens to have now."""
+    store, assignment = planning
+    stage = store.get_stage(FORGE_SCOPE, assignment.id, "planning")
+    revision = SQLiteAgentStore(db).get_agent(FORGE_SCOPE, "planner").revision
+    assert store.stage_revision(FORGE_SCOPE, stage.task_id) == revision
+    raw(db, "DROP TABLE forge_write_intents")
+    raw(db, "ALTER TABLE forge_stages DROP COLUMN agent_revision")
+    raw(db, "PRAGMA user_version = 24")
+    reader = SQLiteForgeStore(db, read_only=True)
+    assert reader.stage_revision(FORGE_SCOPE, stage.task_id) == ""
+    assert reader.stage_revision(FORGE_SCOPE, "no-such-task") is None
+    assert raw(db, "PRAGMA user_version") == [(24,)]
+    writer = SQLiteForgeStore(db)
+    assert raw(db, "PRAGMA user_version") == [(LATEST_VERSION,)]
+    assert raw(db, "SELECT agent_revision FROM forge_stages") == [("",)]
+    assert writer.stage_revision(FORGE_SCOPE, stage.task_id) == ""
+    assert writer.stage_revision(FORGE_SCOPE, "no-such-task") is None
+
+
+@pytest.mark.parametrize(("role", "stage"), [("planner", "planning"), ("coder", "working")])
+@pytest.mark.parametrize("retry", [False, True])
+def test_a_stage_keeps_the_revision_forge_queued_it_for(planning, db, role, stage, retry):
+    """ADR-0027. The revision is the stage's, stored by Forge with the
+    task: an edit of the agent and a retry of the task change neither, so
+    the run that compares the two (``forge_run.prepare``) finds the edit.
+    The queue knows nothing of it: it grants the claim as for any task."""
+    store, assignment = planning
+    if stage == "working":
+        plan_ready(db, store, assignment.id)
+        approve_plan(store, assignment.id)
+    task_id = store.get_stage(FORGE_SCOPE, assignment.id, stage).task_id
+    queue = SQLiteAgentStore(db)
+    original = queue.get_agent(FORGE_SCOPE, role)
+    assert store.stage_revision(FORGE_SCOPE, task_id) == original.revision
+    if retry:
+        end_task(db, task_id, "failed")
+        queue.retry_task(FORGE_SCOPE, task_id, actor=FORGE_ACTOR)
+    queue.update_agent(
+        FORGE_SCOPE,
+        role,
+        expected_revision=original.revision,
+        config=original.config.model_copy(update={"max_tool_calls": 99}),
+        actor=FORGE_ACTOR,
+        confirmation="preapproved",
+    )
+    changed = queue.get_agent(FORGE_SCOPE, role)
+    assert changed.revision != original.revision
+    assert store.stage_revision(FORGE_SCOPE, task_id) == original.revision
+    claim = queue.claim(FORGE_SCOPE, task_id, worker="w", agent_revision=changed.revision)
+    assert claim is not None and claim.agent.revision == changed.revision
+    assert store.stage_revision(FORGE_SCOPE, task_id) != claim.agent.revision
+
+
 def test_the_plan_is_approved_for_the_coder_as_it_was_shown(planning, db):
     """Review L5: gate 2 prints the coder's tools, so it binds the coder's
     revision, as gate 1 binds every agent it printed."""

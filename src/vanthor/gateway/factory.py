@@ -319,12 +319,12 @@ _BUILDERS: dict[str, Callable[[ProviderConfig], ModelProvider]] = {
 }
 
 # Not a model provider, and never built here (ADR-0026, decision 7). An
-# agent stored with this word has the Claude Code CLI as Forge's coder: one
-# process, started by ``forge/coder_process.py`` for a coder's stage of an
-# approved sandbox assignment and for nothing else. The word is a provider's
-# *name* so that an agent can be given it and so that every rule about where
-# a model is treats it as "not on this machine". Nothing in ``gateway/``
-# knows more of it than this.
+# agent stored with this word named the Claude Code CLI as Forge's coder.
+# Nothing starts that CLI now (ADR-0030: the bridge was removed), and every
+# task of such an agent is refused. The word stays a provider's *name* so
+# that a stored agent can still be read and shown, and so that every rule
+# about where a model is treats it as "not on this machine". Nothing in
+# ``gateway/`` knows more of it than this.
 CODER_PROCESS_NAME = "claude_code"
 
 
@@ -332,9 +332,8 @@ class NoModel:
     """What stands where a run's model provider would stand, for an agent
     whose provider word is ``claude_code`` (ADR-0026, section 8). It is no
     provider: :func:`build_provider` builds nothing for that word, and the
-    worker refuses a task of such an agent that is not a coder's stage
-    before anything is called. Should anything call it all the same, it
-    answers nothing."""
+    worker refuses every task of such an agent before anything is called
+    (ADR-0030). Should anything call it all the same, it answers nothing."""
 
     name = CODER_PROCESS_NAME
 
@@ -389,10 +388,8 @@ def build_provider(config: ProviderConfig) -> ModelProvider:
     """
     if config.provider == CODER_PROCESS_NAME:
         raise ConfigurationError(
-            f"'{CODER_PROCESS_NAME}' is not a model provider: it names the Claude Code CLI as "
-            "the coder of an engineering assignment (ADR-0026), and answers no other run. "
-            f"Give it to an agent (`vanthor agents create NAME --provider {CODER_PROCESS_NAME} "
-            "--model NAME`) and name that agent as a repository's coder"
+            f"'{CODER_PROCESS_NAME}' is not a model provider: it names the Claude Code CLI, "
+            "which this build of VANTHOR never starts (ADR-0030). Choose a model provider"
         )
     builder = _BUILDERS.get(config.provider) or _adapter(config.provider)
     if builder is None and chain_of(config.provider) is not None:

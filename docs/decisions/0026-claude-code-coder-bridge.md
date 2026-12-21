@@ -1,7 +1,17 @@
 # ADR-0026: A Claude Code coder bridge for Forge
 
 - **Date:** 2026-12-09 (design), 2026-12-11 (decided and built)
-- **Status:** **Accepted and built as a sandbox experiment**, 2026-12-11. The founder
+- **Status:** **Superseded by ADR-0030, and removed on 2026-12-15.** The bridge described
+  here was switched off by [ADR-0030](0030-process-isolation.md) (Phase 1, B06), because
+  nothing confined the process it started, and its code was then deleted with the
+  founder's approval (Phase 1 review, finding R7: see the amendment at the end of
+  ADR-0030). This ADR is kept as the record of what was built and why, and of the
+  security review that found its limits (B.6). **Two things of it are still in force**:
+  decision 13 (the four Forge gates ask a person at a terminal and refuse `--yes`), and
+  the provider word `claude_code`, which is still recognized so that every task of an
+  agent stored with it is refused. Everything else below describes code that no longer
+  exists. A new bridge needs a new ADR with a verified confinement design.
+  *Status until then:* accepted and built as a sandbox experiment, 2026-12-11. The founder
   answered the decisions at the end with his message of 2026-12-11, in his words:
   "this claude code sub can be the forge". Decisions 1 to 4 are decided by that message
   explicitly; 5 to 12 and 14 are taken as recommended, each revertible; 13 was built on

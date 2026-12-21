@@ -3739,6 +3739,16 @@ cleans up. Making `sessions delete` call into the assistant's store would have p
 memory tables in reach of a second command, and the rule that only chat and memory
 read them is worth more. *(Changed by the review, decision 95 in 19.10: counting
 messages was not enough. The mark is now bound to the message it ends at.)*
+*(Changed in Phase 1, repair B09, 2026-12-16: the two writes are one. The "failure in
+between" was real: a crash there, or a chat that summarised again between the two,
+left turns whose audit record said they were forgotten, or a memory of turns that
+were gone. And the question named a number of messages while the deletion took
+whatever was stored by then. `memory forget --session` now deletes the turns, what
+was made of them and writes the audit record in one transaction of the assistant's
+store, and only if the session still has the revision that was read for the question.
+The turns' statements stay in the session store's module, which lends them
+(`delete_session_at`), so the rule above is unchanged: the memory tables are in reach
+of no second command, and `sessions delete` still deletes turns alone.)*
 
 #### 19.2 The two tools
 

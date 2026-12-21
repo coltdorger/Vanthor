@@ -109,6 +109,20 @@ def test_only_the_forms_that_only_look_need_less_than_their_command():
     assert need("audit", "retention", days=30, clear=False) == "admin"
     assert need("audit", "retention", days=None, clear=True) == "admin"
     assert need("audit", "retention", days=None, clear=False) == "read"
+
+    # Recovery after an interrupted write decides what is recorded (R4 of
+    # the Phase 1 review): an auditor or a requester lists, and does not
+    # reconcile or abandon.
+    def changes(**flags: object) -> str:
+        return members_cli.needed(
+            argparse.Namespace(command="forge", forge_group="changes", **flags)
+        )
+
+    assert changes(reconcile=False, abandon=False) == "read"
+    assert changes(reconcile=True, abandon=False) == "decide"
+    assert changes(reconcile=False, abandon=True) == "decide"
+    assert not may("auditor", "decide") and not may("requester", "decide")
+    assert may("operator", "decide") and may("owner", "decide")
     # A file is verified with no database: nothing of a workspace is asked.
     assert need("audit", "verify", file="x.jsonl") == "open"
     assert need("audit", "verify", file=None) == "read"

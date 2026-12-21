@@ -321,13 +321,16 @@ def events_of(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
-def test_m1_a_background_runs_events_file_and_console_hold_no_secret(db, monkeypatch, tmp_path):
+def test_m1_a_background_runs_events_file_and_console_hold_no_secret(
+    db, monkeypatch, tmp_path, inject_event_objective
+):
     """The stored log refused the value, and `--events-file` wrote the same
     events next to it as they were."""
     monkeypatch.setenv("OPENAI_API_KEY", CANARY)
     create("a")
     objective = f"Calculate 2 plus 2 with {CANARY}"
-    task_id = enqueue("a", objective)
+    inject_event_objective(objective)
+    task_id = enqueue("a", "Calculate 2 plus 2")
     file = tmp_path / "ev.jsonl"
     code, _out, err = cli("agents", "run-due", "--events-file", str(file))
     assert code == EXIT_OK, err
@@ -345,11 +348,14 @@ def test_m1_a_background_runs_events_file_and_console_hold_no_secret(db, monkeyp
     assert CANARY not in err and "[CORE] Execution completed" in err
 
 
-def test_m1_the_events_file_is_cleaned_and_not_cut(db, monkeypatch, tmp_path):
+def test_m1_the_events_file_is_cleaned_and_not_cut(
+    db, monkeypatch, tmp_path, inject_event_objective
+):
     monkeypatch.setenv("OPENAI_API_KEY", CANARY)
     create("a")
     long = "x" * 5000
-    enqueue("a", f"Calculate 2 plus 2. {long} {CANARY}")
+    inject_event_objective(f"Calculate 2 plus 2. {long} {CANARY}")
+    enqueue("a", "Calculate 2 plus 2")
     file = tmp_path / "ev.jsonl"
     code, _out, err = cli("agents", "run-due", "--quiet", "--events-file", str(file))
     assert code == EXIT_OK, err
@@ -358,13 +364,12 @@ def test_m1_the_events_file_is_cleaned_and_not_cut(db, monkeypatch, tmp_path):
 
 
 def test_m1_the_events_file_of_a_run_at_the_terminal_is_cleaned_the_same_way(
-    db, monkeypatch, tmp_path
+    db, monkeypatch, tmp_path, inject_event_objective
 ):
     monkeypatch.setenv("OPENAI_API_KEY", CANARY)
     file = tmp_path / "run.jsonl"
-    code, out, _err = cli(
-        "run", f"Calculate 2 plus 2 with {CANARY}", "--quiet", "--events-file", str(file)
-    )
+    inject_event_objective(f"Calculate 2 plus 2 with {CANARY}")
+    code, out, _err = cli("run", "Calculate 2 plus 2", "--quiet", "--events-file", str(file))
     assert code == EXIT_OK and "4" in out
     text = file.read_text(encoding="utf-8")
     assert CANARY not in text and REDACTED in text

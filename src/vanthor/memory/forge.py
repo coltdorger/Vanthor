@@ -100,18 +100,11 @@ MAX_NAME_CHARS = 100
 # bounds above are about what is written: without this one, a run that
 # writes one byte and takes it back again adds rows for ever.
 MAX_WRITES = 400
-# The Claude Code coder bridge (ADR-0026). An agent whose provider is this
-# word has no model provider: its coder's stage is run by one process of
-# the Claude Code CLI (``forge/coder_process.py``), and it runs nothing else.
+# The Claude Code coder (ADR-0026). An agent whose provider is this word has
+# no model provider. The bridge that ran its coder's stage was removed
+# (ADR-0030): the word is kept so that what was stored with it stays
+# readable, and every task of such an agent is refused.
 CODER_PROCESS_PROVIDER: Final = "claude_code"
-# How many runs of that process one user may start per UTC day, counted
-# over all of the user's workspaces (founder decision of 2026-12-11,
-# ADR-0026, decision 8, and "Review fixes", L3). A subscription has
-# no price per token, so the budgets can't meter it: this count is the
-# limit that bites. One assignment is one coder's run and at most three fix
-# rounds, so 6 is one whole assignment and the start of a second. Counted
-# by the store under its write lock. A change is an ADR.
-MAX_CODER_PROCESS_RUNS_PER_DAY = 6
 # What a row of the change set says of a file that was not there.
 ABSENT: Final = "absent"
 # The names of the file tools. They are in no registry of ``vanthor run``:
@@ -382,14 +375,14 @@ RefusalReason = Literal[
     # When CI was read, the pull request was not open or the branch was
     # not at the pushed commit: no fix round is started for it.
     "pull_changed",
-    # The Claude Code coder bridge (ADR-0026). The stage's agent names the
-    # Claude Code CLI and the bridge is not configured on this machine
-    # (``VANTHOR_CLAUDE_CODE_PATH``), or the agent names no usable model.
+    # The stage's agent names the Claude Code CLI, which nothing starts
+    # (ADR-0030: the bridge of ADR-0026 was removed).
     "coder_process_off",
     # An agent that names the Claude Code CLI was given a task that is not
     # a coder's stage: it has no model, and runs nothing else.
     "coder_process_only",
-    # The user has started their runs of the CLI for this UTC day.
+    # Written by the removed bridge when a user had started their runs of
+    # the CLI for a UTC day. Nothing writes it now. Old records hold it.
     "coder_process_limit",
 ]
 ROLES: Final[tuple[str, ...]] = ("planner", "coder", "reviewer")
@@ -426,11 +419,15 @@ ToolRefusal = Literal[
     "write_failed",
     # The step could not be recorded.
     "failed",
+    # The run had stopped waiting for the write (its timeout, a stop) before
+    # the write began (Phase 1, B11). Nothing was written.
+    "abandoned",
 ]
 TOOL_REFUSALS: Final[frozenset[str]] = frozenset(
     {
         *("path", "git", "unreadable", "protected", "not_writable", "link", "outside"),
         *("bound", "hash_mismatch", "not_text", "state", "invalid", "write_failed", "failed"),
+        "abandoned",
     }
 )
 
@@ -1291,10 +1288,10 @@ class PendingWrite(_Frozen):
 
 class WriteAnswer(_Frozen):
     """What the store answered to a write. ``accepted``: the row, its audit
-    record and the file are written. Otherwise nothing is, and ``reason``
-    is in a ``forge.refused`` record."""
+    record and the file are written. A partial result requires inspection."""
 
     accepted: bool
+    partial: bool = False
     reason: ToolRefusal | None = None
     message: str = ""
     seq: int = 0
@@ -1338,12 +1335,12 @@ class Changes(Protocol):
         write: PendingWrite,
         *,
         apply: Callable[[], None],
+        read: Callable[[str], bytes | None],
     ) -> WriteAnswer:
         """Check ``write`` under the write lock against the assignment as
         it is then, insert the row with its audit record, and call
-        ``apply``, which writes the file. One transaction: if ``apply``
-        raises :class:`FileRefused`, the row and the record are undone and
-        a ``forge.refused`` record is written in their place."""
+        ``apply``, which writes the file. A durable intent precedes publication. Uncertain
+        results remain pending until reconciled."""
         ...
 
     def record_tool_refusal(

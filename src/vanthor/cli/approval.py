@@ -67,7 +67,7 @@ def is_interactive(stdin: TextIO, err: TextIO) -> bool:
     """Whether a person can be shown a question on ``err`` and answer on ``stdin``."""
     try:
         return bool(stdin.isatty()) and bool(err.isatty())
-    except (AttributeError, ValueError):  # a closed or minimal stream
+    except (AttributeError, OSError, ValueError):  # a closed or minimal stream
         return False
 
 

@@ -17,7 +17,7 @@ development agents (Claude Code, Codex, Cursor). Everyone follows [AGENTS.md](AG
    `config`, `cli`, `docs`, `ci`, `deps`.
 4. **Verify locally** with the exact commands CI runs:
    ```bash
-   uv run ruff format --check . && uv run ruff check . && uv run mypy && uv run pytest --cov
+   uv run ruff format --check . && uv run ruff check . && uv run mypy && uv run mypy --platform win32 && uv run pytest --cov
    ```
 5. **Open a PR** using the template. Paste real command output, link the issue, and call out any
    security-relevant change. Move the issue to **Review**.

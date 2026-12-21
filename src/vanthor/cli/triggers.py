@@ -33,6 +33,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
 
+from vanthor.cli import secrets as secrets_cli
 from vanthor.cli import security
 from vanthor.cli.approval import confirm
 from vanthor.cli.worker import indented, read_store
@@ -331,6 +332,8 @@ def _add(
     attempts = _attempts(args)
     if not args.objective.strip():
         raise TriggerUsageError("the objective must not be empty")
+    if secrets_cli.workspace_cleaner(settings)(args.objective) != args.objective:
+        raise TriggerUsageError("the objective contains a known credential")
     if args.source == args.target:
         raise TriggerUsageError(
             "a trigger can't queue a task for the agent that sets it off: running a task "
@@ -398,6 +401,8 @@ def _update(
     objective = existing.objective if args.objective is None else args.objective
     if not objective.strip():
         raise TriggerUsageError("the objective must not be empty")
+    if secrets_cli.workspace_cleaner(settings)(objective) != objective:
+        raise TriggerUsageError("the objective contains a known credential")
     new_attempts = existing.max_attempts if attempts is None else attempts
     if (on, objective, new_attempts) == (existing.on, existing.objective, existing.max_attempts):
         print(

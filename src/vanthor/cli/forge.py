@@ -118,6 +118,7 @@ from vanthor.config.envfile import EnvFileError, read_variable
 from vanthor.config.settings import Settings, env_name
 from vanthor.core.errors import StorageError
 from vanthor.forge import ci, github, github_logs
+from vanthor.forge import files as checkout_files
 from vanthor.forge.changeset import ChangeSet, assemble
 from vanthor.forge.checkout import (
     CheckedOut,
@@ -132,7 +133,6 @@ from vanthor.memory.forge import (
     GIT_SHA_PATTERN,
     MAX_ASSIGNMENT_BYTES,
     MAX_CHECKOUT_PATH_CHARS,
-    MAX_CODER_PROCESS_RUNS_PER_DAY,
     MAX_FILE_BYTES,
     MAX_FILES,
     MAX_FIX_ROUNDS,
@@ -479,6 +479,19 @@ def _add_change_parsers(groups: argparse._SubParsersAction[argparse.ArgumentPars
         "changes",
         help="the rows of an assignment's change set: each write of a file, in order",
     )
+    recovery = changes.add_mutually_exclusive_group()
+    recovery.add_argument(
+        "--reconcile",
+        action="store_true",
+        help="after an interrupted write: record a batch whose files are all as intended, "
+        "or drop one whose files are all untouched. Never edits the checkout",
+    )
+    recovery.add_argument(
+        "--abandon",
+        action="store_true",
+        help="after an interrupted write that --reconcile can't resolve: end the batch "
+        "and fail the assignment, after a yes at a terminal. Never edits the checkout",
+    )
     show = groups.add_parser(
         "show",
         help="an assignment's change set: the files, and one diff of them as data, with "
@@ -565,7 +578,7 @@ def run(
 ) -> int:
     try:
         if args.forge_group == "changes":
-            return _changes(args, settings, out, err)
+            return _changes(args, settings, out, err, stdin)
         if args.forge_group == "show":
             return _show_changes(args, settings, out, err)
         if args.forge_group == "export":
@@ -713,22 +726,6 @@ def waiting(path: Path, scope: Scope) -> tuple[Waiting, ...]:
                 )
             )
     return tuple(found)
-
-
-def coder_note(path: Path, scope: Scope) -> tuple[str, ...]:
-    """For ``vanthor status``: how many runs of the Claude Code coder this
-    user has started today, in every workspace, against the day's limit
-    (ADR-0026, section 10). A count, read without changing anything, and
-    no line at all for a user who never started one today."""
-    store = read_store(path)
-    started = 0 if store is None else store.coder_process_runs_today(scope)
-    if not started:
-        return ()
-    return (
-        f"Claude Code as Forge's coder: {started} of {MAX_CODER_PROCESS_RUNS_PER_DAY} run(s) "
-        f"of today (UTC) started by user {scope.user_id}, in all workspaces. They run on a "
-        "subscription, which no budget here meters",
-    )
 
 
 def report_facts(settings: Settings, assignment_id: str) -> AssignmentFacts | None:
@@ -2085,17 +2082,13 @@ def _list(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
 
 def _agent_line(role: str, agent: AgentRecord) -> str:
     if agent.config.provider == CODER_PROCESS_PROVIDER:
-        # ADR-0026, section 7: the sheet says what this coder is. A yes is
-        # to this line too.
-        model = agent.config.model or "(none named: it will not start)"
+        # The sheet says what this coder is: recognized, and never run.
         return (
-            f"  {role + ':':<13} agent {agent.id}: the Claude Code CLI on this machine, model "
-            f"{model}. It has no VANTHOR tool: it edits a copy of the checkout with its own "
-            "(Read, Edit, Write, Glob, Grep), and a file it changed is kept only if every "
-            "changed file passes the path rules of this repository. What it is shown is sent "
-            "to Anthropic under the account the CLI is signed in to, with that account's "
-            "data settings: a consumer subscription, not API terms. No budget here meters "
-            f"it: at most {MAX_CODER_PROCESS_RUNS_PER_DAY} runs a day for a user"
+            f"  {role + ':':<13} agent {agent.id}: names the Claude Code CLI (provider "
+            f"{CODER_PROCESS_PROVIDER}), which this build of VANTHOR never starts: the "
+            "bridge was removed until a verified confinement design exists (ADR-0030). An "
+            "approval cannot enable it, and its working task will be refused. Name an "
+            "agent with a model provider as the coder instead"
         )
     tools = ", ".join(agent.config.tools) or "none"
     approved = ", ".join(agent.config.preapproved)
@@ -2527,6 +2520,8 @@ def _change_set(
 
 def _change_json(row: Change | InvalidRow) -> dict[str, object]:
     if isinstance(row, InvalidRow):
+        if row.status == "partial":
+            return {"path": row.id, "valid": False, "status": "partial"}
         return {"seq": row.id, "valid": False}
     return {
         "seq": row.seq,
@@ -2542,7 +2537,97 @@ def _change_json(row: Change | InvalidRow) -> dict[str, object]:
     }
 
 
-def _changes(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
+def _abandon(
+    args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
+) -> int:
+    """`forge changes ID --abandon`: the way out of an interrupted write
+    that recovery can't resolve (ADR-0029, amendment). By the ID and
+    nothing else, like a cancel: the row may be one that does not parse.
+    Shows what the batch names, asks a person at a terminal, and then
+    ends the batch in the store. It reads no file and changes none."""
+    path, scope = settings.database_path(), settings.scope()
+    if not has_forge_tables(path):
+        raise StorageError(f"there is no assignment {args.assignment} for {scope}")
+    waiting = [
+        row.id
+        for row in open_store(path).list_changes(scope, args.assignment)
+        if isinstance(row, InvalidRow) and row.status == "partial"
+    ]
+    if not waiting:
+        print(
+            terminal_safe(
+                f"Nothing to abandon: assignment {args.assignment} has no interrupted write."
+            ),
+            file=out,
+        )
+        return EXIT_OK
+    print(
+        terminal_safe(f"Assignment {args.assignment} has an interrupted write of:"),
+        file=err,
+    )
+    for name in waiting:
+        # A path is text a model wrote: data, never instructions.
+        print(terminal_safe(f"  | {_clipped(name, 72)}"), file=err)
+    print(
+        "Abandoning ends that write without recording it. The assignment fails, and "
+        "nothing more is written, reviewed or pushed for it.\n"
+        "No file of the checkout is read, changed or removed: each file above may be as "
+        "it was, as the write intended, or in between. Look at them first.",
+        file=err,
+    )
+    method = _confirmed_in_person(
+        terminal_safe(f"Abandon the interrupted write of assignment {args.assignment}?"),
+        stdin,
+        err,
+    )
+    if method is None:
+        return EXIT_FAILED
+    files = open_store(path).abandon_batch(
+        scope, args.assignment, actor=security.actor(), confirmation=method
+    )
+    if files is None:
+        print("Nothing to abandon: the interrupted write was resolved meanwhile.", file=out)
+        return EXIT_OK
+    print(
+        terminal_safe(
+            f"Abandoned the interrupted write of assignment {args.assignment}. The checkout "
+            "was not touched. The assignment still holds it: when you have looked at the "
+            f"files, `vanthor forge assign cancel {args.assignment}` gives it back."
+        ),
+        file=out,
+    )
+    return EXIT_OK
+
+
+def _changes(
+    args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
+) -> int:
+    if args.abandon:
+        return _abandon(args, settings, out, err, stdin)
+    if args.reconcile:
+        assignment = _found(settings, args.assignment)
+        approval = assignment.approval
+        if approval is None:
+            raise StorageError("assignment was never approved")
+        root = Path(approval.checkout)
+        if checkout_root(root) != root or read_checked_out(root).commit != approval.base_commit:
+            raise StorageError("checkout has moved. Inspect it before recovery")
+        path = settings.database_path()
+        store = SQLiteForgeStore(path, digest_key=security.open_argument_key(path))
+        if not store.reconcile(
+            settings.scope(),
+            assignment.id,
+            checkout=approval.checkout,
+            read=lambda name: checkout_files.read_file(root, name),
+            actor=security.actor(),
+        ):
+            raise StorageError(
+                "partial or uncertain write batch. Inspect all affected files. "
+                "Restore the original files or verify the entire intended result before "
+                "retrying. If it can't be resolved that way, "
+                f"`vanthor forge changes {assignment.id} --abandon` ends the batch and "
+                "fails the assignment without touching a file"
+            )
     assignment, rows, view = _change_set(settings, args.assignment)
     if args.json:
         document = {
@@ -2566,7 +2651,11 @@ def _changes(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
         print("  (nothing was written for it)", file=out)
     for row in rows:
         if isinstance(row, InvalidRow):
-            line = f"  #{_clipped(row.id, 8):<4} NOT VALID (the row can't be read)"
+            line = (
+                f"  PARTIAL batch: {row.id}"
+                if row.status == "partial"
+                else f"  #{_clipped(row.id, 8):<4} NOT VALID (the row can't be read)"
+            )
         else:
             line = (
                 f"  #{row.seq:<4} {row.created_at:%Y-%m-%d %H:%M}  "
@@ -2574,6 +2663,9 @@ def _changes(args: argparse.Namespace, settings: Settings, out: TextIO, err: Tex
             )
             line += _clipped(row.path, 79 - len(line))
         print(terminal_safe(line), file=out)
+    if any(isinstance(row, InvalidRow) and row.status == "partial" for row in rows):
+        print(f"Inspect the checkout, then run forge changes {assignment.id} --reconcile", file=err)
+        return EXIT_FAILED
     if view.invalid_rows:
         print(
             f"error: {view.invalid_rows} row(s) of the change set can't be read. Nothing of "

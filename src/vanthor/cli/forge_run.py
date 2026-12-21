@@ -80,37 +80,26 @@ allows none of them: ``cli/security.load_policy``), and for
 ``repo_write`` an approval a person stored with the agent beforehand: the
 worker asks nobody.
 
-**The Claude Code coder (ADR-0026, founder decision of 2026-12-11).** A
-coder whose agent has the provider word ``claude_code`` has no model
-provider. Its stage is run by one process of the Claude Code CLI
-(:mod:`vanthor.forge.coder_process`), and this module is the only one
-that calls it. :func:`prepare` checks everything it checks for any coder
-(the switch, the sandbox mark through the unchanged
-:func:`provider_refusal`, the registration, the commit) and then returns
-a :class:`StageRun` with ``coder`` set and no tool. :func:`run_coder`
-then makes a copy of the checkout, lets the store count the run against
-the day's limit, starts the process in the copy, and, **only after a
-clean end**, brings each file the process changed into the change set
-with the store's ``record_write``, the call ``repo_write`` makes, after
-every one of them passed the rules a ``repo_write`` passes. One refused
-file and nothing is written. For this one stage the check is after the
-third-party agent acted on a copy and before anything is kept, not
-before each write: SECURITY.md says what that costs.
+**A coder named ``claude_code`` is never run.** ADR-0026 let such an
+agent's working stage be run by one process of the Claude Code CLI. ADR-0030
+switched that off, because nothing confined the process, and the code that
+started it has since been removed (ADR-0030, amendment of 2026-12-15). The
+provider word is still recognized, here and in ``gateway/factory.py``, for
+one purpose: an agent or an assignment that was stored with it stays
+readable, and :func:`prepare` refuses its task with a constant answer
+before anything of the checkout is read. It never falls back to a model.
 
 This module and ``cli/forge.py`` are the only ones that open the forge
 store or import the ``forge`` package, and only this one calls
-:func:`vanthor.forge.tools.file_tools` or anything of
-``forge/coder_process.py``.
+:func:`vanthor.forge.tools.file_tools`.
 """
 
 from __future__ import annotations
 
 import contextlib
-import hashlib
-import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -120,49 +109,31 @@ from vanthor.config.settings import Settings, env_name
 from vanthor.context.builder import change_frame_chars
 from vanthor.core.errors import (
     AssignmentBudgetExceeded,
-    BudgetExceeded,
     StorageError,
 )
-from vanthor.forge import coder_process, files
+from vanthor.forge import files
 from vanthor.forge.changeset import assemble, review_diff
 from vanthor.forge.checkout import CheckoutError, checkout_root, read_checked_out
 from vanthor.forge.tools import file_tools
-from vanthor.gateway.accounting import PriceTable
 from vanthor.memory.agents import (
-    CANCELLED_CODE,
-    MAX_ERROR_CHARS,
-    MAX_RESULT_CHARS,
-    STOPPED_CODE,
     AgentRecord,
     Claim,
-    TaskOutcome,
 )
 from vanthor.memory.delegated import DelegatedResult
 from vanthor.memory.forge import (
-    ABSENT,
     CODER_PROCESS_PROVIDER,
     FILE_TOOLS,
-    MAX_CODER_PROCESS_RUNS_PER_DAY,
     MAX_REVIEW_DIFF_CHARS,
-    MAX_WRITES,
     REVIEW_CONTEXT_LINES,
     SANDBOX_CLEARED,
     STAGE_ROLE,
-    TOOL_REFUSALS,
-    WRITE_TOOL,
     Approval,
     Assignment,
-    FileRefused,
     ForgeRepo,
-    InvalidRow,
-    PendingWrite,
     RefusalReason,
-    ToolRefusal,
     hosted_allowed,
     sandbox_withdrawn,
-    write_refusal,
 )
-from vanthor.memory.proposals import shown_as_stored
 from vanthor.memory.sqlite_forge import (
     ForgeRefused,
     SQLiteForgeStore,
@@ -172,12 +143,9 @@ from vanthor.memory.store import Scope
 from vanthor.memory.usage import (
     AssignmentAllowance,
     AssignmentSpending,
-    RunUsage,
     SpendingLedger,
-    UsageLine,
 )
-from vanthor.runtime.execution import new_id
-from vanthor.tools.registry import ToolRegistry
+from vanthor.tools.registry import ToolRegistry, off_loop
 
 # The names a stage's run may be given, and that no other run has.
 TOOL_NAMES: frozenset[str] = frozenset(FILE_TOOLS)
@@ -207,56 +175,23 @@ LOCAL_ONLY = "runs only with the mock provider or with Ollama on this machine"
 COST_LIMIT_CODE = AssignmentBudgetExceeded.code
 
 
-# The Claude Code coder (ADR-0026). The variable that names the CLI, said
-# in every refusal, and the error codes of a coder's run that the CLI made.
-CLI_PATH = env_name("claude_code_path")
+# The Claude Code coder (ADR-0026) is recognized and never run (ADR-0030).
+# The error code of a task that is not a coder's stage and whose agent names
+# it: such an agent has no model, so there is nothing to run the task with.
 CODER_ONLY_CODE = "forge_coder_process_only"
-CODER_FAILED_CODE = "forge_coder_process_failed"
-CODER_REFUSED_CODE = "forge_coder_process_refused"
-# What the CLI is asked before the stage's own objective. The objective was
-# written for a coder with VANTHOR's four file tools and is shown unchanged,
-# with its requirement and plan between their token lines as data: this
-# text only says which tools stand in for the ones it names.
-CODER_PREAMBLE = (
-    "You are run by VANTHOR Forge as the coder of one engineering assignment. Your "
-    "current directory is a copy of the repository. Work only inside it.\n"
-    "The text below names tools called repo_list, repo_read, repo_search and repo_write. "
-    "You do not have those. Use Glob and Grep where it says repo_list and repo_search, "
-    "Read where it says repo_read, and Edit and Write where it says repo_write. No sha256 "
-    "is asked of you.\n"
-    "You can't run anything, and you can't delete, rename or move a file: a file you "
-    "remove is not removed. Only files under the writable patterns named below are kept, "
-    "and one file outside them means none of your changes is kept. Write text files in "
-    "UTF-8 with line feeds only.\n"
-    "When you are done, answer with a short summary of what you changed.\n"
+# What a person is told when the working stage of such a coder is refused.
+# A constant: no setting, no approval and no file on this machine changes it.
+CODER_REMOVED = (
+    "the Claude Code coder is not part of this build of VANTHOR: the bridge that "
+    "started it was removed until a separately approved and verified confinement "
+    "design exists (ADR-0030). Name an agent with a model provider as the "
+    "repository's coder, then create and approve a new assignment"
 )
 
 
 def runs_coder_process(agent: AgentRecord) -> bool:
     """Whether ``agent`` names the Claude Code CLI instead of a model."""
     return agent.config.provider == CODER_PROCESS_PROVIDER
-
-
-@dataclass(frozen=True)
-class CoderProcess:
-    """What :func:`prepare` checked for a coder's stage that the Claude
-    Code CLI runs: the program a person configured, as the one real file
-    it was resolved to then (the process is started by that path, and not
-    if the file has changed since), and the model the agent names."""
-
-    program: coder_process.Program
-    model: str
-
-
-def coder_directory(database: Path) -> Path:
-    """Where the working directories of the Claude Code coder are made:
-    a directory **beside** VANTHOR's data directory, named after it
-    (ADR-0026, "Review fixes", L2). Not in the machine's temporary
-    directory, where another account can put an ``AGENTS.md`` above it,
-    and not inside the data directory or a checkout. Nothing is created
-    here."""
-    data = database.parent
-    return data.parent / f"{data.name or 'vanthor'}-coder"
 
 
 class NotRun(Exception):
@@ -302,9 +237,6 @@ class StageRun:
     spending: SpendingLedger | None = None
     # The error codes after which this task is not tried again.
     final_codes: frozenset[str] = frozenset({COST_LIMIT_CODE})
-    # Set for a coder's stage that the Claude Code CLI runs (ADR-0026):
-    # the worker then calls :func:`run_coder` in place of a model's run.
-    coder: CoderProcess | None = None
 
 
 def provider_refusal(
@@ -493,6 +425,29 @@ def prepare(
             "stage_closed",
             f"{what} is {now}, not {stage}: its {stage} task is not run (any more)",
         )
+    # ADR-0027. The stage is run by the agent a person was shown, at the
+    # revision Forge stored in the write that queued this task, or not at
+    # all. Compared with the agent of the claim, which is the agent this
+    # run is built from: an edit after the claim changes neither. A stage
+    # from before the revision was stored (``""``) names no agent anybody
+    # approved, and is not run either. The assignment fails with the
+    # refusal (a review ends without a verdict), so nothing waits in the
+    # queue for an approval that can't be given in place.
+    try:
+        bound = store.stage_revision(scope, task.id)
+    except StorageError as exc:
+        raise refused("invalid", exc.message) from exc
+    if not bound or bound != claim.agent.revision:
+        why = (
+            f"agent {claim.agent.id} was changed after the {stage} task of {what} was queued"
+            if bound
+            else f"the {stage} task of {what} was queued before agent revisions were stored"
+        )
+        raise refused(
+            "agents_changed",
+            f"{why}, and a person approved another state of it: the task was not run. "
+            "Create and approve a new assignment",
+        )
     if repo is None or repo.status != "registered":
         raise refused(
             "repo_removed",
@@ -551,10 +506,9 @@ def prepare(
                 "VANTHOR_PRICE_TABLE: a run whose cost can't be computed is not started. Add "
                 "a price (0 for a model that costs nothing)",
             )
-    # The Claude Code coder (ADR-0026, section 8): an agent that names the
-    # CLI is a coder and nothing else, and the bridge is off unless a
-    # person configured it on this machine.
-    cli: CoderProcess | None = None
+    # An agent that names the Claude Code CLI has no model, and nothing here
+    # starts that CLI (ADR-0030). Refused with a constant answer before
+    # anything of the checkout is read, and never run by another model.
     if runs_coder_process(claim.agent):
         if stage != "working":
             raise refused(
@@ -563,28 +517,9 @@ def prepare(
                 f"{CODER_PROCESS_PROVIDER}), which is the coder of an assignment and nothing "
                 f"else: the {stage} task of {what} was not run",
             )
-        program = settings.claude_code_path or ""
-        problem = coder_process.program_problem(
-            program, apart_from=(Path(approval.checkout), path.parent)
+        raise refused(
+            "coder_process_off", f"the working task of {what} was not run: {CODER_REMOVED}"
         )
-        problem = (
-            f"{CLI_PATH} {problem}"
-            if problem is not None
-            else coder_process.model_problem(claim.agent.config.model)
-        )
-        # Resolved once, here: the path that was checked is the path that
-        # is started (ADR-0026, "Review fixes", L4).
-        resolved = None if problem is not None else coder_process.resolve_program(program)
-        if problem is None and resolved is None:
-            problem = f"{CLI_PATH} does not exist"
-        if problem is not None or resolved is None:
-            raise refused(
-                "coder_process_off",
-                f"the Claude Code coder of {what} was not started: {problem}. It is off "
-                f"unless {CLI_PATH} holds the absolute path of the Claude Code CLI on this "
-                "machine (ADR-0026, section 8)",
-            )
-        cli = CoderProcess(program=resolved, model=claim.agent.config.model or "")
     if reviewing:
         return _prepare_review(store, scope, claim, assignment, ledger, clean, refused)
     taken = sorted(TOOL_NAMES & set(registry.names()))
@@ -608,21 +543,33 @@ def prepare(
         commit = ""
     try:
         store.check_base(scope, assignment_id, task_id=task.id, commit=commit)
+        # A reclaimed task can inherit writes from a previous attempt.
+        # HEAD alone cannot show drift in those files. Check them before
+        # the coder sees the checkout, even if it will edit other paths.
+        if stage == "working":
+            if not store.reconcile(
+                scope,
+                assignment_id,
+                checkout=approval.checkout,
+                read=partial(files.read_file, root),
+            ):
+                raise refused(
+                    "invalid",
+                    f"partial or uncertain write batch. Inspect the checkout and run "
+                    f"forge changes {assignment_id} --reconcile",
+                )
+            view = assemble(store.list_changes(scope, assignment_id), approval)
+            if view.problems:
+                raise refused(
+                    "invalid",
+                    "the previous change set is incomplete or differs from the checkout. "
+                    "Inspect the checkout and forge changes before continuing",
+                )
     except ForgeRefused as exc:
         # The store recorded it, and failed the assignment with it.
         raise NotRun(exc.reason, exc.message) from exc
     except StorageError as exc:
         raise refused("failed", exc.message) from exc
-    if cli is not None:
-        # No tool of VANTHOR's is built for this run: the CLI has its own,
-        # and what it changes in its copy is checked by :func:`run_coder`.
-        return StageRun(
-            assignment=assignment_id,
-            stage=stage,
-            tools=frozenset(),
-            spending=ledger,
-            coder=cli,
-        )
     try:
         tools = file_tools(
             store,
@@ -633,6 +580,10 @@ def prepare(
             # answers a tool only while this run holds the task.
             lease_token=claim.lease_token,
             write=stage == "working",
+            # How a write leaves the event loop, and how it learns that the
+            # run stopped waiting for it (B11). The tools module starts
+            # nothing itself, so it is handed this.
+            off_loop=off_loop,
         )
     except (ValueError, OSError) as exc:
         raise refused("invalid", f"the file tools of {what} could not be built: {exc}") from exc
@@ -644,455 +595,6 @@ def prepare(
         tools=frozenset(tool.name for tool in tools),
         spending=ledger,
     )
-
-
-def _coder_failed(
-    code: str, message: str, *, execution_id: str = "", final: bool = True
-) -> TaskOutcome:
-    return TaskOutcome(
-        state="cancelled" if code in {STOPPED_CODE, CANCELLED_CODE} else "failed",
-        execution_id=execution_id,
-        final=final,
-        error_code=code[:64],
-        error_message=message[:MAX_ERROR_CHARS],
-    )
-
-
-def _sha256(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-@dataclass(frozen=True)
-class _Write:
-    """One file of the copy that passed every rule: what the checkout's
-    file holds now (None: there is none), and what it is to hold."""
-
-    path: str
-    current: bytes | None
-    before_text: str | None
-    data: bytes
-
-
-def _admit(
-    store: SQLiteForgeStore,
-    scope: Scope,
-    assignment: Assignment,
-    approval: Approval,
-    copy: coder_process.Copy,
-    found: coder_process.Found,
-) -> tuple[list[_Write], list[ToolRefusal]]:
-    """Ask about every file the CLI changed in its copy, before any is
-    written (ADR-0026, section 6.6): the path rules a ``repo_write``
-    passes, that the checkout's file is still what was copied, that the
-    text is text a person can read in a diff, and the bounds of the
-    change set with these files in it. Returns what may be written, and
-    one word per refusal. With one refusal the caller writes nothing."""
-    root = Path(approval.checkout)
-    refusals: list[ToolRefusal] = [
-        word if word in TOOL_REFUSALS else "invalid"  # type: ignore[misc]
-        for _path, word in found.refused
-    ]
-    writes: list[_Write] = []
-    bounds = approval.narrowed()
-    for candidate in found.candidates:
-        path, data = candidate.path, candidate.data
-        refused = write_refusal(approval, path)
-        if refused is not None:
-            refusals.append(refused[0])
-            continue
-        try:
-            current = files.read_file(root, path)
-        except FileRefused as exc:
-            refusals.append(exc.reason or "invalid")
-            continue
-        copied = copy.manifest.get(path)
-        if (copied is None) != (current is None) or (
-            current is not None and _sha256(current) != copied
-        ):
-            # A file of the checkout that the CLI was not shown, or one
-            # that changed while it ran: not what its edit started from.
-            refusals.append("hash_mismatch")
-            continue
-        try:
-            before = None if current is None else current.decode("utf-8")
-            after = data.decode("utf-8")
-        except UnicodeDecodeError:
-            refusals.append("not_text")
-            continue
-        if not shown_as_stored(after):
-            refusals.append("not_text")
-            continue
-        if len(data) > bounds.max_file_bytes:
-            refusals.append("bound")
-            continue
-        writes.append(_Write(path=path, current=current, before_text=before, data=data))
-    # The bounds of the whole change set, with what earlier runs wrote (a
-    # fix round adds to the rows of the first run). The store works them
-    # out again under its lock for every write.
-    latest: dict[str, tuple[str, int]] = {}
-    rows = store.list_changes(scope, assignment.id)
-    for row in rows:
-        if isinstance(row, InvalidRow):
-            refusals.append("invalid")
-            break
-        latest[row.path] = (row.after_sha256, row.after_bytes)
-    for write in writes:
-        last = latest.get(write.path)
-        if last is not None and (write.current is None or last[0] != _sha256(write.current)):
-            refusals.append("hash_mismatch")
-        latest[write.path] = (_sha256(write.data), len(write.data))
-    if (
-        len(latest) > bounds.max_files
-        or sum(size for _hash, size in latest.values()) > bounds.max_total_bytes
-        or len(rows) + len(writes) > MAX_WRITES
-    ):
-        refusals.append("bound")
-    return writes, refusals
-
-
-def run_coder(
-    settings: Settings,
-    scope: Scope,
-    claim: Claim,
-    stage: StageRun,
-    *,
-    spending: SpendingLedger | None,
-    prices: PriceTable,
-    clean: Callable[[str], str],
-    stop_reason: Callable[[], str | None],
-    cancelled: Callable[[], bool],
-    say: Callable[[str], None],
-) -> TaskOutcome:
-    """Run the coder's stage :func:`prepare` set up for the Claude Code
-    CLI, and report it as a task's outcome (ADR-0026, section 6).
-
-    In this order, and each step only if the one before held: a copy of
-    the checkout is made; the usage ledger admits the run (where there is
-    one, with a price of exactly 0 that a person wrote into the price
-    table); the store counts the run against the day's limit and records
-    that it starts; the process runs in the copy; the real checkout is
-    looked at again, and **if anything changed there while the CLI ran,
-    nothing is taken** (``outside_write``); **after a clean end only**,
-    every changed file is asked about, and if all pass each is
-    written with ``record_write``. A timeout, a stop, a crash, an
-    unexpected init event or one refused file takes nothing. The copy is
-    removed whatever happened, and how the run ended is recorded whatever
-    happened.
-
-    ``spending`` is the worker's ledger for this run (the stage's own is
-    used where the assignment has a cost limit), ``clean`` the workspace's
-    redaction for the stored answer, ``stop_reason`` the stop file's
-    question and ``cancelled`` whether this run was told to end (Ctrl-C, a
-    lost lease). Never raises for a run that failed."""
-    cli, task = stage.coder, claim.task
-    path = settings.database_path()
-    execution_id = new_id("exe")
-    what = f"assignment {stage.assignment}"
-    if cli is None:  # pragma: no cover - the worker asks first
-        return _coder_failed(CODER_FAILED_CODE, f"{what} has no Claude Code coder")
-    try:
-        store = SQLiteForgeStore(path, digest_key=security.open_argument_key(path))
-        assignment = store.get_assignment(scope, stage.assignment)
-    except StorageError as exc:
-        return _coder_failed(CODER_FAILED_CODE, exc.message)
-    approval = None if assignment is None else assignment.approval
-    if assignment is None or approval is None:
-        return _coder_failed(CODER_FAILED_CODE, f"{what} is gone, or was never approved")
-
-    def refuse(reason: RefusalReason, message: str) -> TaskOutcome:
-        with contextlib.suppress(StorageError):
-            store.refuse_run(scope, assignment.id, reason, task_id=task.id)
-        return _coder_failed(f"forge_{reason}", message, execution_id=execution_id)
-
-    ledger = spending if stage.spending is None else stage.spending
-    if ledger is not None:
-        # A subscription has no price per token, so nothing here can hold
-        # the run to an amount. The run is recorded with a cost of 0 only
-        # where a person wrote that 0 into the price table: "I know this
-        # is not metered" is a person's statement, never a default.
-        price = prices.price_for(CODER_PROCESS_PROVIDER, cli.model)
-        if price is None or not price.is_free:
-            return refuse(
-                "no_price",
-                f"the usage of {what} is recorded, and VANTHOR_PRICE_TABLE has no price of 0 "
-                f"for {CODER_PROCESS_PROVIDER}/{cli.model}: the Claude Code coder runs on a "
-                "subscription that VANTHOR can't meter, and a person says so with an explicit "
-                "0 (input and output). It was not started",
-            )
-    root = Path(approval.checkout)
-    try:
-        copy = coder_process.make_copy(
-            approval, under=coder_directory(path), apart_from=(path.parent,)
-        )
-    except coder_process.CopyRefused as exc:
-        return refuse("coder_process_off", f"{exc}. Nothing was started for {what}")
-    try:
-        # The tripwire (ADR-0026, "Review fixes", M1): what the real
-        # checkout and its .git hold before the process exists.
-        watched = coder_process.watch(root)
-    except coder_process.CopyRefused as exc:
-        copy.remove()
-        return refuse(
-            "coder_process_off",
-            f"{exc}. The checkout could not be watched for writes, so nothing was started "
-            f"for {what}",
-        )
-    reserved = False
-    ended, version, written, refused_count = "not_started", "", 0, 0
-    outside = coder_process.Outside()
-    result = coder_process.Result(ended="not_started")
-    found = coder_process.Found(candidates=(), refused=(), deleted=0)
-    counted = False
-    try:
-        if ledger is not None:
-            try:
-                ledger.reserve(
-                    scope,
-                    execution_id=execution_id,
-                    currency=prices.currency,
-                    max_cost=Decimal(0),
-                    timeout_seconds=coder_process.DEADLINE_SECONDS,
-                    spends_nothing=True,
-                )
-                reserved = True
-            except BudgetExceeded as exc:
-                return TaskOutcome(
-                    state="budget_exhausted",
-                    execution_id=execution_id,
-                    attempted=False,
-                    error_code=exc.code,
-                    error_message=exc.message[:MAX_ERROR_CHARS],
-                )
-            except StorageError as exc:
-                return _coder_failed(
-                    CODER_FAILED_CODE,
-                    f"the run was not started because its usage can't be recorded: {exc.message}",
-                    execution_id=execution_id,
-                )
-        try:
-            number = store.start_coder_process(
-                scope,
-                assignment.id,
-                task_id=task.id,
-                lease_token=claim.lease_token,
-                model=cli.model,
-                files=len(copy.manifest),
-                total_bytes=copy.total_bytes,
-            )
-            counted = True
-        except ForgeRefused as exc:
-            # The store recorded it, and failed the assignment with it.
-            return _coder_failed(f"forge_{exc.reason}", exc.message, execution_id=execution_id)
-        except StorageError as exc:
-            return _coder_failed(CODER_FAILED_CODE, exc.message, execution_id=execution_id)
-        say(
-            f"Starting the Claude Code CLI as the coder of {what} (model {cli.model}, run "
-            f"{number} of {MAX_CODER_PROCESS_RUNS_PER_DAY} today, {len(copy.manifest)} file(s) "
-            "copied). What it is shown is sent to Anthropic under the account the CLI is "
-            "signed in to"
-        )
-        stopped_by = ""
-
-        def should_stop() -> str | None:
-            nonlocal stopped_by
-            if stop_reason() is not None:
-                stopped_by = STOPPED_CODE
-                return "runs are stopped (`vanthor stop`): the Claude Code coder was ended"
-            if cancelled():
-                stopped_by = CANCELLED_CODE
-                return "the run was cancelled: the Claude Code coder was ended"
-            try:
-                closed = store.why_not_open(
-                    scope, assignment.id, task_id=task.id, lease_token=claim.lease_token
-                )
-            except StorageError:
-                closed = ("invalid", "the assignment could not be looked at")
-            if closed is not None:
-                stopped_by = CODER_FAILED_CODE
-                return f"{closed[1]}: the Claude Code coder was ended"
-            return None
-
-        result = coder_process.run(
-            cli.program.path,
-            cli.model,
-            CODER_PREAMBLE + task.objective,
-            copy,
-            os.environ,
-            found=cli.program,
-            should_stop=should_stop,
-        )
-        ended, version = result.ended, result.version
-        # Before anything else is decided, and before VANTHOR writes a
-        # byte itself: did the CLI stay in its copy? However it ended.
-        outside = coder_process.changed_outside(copy, root, watched)
-        if outside:
-            ended = "outside_write"
-            say(
-                f"While the Claude Code coder of {what} ran, something changed where it must "
-                f"not write: {outside.tree} name(s) in the checkout, {outside.git} in its "
-                f".git (config, hooks, info, HEAD), {outside.beside} beside its working "
-                "directory. Either the CLI's own confinement did not hold, or something "
-                "else wrote there (an editor, a command in another window). Nothing the "
-                "CLI changed was taken, and VANTHOR put nothing back: look at `git status`, "
-                f".git/hooks and .git/config in {approval.checkout} before anything else is "
-                "done with it"
-            )
-            return _coder_failed(
-                CODER_FAILED_CODE,
-                f"the checkout of {what} changed while the Claude Code coder ran "
-                f"(outside_write: {outside.tree} in the working tree, {outside.git} in .git, "
-                f"{outside.beside} beside the copy). Nothing was taken and nothing was put "
-                "back: look at `git status`, .git/hooks and .git/config there first",
-                execution_id=execution_id,
-            )
-        if result.ended != coder_process.COMPLETED:
-            code = stopped_by if result.ended == "stopped" and stopped_by else CODER_FAILED_CODE
-            return _coder_failed(
-                code,
-                f"the Claude Code coder of {what} did not end cleanly ({result.ended}): "
-                f"{result.detail}. Nothing it changed was taken",
-                execution_id=execution_id,
-                # A person stopped it: whether it is tried again is the
-                # queue's rule. Everything else would end the same way.
-                final=code == CODER_FAILED_CODE,
-            )
-        found = coder_process.compare(copy)
-        try:
-            writes, refusals = _admit(store, scope, assignment, approval, copy, found)
-        except StorageError as exc:
-            ended = "not_recorded"
-            return _coder_failed(CODER_FAILED_CODE, exc.message, execution_id=execution_id)
-        if refusals:
-            ended, refused_count = "refused", len(refusals)
-            for reason in refusals:
-                with contextlib.suppress(StorageError):
-                    store.record_tool_refusal(
-                        scope,
-                        assignment.id,
-                        tool=WRITE_TOOL,
-                        reason=reason,
-                        task_id=task.id,
-                        execution_id=execution_id,
-                    )
-            words = ", ".join(sorted(set(refusals)))
-            return _coder_failed(
-                CODER_REFUSED_CODE,
-                f"the Claude Code coder of {what} changed {len(refusals)} file(s) or name(s) "
-                f"that no assignment may change here ({words}): none of its "
-                f"{len(found.candidates)} change(s) was written. `vanthor audit list` has one "
-                "forge.refused record for each",
-                execution_id=execution_id,
-            )
-        for write in writes:
-            pending = PendingWrite(
-                checkout=approval.checkout,
-                path=write.path,
-                before_sha256=ABSENT if write.current is None else _sha256(write.current),
-                before_text=write.before_text,
-                after_sha256=_sha256(write.data),
-                after_bytes=len(write.data),
-                task_id=task.id,
-                execution_id=execution_id,
-                lease_token=claim.lease_token,
-            )
-            try:
-                answer = store.record_write(
-                    scope,
-                    assignment.id,
-                    pending,
-                    apply=lambda write=write: files.write_file(  # type: ignore[misc]
-                        root, write.path, write.data, expected=write.current
-                    ),
-                )
-            except StorageError as exc:
-                ended = "not_recorded"
-                return _coder_failed(CODER_FAILED_CODE, exc.message, execution_id=execution_id)
-            if not answer.accepted:
-                # The store left the record. What was written before this
-                # file stays, as after any coder's run that failed halfway.
-                ended, refused_count = "refused", 1
-                return _coder_failed(
-                    CODER_REFUSED_CODE,
-                    f"the Claude Code coder of {what}: a write was refused when it was "
-                    f"recorded ({answer.message}). {written} of {len(writes)} file(s) were "
-                    "written before it",
-                    execution_id=execution_id,
-                )
-            written += 1
-        if found.deleted:
-            say(
-                f"The Claude Code coder of {what} removed {found.deleted} file(s) in its "
-                "copy: Forge has no delete, so they are as they were"
-            )
-        answer_text = clean(result.answer)[:MAX_RESULT_CHARS].strip()
-        return TaskOutcome(
-            state="completed",
-            execution_id=execution_id,
-            result=answer_text or f"The Claude Code coder changed {written} file(s).",
-            iterations=result.turns,
-            model_calls=result.turns,
-            input_tokens=result.input_tokens,
-            output_tokens=result.output_tokens,
-            currency=prices.currency,
-            cost=Decimal(0),
-        )
-    finally:
-        # Three things, each whatever the others did: the record of how the
-        # run ended is not lost because the directory could not be removed
-        # or the ledger refused a number (ADR-0026, "Review fixes", L5).
-        try:
-            copy.remove()
-        except Exception as exc:  # said, and the record below is still written
-            say(f"The working directory of {what} could not be removed ({type(exc).__name__})")
-        if reserved and ledger is not None:
-            # Tokens as the CLI's result event reported them, at the price
-            # of 0 a person wrote. The dollar figure the CLI prints is what
-            # the tokens would cost at API prices, not a bill: not stored.
-            try:
-                ledger.settle(
-                    scope,
-                    execution_id,
-                    RunUsage(
-                        state="completed" if ended == coder_process.COMPLETED else "failed",
-                        currency=prices.currency,
-                        cost=Decimal(0),
-                        known_cost=Decimal(0),
-                        lines=(
-                            UsageLine(
-                                provider=CODER_PROCESS_PROVIDER,
-                                model=cli.model,
-                                calls=result.turns,
-                                input_tokens=result.input_tokens,
-                                output_tokens=result.output_tokens,
-                                cost=Decimal(0),
-                            ),
-                        ),
-                    ),
-                )
-            except Exception as exc:  # said, and the record below is still written
-                say(f"The usage of {what} could not be recorded ({type(exc).__name__})")
-        if counted:
-            try:
-                store.end_coder_process(
-                    scope,
-                    assignment.id,
-                    task_id=task.id,
-                    ended=ended,
-                    version=version,
-                    turns=result.turns,
-                    input_tokens=result.input_tokens,
-                    output_tokens=result.output_tokens,
-                    changed=len(found.candidates),
-                    written=written,
-                    refused=refused_count,
-                    deleted=found.deleted,
-                    outside=outside.tree + outside.git + outside.beside,
-                )
-            except Exception as exc:  # said: nothing is left to do with it
-                say(
-                    f"How the Claude Code coder of {what} ended ({ended}) could not be "
-                    f"recorded ({type(exc).__name__})"
-                )
 
 
 def _prepare_review(

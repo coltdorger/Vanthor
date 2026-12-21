@@ -480,7 +480,12 @@ def test_a_cancelled_call_ends_its_worker_thread(server):
 
     async def cancelled() -> None:
         task = asyncio.ensure_future(provider.complete(REQUEST))
-        await asyncio.sleep(0.2)
+        # Cancelled once the request is in the server's hands, so the
+        # worker thread is known to be waiting for an answer. Read from the
+        # server, not guessed from a pause (Phase 1, B12).
+        async with asyncio.timeout(10):
+            while not server.requests:
+                await asyncio.sleep(0.01)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

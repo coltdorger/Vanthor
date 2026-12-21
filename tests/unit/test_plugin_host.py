@@ -639,6 +639,72 @@ def test_asking_whether_the_child_ended_does_not_collect_it(plugin_factory):
     assert process.exited()
 
 
+# ================================================================ ending, by platform
+# B07 of Phase 1. The code asks which platform it is on by name
+# (``sys.platform``) and no longer by probing for a function. These tests
+# take each branch on purpose. The Windows branch needs nothing that only
+# Windows has (it ends one process and asks ``poll``), so it is also run on
+# POSIX with the platform's name changed, after the host was started the
+# POSIX way. What a real Windows does with it is the Windows job's to show:
+# it runs this file, and the hostile plugins of tests/security/evaluation.
+def test_where_there_is_no_process_group_only_the_host_process_is_ended(
+    plugin_factory, monkeypatch
+):
+    module = plugin_factory.make("probe", body=BODY, manifest=MANIFEST)
+    candidate = inspect_module(module)
+    load_hosted(candidate, {}, approved_code_digest=candidate.code_digest(), environ=os.environ)
+    (host,) = live_hosts()
+    process = host._process
+    assert process is not None and host.running
+    workdir = process.workdir
+    assert os.path.isdir(workdir)
+
+    def never(*_args: object) -> None:
+        pytest.fail("a POSIX-only call was made where the platform is Windows")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(os, "killpg", never, raising=False)
+    monkeypatch.setattr(os, "waitid", never, raising=False)
+    assert not process.exited()
+    process.stop()
+    process.stop()  # any number of times
+    assert process.proc.returncode is not None and process.exited()
+    assert not host.running and not os.path.exists(workdir)
+    host.close()
+    assert live_hosts() == ()
+
+
+def _ending(monkeypatch) -> list[tuple[object, ...]]:
+    """Let the child's last function be called here: what it would have
+    signalled is recorded, and leaving the process is an exception."""
+    calls: list[tuple[object, ...]] = []
+
+    def leave(code: int) -> None:
+        calls.append(("exit", code))
+        raise SystemExit(code)
+
+    monkeypatch.setattr(os, "killpg", lambda *args: calls.append(("killpg", *args)), raising=False)
+    monkeypatch.setattr(os, "getpgrp", lambda: 4242, raising=False)
+    monkeypatch.setattr(os, "_exit", leave)
+    return calls
+
+
+def test_a_child_whose_parent_is_gone_only_leaves_on_windows(monkeypatch):
+    calls = _ending(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "win32")
+    with pytest.raises(SystemExit):
+        host_child._end_with_everything_started_here()
+    assert calls == [("exit", 0)]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no process group or SIGKILL")
+def test_a_child_whose_parent_is_gone_ends_its_whole_group_on_posix(monkeypatch):
+    calls = _ending(monkeypatch)
+    with pytest.raises(SystemExit):
+        host_child._end_with_everything_started_here()
+    assert calls == [("killpg", 4242, signal.SIGKILL), ("exit", 0)]
+
+
 # ================================================================ sizes, in bytes
 SIZES = """
 from pydantic import BaseModel

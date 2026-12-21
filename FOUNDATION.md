@@ -838,6 +838,10 @@ VANTHOR may eventually develop its own Mission Control interface that synchroniz
 
 ## 12. Development roadmap
 
+**Planning update, 2026-12-15.** Use [ROADMAP.md](ROADMAP.md) for the
+revised delivery order and acceptance tests. The original targets below
+preserve the long-term objectives and their earlier sequence.
+
 The following is a provisional 12-month roadmap beginning November 24, 2026. Dates are planning targets rather than guarantees. Reevaluate the roadmap based on technical complexity, available development time, operating expenses and verified progress.
 
 ### v0.1 — Genesis: Foundation and agent runtime

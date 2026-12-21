@@ -25,18 +25,20 @@ import secrets
 from pathlib import Path
 from typing import TextIO
 
+from vanthor.cli import secrets as secrets_cli
 from vanthor.cli import security
 from vanthor.cli import sessions as sessions_cli
 from vanthor.cli.approval import confirm
 from vanthor.cli.chat import open_assistant, read_assistant
 from vanthor.cli.knowledge import build_embedder
 from vanthor.config.settings import Settings
-from vanthor.core.errors import ConfigurationError, StorageError, VanthorError
+from vanthor.core.errors import ConfigurationError, SessionConflict, StorageError, VanthorError
 from vanthor.memory.assistant import DEFAULT_SESSION, MAX_FACT_CHARS, MAX_SUMMARY_CHARS
 from vanthor.memory.recall import RecallView
 from vanthor.memory.retrieval import KnowledgeRetriever
+from vanthor.memory.runlog import cleaned_data
 from vanthor.memory.sqlite_assistant import SQLiteAssistantStore
-from vanthor.memory.store import Scope
+from vanthor.memory.store import NO_REVISION, Scope
 from vanthor.observability.events import terminal_safe
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
@@ -281,6 +283,8 @@ def _edit(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
     if not (is_fact or is_summary):
         return _not_found(args.id, settings, err)
     text = _read_edit(args.source, MAX_FACT_CHARS if is_fact else MAX_SUMMARY_CHARS)
+    if secrets_cli.workspace_cleaner(settings)(text) != text:
+        raise StorageError("the replacement contains a known credential")
     if is_fact and not all(ch.isprintable() for ch in text):
         raise StorageError("a fact is one line of plain text")
     store = open_assistant(settings)
@@ -383,6 +387,9 @@ def _forget(
         print(terminal_safe(f"error: no conversation {session} for {scope}"), file=err)
         return EXIT_FAILED
     count = 0 if record is None else record.message_count
+    # What the question is about. The deletion below is bound to it: a yes
+    # to these messages is not a yes to others that arrive while it is asked.
+    shown = NO_REVISION if record is None else record.revision
     approved, method = confirm(
         f"Delete conversation {session} of {scope}: its {count} message(s), and every "
         "summary, recalled piece and hand-off record made from it? Facts stay.",
@@ -398,14 +405,29 @@ def _forget(
         )
         print(f"Nothing was deleted ({reason}).", file=err)
         return EXIT_FAILED
-    # What was made of the turns first: if the second step fails, turns
-    # without a memory are left, never a memory of turns that are gone.
-    gone = open_assistant(settings).forget_session(scope, session, actor=security.actor())
-    if sessions is not None and record is not None:
-        sessions.delete_session(scope, session)
+    # One write: the turns, what was made of them and the audit record go
+    # together or not at all, and only if the conversation is still the one
+    # that was shown (B09).
+    try:
+        gone = open_assistant(settings).forget_session(
+            scope, session, actor=security.actor(), revision=shown
+        )
+    except SessionConflict:
+        latest = None if sessions is None else sessions.get_session(scope, session)
+        now = 0 if latest is None else latest.message_count
+        print(
+            terminal_safe(
+                f"Nothing was deleted: conversation {session} changed after this command "
+                f"read it. It had {count} message(s) then, and "
+                + (f"has {now} message(s) now" if now != count else "they are not the same now")
+                + ". Run the command again to confirm what it holds now."
+            ),
+            file=err,
+        )
+        return EXIT_FAILED
     print(
         terminal_safe(
-            f"Deleted conversation {session}: {count} message(s), {gone['summaries']} "
+            f"Deleted conversation {session}: {gone['messages']} message(s), {gone['summaries']} "
             f"summary(ies), {gone['pieces']} recalled piece(s), {gone['handoffs']} hand-off "
             "record(s). Tasks that were handed off stay in the queue: they are their agents'."
         ),
@@ -453,9 +475,12 @@ def _export(args: argparse.Namespace, settings: Settings, out: TextIO, err: Text
             for handoff in store.list_handoffs(scope, session)
         ],
     }
+    safe = cleaned_data(document, secrets_cli.workspace_cleaner(settings))
+    if safe.keys() != document.keys():
+        raise StorageError("the memory export could not be safely redacted")
     try:
         with target.open("x", encoding="utf-8") as handle:
-            json.dump(document, handle, indent=2, ensure_ascii=False)
+            json.dump(safe, handle, indent=2, ensure_ascii=False)
             handle.write("\n")
     except OSError as exc:
         print(terminal_safe(f"error: can't write {target}: {exc.strerror or exc}"), file=err)

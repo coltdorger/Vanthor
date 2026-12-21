@@ -6,9 +6,10 @@ It isn't a language model and it isn't a chatbot. It's the infrastructure *aroun
 runtime, tool layer, permissions, context and observability that let a model do bounded, useful,
 auditable work. See [FOUNDATION.md](FOUNDATION.md) for the full charter.
 
-> **Status:** `v0.1.0`, Sprint 001 "Genesis". The core harness runs end to end against a
-> deterministic mock provider, and v0.2 work has added real ones: local models through Ollama
-> and hosted models through Anthropic's API (an optional extra). See [ROADMAP.md](ROADMAP.md).
+> **Status:** the package version is still `0.1.0`, and the code is well past it. What is
+> shipped, what is off by default and what has only ever met a mock provider is in the
+> [capability matrix](docs/development/capability-matrix.md), with dated evidence. What is
+> planned is in [ROADMAP.md](ROADMAP.md).
 
 ## What works today
 
@@ -321,7 +322,10 @@ reasoning is in [ADR-0017](docs/decisions/0017-project-knowledge-ingestion-and-r
 
 ### Plugins, permissions and the audit log
 
-A plugin adds tools without editing VANTHOR. The repository ships a harmless example:
+Enable only code you trust with your account. Foreground `run`, `chat` and
+`tools` load enabled plugins only when standard input and standard error are
+both terminals. Workers omit plugins even at a terminal. This applies in both
+plugin modes and with preapproved tools. The examples below assume a terminal.
 
 ```bash
 export PYTHONPATH=examples/plugins                      # a plugin must be importable...
@@ -791,19 +795,12 @@ vanthor forge show ID                      # what it wrote, as a diff
 - One assignment per checkout at a time. A pattern is relative, with plain characters and
   `*`: `../x`, an absolute path, anything under `.git` and "everything" (`**`) are refused.
 
-**Claude Code as the coder (a sandbox experiment, off by default).** Since 2026-12-11 the
-coder's stage can be run by your own Claude Code CLI on your subscription instead of a
-model provider ([ADR-0026](docs/decisions/0026-claude-code-coder-bridge.md)). Set
-`VANTHOR_CLAUDE_CODE_PATH` to the absolute path of the program, create an agent with
-`vanthor agents create NAME --provider claude_code --model MODEL`, and name it as an
-assignment's `--coder`. VANTHOR then starts the CLI headless in a **copy** of the
-checkout, with edit tools only and none of VANTHOR's variables, and takes back what it
-changed through the same path rules as any write. The gates are the same. It works for
-the sandbox repository only, at most 6 runs a day, and your code is sent to Anthropic under
-your consumer account. VANTHOR does not sandbox the CLI (it only notices, afterwards, a
-write into the real checkout, and then keeps nothing), and **no signed-in CLI has run
-this yet**: the steps are in
-[the runbook](docs/runbooks/forge-with-claude-code.md#claude-code-as-the-coder).
+**Claude Code as the coder was removed.** For a few days an agent with
+`--provider claude_code` could run your Claude Code CLI as Forge's coder.
+Nothing confined that process, so it was switched off and the code that started
+it was deleted. Such an agent is still stored and shown, and every task of it is
+refused. Use a model provider for the coder. See
+[ADR-0030](docs/decisions/0030-process-isolation.md).
 
 ### More than one person: members, roles, the audit export and the report
 
@@ -838,6 +835,7 @@ model's answer is in one only with `--with-answers`, as marked data. The whole o
 uv run ruff format --check .
 uv run ruff check .
 uv run mypy
+uv run mypy --platform win32
 uv run pytest --cov
 ```
 

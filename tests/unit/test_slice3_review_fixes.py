@@ -560,7 +560,7 @@ def test_m1_a_cleaned_sink_hands_on_events_without_the_secrets_of_the_moment(tmp
     assert first.data == {"result": f"it is {SECRET}"}  # not a secret yet
     # Cleaned, and whole: an events file is not cut.
     assert second.data == {"result": "y" * 5000 + REDACTED, "iterations": 2}
-    assert piece.data == {"text": f"piece {REDACTED}"}
+    assert piece.type == EventType.MODEL_DELTA and piece.sequence == 2 and piece.data == {}
     # Everything else about an event is as it was.
     assert (second.type, second.sequence, second.execution_id, second.timestamp) == (
         EventType.EXECUTION_COMPLETED,
@@ -888,6 +888,6 @@ def test_m3_every_version_since_the_agents_tables_has_a_way_to_be_read():
     database with every piece without a role, and no other looking store
     names either column. ``tests/unit/test_assistant_store.py`` shows that."""
     assert OLDEST_READABLE_VERSION == 7
-    versions = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
+    versions = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26]
     assert list(range(OLDEST_READABLE_VERSION, LATEST_VERSION + 1)) == versions
     assert sorted(READABLE_VERSIONS) == versions

@@ -176,6 +176,21 @@ def test_forgetting_a_conversation_asks_and_removes_its_turns_and_keeps_facts(db
     assert code != EXIT_OK and "no conversation assistant" in err
 
 
+def test_memory_export_masks_a_newly_known_credential(db, tmp_path, monkeypatch):
+    secret = "syntheticSecretABCXYZ"
+    fact = remember("A value " + secret)
+    monkeypatch.setenv("OPENAI_API_KEY", secret)
+    target = tmp_path / "export.json"
+    ok("memory", "export", "--to", str(target))
+    exported = json.loads(target.read_text(encoding="utf-8"))
+    assert exported["facts"][0]["text"] == "A value [secret removed]"
+    assert secret not in str(exported)
+    source = tmp_path / "edit.txt"
+    source.write_text("new " + secret, encoding="utf-8")
+    code, out, err = cli("memory", "edit", fact, "--from", str(source))
+    assert code != EXIT_OK and "credential" in err and secret not in out + err
+
+
 def test_export_writes_one_new_file_outside_the_data_directory(db, tmp_path):
     remember("The dentist is on Elm Street")
     ok("chat", "allow", "grok", "--external", "--yes")

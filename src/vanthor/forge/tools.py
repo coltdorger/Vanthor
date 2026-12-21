@@ -41,7 +41,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -199,6 +199,20 @@ class _Tally:
     complete: bool = True
 
 
+#: How ``repo_write`` leaves the event loop (B11): something that runs a
+#: blocking piece of work elsewhere, hands it a question that says whether
+#: its caller has stopped waiting, and is awaited for what the work returns.
+#: :func:`vanthor.tools.registry.off_loop` is the one there is.
+OffLoop = Callable[
+    [Callable[[Callable[[], bool]], dict[str, object]]], Awaitable[dict[str, object]]
+]
+
+
+def _nobody_left() -> bool:
+    """A write made on the event loop has a caller that can't have left."""
+    return False
+
+
 class _FileTools:
     """The four handlers of one assignment. Everything they decide with
     was fixed when this was built: nothing a model sends changes it."""
@@ -210,7 +224,9 @@ class _FileTools:
         approval: Approval,
         task_id: str,
         lease_token: str,
+        off_loop: OffLoop | None = None,
     ) -> None:
+        self._off_loop = off_loop
         self._port = port
         self._assignment = assignment
         self._approval = approval
@@ -453,7 +469,36 @@ class _FileTools:
                 else:
                     yield below
 
-    def write(self, arguments: WriteArguments, context: ToolContext) -> dict[str, object]:
+    async def write(self, arguments: WriteArguments, context: ToolContext) -> dict[str, object]:
+        """``repo_write``. A coroutine, unlike the three tools that read,
+        so that a caller that leaves can be noticed (Phase 1, B11).
+
+        The work blocks (a file, and the store's write lock, which is where
+        the wait is), so it runs in a thread, and a thread can't be ended.
+        A synchronous handler was simply left running when the tool's
+        timeout passed or the run was stopped, and published its file
+        afterwards. As a coroutine this handler is *cancelled* in both
+        cases, and ``off_loop`` passes that on: the thread asks
+        ``caller_left`` under the store's lock, as the last thing before a
+        byte changes. A write that had not begun is not made. One that had
+        begun is finished and recorded, by the thread, after this has
+        returned.
+
+        This module starts nothing itself, a thread included: how to leave
+        the event loop is handed to it by the one module that builds the
+        tools for a run. Without it the write is made on the loop, where
+        nothing can overtake it, at the price of holding the loop while it
+        waits for the store.
+        """
+        if self._off_loop is None:
+            return self._write(arguments, context, _nobody_left)
+        return await self._off_loop(
+            lambda caller_left: self._write(arguments, context, caller_left)
+        )
+
+    def _write(
+        self, arguments: WriteArguments, context: ToolContext, caller_left: Callable[[], bool]
+    ) -> dict[str, object]:
         self._mine(REPO_WRITE, context)
         path = arguments.path
         refused = write_refusal(self._approval, path)
@@ -533,6 +578,21 @@ class _FileTools:
             lease_token=self._lease_token,
         )
         root = self._root
+
+        def publish() -> None:
+            # The last look before a byte changes, under the store's write
+            # lock (B11). This runs in a thread, and the wait for that lock
+            # is where it can be overtaken: by the tool's timeout, or by a
+            # stop of the run. A caller that has left was told the call is
+            # over, so nothing is written after that. A write that is past
+            # this line is finished and recorded: the ledger and the
+            # checkout agree either way.
+            if caller_left():
+                raise FileRefused(
+                    "abandoned", "the run had stopped waiting for this write before it began"
+                )
+            files.write_file(root, path, data, expected=current)
+
         try:
             answer = self._port.record_write(
                 self._assignment.scope,
@@ -541,7 +601,8 @@ class _FileTools:
                 # Called by the store under its write lock, after the row
                 # and its record: the bytes are compared again on the
                 # descriptor the write goes through.
-                apply=lambda: files.write_file(root, path, data, expected=current),
+                apply=publish,
+                read=lambda name: files.read_file(root, name),
             )
         except StorageError:
             raise FileToolRefused(
@@ -549,7 +610,8 @@ class _FileTools:
                 "again before anything else"
             ) from None
         if not answer.accepted:
-            # The store left the record.
+            if answer.partial:
+                raise FileToolRefused(answer.message)
             raise FileToolRefused(f"nothing was written: {answer.message}")
         return {
             "written": True,
@@ -582,6 +644,7 @@ def file_tools(
     task_id: str = "",
     lease_token: str = "",
     write: bool = False,
+    off_loop: OffLoop | None = None,
 ) -> tuple[Tool, ...]:
     """The file tools of one assignment that holds its checkout: the three
     that read, and with ``write`` the one that writes.
@@ -594,7 +657,10 @@ def file_tools(
     :class:`ValueError` for an assignment that holds no checkout.
     ``task_id`` and ``lease_token`` name the one run the tools are for:
     the store answers a call only while that run holds the task of the
-    stage the assignment is in.
+    stage the assignment is in. ``off_loop`` is how ``repo_write`` leaves
+    the event loop for its blocking work and learns that its caller has
+    stopped waiting (:data:`OffLoop`); without it a write is made on the
+    loop.
 
     Building the tools authorizes nothing. A run calls one only through
     the registry it was handed, the policy of its workspace, and for
@@ -617,7 +683,7 @@ def file_tools(
         raise ValueError(
             "the checkout holds, or is inside, the directory VANTHOR keeps its own data in"
         )
-    handlers = _FileTools(port, assignment, approval, task_id, lease_token)
+    handlers = _FileTools(port, assignment, approval, task_id, lease_token, off_loop)
     tools = [
         Tool(
             name=REPO_LIST,

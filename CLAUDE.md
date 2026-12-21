@@ -3,6 +3,10 @@
 **Read [AGENTS.md](AGENTS.md) first.** It holds the shared rules for every agent, and this file
 only adds Claude-specific guidance.
 
+For the Phase 1 review, start with the [review prompt](docs/specs/FABLE.md)
+and [branch handoff](docs/specs/00-handoff.md). The review code and planning
+documents are published separately. Verify the commit before running tests.
+
 ## Role
 
 Claude Code is VANTHOR's primary implementation and architecture agent (FOUNDATION.md §9):

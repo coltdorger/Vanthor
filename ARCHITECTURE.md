@@ -52,7 +52,7 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 | `context/` | Memory (initial) | Assembles each model request: system prompt, history, tools, and retrieved knowledge as untrusted reference data. Keeps all of it within a budget | `ContextBuilder`, `ContextBudget`, `fit_to_budget`, `render_reference` |
 | `memory/` | Memory (initial) | Durable conversations and project knowledge, isolated by user and workspace: the storage protocols, their SQLite adapters with schema migrations, deterministic chunking, and retrieval (sections 7 and 8). Also workspace policies and the audit log (section 9), and registered agents with their task queue, run history, schedules, triggers and the stored event log of their runs (section 10), and delegations between agents with proposed knowledge and conflicts (section 11) | `Proposal`, `SQLiteProposalStore`, `find_conflicts`, `Delegations`, `DelegationRecord`, `Authority`, `DelegatedResult`, `SQLiteDelegationStore`, `AgentRegistry`, `TaskQueue`, `AgentConfig`, `TaskRecord`, `Claim`, `RunRecord`, `SQLiteAgentStore`, `ScheduleStore`, `ScheduleSpec`, `ScheduleRecord`, `SQLiteScheduleStore`, `TriggerStore`, `TriggerRecord`, `SQLiteTriggerStore`, `RunLog`, `EventRow`, `StoredEvent`, `stored_data`, `SQLiteRunLog`, `AuditLog`, `AuditEntry`, `AuditRecord`, `PolicyStore`, `SQLiteSecurityStore`, `SessionStore`, `Scope`, `SessionRecord`, `StoredMessage`, `SQLiteSessionStore`, `KnowledgeStore`, `DocumentRecord`, `SQLiteKnowledgeStore`, `chunk_text`, `KnowledgeRetriever`, `RetrievedChunk`, `Embedder` |
 | `agents/` | Agents (initial) | What one agent can do with another: the `delegate` tool, built for one claimed task (section 11). Imports `memory`, `tools` and `core`, and only `cli` imports it | `delegate_tool`, `DelegateArguments`, `DelegationRefused` |
-| `forge/` | Forge (initial) | Engineering assignments (section 12, ADR-0022). `checkout.py` reads which commit a registered checkout is at, from plain files under `.git`, and never runs git. Since slice 2: `files.py` (one file of a checkout, opened without following a link), `tools.py` (the four file tools, built only by `cli/forge_run.py` for one claimed task of one assignment, and only where `VANTHOR_FORGE_RUNS` is set: **off by default**, decision 7 is open), `diff.py` (a unified diff with `difflib`), `changeset.py` (the rows beside the checkout as it is). Since 2026-12-11: `coder_process.py`, the **second process exception** (ADR-0026): it runs the Claude Code CLI headless in a copy of the checkout (below a private directory beside the data directory) for the coder's stage of an agent whose provider word is `claude_code`, sandbox only, and hands back which files differ, and whether anything changed in the real checkout meanwhile (a tripwire: then nothing is taken); only `cli/forge_run.py` calls it, and what it found is written through `record_write` like any `repo_write`. The types, the path rules and the store are in `memory/` (`forge.py`, `sqlite_forge.py`), the commands in `cli/forge.py`. Imports `memory`, `tools` and `core`, and only `cli` imports it | `read_checked_out`, `checkout_root`, `file_tools`, `read_file`, `write_file`, `file_diff`, `patch`, `assemble` |
+| `forge/` | Forge (initial) | Engineering assignments (section 12, ADR-0022). `checkout.py` reads which commit a registered checkout is at, from plain files under `.git`, and never runs git. Since slice 2: `files.py` (one file of a checkout, opened without following a link), `tools.py` (the four file tools, built only by `cli/forge_run.py` for one claimed task of one assignment, and only where `VANTHOR_FORGE_RUNS` is set: **off by default**, decision 7 is open), `diff.py` (a unified diff with `difflib`), `changeset.py` (the rows beside the checkout as it is). From 2026-12-11 to 2026-12-15 there was also `coder_process.py`, a second process exception that ran the Claude Code CLI as the coder (ADR-0026). It was switched off by ADR-0030, because nothing confined the process, and then removed: `cli/forge_run.py` still recognizes the provider word `claude_code` and refuses every task of such an agent. The types, the path rules and the store are in `memory/` (`forge.py`, `sqlite_forge.py`), the commands in `cli/forge.py`. Imports `memory`, `tools` and `core`, and only `cli` imports it | `read_checked_out`, `checkout_root`, `file_tools`, `read_file`, `write_file`, `file_diff`, `patch`, `assemble` |
 | `runtime/` | Core | Execution lifecycle, explicit state machine, bounded loop, limits, cancellation | `AgentRuntime`, `Execution`, `ExecutionState`, `ExecutionLimits`, `CancellationToken` |
 | `observability/` | Sentinel / Command | Structured events and pluggable sinks | `Event`, `EventType`, `EventBus`, `ConsoleSink`, `JsonlSink`, `MemorySink` |
 | `config/` | — | Validated settings from `VANTHOR_*` environment variables | `Settings` |
@@ -95,7 +95,9 @@ Key design choices:
 - **Bounded by construction.** `max_iterations`, `max_tool_calls`, `max_total_tokens` and a
   wall-clock `timeout_seconds` (via `asyncio.timeout`) together guarantee termination. Per-tool
   timeouts sit inside the global one. `max_cost` is an optional money-denominated bound on top
-  (section 4.2).
+  (section 4.2). A synchronous tool runs in a thread that a timeout or a stop can't end, so
+  a tool that changes something is a coroutine that passes its cancellation on to its
+  blocking work through `off_loop()` (ADR-0005, amendment of 2026-12-16).
 - **Explicit state machine.** Legal transitions live in one table (`runtime/state.py`). An illegal
   transition raises, and every transition emits an event (ADR-0006).
 - **Validation before authorization.** Arguments are parsed into the tool's Pydantic model before
@@ -325,8 +327,8 @@ variable read.
   emits can change policy, limits or exposed tools during a run. Retrieved project knowledge is
   the same kind of data: it reaches the model as a delimited reference message and reaches nothing
   else (section 8). `tests/security/` enforces these invariants, plus "no
-  eval/exec/pickle in src, and subprocess in exactly two files" (the plugin host, ADR-0019, and
-  Forge's Claude Code coder bridge, ADR-0026).
+  eval/exec/pickle in src, and subprocess in exactly one file" (the plugin host, ADR-0019. A
+  second, Forge's Claude Code coder bridge of ADR-0026, was removed on 2026-12-15, ADR-0030).
 
 ## 6. Observability
 
@@ -334,6 +336,19 @@ Each execution emits a strictly ordered `Event` stream (`sequence` 0..n, UTC tim
 execution ID). Rendering is a sink concern. `ConsoleSink` prints the tagged lines you see in the
 CLI, `JsonlSink` writes an audit log, and `MemorySink` drives tests. A failing sink can never break
 an execution. Later sinks will write to the database and feed Mission Control.
+
+**A sink's failure is swallowed, and it is not silent** (Phase 1, B08). `EventBus` counts each
+event a sink did not get, per sink, with the reason of the first, and `undelivered()` says so
+after the run. The two commands that write events outside the database report it. `vanthor run`
+prints a `warning:` on standard error and puts `events_undelivered` in its `--json` summary, and
+**keeps the run's exit code**: a completed run still exits 0, because an exit code that made a
+wrapper try again would run the tools a second time for a missing log line. `agents run-due` and
+`agents work` add a problem to their summary (exit code 1, as for a stored log they could not
+write) and an `events_undelivered` count to the task's entry. The task is recorded as it ended
+and is not due again. Both commands **refuse to start** with an `--events-file` that can't be
+opened for appending (a directory, a path below a file, no permission): exit code 2, before a
+model is asked or a task is claimed. Not covered: `vanthor chat`, whose only sink is the
+terminal a person is looking at.
 
 `model.delta` carries a piece of streamed text and only appears when streaming is on (section
 4.3). `ConsoleSink` ignores it unless asked to show live text, and strips control characters when
@@ -485,9 +500,12 @@ vanthor run                    (cli/security.py, before the model is called)
   `sys.meta_path` that serves the package and its submodules from the snapshot. Python's own
   file finder, which trusts `__pycache__`, never sees an approved plugin. Links, pipes and
   devices inside a package are refused before anything is opened.
-- **A plugin's code runs in a host process** (ADR-0019, below). With
+- **Plugin execution requires a foreground terminal** (ADR-0030). Both
+  standard input and standard error must be terminals. Only `run`, `chat`
+  and `tools` can load approved plugins. The default uses a host process
+  (ADR-0019, below). With
   `VANTHOR_PLUGIN_ISOLATION=in_process` it runs inside VANTHOR instead, for debugging.
-- **In-process plugins are trusted code.** Nothing above confines what an imported package does.
+- **Both plugin modes require trusted code.** Nothing above confines what an imported package does.
   The guarantees are about the model: a plugin's tool exists only in a workspace that enabled
   the plugin, and every call goes through validation, policy, approval, limits and the audit
   log. Process isolation is a founder decision in ADR-0018.
@@ -550,8 +568,8 @@ vanthor run                    (cli/security.py, before the model is called)
 - **The runtime does not know.** It is handed a registry of `Tool` objects. A hosted plugin's
   tools are proxies whose handler writes the call to the child's pipe. Policy, approval, audit,
   limits and redaction are the same code paths as for a built-in.
-- **`plugins/host_process.py` is one of the two files in `src/` that may start a process**
-  (the other is `forge/coder_process.py`, section 12 and ADR-0026). One
+- **`plugins/host_process.py` is the only file in `src/` that may start a process**
+  (the second, `forge/coder_process.py` of ADR-0026, was removed on 2026-12-15). One
   `Popen`, an argument list of constants, no shell. `tests/security/test_security_invariants.py`
   pins the exception.
 - **Length-prefixed JSON, both ways.** Four bytes of length, then one JSON object. Every frame
@@ -661,8 +679,9 @@ vanthor agents run-due         (cli/worker.py: started by cron, Task Scheduler o
   document. An ID is never reused and there is no delete.
 - **Background means a later process.** Nothing stays up. `run-due` runs the due tasks one
   after the other and exits, and the operating system's scheduler is what starts it. It opens
-  no listener and starts no process (plugin hosts aside, as in every run, and the Claude Code
-  CLI for a coder's stage of a `claude_code` agent: ADR-0026).
+  no listener and starts no process at all. ADR-0030 also excludes
+  in-process plugins from the worker. Only foreground `tools`, `run` and `chat`
+  with interactive input and error streams may register trusted plugin tools.
 - **A claim, a lease and a token.** A task is claimed in one write transaction, so two workers
   can't both get it. The claim has an end time that a living worker keeps moving and a random
   token that every later write names. A worker that died stops moving it, and the next start
@@ -1206,19 +1225,24 @@ anything outside `cli/` and `memory/`.
 
 ## 13. Deliberately not built yet
 
-More hosted providers (Bedrock is ADR-0023, on its own branch), extended thinking, prompt caching and image input for the Anthropic
+What *is* built, with dated evidence and the owner of each gap, is in the
+[capability matrix](docs/development/capability-matrix.md). This list was checked against the
+code on 2026-12-16 (Phase 1, B12): Bedrock, the assistant's summaries, audit export, per-agent
+budgets and the retention of tasks and their events had been built and were still listed here.
+
+More hosted providers (Anthropic, Bedrock and OpenAI-compatible endpoints exist), extended thinking, prompt caching and image input for the Anthropic
 adapter (ADR-0014 section 7), retry backoff, an async HTTP client for Ollama streaming, a PostgreSQL store for sessions and knowledge, a vector index (retrieval scans every stored vector), ingestion of PDF, HTML or code, retrieval that uses the conversation as well as the objective, a knowledge tool the model can call, summarizing or
-compacting old history, session and knowledge retention and encryption at rest,
+compacting the history of a plain run (the assistant summarizes the older turns of `vanthor chat`: ADR-0024), session and knowledge retention and encryption at rest,
 an HTTP API, sandboxed code execution, spending limits
 per user across workspaces, routing with health memory. From the v0.4 plan
 (ADR-0018, ADR-0019): a file and network sandbox for the plugin host, resource limits for it, ending a plugin's process tree on Windows, a secret store other than environment variables
 (keyring), authentication, killing a built-in tool that is running, plugin event handlers and integrations, policy rules per agent or
-per argument, and audit export and anchoring. From the v0.5 plan (ADR-0020): schedules in
+per argument, and anchoring the audit log outside the machine that writes it (`vanthor audit export` exists). From the v0.5 plan (ADR-0020): schedules in
 local time or with cron syntax, an end date or a maximum number of firings for a schedule,
-passing a task's result to the task a trigger queues, a rate limit for triggers, retention
-of stored events, per-agent budgets and policy
-rules, an agent's own memory across tasks, an approval inbox for calls that need a person,
-task retention, and a check of stored agents against the audit log. From the v0.6 plan
+passing a task's result to the task a trigger queues, a rate limit for triggers, per-agent policy
+rules, an agent's own memory across tasks, an approval that waits for a person across runs
+(`vanthor inbox` shows what waits and decides nothing), and a check of stored agents against
+the audit log. From the v0.6 plan
 (ADR-0021): a share of the budget per child or a cost limit per tree, cancelling the
 children of a parent that failed, stopping a child that is running when its parent stops
 waiting, checking the final answer of the task a person queued, a verifier with tools, a

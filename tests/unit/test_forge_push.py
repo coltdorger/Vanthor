@@ -19,6 +19,7 @@ from tests.forge_helpers import (
     Ticking,
     approved_assignment,
     before_review,
+    historical_stages,
 )
 from tests.unit.test_forge_review import (
     checkout,  # noqa: F401 - a fixture
@@ -55,6 +56,7 @@ from vanthor.memory.forge import (
 from vanthor.memory.sqlite import LATEST_VERSION, MIGRATIONS
 from vanthor.memory.sqlite_agents import PUSH_VERSION, READABLE_VERSIONS
 from vanthor.memory.sqlite_forge import ForgeRefused, SQLiteForgeStore
+from vanthor.memory.sqlite_members import put_member, set_four_eyes
 from vanthor.security.secrets import HARNESS_TOKEN_VARIABLE, harness_tokens, reserved_variable
 
 OWNER, NAME, VARIABLE = "octo-founder", "vanthor-forge-sandbox", "VANTHOR_SANDBOX_TOKEN"
@@ -221,7 +223,7 @@ def test_the_broker_removes_every_variable_of_that_shape_and_hands_it_to_no_plug
 
 # ================================================================ migration 19
 def test_migration_19_adds_two_tables_and_has_no_place_for_a_token():
-    assert LATEST_VERSION == 24 and PUSH_VERSION == 19 and {18, 19} <= READABLE_VERSIONS
+    assert LATEST_VERSION == 26 and PUSH_VERSION == 19 and {18, 19} <= READABLE_VERSIONS
     migration = MIGRATIONS[18]
     statements = [" ".join(s.split()) for s in migration.statements]
     assert migration.version == 19 and statements[-1] == "PRAGMA user_version = 19"
@@ -247,10 +249,7 @@ def test_a_look_at_a_version_18_database_finds_no_link_and_no_push(db, checkout,
     """Section 20.9: migration 19 adds two tables and changes none. A
     version 18 database is read as it is, and a look never brings it up
     to date."""
-    with monkeypatch.context() as patch_:
-        patch_.setattr("vanthor.memory.sqlite.MIGRATIONS", MIGRATIONS[:18])
-        patch_.setattr("vanthor.memory.sqlite.LATEST_VERSION", 18)
-        patch_.setattr("vanthor.memory.sqlite_agents.LATEST_VERSION", 18)
+    with historical_stages(db, monkeypatch, 18):
         _store, assignment = approved_assignment(db, checkout, working=False, start=True)
     assert raw(db, "PRAGMA user_version") == [(18,)]
     schema = raw(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name")
@@ -585,6 +584,47 @@ def test_a_push_is_not_started_for_ever(db, checkout):  # noqa: F811
 
 
 # ================================================================ what the intent refuses
+def test_pending_batch_blocks_even_a_ready_push(db, checkout):  # noqa: F811
+    store, assignment_id = ready(db, checkout)
+    raw(
+        db,
+        "UPDATE forge_write_intents SET batch_id = 'bad', writes = '[' WHERE assignment_id = ?",
+        assignment_id,
+    )
+    assert refused(store, assignment_id).reason == "invalid"
+    assert store.get_push(FORGE_SCOPE, assignment_id) is None
+    assert not store.reconcile(
+        FORGE_SCOPE,
+        assignment_id,
+        checkout=str(checkout),
+        read=lambda _: pytest.fail("a corrupt intent must not reach the filesystem"),
+    )
+
+
+def test_four_eyes_is_answered_before_the_state_of_the_batch(db, checkout):  # noqa: F811
+    """Who may, then what state it is in. An account the four-eyes rule
+    turns away is told that, whether a write of the assignment was
+    interrupted or not (R12 of the Phase 1 review): the refusal names the
+    rule and says nothing of the batch. Another account is told of the
+    batch."""
+    store, assignment_id = ready(db, checkout)
+    put_member(db, FORGE_SCOPE, "test", "owner", actor=FORGE_ACTOR, confirmation="x")
+    put_member(db, FORGE_SCOPE, "other", "owner", actor=FORGE_ACTOR, confirmation="x")
+    set_four_eyes(db, FORGE_SCOPE, True, actor=FORGE_ACTOR, confirmation="x")
+    assert store.get_assignment(FORGE_SCOPE, assignment_id).created_by == FORGE_ACTOR
+    raw(
+        db,
+        "UPDATE forge_write_intents SET batch_id = 'bad', writes = '[' WHERE assignment_id = ?",
+        assignment_id,
+    )
+    held = refused(store, assignment_id)
+    assert held.reason == "four_eyes"
+    assert "four-eyes rule" in str(held) and "batch" not in str(held)
+    other = refused(store, assignment_id, actor="os:other")
+    assert other.reason == "invalid" and "Forge write batch" in str(other)
+    assert store.get_push(FORGE_SCOPE, assignment_id) is None
+
+
 def test_only_a_ready_assignment_is_pushed(db, checkout):  # noqa: F811
     store, working = approved_assignment(db, checkout)
     mark(store)
