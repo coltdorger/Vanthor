@@ -1,5 +1,5 @@
-"""An agent that names the Claude Code CLI (``--provider claude_code``) is
-recognized and never run.
+"""An agent that names the Claude Code CLI (provider word ``claude_code``)
+is recognized and never run, and no command stores the word any more.
 
 ADR-0026 let such an agent be Forge's coder: one process of the CLI, in a
 copy of the checkout. ADR-0030 switched that off because nothing confined
@@ -7,6 +7,10 @@ the process, and the bridge was then removed (its amendment of
 2026-12-15). What is left, and what these tests hold on to:
 
 * What a person stored with the word stays readable and is shown.
+* `agents create` and `agents update` refuse the word (since 2026-12-21).
+  The agents of these tests are therefore made as an earlier version
+  left them: created by the command, then given the word by the store
+  (``names_the_cli``).
 * Every task of such an agent is refused for good, with a name for why,
   before a model is asked and before a file of the checkout is written.
 * It never falls back to a model, not even to one the worker was given.
@@ -20,6 +24,7 @@ ever skipped, that model would be asked, and the test would see it.
 from __future__ import annotations
 
 import importlib
+import os
 import sys
 from pathlib import Path
 
@@ -43,20 +48,39 @@ from tests.integration.test_cli_forge_run import (  # noqa: F401 - fixtures
     shown,
     status,
 )
-from vanthor.cli.main import EXIT_OK
+from vanthor.cli.main import EXIT_OK, EXIT_USAGE
 from vanthor.config.settings import Settings
+from vanthor.memory import Scope
+from vanthor.memory.sqlite_agents import SQLiteAgentStore
 
 MODEL = "claude-sonnet-4-5"
+SCOPE = Scope(user_id="local", workspace_id="personal")
 
 
-def team(model: str | None = MODEL, coder_provider: str = "claude_code") -> None:
+def names_the_cli(agent: str) -> None:
+    """Give a stored agent the provider word ``claude_code``, as
+    ``agents create --provider claude_code`` did until 2026-12-21. The
+    command refuses the word now, so an agent of that time is made the way
+    its row was: by the store, the layer under the command."""
+    store = SQLiteAgentStore(Path(os.environ["VANTHOR_DB_PATH"]))
+    stored = store.get_agent(SCOPE, agent)
+    assert stored is not None
+    store.update_agent(
+        SCOPE,
+        agent,
+        expected_revision=stored.revision,
+        config=stored.config.model_copy(update={"provider": "claude_code"}),
+        actor="os:test",
+        confirmation="preapproved",
+    )
+
+
+def team(model: str | None = MODEL) -> None:
     for tool in ("repo_list", "repo_read", "repo_search"):
         ok("policy", "allow", tool, "--yes")
     ok("agents", "create", "planner", "--yes", "--tool", "repo_list", "--tool", "repo_read")
-    ok(
-        "agents", "create", "coder", "--yes", "--provider", coder_provider,
-        *(("--model", model) if model else ()),
-    )  # fmt: skip
+    ok("agents", "create", "coder", "--yes", *(("--model", model) if model else ()))
+    names_the_cli("coder")
     ok("agents", "create", "reviewer", "--yes")
 
 
@@ -144,7 +168,8 @@ def test_on_a_repository_that_is_not_the_sandbox_no_gate_opens_for_it(
 # ================================================================ every other task
 def test_an_agent_that_names_the_cli_runs_no_ordinary_task(db, monkeypatch):  # noqa: F811
     models = Models(monkeypatch, coder=PLANNER_SCRIPT)
-    ok("agents", "create", "coder", "--yes", "--provider", "claude_code", "--model", MODEL)
+    ok("agents", "create", "coder", "--yes", "--model", MODEL)
+    names_the_cli("coder")
     queued = shown("agents", "enqueue", "coder", "What is 2 + 2?")
     _code, summary, _err = run_due()
     (task,) = summary["tasks"]
@@ -164,8 +189,9 @@ def test_a_planner_that_names_the_cli_is_not_run(
     models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=PLANNER_SCRIPT)
     for tool in ("repo_list", "repo_read", "repo_search"):
         ok("policy", "allow", tool, "--yes")
-    ok("agents", "create", "planner", "--yes", "--provider", "claude_code", "--model", MODEL)
-    ok("agents", "create", "coder", "--yes", "--provider", "claude_code", "--model", MODEL)
+    for agent in ("planner", "coder"):
+        ok("agents", "create", agent, "--yes", "--model", MODEL)
+        names_the_cli(agent)
     ok("agents", "create", "reviewer", "--yes")
     register(checkout)
     assignment = draft(tmp_path)
@@ -181,6 +207,43 @@ def test_the_word_is_no_provider_of_a_run(db, monkeypatch):  # noqa: F811
     code, _out, err = cli("run", "What is 2 + 2?")
     assert code != EXIT_OK and "'claude_code' is not a model provider" in err
     assert "never starts" in err
+
+
+# ================================================================ no new agent with the word
+def test_no_agent_is_created_or_changed_to_name_the_cli(db, capsys):  # noqa: F811
+    """The word could still be typed at `agents create` and `agents update`
+    after the bridge was removed: the command stored it and printed the
+    agent like any other, and every task of that agent was then refused.
+    A person learns it where it is typed (a parser's own refusal, exit
+    code 2, like a name that is no provider). Nothing is stored."""
+    with pytest.raises(SystemExit) as stopped:
+        cli("agents", "create", "coder", "--yes", "--provider", "claude_code")
+    assert stopped.value.code == EXIT_USAGE
+    said = " ".join(capsys.readouterr().err.split())
+    assert "argument --provider: 'claude_code' is not a model provider" in said
+    assert "never starts" in said and "ADR-0030" in said
+    assert shown("agents", "list")["agents"] == []
+
+    ok("agents", "create", "coder", "--yes", "--provider", "mock", "--model", MODEL)
+    before = shown("agents", "show", "coder")
+    with pytest.raises(SystemExit) as stopped:
+        cli("agents", "update", "coder", "--yes", "--provider", "claude_code")
+    assert stopped.value.code == EXIT_USAGE
+    assert "never starts" in " ".join(capsys.readouterr().err.split())
+    assert shown("agents", "show", "coder") == before
+
+
+def test_an_agent_stored_with_the_word_is_shown_and_can_be_given_a_model(db):  # noqa: F811
+    """What an earlier version stored is not lost and not stuck: it is
+    shown with its word, every other change of it is made, and naming a
+    model provider makes it an ordinary agent again."""
+    ok("agents", "create", "coder", "--yes", "--model", MODEL)
+    names_the_cli("coder")
+    assert shown("agents", "show", "coder")["config"]["provider"] == "claude_code"
+    ok("agents", "update", "coder", "--yes", "--description", "the coder")
+    assert shown("agents", "show", "coder")["config"]["provider"] == "claude_code"
+    ok("agents", "update", "coder", "--yes", "--provider", "mock")
+    assert shown("agents", "show", "coder")["config"]["provider"] == "mock"
 
 
 # ================================================================ what is gone

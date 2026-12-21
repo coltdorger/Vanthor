@@ -36,6 +36,11 @@ All notable changes to VANTHOR are documented here. The format follows
   a credential this machine knows, as `agents enqueue` refuses an
   objective. Until now the text was stored, printed by `assign show`,
   approved, and refused only when the worker took the stage's task.
+- **No new agent names the Claude Code CLI.** `agents create` and
+  `agents update` refuse `--provider claude_code` where it is typed. They
+  used to store it and print the agent like any other, and every task of
+  that agent then failed. An agent that has the word from before is still
+  shown, and `agents update NAME --provider ...` gives it a model.
 
 ### Changed (Phase 1, B10 part B): a tool call that ended without an answer is not repeated without a person
 

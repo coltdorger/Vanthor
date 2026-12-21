@@ -152,3 +152,15 @@ first, and gets its own ADR.
 then see it refused (the gate's sheet does warn). Refusing the word when an
 agent is created or a repository is registered would be kinder. It is left
 for B12, because it changes two commands that Phase 1 has not touched.
+
+*(Added 2026-12-21.)* Half of that edge is closed: `agents create` and
+`agents update` refuse the word where it is typed (`model_provider_name`
+in `gateway/factory.py`), with the sentence a run of such an agent gets.
+Nothing is stored. What "kept, on purpose" lists is unchanged: the word is
+still a provider's name to everything that reads, so an agent that has it
+from before is shown, can be changed in every other way, and becomes an
+ordinary agent when it is given a model provider. The other half stays: a
+repository can still be registered with such an agent in a role, and the
+gates refuse it as before. Closing that too would leave no way to reach
+those gates through the commands, and they are the ones that matter if a
+row is ever wrong.
