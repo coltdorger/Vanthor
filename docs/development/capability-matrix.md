@@ -75,9 +75,8 @@ again since the review.
 
 | Finding | What | Owner |
 | --- | --- | --- |
-| R10 | A write of several files does not check every file before it publishes the first. That path has had no caller since the coder bridge was removed | Forge. Approved, next |
-| S7 | The database's write lock is held while a file is written | Forge. Accepted for now: it is what makes B05 and B11 simple |
-| Smaller | `forge assign` does not check for the credential it will need. An agent can still be created with the provider word `claude_code`. A tool that is missing for a reason other than an unloaded plugin does not fail the task as `tool_unavailable` | Forge and agents. Approved, after R9, R10 and S7 |
+| S7 | The database's write lock is held while a file is written | Forge. Approved, next. Was accepted until now: it is what makes B05 and B11 simple |
+| Smaller | `forge assign` does not check for the credential it will need. An agent can still be created with the provider word `claude_code`. A tool that is missing for a reason other than an unloaded plugin does not fail the task as `tool_unavailable` | Forge and agents. Approved, after S7 |
 
 ## What changed since the baseline
 

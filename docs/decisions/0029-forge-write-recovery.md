@@ -174,3 +174,28 @@ completed, and `repo_read` shows which it was.
 What is unchanged: a process that dies inside the publish step leaves the
 intent, and recovery deals with it as before.
 
+## Amendment, 2026-12-21 (review finding R10): a batch is one file
+
+The decision above says "a coder import puts every admitted file in one
+batch". The coder import was removed with the Claude Code bridge (ADR-0030,
+R7). The store kept its half: `record_write` took a list of further files
+and published them in turn. Nothing called it, in the source or in a test.
+
+It was also wrong. It checked each file's preconditions only when that
+file's turn came, so a batch of two whose second file had changed on disk
+published the first and then refused: one new file in the checkout, both
+paths listed `partial`, and a person to sort it out. A write of several
+files has to check every file before it changes any.
+
+The path is removed, not repaired. A repair would be code for a caller that
+does not exist, checked by no real use, and what it must check depends on
+that caller (the coder returns only with an approved confinement design,
+ADR-0030). So:
+
+- `record_write` takes one file. A stored intent is still a list, of one.
+- Reading is unchanged. A database may still hold a batch of several files
+  from an interrupted import, and `reconcile`, `forge changes` and
+  `--abandon` treat it as before. A test stores such a batch and resolves it.
+- Whoever brings back a write of several files adds the publish path with
+  it, and its first rule is: every precondition of every file is checked
+  before the first byte changes.

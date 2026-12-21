@@ -3827,17 +3827,21 @@ class SQLiteForgeStore:
         *,
         apply: Callable[[], None],
         read: Callable[[str], bytes | None],
-        remaining: Sequence[tuple[PendingWrite, Callable[[], None]]] = (),
     ) -> WriteAnswer:
         """Persist one complete intent, then publish under a second write lock.
 
         Recheck authority and bounds under both locks. The batch identifier
         fences a writer if reconciliation ran between the transactions.
         Only the final commit removes the intent alongside the rows and audit.
+
+        One write is one file. The intent is stored as a list of one, the
+        form recovery reads: a database may hold a batch of several files
+        from the coder import that was removed, and ``reconcile`` still
+        resolves it. Nothing publishes several any more (review finding
+        R10): that path wrote each file before it looked at the next.
         """
         key = (scope.user_id, scope.workspace_id, assignment_id)
-        batch = ((write, apply), *remaining)
-        writes = [item for item, _ in batch]
+        writes = [write]
         batch_id = uuid.uuid4().hex
 
         def refuse(connection: Connection, exc: FileRefused, *, partial: bool) -> WriteAnswer:
@@ -3893,18 +3897,16 @@ class SQLiteForgeStore:
             try:
                 with self._database.step(connection):
                     now = self._clock()
-                    for item in writes:
-                        answer = self._write(connection, scope, assignment_id, item, now)
-                    for index, (_, publish) in enumerate(batch):
-                        attempted = True
-                        try:
-                            publish()
-                        except FileRefused as exc:
-                            # Descriptor preconditions fail before mutation,
-                            # and so does a write whose run had left.
-                            if index == 0 and exc.reason in {"hash_mismatch", "link", "abandoned"}:
-                                attempted = False
-                            raise
+                    answer = self._write(connection, scope, assignment_id, write, now)
+                    attempted = True
+                    try:
+                        apply()
+                    except FileRefused as exc:
+                        # Descriptor preconditions fail before mutation,
+                        # and so does a write whose run had left.
+                        if exc.reason in {"hash_mismatch", "link", "abandoned"}:
+                            attempted = False
+                        raise
                     if not all(_matches(item, read(item.path)) for item in writes):
                         raise FileRefused("write_failed", _PARTIAL)
                     connection.execute(_SQL_END_INTENT, key)

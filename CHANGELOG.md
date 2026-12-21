@@ -19,6 +19,11 @@ All notable changes to VANTHOR are documented here. The format follows
   stored. The instructions are now built from the turn's tools, and say in
   one sentence what is not available. With both tools they are word for
   word what they were.
+- **R10. A Forge write is one file.** The store could still publish a
+  batch of several files, a path left from the coder import that was
+  removed. It had no caller, and it wrote the first file before it looked
+  at the second. The path is removed. A batch of several files that an
+  older version left in a database is still reconciled.
 
 ### Changed (Phase 1, B10 part B): a tool call that ended without an answer is not repeated without a person
 

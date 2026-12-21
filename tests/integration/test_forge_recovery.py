@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+import json
 import sqlite3
 import subprocess
 import sys
@@ -265,3 +267,87 @@ def test_a_writer_that_was_superseded_is_told_that_nothing_was_written(tmp_path,
     else:
         # The other writer's batch is not this writer's to end.
         assert left == [("other",)]
+
+
+def test_a_write_is_one_file_and_no_batch_of_several_can_be_published(tmp_path):
+    """R10 of the Phase 1 review. The store could publish several files
+    under one intent (``remaining``), a path the coder bridge used and
+    nothing has called since the bridge was removed. It published each file
+    before it looked at the next: a second file that turned out not to be
+    what the caller was shown left the first one written and the batch
+    partial. The path is gone. A stored batch of several files is still
+    read and reconciled (a database may hold one)."""
+    root = make_checkout((tmp_path / "repo").resolve())
+    db = tmp_path / "data" / "vanthor.db"
+    store, assignment = approved_assignment(db, root)
+    calls = Calls(store, assignment)
+
+    def pending(path: str, text: str) -> PendingWrite:
+        return PendingWrite(
+            checkout=str(root),
+            path=path,
+            before_sha256=ABSENT,
+            before_text=None,
+            after_sha256=content_hash(text),
+            after_bytes=len(text),
+            task_id=calls.task_id,
+            execution_id="exec-1",
+            lease_token=lease_of(db, calls.task_id),
+        )
+
+    def first() -> None:
+        (root / "src").mkdir(exist_ok=True)
+        (root / "src" / "a.py").write_bytes(b"a = 1")
+
+    def second() -> None:
+        # What the check of the second file says when the file is not what
+        # the caller was shown. Found only after the first was published.
+        raise files.FileRefused("hash_mismatch", "src/b.py is not what was shown")
+
+    assert "remaining" not in inspect.signature(store.record_write).parameters
+    with pytest.raises(TypeError, match="remaining"):
+        store.record_write(  # type: ignore[call-arg]
+            FORGE_SCOPE,
+            assignment.id,
+            pending("src/a.py", "a = 1"),
+            apply=first,
+            read=lambda name: files.read_file(root, name),
+            remaining=[(pending("src/b.py", "b = 2"), second)],
+        )
+    # Nothing was begun: no file, no row, no intent to reconcile.
+    assert not (root / "src" / "a.py").exists()
+    assert store.list_changes(FORGE_SCOPE, assignment.id) == ()
+
+    # A batch of several files that a database already holds is still
+    # resolved by reconcile: untouched files, so it is discarded.
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute(
+            "INSERT INTO forge_write_intents "
+            "(user_id, workspace_id, assignment_id, batch_id, writes) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(user_id, workspace_id, assignment_id) "
+            "DO UPDATE SET batch_id = excluded.batch_id, writes = excluded.writes",
+            (
+                FORGE_SCOPE.user_id,
+                FORGE_SCOPE.workspace_id,
+                assignment.id,
+                "old",
+                json.dumps(
+                    [
+                        pending(path, text).model_dump(mode="json")
+                        for path, text in (("src/a.py", "a = 1"), ("src/b.py", "b = 2"))
+                    ]
+                ),
+            ),
+        )
+    held = store.list_changes(FORGE_SCOPE, assignment.id)
+    assert [(row.id, row.status) for row in held] == [
+        ("src/a.py", "partial"),
+        ("src/b.py", "partial"),
+    ]
+    assert store.reconcile(
+        FORGE_SCOPE,
+        assignment.id,
+        checkout=str(root),
+        read=lambda name: files.read_file(root, name),
+    )
+    assert store.list_changes(FORGE_SCOPE, assignment.id) == ()
