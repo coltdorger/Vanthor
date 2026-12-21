@@ -1,6 +1,6 @@
 # Capability matrix — what VANTHOR does today
 
-**Current as of 2026-12-21 · branch `claude/project-thread-m0n6fc` (Phase 1 repairs; B10 part B is the newest)**
+**Current as of 2026-12-21 · branch `claude/project-thread-m0n6fc` (Phase 1 repairs; the small review findings are the newest)**
 
 This is the one place that says what is shipped. The
 [Phase 0 baseline](phase-0-baseline.md#2-capability-inventory) is the same
@@ -67,17 +67,18 @@ real account or real money.** Where that exists, it is listed as "Reported".
 
 ## Known defects that are not in a row
 
-Found by the review of 2026-12-15 at `e74b477`, rated P3, and not repaired
-in Phase 1. They were outside what the founder approved for it. The code
-they are in has not changed since, and they have not been checked again.
+Found by the review of 2026-12-15 at `e74b477`, rated P3, and outside what
+the founder first approved for Phase 1. On 2026-12-21 the founder approved
+repairing them before Phase 2, one at a time. A row leaves this table with
+the commit that repairs it. The rows that are left have not been checked
+again since the review.
 
 | Finding | What | Owner |
 | --- | --- | --- |
-| R8 | A Forge writer that was superseded is told its batch is partial when nothing was written | Forge. Founder decides whether before Phase 2 |
-| R9 | With tools off, the chat prompt still describes `remember` and `hand_off` | Assistant. Same |
+| R9 | With tools off, the chat prompt still describes `remember` and `hand_off` | Assistant. Approved, next |
 | R10 | A write of several files does not check every file before it publishes the first. That path has had no caller since the coder bridge was removed | Forge. Remove the path or fix it (F2) |
 | S7 | The database's write lock is held while a file is written | Forge. Accepted for now: it is what makes B05 and B11 simple |
-| Smaller | `forge assign` does not check for the credential it will need. An agent can still be created with the provider word `claude_code`. A tool that is missing for a reason other than an unloaded plugin does not fail the task as `tool_unavailable` | Forge and agents. Founder decides whether before Phase 2 |
+| Smaller | `forge assign` does not check for the credential it will need. An agent can still be created with the provider word `claude_code`. A tool that is missing for a reason other than an unloaded plugin does not fail the task as `tool_unavailable` | Forge and agents. Approved, after R9, R10 and S7 |
 
 ## What changed since the baseline
 

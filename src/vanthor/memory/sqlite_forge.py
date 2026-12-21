@@ -530,6 +530,11 @@ _PARTIAL = (
     "partial or uncertain Forge write batch. Inspect the checkout, then run "
     "forge changes ID --reconcile. No files will be overwritten by recovery"
 )
+# A writer whose batch was resolved between its two transactions.
+_SUPERSEDED = (
+    "this write was superseded before it began: its change set was reconciled in "
+    "between. Read the file again before writing it"
+)
 _INTENT_VERSION = 26
 _SQL_INTENT = (
     "SELECT CAST(batch_id AS BLOB), CAST(writes AS BLOB) FROM forge_write_intents "
@@ -3876,7 +3881,14 @@ class SQLiteForgeStore:
         with self._database.transaction(write=True) as connection:
             row = connection.execute(_SQL_INTENT, key).fetchone()
             if not row or row[0] != batch_id.encode():
-                return refuse(connection, FileRefused("state", "write superseded"), partial=True)
+                # The batch this writer began was resolved in between (a
+                # reconcile found the checkout untouched and discarded it),
+                # and perhaps another began. This writer is fenced and has
+                # written nothing, so that is what it is told: "partial"
+                # would send it to look for damage that is not there
+                # (review finding R8). Whatever stands in the intent's
+                # place is not this writer's and is left as it is.
+                return refuse(connection, FileRefused("state", _SUPERSEDED), partial=False)
             attempted = False
             try:
                 with self._database.step(connection):

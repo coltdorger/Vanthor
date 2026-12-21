@@ -6,6 +6,13 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed (Phase 1 review, small findings)
+
+- **R8. A Forge writer that lost its turn is told so.** A write whose batch
+  was reconciled between its two transactions wrote nothing and was told
+  "partial or uncertain write batch, inspect the checkout". It is now told
+  that nothing was written and that the write was superseded.
+
 ### Changed (Phase 1, B10 part B): a tool call that ended without an answer is not repeated without a person
 
 - **In a run, the same tool is not run again on the model's word.** After a

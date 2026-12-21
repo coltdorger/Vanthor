@@ -17,6 +17,7 @@ from tests.forge_helpers import (
     approved_assignment,
     lease_of,
     make_checkout,
+    refused,
     to_working,
 )
 from vanthor.core.errors import StorageError
@@ -201,3 +202,66 @@ def test_recovery_does_not_need_the_sandbox_mark_a_person_cleared(tmp_path, publ
     assert not again.accepted and again.reason == "state"
     assert store.cancel(FORGE_SCOPE, assignment.id, actor=FORGE_ACTOR)
     assert SQLiteSecurityStore(db).verify(FORGE_SCOPE).ok
+
+
+@pytest.mark.parametrize("then", ["reconciled", "another batch began"])
+def test_a_writer_that_was_superseded_is_told_that_nothing_was_written(tmp_path, monkeypatch, then):
+    """R8 of the Phase 1 review. A write is two transactions: the intent,
+    then the file with its row. If the batch is reconciled in between (the
+    checkout is untouched, so the intent is discarded), the writer is
+    fenced and writes nothing. It used to be told "partial or uncertain
+    write batch, inspect the checkout", which is not true of a write that
+    never began: the model was sent to look for damage that is not there.
+    The same when another writer's batch stands where its own was."""
+    root = make_checkout((tmp_path / "repo").resolve())
+    db = tmp_path / "data" / "vanthor.db"
+    store, assignment = approved_assignment(db, root)
+    calls = Calls(store, assignment)
+
+    def read(name: str) -> bytes | None:
+        return files.read_file(root, name)
+
+    # Between the writer's two transactions, once.
+    transaction = store._database.transaction
+    writes = 0
+
+    def between(*, write: bool):
+        nonlocal writes
+        writes += write
+        if write and writes == 2:
+            monkeypatch.setattr(store._database, "transaction", transaction)
+            assert store.reconcile(
+                FORGE_SCOPE, assignment.id, checkout=str(root), read=read, actor="os:colt"
+            )
+            if then == "another batch began":
+                with closing(sqlite3.connect(db)) as connection, connection:
+                    connection.execute(
+                        "UPDATE forge_write_intents SET batch_id = 'other', writes = '[]'"
+                    )
+        return transaction(write=write)
+
+    monkeypatch.setattr(store._database, "transaction", between)
+    result = calls("repo_write", path="src/a.py", content="a = 1", expected_sha256=ABSENT)
+
+    assert writes == 2
+    message = refused(result)
+    assert message.startswith("nothing was written: ") and "superseded" in message
+    assert "partial" not in message and "Inspect the checkout" not in message
+    assert not (root / "src" / "a.py").exists()
+    assert [
+        row for row in store.list_changes(FORGE_SCOPE, assignment.id) if row.id != "unknown"
+    ] == []
+    refusals = SQLiteSecurityStore(db).list_records(
+        FORGE_SCOPE, limit=10, type_prefix="forge.refused"
+    )
+    assert [record.data["reason"] for record in refusals] == ["state"]
+    with closing(sqlite3.connect(db)) as connection:
+        left = connection.execute("SELECT batch_id FROM forge_write_intents").fetchall()
+    if then == "reconciled":
+        # No batch is open, so the same write goes through when asked again.
+        assert left in ([], [("",)])
+        again = calls("repo_write", path="src/a.py", content="a = 1", expected_sha256=ABSENT)
+        assert again["written"] is True and (root / "src" / "a.py").read_text() == "a = 1"
+    else:
+        # The other writer's batch is not this writer's to end.
+        assert left == [("other",)]

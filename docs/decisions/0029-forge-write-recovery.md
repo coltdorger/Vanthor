@@ -126,6 +126,13 @@ A writer that is between its two transactions when a batch is abandoned
 finds its batch identifier gone and publishes nothing, the same fence that
 protects it from a concurrent reconcile.
 
+*(Added 2026-12-21, review finding R8.)* A writer stopped by that fence is
+told that nothing was written and that its write was superseded. It used to
+get the "partial or uncertain write batch, inspect the checkout" answer,
+which is for a batch that may have touched files. A fenced writer touched
+none, and the batch that may now stand in its place belongs to another
+writer.
+
 ### Why not the alternatives
 
 - **Let cancel clear a pending batch.** One command fewer, but cancel
