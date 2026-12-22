@@ -153,6 +153,9 @@ src/vanthor/
                   members list with the one role check (`vanthor members`,
                   `cli/members.py`), and `vanthor report` (ADR-0024 section 9)
 tests/unit | integration | security | contract (every provider must pass tests/contract)
+tests/parity      what a `run` and a `chat` turn do, recorded, and held against the command line
+                  and an in-memory run (Phase 2, A1). A recording is changed only in the
+                  commit that changes the behavior on purpose, and the commit says why
 ```
 
 **Dependency direction** (imports flow downward only):

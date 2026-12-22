@@ -6,6 +6,14 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Added (Phase 2, A1)
+
+- **Recordings of what a turn does.** 38 cases of `vanthor run` and
+  `vanthor chat`, recorded from the real command and compared on every test
+  run, and the same cases through the runtime in memory. No behavior
+  changed. Phase 2 moves code out of the command line, and these say
+  whether a move changed anything.
+
 ### Fixed (Phase 1 review, small findings)
 
 - **R8. A Forge writer that lost its turn is told so.** A write whose batch

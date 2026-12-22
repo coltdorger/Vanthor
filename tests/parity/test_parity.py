@@ -1,0 +1,185 @@
+"""The recordings, held against the command line and against the in-memory run."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tests.parity.adapters import ask_cli, ask_in_memory
+from tests.parity.cases import CASES, CREDENTIAL
+from tests.parity.recorder import Normalizer, differences, written
+
+RECORDINGS = Path(__file__).parent / "recordings"
+# Set to 1 to write the recordings again from the command line. Every test
+# then fails, so a run that wrote cannot be taken for a run that checked.
+RECORD = "RECORD_PARITY"
+
+
+@pytest.fixture(autouse=True)
+def account(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LOGNAME", "tester")
+    for name in list(os.environ):
+        if name.startswith(("OPENAI_", "OLLAMA_", "ANTHROPIC_")):
+            monkeypatch.delenv(name)
+
+
+def _path(name: str) -> Path:
+    return RECORDINGS / f"{name}.json"
+
+
+def recorded(name: str) -> dict[str, Any]:
+    return json.loads(_path(name).read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("case", CASES, ids=str)
+def test_the_command_does_what_was_recorded(case, tmp_path, monkeypatch):
+    found = ask_cli(case, tmp_path, monkeypatch)
+    now = {"case": case.name, "about": case.about, **vars(found)}
+    if os.environ.get(RECORD) == "1":
+        with pytest.MonkeyPatch.context() as patch:
+            if case.refused_before_the_runtime:
+                memory = tmp_path / "in-memory"
+                memory.mkdir()
+                now["refused_before_the_runtime"] = case.refused_before_the_runtime
+                now["in_memory"] = ask_in_memory(case, memory, patch).behavior
+        _path(case.name).write_text(written(now) + "\n", encoding="utf-8", newline="\n")
+        pytest.fail(
+            f"recorded {_path(case.name).name}: read the difference, then run without {RECORD}"
+        )
+    was = recorded(case.name)
+    assert differences(now["behavior"], was["behavior"]) == []
+    assert differences(now["interface"], was["interface"]) == []
+
+
+@pytest.mark.parametrize("case", CASES, ids=str)
+def test_the_in_memory_run_does_the_same(case, tmp_path, monkeypatch):
+    was = recorded(case.name)
+    found = ask_in_memory(case, tmp_path, monkeypatch).behavior
+    expected = was["in_memory" if case.refused_before_the_runtime else "behavior"]
+    assert differences(found, expected) == []
+
+
+# ------------------------------------------- what the recordings must say
+# A recording can be written again by one command. These sentences can't:
+# they are the acceptance run of docs/specs/01, checked in every recording.
+def _ran(case_name: str) -> list[str]:
+    behavior = recorded(case_name)["behavior"]
+    return [ran["tool"] for turn in behavior["turns"] for ran in turn["tools_run"]]
+
+
+@pytest.mark.parametrize("command", ["run", "chat"])
+def test_the_question_is_answered_with_one_authorized_effect(command):
+    was = recorded(f"{command}-tool-success")
+    (turn,) = was["behavior"]["turns"]
+    assert turn["outcome"]["result"] == "The result is 425."
+    assert _ran(f"{command}-tool-success") == ["calculator"]
+    assert [entry["type"] for entry in was["behavior"]["stored"]["audit"]] == ["policy.allowed"]
+    assert turn["outcome"]["usage"]["model_calls"] == 2
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        case.name
+        for case in CASES
+        if case.name.endswith(
+            tuple(
+                [
+                    "denied",
+                    "declined",
+                    "tools-off",
+                    "stopped-before",
+                    "stopped-during",
+                    "output-truncated",
+                    "audit-fails",
+                    "credential-in-prompt",
+                    "unavailable",
+                ]
+            )
+        )
+    ],
+)
+def test_a_refusal_ran_no_tool(name):
+    assert _ran(name) == []
+
+
+@pytest.mark.parametrize("command", ["run", "chat"])
+def test_a_refused_command_asked_no_model_and_stored_nothing(command):
+    for why in ("stopped-before", "credential-in-prompt"):
+        was = recorded(f"{command}-{why}")
+        assert was["behavior"]["turns"] == [] and was["interface"]["exit_code"] != 0
+        assert was["interface"]["rows"] == {}
+        (turn,) = was["in_memory"]["turns"]
+        assert turn["requests"] == [] and turn["tools_run"] == []
+        assert was["in_memory"]["stored"]["messages"] == []
+
+
+def test_memory_off_sends_nothing_that_is_stored():
+    for name in ("run-memory-off", "chat-memory-off", "chat-pinned-memory-off"):
+        was = recorded(name)
+        assert "blue door" not in json.dumps(was["behavior"]["turns"])
+    for name in ("run-memory-on", "chat-memory-on", "chat-pinned"):
+        was = recorded(name)
+        assert "blue door" in json.dumps(was["behavior"]["turns"][0]["requests"])
+
+
+@pytest.mark.parametrize("command", ["run", "chat"])
+def test_the_oldest_turns_are_left_out_and_the_session_keeps_them(command):
+    was = recorded(f"{command}-context-trimmed")
+    (turn,) = was["behavior"]["turns"]
+    assert turn["outcome"]["messages_left_out"] > 0
+    assert "2 plus 2" not in json.dumps(turn["requests"])
+    assert "2 plus 2" in json.dumps(was["behavior"]["stored"]["messages"])
+
+
+def test_a_credential_never_reaches_a_model_or_the_disk():
+    for case in CASES:
+        was = recorded(case.name)
+        for kept in (was["behavior"], was.get("in_memory", {"turns": [], "stored": {}})):
+            assert CREDENTIAL not in json.dumps(kept["stored"]), case.name
+            for turn in kept["turns"]:
+                assert CREDENTIAL not in json.dumps(turn["requests"]), case.name
+    for command in ("run", "chat"):
+        # Refused, and not repeated in the refusal.
+        shown = recorded(f"{command}-credential-in-prompt")["interface"]
+        assert CREDENTIAL not in json.dumps([shown["stdout"], shown["stderr"]])
+
+
+def test_there_is_a_recording_for_every_case_and_no_other():
+    assert {path.stem for path in RECORDINGS.glob("*.json")} == {case.name for case in CASES}
+
+
+# --------------------------------------------------------- the instrument
+def test_only_generated_values_are_normalized(tmp_path):
+    normal = Normalizer(tmp_path)
+    one, other = "exe_0123456789abcdef", "exe_fedcba9876543210"
+    assert normal.value([one, other, one]) == ["<exe 1>", "<exe 2>", "<exe 1>"]
+    assert normal.text("at 2026-12-22T05:00:00.123456+00:00 on 2026-12-22") == "at <time> on <date>"
+    assert normal.text(f"{tmp_path / 'vanthor.db'}") == "<directory>/vanthor.db"
+    assert normal.text("token 0123456789abcdef") == "token <token 1>"
+    # Not generated: a digest, an amount, a count, a name the model chose.
+    kept = ["a" * 64, "0.119", 425, True, None, "call_1", "mock_call_1", "1234567890"]
+    assert normal.value(kept) == kept
+
+
+def test_a_difference_is_named_by_its_place():
+    was = {"turns": [{"state": "completed", "calls": 1}], "gone": 1}
+    now = {"turns": [{"state": "failed", "calls": True}], "new": 2}
+    assert differences(was, was) == []
+    assert differences(now, was) == [
+        "turns[0].state: recorded 'completed', found 'failed'",
+        "turns[0].calls: recorded 1, found True",
+        "gone: recorded 1, found '(absent)'",
+        "new: recorded '(absent)', found 2",
+    ]
+
+
+def test_a_recording_reads_back_as_what_was_written():
+    for case in CASES:
+        was = recorded(case.name)
+        assert json.loads(written(was)) == was
+        assert _path(case.name).read_text(encoding="utf-8") == written(was) + "\n"
