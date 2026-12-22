@@ -208,8 +208,14 @@ ModelResponse ──► UsageLedger.record(provider, model, usage)      one plac
 - **Unknown is `None`, never zero.** A model with no price, or a paid model whose provider didn't
   report token counts, makes the total unknown. Free has to be stated by pricing a model at `0`.
 - Money is `Decimal` end to end and a string in JSON.
-- `max_cost` ends a run as `BUDGET_EXHAUSTED` (`max_cost`) once the cost passes it, and as
-  `BUDGET_EXHAUSTED` (`cost_unknown`) if the cost can't be computed. It fails closed.
+- `max_cost` is asked **before each model call** (Phase 1, B10; ADR-0012, amendment of
+  2026-12-21): what the run has spent plus the most the call can cost must fit it, or the
+  call is not made and the run ends as `BUDGET_EXHAUSTED` (`max_cost`). "The most" is the
+  bound a lost call was already charged with: every byte of the request as a token, the
+  whole output limit, the dearest model that may answer. With no bound (a model without a
+  price) the run ends as `cost_unknown`, without the call. The comparison after each
+  response is still made, for a provider that reports more than it was asked for. It fails
+  closed.
 
 ### 4.3 Streaming (ADR-0013)
 
@@ -600,6 +606,9 @@ vanthor run
        reserve (BEGIN IMMEDIATE): min(max_cost, run budget, left today, left this month)
            ─► that is this run's max_cost            refused ─► budget_exhausted, no model call
        before each model call and each tool call: cancelled? stop file?
+       before each model call: spent + the most this call can cost > max_cost?
+           ─► budget_exhausted, the call is not made   (a first call that does not fit what a
+              day or an agent had left: the code of "not admitted", and a queued task waits)
        before a plugin tool runs: broker reads the mapped variables ─► ToolContext.secrets
        every tool result: the values handed out in this run are replaced by "[secret removed]"
        finally: settle (the reservation becomes what the run cost), audit run.cancelled if it was
@@ -608,8 +617,8 @@ vanthor run
 ```
 
 - **Budgets are reservations.** A run takes its share of the budget under the database's write
-  lock before it calls a model, is held to it by the existing `max_cost` check, and reports
-  what it cost when it ends. Runs admitted together can't hold more than the budget between
+  lock before it calls a model, is held to it by the `max_cost` check before each model call,
+  and reports what it cost when it ends. Runs admitted together can't hold more than the budget between
   them. An unknown cost counts as the whole reservation, and so does a run that never reported
   back, until a person runs `vanthor budget release`. Days and months are UTC.
   `memory/usage.py` has the protocols (`SpendingLedger` for a run, `BudgetStore` for the CLI),
@@ -693,6 +702,17 @@ vanthor agents run-due         (cli/worker.py: started by cron, Task Scheduler o
   before its first model call because of the budget, the stop file or a cancellation did
   nothing and is handed back without using an attempt, at most 8 times, waiting twice as long
   each time. Any other early end is a counted attempt.
+- **Attempts left are not enough when a tool call has no known outcome** (ADR-0031). The
+  runtime hands every call of a tool that is not read-only to an `EffectLog` before the
+  handler starts and closes it after. The worker's log writes to `agent_task_effects`
+  (`memory/sqlite_effects.py`), bound to its claim like every other write to a task. The
+  queue reads those rows inside the write that ends a run (`finish`) or takes a task back
+  (`recover_expired`): a row that is open, or closed as `tool_timeout` or `tool_crashed`, of a
+  tool that is not `repeat_safe`, makes the task `failed (effect_unknown)` instead of queued.
+  `retry_task` refuses such a task until a person said they looked. The rows belong to the
+  queue and not to the run log because they decide something: the log is evidence that may be
+  cut and pruned on its own terms. The runtime keeps the same rule inside one run with no
+  store at all: after such a call, the tool needs an approval whose method is `interactive`.
 - **The runtime is unchanged.** It already took `agent_id`, `tools`, `limits` and an approver.
   A background run is built by `cli/main.py` from the functions `vanthor run` uses, so there is
   one wiring of policy, plugins, budget and stop check, not two.

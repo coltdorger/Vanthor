@@ -380,6 +380,28 @@ def provider_name(value: str) -> str:
     return value
 
 
+_NO_MODEL = (
+    f"'{CODER_PROCESS_NAME}' is not a model provider: it names the Claude Code CLI, "
+    "which this build of VANTHOR never starts (ADR-0030). Choose a model provider"
+)
+
+
+def model_provider_name(value: str) -> str:
+    """As :func:`provider_name`, for a command that stores the name for
+    runs to come (``agents create``, ``agents update``).
+
+    The word of the removed coder bridge is still a provider's *name*: an
+    agent stored with it is read, shown and refused. It names no model,
+    though, and no run of an agent that has it is ever started, so a
+    command does not store it any more (review of Phase 1, 2026-12-21).
+    Refused here, a person learns it where the word is typed, not from a
+    task that failed.
+    """
+    if value == CODER_PROCESS_NAME:
+        raise argparse.ArgumentTypeError(_NO_MODEL)
+    return provider_name(value)
+
+
 def build_provider(config: ProviderConfig) -> ModelProvider:
     """Construct the configured provider.
 
@@ -387,10 +409,7 @@ def build_provider(config: ProviderConfig) -> ModelProvider:
     model, or provider settings the adapter rejects.
     """
     if config.provider == CODER_PROCESS_NAME:
-        raise ConfigurationError(
-            f"'{CODER_PROCESS_NAME}' is not a model provider: it names the Claude Code CLI, "
-            "which this build of VANTHOR never starts (ADR-0030). Choose a model provider"
-        )
+        raise ConfigurationError(_NO_MODEL)
     builder = _BUILDERS.get(config.provider) or _adapter(config.provider)
     if builder is None and chain_of(config.provider) is not None:
         builder = _build_chain

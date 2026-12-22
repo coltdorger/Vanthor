@@ -77,6 +77,28 @@ def test_worker_still_runs_an_agent_that_names_no_plugin_tool(probe, monkeypatch
     assert task["status"] == "completed"
 
 
+def test_worker_does_not_run_a_task_whose_plugin_was_disabled(probe):
+    """The same rule when the tool is gone for another reason than the
+    worker's restriction: the plugin that provided it was disabled after
+    the agent was given the tool. Until 2026-12-21 the run went on without
+    the tool and the task ended as completed."""
+    ok("agents", "create", "probeagent", "--yes", "--tool", "probe_echo")
+    ok("agents", "enqueue", "probeagent", "Calculate 25 multiplied by 17")
+    ok("plugins", "disable", "probe")
+    out, err = Tty(), Tty()
+    code = main(["agents", "run-due"], stdin=Tty(), stdout=out, stderr=err)
+    assert not probe.exists()
+    assert code == EXIT_EXECUTION_FAILED, err.getvalue()
+    (task,) = shown("agents", "tasks")["tasks"]
+    assert (task["status"], task["error_code"]) == ("failed", "tool_unavailable")
+    stored = shown("agents", "task", task["id"])
+    assert "names probe_echo, which is not a tool of" in stored["error_message"]
+    assert "agents retry" in stored["error_message"]
+    (run,) = stored["runs"]
+    assert (run["model_calls"], run["tool_calls"], run["execution_id"]) == (0, 0, None)
+    assert stored["result"] is None
+
+
 @pytest.mark.parametrize("mode", ["process", "in_process"])
 @pytest.mark.parametrize("argv", [["tools"], ["run", "hello"], ["chat"]])
 @pytest.mark.parametrize("terminal", ["input", "error", "neither", "both"])

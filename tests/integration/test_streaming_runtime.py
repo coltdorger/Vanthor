@@ -452,7 +452,7 @@ def test_the_token_budget_applies_to_a_streamed_response():
 
 # ------------------------------------------------------- usage of a cut stream
 def priced(
-    provider: ScriptedMockProvider, price: str, **limits: object
+    provider: ScriptedMockProvider, price: str, *, model: str = "default", **limits: object
 ) -> tuple[Harness, AgentRuntime]:
     harness = Harness(provider, stream=True)
     table = PriceTable(
@@ -468,6 +468,7 @@ def priced(
         provider=provider,
         registry=builtin_registry(),
         policy=AllowlistPolicy(["calculator"]),
+        model=model,
         limits=ExecutionLimits(**limits),  # type: ignore[arg-type]
         events=EventBus([harness.sink]),
         prices=table,
@@ -558,9 +559,18 @@ def test_tokens_of_a_silent_failed_attempt_are_added_to_the_retry():
 def test_max_cost_fails_closed_after_a_partly_metered_attempt():
     silent_cut = (START, StreamUsage(input_tokens=50), DROPPED)
     answer = (START, TextDelta(text="ok"), StreamUsage(input_tokens=50, output_tokens=2), STOP)
-    _, runtime = priced(scripted(silent_cut, answer), "2", max_cost=Decimal(100))
+    # The run asks for the model that has the price. Since B10 part A a
+    # limited run makes no call to a model without one, and this test would
+    # then pass without the attempt it is about ever being made.
+    harness, runtime = priced(
+        scripted(silent_cut, answer), "2", model="stream-model", max_cost=Decimal(100)
+    )
     execution = runtime.run_sync("x")
     assert (execution.state, execution.error_code) == (S.BUDGET_EXHAUSTED, "cost_unknown")
+    # The attempt was made and cut, and that is what ended the run.
+    assert count(harness, E.MODEL_INVOKED) == 1
+    assert execution.usage == Usage(input_tokens=50, output_tokens=0)
+    assert "failed after it may have been billed" in (execution.error_message or "")
 
 
 def test_tokens_seen_before_a_cancellation_are_counted():

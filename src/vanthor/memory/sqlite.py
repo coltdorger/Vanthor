@@ -1333,6 +1333,41 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 26",
         ),
     ),
+    Migration(
+        version=27,
+        name="agents: tool calls that may have changed something (ADR-0031)",
+        statements=(
+            # One row per call of a tool that is not read-only, written
+            # before its handler starts. ``outcome`` is '' while the call is
+            # open, then 'answered' or 'unknown'. A row that stays '' is a
+            # call nobody saw the end of. No arguments and no result: a
+            # fact about a call, not its content.
+            """
+            CREATE TABLE agent_task_effects (
+                user_id TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                run INTEGER NOT NULL,
+                seq INTEGER NOT NULL,
+                execution_id TEXT NOT NULL,
+                tool_call_id TEXT NOT NULL,
+                tool TEXT NOT NULL,
+                plugin TEXT NOT NULL DEFAULT '',
+                repeat_safe INTEGER NOT NULL DEFAULT 0,
+                started_at TEXT NOT NULL,
+                ended_at TEXT,
+                outcome TEXT NOT NULL DEFAULT '',
+                code TEXT NOT NULL DEFAULT '',
+                reviewed_at TEXT,
+                reviewed_by TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (user_id, workspace_id, task_id, run, seq),
+                FOREIGN KEY (user_id, workspace_id, task_id)
+                    REFERENCES agent_tasks (user_id, workspace_id, id)
+            )
+            """,
+            "PRAGMA user_version = 27",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

@@ -116,6 +116,7 @@ from vanthor.memory.audit import (
     AuditEntry,
 )
 from vanthor.memory.delegation import MAX_TREE_TASKS, Authority, DelegationRecord
+from vanthor.memory.effects import EFFECT_UNKNOWN, EffectsUnreviewed
 from vanthor.memory.knowledge import content_hash
 from vanthor.memory.proposals import (
     MAX_PENDING_PROPOSALS,
@@ -292,9 +293,16 @@ OLDEST_READABLE_VERSION = 7
 # four-eyes rule and ``vanthor report``). A look at a version 23 database finds no
 # members list and no rule, which is true of it.
 # Before migration 25 every existing Forge stage lacks a confirmed revision.
+# Version 26 is read as it is too (ADR-0031). Migration 27 added one table,
+# the recorded tool calls of a task. Every statement that names it asks for
+# the version first. A look at a version 26 database finds no recorded
+# call, which is true of it: nothing could record one.
 READABLE_VERSIONS: frozenset[int] = frozenset(
-    {7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26}
+    {7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27}
 )
+# The schema version from which a task's tool calls that may change
+# something are recorded (ADR-0031).
+EFFECTS_VERSION = 27
 STAGE_REVISION_VERSION = 25
 # The schema version from which a task says who queued it.
 QUEUED_BY_VERSION = 24
@@ -522,6 +530,19 @@ _SQL_INSERT_PROPOSAL = (
 _SQL_INSERT_VERDICT = (
     "INSERT INTO agent_verdicts (user_id, workspace_id, task_id, subject_task_id, verdict, "
     "parsed, reason, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+)
+# The recorded calls of a task whose outcome is not known, of a tool that is
+# not safe to repeat, that no person has looked at (ADR-0031). Of one run,
+# or of every run of the task.
+_SQL_UNRESOLVED_EFFECTS = (
+    "SELECT run, seq, tool, code FROM agent_task_effects "
+    "WHERE user_id = ? AND workspace_id = ? AND task_id = ? AND (? IS NULL OR run = ?) "
+    "AND outcome != 'answered' AND repeat_safe = 0 AND reviewed_at IS NULL ORDER BY run, seq"
+)
+_SQL_REVIEW_EFFECTS = (
+    "UPDATE agent_task_effects SET reviewed_at = ?, reviewed_by = ? "
+    "WHERE user_id = ? AND workspace_id = ? AND task_id = ? "
+    "AND outcome != 'answered' AND repeat_safe = 0 AND reviewed_at IS NULL"
 )
 _SQL_EXPIRED_TASKS = (
     "SELECT id FROM agent_tasks "
@@ -1244,6 +1265,22 @@ class SQLiteAgentStore:
                 delay = backoff_seconds(delay, hand_backs if handed_back else attempts)
             else:
                 status = "failed"
+            # A run that did not complete and left a tool call behind whose
+            # outcome nobody knows is not followed by another attempt
+            # (ADR-0031): the next one would do the same work, and the tool
+            # may already have done its part of it. Read from the recorded
+            # calls of this run, in this write, not from what the worker
+            # says. A run that delegated and completed is not an attempt
+            # that failed: its task goes on, and its next run is refused
+            # that tool instead (the worker tells it so).
+            unresolved = (
+                _unresolved_effects(connection, scope, task_id, task.runs)
+                if status == "queued" and not delegated and version >= EFFECTS_VERSION
+                else []
+            )
+            if unresolved:
+                status, error_code = "failed", EFFECT_UNKNOWN
+                error_message = _effect_message(unresolved)
             # A delegated task that would go back to the queue for nobody is
             # cancelled instead, in this write (ADR-0021, "Review fixes
             # (slice 2)"): another run of it would be work, and perhaps more
@@ -1312,6 +1349,10 @@ class SQLiteAgentStore:
                         "status": status,
                         **({"delegated": delegated} if delegated else {}),
                         **({"because": orphaned} if orphaned else {}),
+                        # Why a task with attempts left is not tried again:
+                        # how many of the run's tool calls have no known
+                        # outcome. The calls are in `agents task`.
+                        **({"effects_unknown": len(unresolved)} if unresolved else {}),
                     },
                 ),
                 now,
@@ -1408,11 +1449,20 @@ class SQLiteAgentStore:
                 task = _get_task(connection, scope, str(task_id))
                 if task is None:  # pragma: no cover - selected in this transaction
                     continue
-                requeue = task.attempts < task.max_attempts
+                version = readable_version(self._database, connection)
+                # As in ``finish``: a run that left a tool call behind whose
+                # outcome nobody knows is not followed by another attempt
+                # (ADR-0031). A worker that died inside a call left its row
+                # open, which is exactly that.
+                unresolved = (
+                    _unresolved_effects(connection, scope, task.id, task.runs)
+                    if task.attempts < task.max_attempts and version >= EFFECTS_VERSION
+                    else []
+                )
+                requeue = task.attempts < task.max_attempts and not unresolved
                 status: TaskStatus = "queued" if requeue else "failed"
                 mark = task.error_code if task.error_code in ORPHAN_REASONS else ""
                 # As in ``finish``: not back to the queue for nobody.
-                version = readable_version(self._database, connection)
                 orphaned = (
                     (mark or _nobody_waits(connection, scope, task.id, now))
                     if requeue and version >= WAIT_VERSION
@@ -1431,10 +1481,11 @@ class SQLiteAgentStore:
                         None if requeue else _stamp(now),
                         "",
                         None,
-                        orphaned or LEASE_EXPIRED,
+                        orphaned or (EFFECT_UNKNOWN if unresolved else LEASE_EXPIRED),
                         "the worker that held this task stopped reporting before the run "
                         "ended. What the run did before that is not known"
-                        + (f". And {_ORPHAN_MESSAGES[orphaned]}" if orphaned else ""),
+                        + (f". And {_ORPHAN_MESSAGES[orphaned]}" if orphaned else "")
+                        + (f". And {_effect_message(unresolved)}" if unresolved else ""),
                         _stamp(now),
                         *key,
                         task.id,
@@ -1473,6 +1524,7 @@ class SQLiteAgentStore:
                             "worker": task.lease_owner,
                             "status": status,
                             **({"because": orphaned} if orphaned else {}),
+                            **({"effects_unknown": len(unresolved)} if unresolved else {}),
                         },
                     ),
                     now,
@@ -1566,7 +1618,15 @@ class SQLiteAgentStore:
                 running=running,
             )
 
-    def retry_task(self, scope: Scope, task_id: str, *, actor: str) -> TaskRecord:
+    def retry_task(
+        self,
+        scope: Scope,
+        task_id: str,
+        *,
+        actor: str,
+        effects_reviewed: bool = False,
+        confirmation: str = "",
+    ) -> TaskRecord:
         key = (scope.user_id, scope.workspace_id)
         with self._database.transaction(write=True) as connection:
             now = self._clock()
@@ -1576,6 +1636,21 @@ class SQLiteAgentStore:
                     f"task {task_id} is {task.status}: only a failed or cancelled task can be "
                     "put back in the queue"
                 )
+            # Tool calls of the task, in any of its runs, whose outcome
+            # nobody knows (ADR-0031). Another run would be told of them and
+            # may call the same tools: that is a person's decision, said in
+            # so many words, and recorded with who said it.
+            unresolved = (
+                _unresolved_effects(connection, scope, task_id, None)
+                if readable_version(self._database, connection) >= EFFECTS_VERSION
+                else []
+            )
+            if unresolved and not effects_reviewed:
+                raise EffectsUnreviewed(
+                    f"task {task_id} is not put back in the queue: {_effect_message(unresolved)}"
+                )
+            if unresolved:
+                connection.execute(_SQL_REVIEW_EFFECTS, (_stamp(now), actor, *key, task_id))
             allowed = max(task.max_attempts, task.attempts + 1)
             # A task that was cancelled before its time still waits for it.
             connection.execute(
@@ -1588,7 +1663,18 @@ class SQLiteAgentStore:
                 AuditEntry(
                     type=TASK_REQUEUED,
                     actor=actor,
-                    data={"task": task_id, "agent": task.agent_id, "max_attempts": allowed},
+                    data={
+                        "task": task_id,
+                        "agent": task.agent_id,
+                        "max_attempts": allowed,
+                        # A person said they had looked at this many tool
+                        # calls with an unknown outcome, and how they said it.
+                        **(
+                            {"effects_reviewed": len(unresolved), "confirmation": confirmation}
+                            if unresolved
+                            else {}
+                        ),
+                    },
                 ),
                 now,
             )
@@ -2976,6 +3062,35 @@ def _held(connection: Connection, scope: Scope, task_id: str, lease_token: str) 
     if not hmac.compare_digest(str(row[1]).encode(), lease_token.encode()):
         return None
     return _moment(row[2], f"the lease of task {task_id}")
+
+
+def _unresolved_effects(
+    connection: Connection, scope: Scope, task_id: str, run: int | None
+) -> list[tuple[int, int, str, str]]:
+    """The recorded tool calls of the task (of ``run``, or of all its runs)
+    that ended without an answer or never ended, of tools that are not safe
+    to repeat, that no person has looked at: ``(run, seq, tool, code)``.
+    Only asked of a database that has the table (EFFECTS_VERSION)."""
+    rows = connection.execute(
+        _SQL_UNRESOLVED_EFFECTS, (scope.user_id, scope.workspace_id, task_id, run, run)
+    ).fetchall()
+    return [(int(r), int(seq), str(tool), str(code)) for r, seq, tool, code in rows]
+
+
+def _effect_message(unresolved: list[tuple[int, int, str, str]]) -> str:
+    """The sentence stored with a task that is not tried again for it. The
+    names are tool names (checked when the row was written) and the codes
+    are the harness's own: nothing of it is a model's text."""
+    calls = ", ".join(
+        f"{tool} (run {run}: {code or 'the run ended while it was under way'})"
+        for run, _seq, tool, code in unresolved[:5]
+    )
+    more = f" and {len(unresolved) - 5} more" if len(unresolved) > 5 else ""
+    return (
+        f"{len(unresolved)} tool call(s) of it ended without an answer, so what they "
+        f"changed is not known: {calls}{more}. The task is not tried again until a person "
+        "has looked"
+    )
 
 
 def _one_at_a_time(connection: Connection, scope: Scope, agent_id: str) -> bool:

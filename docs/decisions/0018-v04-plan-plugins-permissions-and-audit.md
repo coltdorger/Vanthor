@@ -478,6 +478,13 @@ caps any single run. Budgets and a usage ledger are three tables in the same dat
   *What can still go over:* exactly what `max_cost` can go over, the one model call that crosses
   the line, because a call's cost is known only when it is over. So with N runs at once the
   worst case is N final calls, not N budgets.
+  *Amended 2026-12-21 (Phase 1, B10 part A):* `max_cost` is now asked before each model call,
+  with the most the call can cost, and a call that could cross the line is not made (ADR-0012,
+  amendment of that date). So N runs at once stay inside the budget together. What can still go
+  over is a call whose provider reports more than the request allowed. And a run that is
+  admitted with less than its first call can cost ends as a run the budget did not admit
+  (`workspace_budget`): the reservation says whose remainder its cap is
+  (`Reservation.lowered_by`), and a queue hands the task back.
   *The alternatives:* checking before and summing after is the race. A lock held for the whole
   run would allow one run per workspace at a time. Splitting the remainder evenly needs to know
   how many runs are coming.
@@ -817,7 +824,8 @@ This ADR is mostly security, so only the residual risks are listed here.
 - **Slice 2: a budget limits honest spending, not a hostile process.** The ledger is a file the
   OS user can edit, an enabled plugin runs as that user, and a budget is enforced by the
   `vanthor run` that reads it. It protects against a model that loops, a script that runs too
-  often and a mistake. It is passed by at most one model call per concurrent run.
+  often and a mistake. It was passed by at most one model call per concurrent run until
+  2026-12-21, and since then by none whose provider reports what it was asked for (section 10).
 - **Slice 2: the broker is a courtesy to honest plugins.** In-process code can still read the
   environment, the API key included. Redaction catches exact copies of a handed value in tool
   results, not a transformed one, and not a value the tool sends somewhere itself. A tool that

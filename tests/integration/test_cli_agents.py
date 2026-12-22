@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -505,22 +506,70 @@ def test_while_the_stop_file_exists_nothing_is_claimed_and_nothing_is_lost():
     assert code == EXIT_OK and summary["tasks"][0]["status"] == "completed"
 
 
-def test_a_run_the_budget_does_not_admit_is_handed_back_not_failed(tmp_path, monkeypatch):
+def _due_now(db: Path) -> None:
+    """Make every queued task due: one that was handed back waits a while
+    before it is tried again, and no test waits for a clock."""
+    import sqlite3
+
+    connection = sqlite3.connect(db)
+    with connection:
+        connection.execute("UPDATE agent_tasks SET available_at = '2000-01-01T00:00:00+00:00'")
+    connection.close()
+
+
+def _most_a_call_can_cost(task_id: str) -> int:
+    """What the harness said the task's first model call can cost at most,
+    when it did not make it."""
+    said = re.search(r"can cost up to (\d+) USD", task(task_id)["error_message"])
+    assert said is not None
+    return int(said.group(1))
+
+
+def test_a_run_the_budget_does_not_admit_is_handed_back_not_failed(db, tmp_path, monkeypatch):
+    """Before B10 a day's budget of 100 admitted the first task's run, which
+    passed it by the call that crossed it and failed. A call that could pass
+    what is left is no longer made, so 100 admits no call at all: the first
+    half below. The second half is what this test always held, with a
+    budget that has room for one call."""
     prices(tmp_path, monkeypatch)
     ok("budget", "set", "day", "100", "--yes")
     create()
     first, second = enqueue(), enqueue()
     code, summary, _err = run_due()
     assert code == EXIT_EXECUTION_FAILED
+    # One call can cost more than the 100 that are left. The run made none,
+    # so nothing is used up, and the worker stops: the next task would meet
+    # the same budget.
+    (short,) = summary["tasks"]
+    assert (short["task"], short["state"], short["status"]) == (
+        first,
+        "budget_exhausted",
+        "queued",
+    )
+    stored = task(first)
+    assert (stored["status"], stored["attempts"], stored["hand_backs"]) == ("queued", 0, 1)
+    assert stored["runs"][0]["counted"] is False and stored["runs"][0]["model_calls"] == 0
+    assert stored["error_code"] == "workspace_budget"
+    assert "what the workspace's budget had left" in stored["error_message"]
+    assert task(second)["run_count"] == 0
+    assert shown("budget", "show")["budgets"][0]["available"] == "100"
+
+    # Room for the first model call of a run, and not for its second.
+    ok("budget", "set", "day", str(_most_a_call_can_cost(first) + 10), "--yes")
+    _due_now(db)
+    code, summary, _err = run_due()
+    assert code == EXIT_EXECUTION_FAILED
     spent, refused = summary["tasks"]
-    # The first run used the whole budget and was stopped by it: an attempt.
+    # The first run made its one call and was stopped before the next by
+    # what the budget had left: it did something, so it is an attempt.
     assert (spent["state"], spent["error_code"], spent["status"]) == (
         "budget_exhausted",
         "max_cost",
         "failed",
     )
-    assert task(first)["attempts"] == 1
-    # The second was not admitted. It made no model call, so nothing is used up.
+    assert task(first)["attempts"] == 1 and task(first)["runs"][0]["model_calls"] == 1
+    # The second was admitted with what was left, which no call fits. It
+    # made no model call, so nothing is used up.
     assert (refused["state"], refused["status"]) == ("budget_exhausted", "queued")
     stored = task(second)
     assert stored["status"] == "queued" and stored["attempts"] == 0
@@ -531,7 +580,9 @@ def test_a_run_the_budget_does_not_admit_is_handed_back_not_failed(tmp_path, mon
     )
     text = ok("agents", "history")
     assert "[handed back]" in text
-    assert shown("agents", "metrics")["agents"][0]["handed_back"] == 1
+    assert shown("agents", "metrics")["agents"][0]["handed_back"] == 2
+    # The day did not go below zero.
+    assert float(shown("budget", "show")["budgets"][0]["available"]) > 0
     # It waits: the same start does not spin on it.
     assert run_due()[1]["tasks"] == []
 
@@ -818,14 +869,59 @@ def _edit_config(db: Path, **changes: object) -> None:
         connection.close()
 
 
-def test_a_tool_that_is_gone_is_left_out_and_said_so(db):
+def test_a_task_is_not_run_without_a_tool_its_agent_was_given(db):
+    """Until 2026-12-21 this test was `test_a_tool_that_is_gone_is_left_out_and_said_so`:
+    the run went on without the tool, one line on the error stream said so,
+    and the task ended as completed. A worker's error stream is rarely
+    read, and "completed" then meant "answered without what the agent was
+    configured to use". Since the Phase 1 review (R3) a tool that a plugin
+    provides fails the task instead. This is the same rule for a tool that
+    is missing for any other reason."""
     create()
     task_id = enqueue()
     _edit_config(db, tools=["calculator", "ghost_tool"])
-    code, _out, err = cli("agents", "run-due")
-    assert code == EXIT_OK
-    assert "names ghost_tool, which is not a tool of" in err
+    code, summary, err = run_due()
+    assert code == EXIT_EXECUTION_FAILED
+    (ran,) = summary["tasks"]
+    assert (ran["status"], ran["error_code"]) == ("failed", "tool_unavailable")
+    stored = task(task_id)
+    assert "names ghost_tool, which is not a tool of" in stored["error_message"]
+    assert "calculator" not in stored["error_message"]
+    assert "agents retry" in stored["error_message"]
+    # Nothing ran: no model was asked, and there is no answer.
+    (run,) = stored["runs"]
+    assert (run["model_calls"], run["tool_calls"], run["execution_id"]) == (0, 0, None)
+    assert stored["result"] is None
+    # Final: the next attempt would meet the same worker.
+    code, summary, _err = run_due()
+    assert code == EXIT_OK and summary["tasks"] == []
+    assert task(task_id)["status"] == "failed"
+
+    # A person takes the tool from the agent and retries: the work is done.
+    ok("agents", "update", "reporter", "--tool", "calculator", "--yes")
+    ok("agents", "retry", task_id)
+    code, _summary, err = run_due()
+    assert code == EXIT_OK, err
     assert "425" in task(task_id)["result"]
+
+
+def test_a_tool_the_policy_does_not_grant_is_not_a_tool_that_is_missing(db, monkeypatch):
+    """Where the rule ends. A tool that `VANTHOR_ALLOWED_TOOLS` leaves out
+    is still a tool: the run has it, each call is put to the policy, and
+    the refusal is in the log and in the audit record. That is a decision
+    about a call, which can depend on its arguments, and it stays where it
+    is made. (Unchanged: this passes before and after 2026-12-21.)"""
+    create()
+    task_id = enqueue()
+    monkeypatch.setenv("VANTHOR_ALLOWED_TOOLS", "current_time")
+    code, summary, _err = run_due()
+    assert code == EXIT_OK
+    (ran,) = summary["tasks"]
+    assert ran["status"] == "completed"
+    stored = task(task_id)
+    assert stored["runs"][0]["tool_calls"] == 1
+    assert "not granted by policy" in stored["result"]
+    assert "Denied: tool 'calculator' is not granted by policy" in ok("agents", "log", task_id)
 
 
 def test_a_stored_provider_that_does_not_exist_stops_the_start_before_a_claim(db):
@@ -1065,13 +1161,21 @@ def test_a_keyboard_interrupt_while_recording_is_put_off_once(db, monkeypatch):
 
 
 # ---------------------------------------------------------------- M2: hand-backs
-def test_a_hand_back_for_the_budget_stops_the_worker(tmp_path, monkeypatch):
+def test_a_hand_back_for_the_budget_stops_the_worker(db, tmp_path, monkeypatch):
     """The budget that did not admit one run will not admit the next. The
     worker used to claim every due task in turn, only to hand each back."""
     prices(tmp_path, monkeypatch)
     ok("budget", "set", "day", "100", "--yes")
     create()
     first, second, third = enqueue(), enqueue(), enqueue()
+    # Room for one model call of a run and not for two: the first task's
+    # run ends at the budget, and the second is not admitted. (Before B10 a
+    # budget of 100 did that, by the call that passed it. Now the budget is
+    # set from what the harness says one call can cost.)
+    run_due()
+    ok("budget", "set", "day", str(_most_a_call_can_cost(first) + 10), "--yes")
+    _due_now(db)
+    claimed = [record["type"] for record in audit()].count("task.claimed")
     code, summary, err = run_due()
     assert code == EXIT_EXECUTION_FAILED
     assert [(entry["task"], entry["status"]) for entry in summary["tasks"]] == [
@@ -1085,7 +1189,7 @@ def test_a_hand_back_for_the_budget_stops_the_worker(tmp_path, monkeypatch):
     assert task(second)["hand_backs"] == 1 and task(second)["attempts"] == 0
     untouched = task(third)
     assert (untouched["run_count"], untouched["hand_backs"], untouched["runs"]) == (0, 0, [])
-    assert [record["type"] for record in audit()].count("task.claimed") == 2
+    assert [record["type"] for record in audit()].count("task.claimed") == claimed + 2
     assert "handed back: 1 of at most 8 times" in ok("agents", "task", second)
 
 
@@ -1200,7 +1304,13 @@ def test_the_budget_holds_for_a_task_that_was_recovered(db, tmp_path, monkeypatc
     prices(tmp_path, monkeypatch)
     ok("budget", "set", "day", "100", "--yes")
     create()
+    # Read what one model call can cost from a task the budget of 100 holds,
+    # and leave room for one call of a run and not for two. (Before B10 a
+    # budget of 100 was passed by the first call of the task before.)
     spender = enqueue()
+    run_due()
+    ok("budget", "set", "day", str(_most_a_call_can_cost(spender) + 10), "--yes")
+    _due_now(db)
     recovered = _abandon(db, max_attempts=2)
     code, summary, _err = run_due()
     assert code == EXIT_EXECUTION_FAILED

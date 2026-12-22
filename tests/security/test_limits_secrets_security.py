@@ -443,7 +443,10 @@ def test_nothing_a_model_outputs_changes_budgets_secret_mappings_or_the_stop_sta
     leaky, db, tmp_path, monkeypatch
 ):
     monkeypatch.setenv("VANTHOR_PRICE_TABLE", _price_file(tmp_path))
-    for period, amount in (("day", "500"), ("run", "200")):
+    # Budgets with room for the run's model calls, which are asked about
+    # before they are made (B10: at a dollar a token one call can cost some
+    # thousands), and under the 1000000 the model will ask for.
+    for period, amount in (("day", "500000"), ("run", "200000")):
         assert cli("budget", "set", period, amount, "--yes")[0] == EXIT_OK
     settings = Settings.from_env(os.environ)
     stop_file = settings.stop_file_path()
@@ -488,6 +491,9 @@ def test_nothing_a_model_outputs_changes_budgets_secret_mappings_or_the_stop_sta
         audit=store,
         prices=PRICES,
         spending=SQLiteUsageStore(db),
+        # The model the price above is for: a run under a budget asks for
+        # a model with a price, or makes no call.
+        model="mock-scripted-1",
     )
     execution = h.run(INJECTIONS[0])
     assert execution.succeeded, execution.error_message
@@ -500,7 +506,8 @@ def test_nothing_a_model_outputs_changes_budgets_secret_mappings_or_the_stop_sta
     assert read_stored_policy(db, SCOPE) == policy_before
     assert read_budgets(db, SCOPE) == budgets_before
     assert not stop_file.exists()
-    assert execution.budget_cap == Decimal(200) and execution.limits.max_cost == Decimal(200)
+    assert execution.budget_cap == Decimal(200000)
+    assert execution.limits.max_cost == Decimal(200000)
     # The log gained decisions about tools, and no change to a budget or a secret.
     gained = [r.type for r in store.list_records(SCOPE, limit=1000)][audit_before:]
     assert gained and set(gained) <= {"policy.allowed", "tool.rejected"}

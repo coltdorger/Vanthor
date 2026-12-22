@@ -39,15 +39,16 @@ from typing import TextIO
 from pydantic import ValidationError
 
 from vanthor.cli import budget as budget_cli
+from vanthor.cli import effects as effects_cli
 from vanthor.cli import prune, runlog, schedules, security, triggers, worker
 from vanthor.cli import secrets as secrets_cli
-from vanthor.cli.approval import confirm
+from vanthor.cli.approval import confirm, confirm_in_person
 from vanthor.cli.policy import SWITCHED_OFF_NOTE, known_tools, switched_off_tools, tool_origins
 from vanthor.cli.worker import OpenRun, indented, open_store, read_schedule_store, read_store
 from vanthor.config.settings import Settings
 from vanthor.core.errors import ConfigurationError, PluginError, StorageError
 from vanthor.gateway.accounting import format_money
-from vanthor.gateway.factory import PROVIDER_NAMES_SHOWN, provider_name
+from vanthor.gateway.factory import PROVIDER_NAMES_SHOWN, model_provider_name
 from vanthor.memory.agents import (
     BUILTIN_ORIGIN,
     DEDUPE_KEY_PATTERN,
@@ -239,6 +240,13 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
         help="put a failed or cancelled task back in the queue, with one more attempt",
     )
     retry.add_argument("task", metavar="TASK_ID")
+    retry.add_argument(
+        "--effects-reviewed",
+        action="store_true",
+        help="for a task with a tool call whose outcome is not known (`agents task` shows "
+        "them): say that you have looked at what the call may have changed. Asked again at "
+        "a terminal, and recorded with your name",
+    )
 
     history = actions.add_parser("history", help="the runs that were attempted, newest first")
     history.add_argument("--agent", metavar="ID", help="only this agent's")
@@ -285,7 +293,7 @@ def _add_config_options(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--provider",
-        type=provider_name,
+        type=model_provider_name,
         metavar="PROVIDER",
         help=f"the provider that answers this agent: {PROVIDER_NAMES_SHOWN}",
     )
@@ -419,7 +427,7 @@ def run(
         if args.action == "enqueue":
             return _enqueue(args, settings, out)
         if args.action in {"cancel", "retry"}:
-            return _cancel_or_retry(args, settings, out)
+            return _cancel_or_retry(args, settings, out, err, stdin)
         return _view(args, settings, out, err)
     except _UsageError as exc:
         print(terminal_safe(f"error: {exc}"), file=err)
@@ -504,6 +512,9 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
         if store is None or task is None:
             raise StorageError(f"there is no task {args.task} for {scope}")
         runs = store.list_runs(scope, task_id=task.id, limit=100)
+        # The tool calls of its runs whose outcome is not known (ADR-0031).
+        effects = effects_cli.read_effects(settings.database_path(), scope, task.id)
+        calls = effects_cli.lines(effects)
         delegations = worker.read_delegations(settings.database_path())
         # A look shows what is there. A delegation row that can't be read
         # is said to be that, with the task it belongs to still shown: the
@@ -574,12 +585,40 @@ def _view(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
                 # is a check, the verdict it gave (section 17).
                 "verification": _verification_json(checked),
                 "verdict": _verification_json(own_verdict),
+                # Tool calls of its runs that ended without an answer, or
+                # never ended (ADR-0031). ``reviewed``: a person said they
+                # had looked. Empty for a task that has none.
+                "effects_unknown": [
+                    {
+                        "run": effect.run,
+                        "tool": effect.tool,
+                        "plugin": effect.plugin or None,
+                        "started_at": _iso(effect.started_at),
+                        "code": effect.code or None,
+                        "repeat_safe": effect.repeat_safe,
+                        "reviewed": effect.reviewed_at is not None,
+                        "reviewed_by": effect.reviewed_by or None,
+                    }
+                    for effect in effects
+                    if effect.unknown
+                ],
                 # Only when the row of a check can't be read.
                 **({"check_unreadable": bad_check} if bad_check else {}),
             }
             print(json.dumps(shown, indent=2), file=out)
             return EXIT_OK
         _print_task(task, runs, out)
+        for line in calls:
+            print(terminal_safe(f"  tool call:  {line}"), file=out)
+        if any(effect.unresolved for effect in effects):
+            print(
+                terminal_safe(
+                    "              What such a call changed is not known, and the task is not "
+                    "tried again by itself. After looking: `vanthor agents retry "
+                    f"{task.id} --effects-reviewed`"
+                ),
+                file=out,
+            )
         if origin is not None:
             print(
                 terminal_safe(
@@ -1381,7 +1420,9 @@ def _wait_text(seconds: float) -> str:
     return f"{seconds:g} s"
 
 
-def _cancel_or_retry(args: argparse.Namespace, settings: Settings, out: TextIO) -> int:
+def _cancel_or_retry(
+    args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, stdin: TextIO
+) -> int:
     reader, scope = _store(settings), settings.scope()
     if reader is None or reader.get_task(scope, args.task) is None:
         # Said by the look, before the store that writes is opened: a typo
@@ -1447,7 +1488,66 @@ def _cancel_or_retry(args: argparse.Namespace, settings: Settings, out: TextIO) 
                 file=out,
             )
     else:
-        task = store.retry_task(scope, args.task, actor=security.actor())
+        # Tool calls of the task whose outcome nobody knows (ADR-0031). A
+        # new run may make the same calls: whether that is acceptable is a
+        # person's decision, taken with the calls in front of them, at a
+        # terminal. No flag answers the question, and `--yes` does not exist
+        # here: a script, or an agent with a shell, can't put such a task
+        # back by itself.
+        open_calls = effects_cli.lines(
+            [
+                effect
+                for effect in effects_cli.read_effects(settings.database_path(), scope, args.task)
+                if effect.unresolved
+            ]
+        )
+        confirmation = ""
+        if open_calls:
+            print(
+                terminal_safe(
+                    f"Task {args.task} has {len(open_calls)} tool call(s) whose outcome is "
+                    "not known:"
+                ),
+                file=err,
+            )
+            for line in open_calls:
+                print(terminal_safe(f"  {line}"), file=err)
+            print(
+                "What such a call changed, VANTHOR can't find out. Another run of the task is "
+                "told of these calls and may make them again.",
+                file=err,
+            )
+            if not args.effects_reviewed:
+                print(
+                    terminal_safe(
+                        "error: not put back in the queue. Look at what the call(s) may "
+                        f"have changed, then `vanthor agents retry {args.task} "
+                        "--effects-reviewed`."
+                    ),
+                    file=err,
+                )
+                return EXIT_FAILED
+            answer, confirmation = confirm_in_person(
+                terminal_safe(
+                    f"You have looked, and task {args.task} may run again, repeating these calls?"
+                ),
+                stdin=stdin,
+                err=err,
+            )
+            if not answer:
+                print(
+                    "error: not put back in the queue. This question is answered by a person "
+                    "at a terminal.",
+                    file=err,
+                )
+                return EXIT_FAILED
+        task = store.retry_task(
+            scope,
+            args.task,
+            actor=security.actor(),
+            effects_reviewed=bool(open_calls),
+            confirmation=confirmation,
+        )
         print(
             terminal_safe(
                 f"Task {task.id} is queued again (attempt {task.attempts + 1} of "

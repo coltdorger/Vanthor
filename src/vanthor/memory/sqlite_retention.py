@@ -137,6 +137,14 @@ _SQL_DELETE_TASK_EVENTS = (
     "DELETE FROM agent_run_events WHERE user_id = ? AND workspace_id = ? AND task_id = ? "  # noqa: S608 - constants only
     f"AND {_OWN_TASK_IS_OVER}"
 )
+# The recorded tool calls of a task (ADR-0031) go with it, like its runs:
+# they are facts about its runs and mean nothing without them. They are not
+# counted in what a prune shows. Only in a database that has the table.
+_SQL_DELETE_TASK_EFFECTS = (
+    "DELETE FROM agent_task_effects WHERE user_id = ? AND workspace_id = ? AND task_id = ? "  # noqa: S608 - constants only
+    f"AND {_OWN_TASK_IS_OVER}"
+)
+_EFFECTS_VERSION = 27
 _SQL_DELETE_TASK_RUNS = (
     "DELETE FROM agent_runs WHERE user_id = ? AND workspace_id = ? AND task_id = ? "  # noqa: S608 - constants only
     f"AND {_OWN_TASK_IS_OVER}"
@@ -271,6 +279,8 @@ class SQLiteRetention:
                             gone_runs = connection.execute(
                                 _SQL_DELETE_TASK_RUNS, (*one, *one)
                             ).rowcount
+                            if schema_version(connection) >= _EFFECTS_VERSION:
+                                connection.execute(_SQL_DELETE_TASK_EFFECTS, (*one, *one))
                             if dedupe_key:
                                 connection.execute(
                                     _SQL_KEEP_KEY,

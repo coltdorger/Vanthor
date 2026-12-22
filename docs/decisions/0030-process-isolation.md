@@ -87,6 +87,21 @@ plugin that was disabled) keeps the old rule. That case is left for B12:
 it deserves the same treatment, and it changes behavior that predates
 Phase 1.
 
+*(Added 2026-12-21.)* It has the same treatment now: a task whose agent
+names a tool the worker's registry does not have fails with
+`tool_unavailable`, final, before a model is asked, whatever the reason
+the tool is gone (its plugin was disabled or removed, or a version has no
+such tool). The message says which of the two cases it is.
+
+The sentence above was wrong about one of its examples, and the fix did
+not follow it. A tool that `VANTHOR_ALLOWED_TOOLS` leaves out is not
+missing: the run has it, each call is put to the policy and refused, and
+the refusal is in the run's log and in the audit record. That is a
+decision about a call (a rule can depend on the arguments), so it cannot
+be made before the run, and it is recorded where it is made. It is
+unchanged, and a test now marks where the one rule ends and the other
+begins.
+
 **Tradeoff.** Work that used to finish, degraded, now stops and waits for a
 person. That is the intent: a restriction that is invisible in the results
 is one nobody will remember when confinement is designed, and "completed"
@@ -152,3 +167,15 @@ first, and gets its own ADR.
 then see it refused (the gate's sheet does warn). Refusing the word when an
 agent is created or a repository is registered would be kinder. It is left
 for B12, because it changes two commands that Phase 1 has not touched.
+
+*(Added 2026-12-21.)* Half of that edge is closed: `agents create` and
+`agents update` refuse the word where it is typed (`model_provider_name`
+in `gateway/factory.py`), with the sentence a run of such an agent gets.
+Nothing is stored. What "kept, on purpose" lists is unchanged: the word is
+still a provider's name to everything that reads, so an agent that has it
+from before is shown, can be changed in every other way, and becomes an
+ordinary agent when it is given a model provider. The other half stays: a
+repository can still be registered with such an agent in a role, and the
+gates refuse it as before. Closing that too would leave no way to reach
+those gates through the commands, and they are the ones that matter if a
+row is ever wrong.

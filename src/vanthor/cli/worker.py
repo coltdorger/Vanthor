@@ -61,6 +61,7 @@ from pydantic import ValidationError
 
 from vanthor.agents.delegation import delegate_tool
 from vanthor.cli import budget as budget_cli
+from vanthor.cli import effects as effects_cli
 from vanthor.cli import forge_run, runlog, security
 from vanthor.cli.approval import NON_INTERACTIVE, PREAPPROVED
 from vanthor.cli.interrupt import (
@@ -109,6 +110,7 @@ from vanthor.memory.delegation import (
     DelegationRecord,
     narrowed_by_tree,
 )
+from vanthor.memory.effects import EFFECT_UNKNOWN
 from vanthor.memory.proposals import proposal_text
 from vanthor.memory.schedules import ScheduleStore
 from vanthor.memory.sqlite import recover
@@ -168,12 +170,16 @@ DELEGATION_REVOKED = "delegation_revoked"
 # to check any more (the task it checks was removed, or its row was changed).
 # A check with nothing to read gives no verdict, and is not run for one.
 NOTHING_TO_CHECK = "nothing_to_check"
-# Why a task did not run: its agent names a tool of an enabled plugin, and
-# a worker loads no plugin (ADR-0030, and its amendment). A run without the
+# Why a task did not run: its agent names a tool this worker does not have.
+# Either an enabled plugin provides it and a worker loads no plugin
+# (ADR-0030, and its amendment), or it is no tool of the workspace any more
+# (its plugin was disabled or removed). A tool the policy does not grant is
+# neither: the run has it, and each call is refused there. A run without the
 # tool would end as completed with an answer made without what the agent was
 # configured to use, and nothing would say so. It fails instead, for good:
-# the next attempt would meet the same worker. A person runs the work in the
-# foreground, or takes the tool from the agent, and retries.
+# the next attempt would meet the same worker. A person makes the tool
+# available, runs the work in the foreground, or takes the tool from the
+# agent, and retries.
 TOOL_UNAVAILABLE = "tool_unavailable"
 # A hand-back for one of these would meet every other task of this start too.
 _HALTING_CODES = frozenset({BUDGET_CODE, STOPPED_CODE})
@@ -296,6 +302,10 @@ class BackgroundApprover:
         if (
             request.tool_name in self._preapproved
             and self._origins.get(request.tool_name) == origin
+            # Not an approval to run a tool again after a call of it ended
+            # without an answer (ADR-0031): that takes a person, and here
+            # there is none.
+            and not request.unknown_outcome
         ):
             return ApprovalResponse(approved=True, method=PREAPPROVED)
         return ApprovalResponse(approved=False, method=NON_INTERACTIVE)
@@ -818,6 +828,9 @@ def _work(
                 if lost.requeued
                 else f"cancelled, not queued again: {_orphan_text(lost.orphaned)}"
                 if lost.orphaned
+                else "failed, not queued again: a tool call of its run has no known outcome. "
+                f"`vanthor agents task {lost.task.id}` shows it"
+                if lost.task.error_code == EFFECT_UNKNOWN
                 else "failed: it has no attempts left"
             )
             say(
@@ -1570,11 +1583,18 @@ def _run_claim(
         )
         unrunnable_code = TOOL_UNAVAILABLE
     missing = sorted(set(missing) - set(withheld))
-    if missing:
-        say(
-            f"Agent {claim.agent.id} names {', '.join(missing)}, which is not a tool of {scope} "
-            "any more: the run goes on without it"
+    if missing and not unrunnable:
+        # The same rule for a tool that is missing for any other reason
+        # (review of Phase 1, 2026-12-21). Until then the run went on
+        # without it, with one line on the error stream.
+        unrunnable = (
+            f"agent {claim.agent.id} names {', '.join(missing)}, which is not a tool of {scope} "
+            "any more (its plugin was disabled or removed, or this version has no such tool): "
+            "the task is not run without a tool its agent was given. Make the tool "
+            "available again, or take it from the agent with `vanthor agents update`, and "
+            "then `vanthor agents retry` the task"
         )
+        unrunnable_code = TOOL_UNAVAILABLE
     events = EventBus()
     # Nobody is watching this run, so what it writes about itself outside
     # the database is cleaned like what it stores in it: the console lines
@@ -1624,6 +1644,15 @@ def _run_claim(
         try:
             if unrunnable:
                 raise _Unrunnable(unrunnable)
+            # The tool calls of this task that may change something are
+            # written down under this claim before they start (ADR-0031).
+            # And what earlier runs of the task left without an answer is
+            # read now: this run is told, and is refused the tools no
+            # person has looked at. If that can't be read, the run does not
+            # start (the error below): it must not go on as if there were
+            # nothing to know.
+            effects = effects_cli.open_effects(settings.database_path())
+            earlier = effects.list_effects(scope, task.id)
             runtime = AgentRuntime(
                 provider=parts.provider,
                 registry=parts.registry,
@@ -1650,9 +1679,10 @@ def _run_claim(
                 stop_check=stop_reason,
                 secrets=parts.broker,
                 clean_context=clean_context,
+                effects=effects_cli.claimed(effects, scope, claim),
             )
             execution = runtime.run_sync(
-                task.objective,
+                task.objective + effects_cli.note(earlier),
                 agent_id=claim.agent.id,
                 user_id=scope.user_id,
                 workspace_id=scope.workspace_id,
@@ -1663,6 +1693,7 @@ def _run_claim(
                 ),
                 cancel=token,
                 delegated=shown,
+                unknown_outcomes=effects_cli.told(earlier),
             )
             # The answer and the error message are stored with the task, so
             # they are cleaned like the log is, and before they are cut.
@@ -2149,6 +2180,13 @@ def _ending(task: TaskRecord, outcome: TaskOutcome, *, handed_back: bool = False
             f"Task {task.id} failed: it was handed back {task.hand_backs} times before a first "
             f"model call ({why}) and is not tried again by itself. "
             f"`vanthor agents retry {task.id}` puts it back in the queue"
+        )
+    if task.status == "failed" and task.error_code == EFFECT_UNKNOWN:
+        return (
+            f"Task {task.id} did not complete ({why}) and is not tried again by itself: a "
+            "tool call of this run ended without an answer, so what it changed is not known. "
+            f"`vanthor agents task {task.id}` shows the call. After looking, `vanthor agents "
+            f"retry {task.id} --effects-reviewed` puts the task back in the queue"
         )
     if task.status == "queued" and handed_back:
         return (

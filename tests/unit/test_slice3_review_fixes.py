@@ -886,8 +886,15 @@ def test_m3_every_version_since_the_agents_tables_has_a_way_to_be_read():
     assistant's tables (the anchor of a summary mark, the role of a recalled
     piece) and no table. The assistant's looking store reads a version 22
     database with every piece without a role, and no other looking store
-    names either column. ``tests/unit/test_assistant_store.py`` shows that."""
+    names either column. ``tests/unit/test_assistant_store.py`` shows that.
+
+    Decided for migration 27 (ADR-0031): a version 26 database is read as
+    it is. Migration 27 added one table (``agent_task_effects``, the
+    recorded tool calls of a task) and changed no column. The one looking
+    store that names it asks for the version first and finds no recorded
+    call, which is true of such a database: nothing could record one.
+    ``tests/unit/test_task_effects.py`` shows that."""
     assert OLDEST_READABLE_VERSION == 7
-    versions = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26]
+    versions = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]
     assert list(range(OLDEST_READABLE_VERSION, LATEST_VERSION + 1)) == versions
     assert sorted(READABLE_VERSIONS) == versions

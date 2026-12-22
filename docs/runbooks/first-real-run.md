@@ -194,7 +194,7 @@ with `VANTHOR: execution` and stop.
 | `output_truncated`, or "cut the answer at the output token limit" | 8,192 output tokens were not enough. No tool of a cut-off answer is run (decision 46) | Write it down. Raising `max_output_tokens` is a change to a copy of the endpoints file |
 | "did not finish responding within 300s", or "timed out" | The 300-second deadline. With a budget this ends as `cost_unknown`, as above | Write down how long it took |
 | "stream" and `InvalidModelResponse` words such as "not an event", "no index", "never named" | This host's stream has a shape VANTHOR refuses. No tool ran | The finding is that the endpoint needs `"stream": false`. The whole run of step 6 still works |
-| `budget_exhausted` at the start, with no model call | A cap is used up | `uv run vanthor budget show` |
+| `budget_exhausted` at the start, with no model call | A cap is used up, or it has less left than one model call can cost at most. The message then says both amounts. That amount is an upper bound (the request's size and all 8,192 output tokens, at the model's price: about 0.05 here), not what a call usually costs | `uv run vanthor budget show` |
 
 ### The wrong-key check
 

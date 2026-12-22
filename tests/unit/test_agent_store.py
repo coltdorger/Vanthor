@@ -1007,6 +1007,8 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
     sessions = SQLiteSessionStore(db)
     connection = sqlite3.connect(db)
     for table in (
+        # Migration 27 (ADR-0031): the recorded tool calls of a task.
+        "agent_task_effects",
         "agent_run_events",
         "agent_triggers",
         "agent_schedules",

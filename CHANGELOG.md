@@ -6,6 +6,96 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed (Phase 1 review, small findings)
+
+- **R8. A Forge writer that lost its turn is told so.** A write whose batch
+  was reconciled between its two transactions wrote nothing and was told
+  "partial or uncertain write batch, inspect the checkout". It is now told
+  that nothing was written and that the write was superseded.
+- **R9. The assistant is told only of the tools a turn offers.** With
+  `--no-tools`, `--deny-tool`, or nobody on `hand_off`'s list, the
+  instructions still explained `remember` and `hand_off`. A model told it
+  can remember, where it cannot, says so to the person and nothing is
+  stored. The instructions are now built from the turn's tools, and say in
+  one sentence what is not available. With both tools they are word for
+  word what they were.
+- **R10. A Forge write is one file.** The store could still publish a
+  batch of several files, a path left from the coder import that was
+  removed. It had no caller, and it wrote the first file before it looked
+  at the second. The path is removed. A batch of several files that an
+  older version left in a database is still reconciled.
+- **S7. Measured and kept: the write lock is held while a Forge file is
+  written.** No behavior changed. The hold is 5 ms for a file of the
+  largest size against a busy timeout of 5 seconds, and it is what keeps a
+  reconcile from judging a file that is half written. A test now holds
+  that behavior and its price, and ADR-0029 has the numbers. Found on the
+  way: `audit export` holds the same lock for about a second per 100,000
+  records.
+- **A credential in a Forge requirement is refused before it is stored.**
+  `forge assign create` now refuses a title or a requirement that contains
+  a credential this machine knows, as `agents enqueue` refuses an
+  objective. Until now the text was stored, printed by `assign show`,
+  approved, and refused only when the worker took the stage's task.
+- **No new agent names the Claude Code CLI.** `agents create` and
+  `agents update` refuse `--provider claude_code` where it is typed. They
+  used to store it and print the agent like any other, and every task of
+  that agent then failed. An agent that has the word from before is still
+  shown, and `agents update NAME --provider ...` gives it a model.
+- **A task is not run without a tool its agent was given, whatever the
+  reason the tool is gone.** A task whose agent names a tool that is no
+  tool of the workspace any more (its plugin was disabled or removed)
+  fails with `tool_unavailable` before a model is asked, and is not tried
+  again by itself. It used to run without the tool, with one line on the
+  worker's error stream, and end as completed. A tool the policy does not
+  grant is a different case and unchanged: its calls are refused in the
+  run.
+
+### Changed (Phase 1, B10 part B): a tool call that ended without an answer is not repeated without a person
+
+- **In a run, the same tool is not run again on the model's word.** After a
+  call of a tool that changes something timed out or failed unexpectedly, a
+  later call of that tool needs a yes typed at a terminal. An approval
+  given beforehand does not count. In a background run the call is refused
+  with `effect_unknown`. It used to run, and a tool that sends something
+  could deliver twice.
+- **A task is not tried again by itself after such a call.** With attempts
+  left, a task whose run failed after an unanswered call, or whose worker
+  died inside one, is `failed (effect_unknown)`. **This changes behavior:**
+  such tasks used to go back in the queue.
+- **`vanthor agents retry` asks.** It refuses a task with such calls until
+  it is given `--effects-reviewed`, which lists them and asks at a
+  terminal. There is no `--yes` for it. `vanthor agents task` shows the
+  calls, and its JSON has `effects_unknown`.
+- **A later run of the task is told** what earlier runs left without an
+  answer, in a note the harness adds to the objective.
+- A tool can declare `repeat_safe`. Forge's `repo_write` does. A plugin's
+  declaration is ignored.
+- Migration 27 adds the table `agent_task_effects`. A version 26 database
+  is still read. [ADR-0031](docs/decisions/0031-effects-with-an-unknown-outcome.md).
+
+### Changed (Phase 1, B10 part A): a cost limit is asked before a model call
+
+- **A model call that could pass a cost limit is not made.** `max_cost`, a
+  workspace's budgets, an agent's budget and an engineering assignment's
+  cost limit were looked at after each model call, so each could be passed
+  by the call that reached it. Before each call the runtime now computes
+  the most it can cost (the request's size and the whole output limit, at
+  the dearest price among the models that may answer) and does not make a
+  call that does not fit. **This changes behavior:** a run stops earlier,
+  with money left; a limit below one call's upper bound makes no call; a
+  model with no price is not called under a limit (it used to be called
+  once).
+- **A task at the end of a budget waits.** A background task whose first
+  model call does not fit what the day's or the agent's budget has left is
+  handed back, as a task the budget did not admit. It used to make the
+  call, pass the budget and fail.
+- **An assignment fails for its cost limit without passing it.** The run
+  that is stopped ends with `forge_cost_limit`, and `forge assign show`
+  says the rule where "REACHED" would not be true.
+- ADR-0012, ADR-0018, ADR-0020 and ADR-0022 are amended. 42 existing tests
+  stated the old rule and have new expectations, listed in
+  `docs/devlogs/2026-12-21.md`.
+
 ### Fixed (Phase 1, B12)
 
 - **Cancellation tests observe readiness.** The test that stops a run in

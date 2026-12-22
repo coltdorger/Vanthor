@@ -745,6 +745,12 @@ def file_tools(
                 requires_approval=True,
                 timeout_seconds=20.0,
                 tags=frozenset({"forge"}),
+                # A write names the exact bytes it replaces (the sha256 the
+                # model was shown, or `absent`). A second call after one
+                # whose outcome is unknown finds the file as the first left
+                # it and is refused, or finds it untouched and writes what
+                # the first would have (ADR-0031).
+                repeat_safe=True,
             )
         )
     return tuple(tools)

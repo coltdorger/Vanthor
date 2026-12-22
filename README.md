@@ -201,7 +201,11 @@ VANTHOR_PRICE_TABLE=docs/examples/price-table.json uv run vanthor run "Calculate
 ```
 
 A model that isn't in the table makes the cost **unknown** (`null` in JSON), never `0`.
-`VANTHOR_MAX_COST` stops a run once it has cost more than that amount.
+`VANTHOR_MAX_COST` is the most a run may cost. It is asked before each model call: a call that
+could take the run past it is not made, and the run ends as `budget_exhausted` and says what the
+call could have cost. "Could" is an upper bound (the request's size and the whole output limit,
+at the model's price), several times what a typical call costs, so leave room for it: a limit
+below one call's bound makes no call at all.
 
 To choose between several models, set `VANTHOR_PROVIDER=router` and list the routes in a file
 ([docs/examples/routes.json](docs/examples/routes.json)) named by `VANTHOR_ROUTES_FILE`. The first
@@ -407,6 +411,10 @@ vanthor secrets list                                  # names, and whether each 
   Without a `run` budget (or `VANTHOR_MAX_COST`) a run reserves everything that is left, so set
   one. A model with no price is not started under a budget, and a cost that can't be computed
   counts as the whole reservation until you run `vanthor budget release RUN_ID`.
+- **A budget is not passed by the call that reaches it.** Before each model call the most it can
+  cost is compared with what the run may still spend, and a call that does not fit is not made.
+  A background task whose first call does not fit what the day has left is handed back and
+  waits. It is not failed.
 - **Setting, raising or clearing a budget asks first** (or takes `--yes`) and is written to the
   audit log. Lowering one is not asked about.
 - **Ctrl-C ends the run as `cancelled`**: events, usage and an audit record are written, no
@@ -542,6 +550,14 @@ vanthor agents update lead --no-propose-knowledge
   task has one attempt, so it is then shown as `failed (lease_expired)` and waits for
   `vanthor agents retry TASK_ID`: nobody knows how far the dead run got. `--max-attempts N` on
   an agent or a task says that running it again is safe.
+- **A tool call that ended without an answer is not repeated by itself** (ADR-0031). When a
+  tool that changes something times out, fails unexpectedly or is cut off, nobody knows what it
+  changed. The same tool is then not run again in that run without a yes typed at a terminal
+  (an approval given beforehand does not count, and a worker has nobody to ask). A task whose
+  run failed after such a call is `failed (effect_unknown)` even with attempts left.
+  `vanthor agents task TASK_ID` shows the call. After you have looked at what it may have
+  changed, `vanthor agents retry TASK_ID --effects-reviewed` asks you at a terminal and puts
+  the task back. VANTHOR can't find out for you whether the change happened.
 - **A run that never reached a model call is handed back**, not counted, when what stopped it
   passes by itself (the workspace budget, the stop file, Ctrl-C): when the day's budget is used
   up, the remaining tasks wait instead of failing. Each hand-back doubles the wait, and after
@@ -750,7 +766,9 @@ vanthor forge show ID                      # what it wrote, as a diff
   (`cost_limit`), in whatever stage. What a run that has not ended holds as its
   reservation is not spent: the next run waits for it, and `forge assign show` prints
   the two amounts apart. It needs a price in `VANTHOR_PRICE_TABLE` for every model that may
-  answer (0 is a price), and it can be passed by the cost of one model call. Without
+  answer (0 is a price). A model call that could cost more than what is left of it is not
+  made: the assignment then fails with some of the limit left, so set it with room for one
+  call's upper bound (the request's size and the whole output limit, at the model's price). Without
   `--cost-limit` only the agents' and the workspace's budgets apply.
 
 - **Only you approve.** No tool and no model can create, approve, cancel or change an
@@ -798,8 +816,9 @@ vanthor forge show ID                      # what it wrote, as a diff
 **Claude Code as the coder was removed.** For a few days an agent with
 `--provider claude_code` could run your Claude Code CLI as Forge's coder.
 Nothing confined that process, so it was switched off and the code that started
-it was deleted. Such an agent is still stored and shown, and every task of it is
-refused. Use a model provider for the coder. See
+it was deleted. An agent stored then is still shown, and every task of it is
+refused. `agents create` and `agents update` no longer take the word. Use a model
+provider for the coder. See
 [ADR-0030](docs/decisions/0030-process-isolation.md).
 
 ### More than one person: members, roles, the audit export and the report

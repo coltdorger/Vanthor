@@ -9,7 +9,7 @@ from vanthor.core.errors import ProviderError
 from vanthor.core.messages import Message, ToolCall, Usage
 from vanthor.gateway.accounting import ModelPrice, PriceTable
 from vanthor.gateway.mock import ArithmeticMockProvider, ScriptedMockProvider, final, tool_use
-from vanthor.gateway.provider import ModelProvider, ModelResponse, StopReason
+from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse, StopReason
 from vanthor.gateway.routing import Route, RoutingProvider
 from vanthor.observability.events import Event, render
 from vanthor.observability.events import EventType as E
@@ -37,16 +37,29 @@ class PricedHarness(Harness):
         provider: ModelProvider,
         table: PriceTable | None = None,
         limits: ExecutionLimits | None = None,
+        model: str = "default",
     ) -> None:
         super().__init__(provider, limits=limits)
         self.runtime = AgentRuntime(
             provider=provider,
             registry=builtin_registry(),
             policy=AllowlistPolicy(["calculator"]),
+            # The model a run asks for is the one whose price is looked up
+            # before a call (B10). A test of a cost limit names it.
+            model=model,
             limits=limits,
             events=self.runtime.events,
             prices=table,
         )
+
+
+def most(request: ModelRequest) -> Decimal:
+    """The most one call can cost at one dollar per token: a token for
+    every byte of the request, 2,048 for what a host adds, and the whole
+    output limit (ADR-0012, section 5, as amended for B10)."""
+    return Decimal(
+        len(request.model_dump_json().encode("utf-8")) + 2048 + request.max_output_tokens
+    )
 
 
 def answer(text: str, model: str, inp: int, out: int) -> ModelResponse:
@@ -223,25 +236,70 @@ def test_a_missing_token_count_makes_a_paid_run_unknown():
 
 # ------------------------------------------------------------------ max_cost
 def test_max_cost_ends_the_run_as_budget_exhausted():
-    provider = ScriptedMockProvider([tool_use(CALL)], repeat_last=True)
     table = prices(("mock-scripted-1", "1000000", "1000000"))  # 1 per token: 20 per call
-    h = PricedHarness(provider, table, ExecutionLimits(max_cost=Decimal("50")))
+    # What each call of the loop can cost at most, from a run with no limit.
+    unlimited = ScriptedMockProvider([tool_use(CALL)], repeat_last=True)
+    PricedHarness(unlimited, table, model="mock-scripted-1").run("loop")
+    third = most(unlimited.requests[2])
+    # Room for two calls, and one short of what the third could need.
+    limit = Decimal(40) + third - 1
+
+    provider = ScriptedMockProvider([tool_use(CALL)], repeat_last=True)
+    h = PricedHarness(provider, table, ExecutionLimits(max_cost=limit), model="mock-scripted-1")
     ex = h.run("loop")
 
     assert ex.state is S.BUDGET_EXHAUSTED and ex.error_code == "max_cost"
-    assert ex.error_message == "cost budget of 50 USD exceeded"
-    # Checked after each response, so it stops on the first call past the limit.
-    assert ex.model_calls == 3 and ex.cost.total == Decimal("60")
-    (limit,) = [e.data for e in h.sink.events if e.type is E.LIMIT_REACHED]
-    assert limit == {"limit": "max_cost", "detail": "60 > 50 USD"}
+    # Asked before each call, so it stops before the first call that could
+    # pass the limit. (Before B10: checked after each response, so it
+    # stopped after the call that had passed it, at 60 against a limit of 50.)
+    assert ex.model_calls == 2 and ex.cost.total == Decimal("40")
+    assert ex.cost.total <= limit
+    assert ex.error_message == (
+        f"the next model call was not made: it can cost up to {third} USD, 40 USD is spent, "
+        f"and the cost limit of {limit} USD leaves {limit - 40} USD"
+    )
+    (reached,) = [e.data for e in h.sink.events if e.type is E.LIMIT_REACHED]
+    assert reached == {"limit": "max_cost", "detail": f"40 + {third} > {limit} USD"}
+
+
+def test_a_call_that_reports_more_than_it_could_is_still_stopped_after_it():
+    """The comparison after each response is still made. It is what is left
+    when a provider reports more than the request allowed it."""
+    table = prices(("mock-scripted-1", "1000000", "1000000"))
+    greedy = answer("x", "mock-scripted-1", 50_000, 10_000)
+    h = PricedHarness(
+        ScriptedMockProvider([greedy]),
+        table,
+        ExecutionLimits(max_cost=Decimal("50000")),
+        model="mock-scripted-1",
+    )
+    ex = h.run("x")
+    assert ex.state is S.BUDGET_EXHAUSTED and ex.error_code == "max_cost"
+    assert ex.error_message == "cost budget of 50000 USD exceeded"
+    (reached,) = [e.data for e in h.sink.events if e.type is E.LIMIT_REACHED]
+    assert reached == {"limit": "max_cost", "detail": "60000 > 50000 USD"}
 
 
 def test_a_cost_exactly_at_the_limit_is_allowed():
     table = prices(("mock-scripted-1", "1000000", "1000000"))
-    h = PricedHarness(
-        ScriptedMockProvider([final("ok")]), table, ExecutionLimits(max_cost=Decimal("15"))
-    )
-    assert h.run("x").succeeded
+    unlimited = ScriptedMockProvider([final("ok")])
+    PricedHarness(unlimited, table, model="mock-scripted-1").run("x")
+    (one_call,) = (most(request) for request in unlimited.requests)
+
+    def run(limit: Decimal, *steps: ModelResponse):
+        provider = ScriptedMockProvider(list(steps))
+        h = PricedHarness(provider, table, ExecutionLimits(max_cost=limit), model="mock-scripted-1")
+        return h.run("x"), provider
+
+    # Before the call: a call that can cost exactly what is left is made,
+    # and one that can cost a single token more is not.
+    ex, provider = run(one_call, final("ok"))
+    assert ex.succeeded and len(provider.requests) == 1
+    ex, provider = run(one_call - 1, final("ok"))
+    assert ex.error_code == "max_cost" and provider.requests == []
+    # After the call, as before B10: a cost of exactly the limit is within it.
+    ex, _ = run(one_call, answer("ok", "mock-scripted-1", 10, int(one_call) - 10))
+    assert ex.succeeded and ex.cost.total == one_call
 
 
 def test_max_cost_zero_allows_only_free_models():
@@ -249,22 +307,33 @@ def test_max_cost_zero_allows_only_free_models():
         ArithmeticMockProvider(),
         prices(("mock-arithmetic-1", "0", "0")),
         ExecutionLimits(max_cost=Decimal(0)),
+        model="mock-arithmetic-1",
     )
     assert free.run().succeeded
 
+    provider = ArithmeticMockProvider()
     paid = PricedHarness(
-        ArithmeticMockProvider(),
+        provider,
         prices(("mock-arithmetic-1", "0.01", "0")),
         ExecutionLimits(max_cost=Decimal(0)),
+        model="mock-arithmetic-1",
     )
     ex = paid.run()
-    assert ex.state is S.BUDGET_EXHAUSTED and ex.error_code == "max_cost" and ex.model_calls == 1
+    # No call: one that costs anything can't fit a limit of 0. (Before B10
+    # the call was made, and the run stopped after it.)
+    assert ex.state is S.BUDGET_EXHAUSTED and ex.error_code == "max_cost" and ex.model_calls == 0
+    assert E.MODEL_INVOKED not in paid.sink.types()
 
 
 def test_max_cost_fails_closed_when_the_cost_is_unknown():
     # A limit that can't be evaluated must not behave like "no limit".
+    # The model asked for has a price, so the call is made. The mock answers
+    # under its own name, which has none: an answer of unknown cost.
     h = PricedHarness(
-        ArithmeticMockProvider(), PriceTable(), ExecutionLimits(max_cost=Decimal("100"))
+        ArithmeticMockProvider(),
+        prices(("asked-for-1", "1", "1")),
+        ExecutionLimits(max_cost=Decimal("100")),
+        model="asked-for-1",
     )
     ex = h.run()
 
@@ -272,6 +341,23 @@ def test_max_cost_fails_closed_when_the_cost_is_unknown():
     assert "mock/mock-arithmetic-1 (no_price)" in (ex.error_message or "")
     assert ex.model_calls == 1 and ex.tool_calls == 0  # stopped before running any tool
     assert E.TOOL_COMPLETED not in h.sink.types()
+
+
+def test_max_cost_makes_no_call_to_a_model_that_has_no_price():
+    """What the call would cost is as unknown before it as after it. (Before
+    B10 it was made once, and the run stopped when its cost could not be
+    computed.)"""
+    h = PricedHarness(
+        ArithmeticMockProvider(),
+        PriceTable(),
+        ExecutionLimits(max_cost=Decimal("100")),
+        model="mock-arithmetic-1",
+    )
+    ex = h.run()
+
+    assert ex.state is S.BUDGET_EXHAUSTED and ex.error_code == "cost_unknown"
+    assert "no price for mock/mock-arithmetic-1" in (ex.error_message or "")
+    assert ex.model_calls == 0 and E.MODEL_INVOKED not in h.sink.types()
 
 
 def test_without_max_cost_an_unknown_cost_does_not_stop_anything():

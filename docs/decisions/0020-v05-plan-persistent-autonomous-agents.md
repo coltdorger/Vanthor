@@ -1493,6 +1493,13 @@ behaved like this since v0.4. The fix is a floor ("don't start with less than X 
 X is a guess about what a call costs that VANTHOR can't make for a person. It is said here
 so that a failed task at the very end of a budget is not a surprise.
 
+*Amended 2026-12-21 (Phase 1, B10 part A): the wart is gone.* The floor exists now, and it is
+not a guess: before each model call the runtime computes the most that call can cost (ADR-0012,
+amendment of that date). An agent with 0.001 left is still admitted, and its first call does not
+fit. The run makes no call and ends with `agent_budget`, the code of a run the agent's budget did
+not admit, so its task is handed back and waits for the day to end, like any other task of an
+agent whose budget is used up. It no longer fails.
+
 **The start exits with 1** when an agent was passed over for its budget, like every other
 case of "something that was due did not start" (decisions 14 and 33). Decision 39.
 

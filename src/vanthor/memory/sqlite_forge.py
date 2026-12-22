@@ -530,6 +530,11 @@ _PARTIAL = (
     "partial or uncertain Forge write batch. Inspect the checkout, then run "
     "forge changes ID --reconcile. No files will be overwritten by recovery"
 )
+# A writer whose batch was resolved between its two transactions.
+_SUPERSEDED = (
+    "this write was superseded before it began: its change set was reconciled in "
+    "between. Read the file again before writing it"
+)
 _INTENT_VERSION = 26
 _SQL_INTENT = (
     "SELECT CAST(batch_id AS BLOB), CAST(writes AS BLOB) FROM forge_write_intents "
@@ -3822,17 +3827,21 @@ class SQLiteForgeStore:
         *,
         apply: Callable[[], None],
         read: Callable[[str], bytes | None],
-        remaining: Sequence[tuple[PendingWrite, Callable[[], None]]] = (),
     ) -> WriteAnswer:
         """Persist one complete intent, then publish under a second write lock.
 
         Recheck authority and bounds under both locks. The batch identifier
         fences a writer if reconciliation ran between the transactions.
         Only the final commit removes the intent alongside the rows and audit.
+
+        One write is one file. The intent is stored as a list of one, the
+        form recovery reads: a database may hold a batch of several files
+        from the coder import that was removed, and ``reconcile`` still
+        resolves it. Nothing publishes several any more (review finding
+        R10): that path wrote each file before it looked at the next.
         """
         key = (scope.user_id, scope.workspace_id, assignment_id)
-        batch = ((write, apply), *remaining)
-        writes = [item for item, _ in batch]
+        writes = [write]
         batch_id = uuid.uuid4().hex
 
         def refuse(connection: Connection, exc: FileRefused, *, partial: bool) -> WriteAnswer:
@@ -3876,23 +3885,28 @@ class SQLiteForgeStore:
         with self._database.transaction(write=True) as connection:
             row = connection.execute(_SQL_INTENT, key).fetchone()
             if not row or row[0] != batch_id.encode():
-                return refuse(connection, FileRefused("state", "write superseded"), partial=True)
+                # The batch this writer began was resolved in between (a
+                # reconcile found the checkout untouched and discarded it),
+                # and perhaps another began. This writer is fenced and has
+                # written nothing, so that is what it is told: "partial"
+                # would send it to look for damage that is not there
+                # (review finding R8). Whatever stands in the intent's
+                # place is not this writer's and is left as it is.
+                return refuse(connection, FileRefused("state", _SUPERSEDED), partial=False)
             attempted = False
             try:
                 with self._database.step(connection):
                     now = self._clock()
-                    for item in writes:
-                        answer = self._write(connection, scope, assignment_id, item, now)
-                    for index, (_, publish) in enumerate(batch):
-                        attempted = True
-                        try:
-                            publish()
-                        except FileRefused as exc:
-                            # Descriptor preconditions fail before mutation,
-                            # and so does a write whose run had left.
-                            if index == 0 and exc.reason in {"hash_mismatch", "link", "abandoned"}:
-                                attempted = False
-                            raise
+                    answer = self._write(connection, scope, assignment_id, write, now)
+                    attempted = True
+                    try:
+                        apply()
+                    except FileRefused as exc:
+                        # Descriptor preconditions fail before mutation,
+                        # and so does a write whose run had left.
+                        if exc.reason in {"hash_mismatch", "link", "abandoned"}:
+                            attempted = False
+                        raise
                     if not all(_matches(item, read(item.path)) for item in writes):
                         raise FileRefused("write_failed", _PARTIAL)
                     connection.execute(_SQL_END_INTENT, key)

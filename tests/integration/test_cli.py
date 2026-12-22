@@ -241,7 +241,11 @@ def test_max_cost_stops_a_run_that_costs_more(tmp_path, monkeypatch):
     summary = json.loads(out)
     assert code == EXIT_EXECUTION_FAILED
     assert (summary["state"], summary["error_code"]) == ("budget_exhausted", "max_cost")
-    assert summary["model_calls"] == 1 and summary["tool_calls"] == 0
+    # The call that would have cost more is not made. (Before B10 it was
+    # made, and the run was stopped after it: model_calls was 1.)
+    assert summary["model_calls"] == 0 and summary["tool_calls"] == 0
+    assert "the next model call was not made" in summary["error_message"]
+    assert summary["cost"]["total"] == "0"
 
 
 def test_cost_configuration_errors_are_usage_errors(tmp_path, monkeypatch):

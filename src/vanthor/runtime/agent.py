@@ -70,6 +70,22 @@ Design notes:
   granted becomes its ``max_cost``. However the run ends, it reports what it
   used. A run the ledger refuses, or that the ledger can't be asked about,
   makes no model call (ADR-0018, slice 2).
+* **A cost limit is asked about before a model call.** With ``max_cost``
+  set (the run's own, or what a budget's reservation left it), the runtime
+  computes the most the next call can cost and does not make a call that
+  could take the run past the limit. The comparison after each call is
+  still made: it is what catches a provider that reports more than it was
+  asked for (ADR-0012 and ADR-0018, as amended for B10).
+* **A tool whose call ended without an answer is not run again on a
+  model's word.** A timeout says the harness stopped waiting, not that
+  nothing happened. After a call of a tool that changes something ended
+  that way (or was told to this run as having ended that way in an earlier
+  run of its task), another call of that tool needs a person's yes, given
+  in person. Where nobody can be asked it is refused (``effect_unknown``).
+  A tool that declares itself safe to repeat is exempt. With an
+  ``effects`` log, every call of a tool that changes something is written
+  down before its handler starts and closed when it answered, so a process
+  that dies inside one leaves a record that says so (ADR-0031).
 * **A run can be stopped from outside, three ways.** A cancelled token is
   seen between steps. An *interrupted* token (Ctrl-C) also abandons the
   model call or tool the run is waiting for. ``stop_check`` is a question
@@ -102,6 +118,8 @@ from vanthor.context.builder import ContextBuilder
 from vanthor.core.errors import (
     AccountingError,
     AgentBudgetExceeded,
+    AssignmentBudgetExceeded,
+    AssignmentBudgetHeld,
     BudgetExceeded,
     InvalidModelResponse,
     ProviderError,
@@ -125,6 +143,13 @@ from vanthor.memory.audit import (
     arguments_digest,
 )
 from vanthor.memory.delegated import DelegatedResult
+from vanthor.memory.effects import (
+    EFFECT_UNKNOWN,
+    EFFECT_UNRECORDED,
+    NO_ANSWER_CODES,
+    EffectLog,
+    EffectStart,
+)
 from vanthor.memory.redaction import clean_message
 from vanthor.memory.retrieval import Retriever
 from vanthor.memory.store import IDENTIFIER_PATTERN, Scope, SessionRecord, SessionStore
@@ -138,6 +163,7 @@ from vanthor.runtime.execution import (
 )
 from vanthor.runtime.state import ExecutionState
 from vanthor.security.policy import (
+    INTERACTIVE,
     ApprovalRequest,
     ApprovalResponse,
     Approver,
@@ -155,6 +181,9 @@ _S = ExecutionState
 
 # The code of an execution that ended because the harness itself failed.
 INTERNAL_ERROR = "internal_error"
+# What an ``audit.failed`` event names when the record that could not be
+# written is the row of a tool call that may change something (ADR-0031).
+EFFECT_RECORD = "tool.effect"
 # The error result of a tool call whose decision could not be written to the
 # audit log, and so was not carried out.
 AUDIT_UNAVAILABLE = "audit_unavailable"
@@ -242,6 +271,7 @@ class AgentRuntime:
         stop_check: StopCheck | None = None,
         secrets: SecretBroker | None = None,
         clean_context: Callable[[str], str] | None = None,
+        effects: EffectLog | None = None,
     ) -> None:
         self._provider = provider
         self._registry = registry
@@ -293,6 +323,16 @@ class AgentRuntime:
         # section 11). What the run reports to the spending ledger when its
         # cost is unknown is built from these.
         self._worst_cases: dict[str, list[Decimal | None]] = {}
+        # Where the calls of tools that change something are written down
+        # before they start (ADR-0031). None: nothing is stored, and the
+        # rule within one run holds all the same, from what the run saw.
+        self._effects = effects
+        # For each run in flight: the tools whose call ended without an
+        # answer, with the harness's sentence about that call.
+        self._unknown: dict[str, dict[str, str]] = {}
+        # What each run in flight was admitted with by the spending ledger:
+        # read when a cost limit turns out to have no room for a first call.
+        self._reservations: dict[str, Reservation] = {}
 
     # ================================================================ public API
     async def run(
@@ -307,13 +347,19 @@ class AgentRuntime:
         limits: ExecutionLimits | None = None,
         cancel: CancellationToken | None = None,
         delegated: Sequence[DelegatedResult] = (),
+        unknown_outcomes: Mapping[str, str] | None = None,
     ) -> Execution:
         """Run one objective to a terminal state. Never raises for runtime
         failures; inspect ``execution.state`` and ``execution.error_code``.
 
         ``delegated`` is what other agents answered for this run's task
         (ADR-0021). The runtime shows it to the model as untrusted data and
-        does nothing else with it: it does not know where it came from."""
+        does nothing else with it: it does not know where it came from.
+
+        ``unknown_outcomes`` names tools of which an earlier run of the
+        same task left a call without an answer, each with the caller's
+        sentence about it (ADR-0031). The run starts as if it had seen
+        those calls end that way itself."""
         if not objective.strip():
             raise ValueError("objective must not be empty")
         # CLI entry points reject earlier. Embedded callers can supply the
@@ -335,6 +381,8 @@ class AgentRuntime:
             cost=self._prices.cost_of(()),
             delegated=tuple(delegated),
         )
+        if unknown_outcomes:
+            self._unknown[execution.id] = dict(unknown_outcomes)
         token = cancel or CancellationToken()
         self._emit(
             execution,
@@ -439,6 +487,8 @@ class AgentRuntime:
                 self._sequence.pop(execution.id, None)
                 self._handed.pop(execution.id, None)
                 self._worst_cases.pop(execution.id, None)
+                self._reservations.pop(execution.id, None)
+                self._unknown.pop(execution.id, None)
         return execution
 
     async def _after_run(self, execution: Execution, token: CancellationToken) -> None:
@@ -474,8 +524,9 @@ class AgentRuntime:
                     "max_iterations",
                     f"reached the maximum of {limits.max_iterations} iterations",
                 )
-            execution.iterations += 1
-
+            # The turn is counted where its model is asked (_invoke_model),
+            # after the question whether the call fits the cost limit: a
+            # run that was refused its first call made no turn at all.
             response = await self._invoke_model(execution, cancel)
             execution.messages.append(response.message)
             self._check_tokens(execution)
@@ -579,6 +630,7 @@ class AgentRuntime:
                 execution.spending_reserved = True
             raise
         execution.spending_reserved = True
+        self._reservations[execution.id] = reservation
         if reservation.cap is not None:
             execution.budget_cap = reservation.cap
             execution.limits = limits.model_copy(update={"max_cost": reservation.cap})
@@ -931,6 +983,15 @@ class AgentRuntime:
                 # model), so it is asked about like the first one, which the
                 # loop checked just before it got here.
                 self._check_cancel(execution, cancel, stop=True)
+            # The attempt number travels with the request so a routing
+            # provider can turn "the runtime is retrying" into "use the
+            # next route" without keeping a retry budget of its own.
+            attempt_request = request.model_copy(update={"attempt": attempt})
+            # Every attempt is a call that can be billed, so every attempt
+            # is asked about, with the request as it will be sent.
+            self._check_room(execution, attempt_request)
+            if attempt == 1:
+                execution.iterations += 1
             self._emit(
                 execution,
                 EventType.MODEL_INVOKED,
@@ -940,10 +1001,6 @@ class AgentRuntime:
                 attempt=attempt,
                 stream=streaming,
             )
-            # The attempt number travels with the request so a routing
-            # provider can turn "the runtime is retrying" into "use the
-            # next route" without keeping a retry budget of its own.
-            attempt_request = request.model_copy(update={"attempt": attempt})
             accumulator = StreamAccumulator(attempt_request.model) if streaming else None
             try:
                 try:
@@ -1320,9 +1377,27 @@ class AgentRuntime:
                 f"tool {tool.name!r} requires approval",
                 decision.capabilities,
             )
+        # An earlier call of this tool ended without an answer, so what it
+        # changed is not known (ADR-0031). Whether to run it again is then
+        # not the model's to decide, whatever the policy allows: it becomes
+        # a question for a person, with that fact in it.
+        earlier = (
+            self._unknown.get(execution.id, {}).get(tool.name)
+            if tool.changes_something and not tool.repeat_safe
+            else None
+        )
+        if earlier is not None and decision.decision is not Decision.DENY:
+            decision = PolicyDecision(
+                Decision.REQUIRE_APPROVAL,
+                f"{earlier}. Running {tool.name!r} again may do the same thing twice",
+                decision.capabilities,
+            )
         subject, described = _audit_subject(
             self._audit_key, call, tool, arguments.model_dump(mode="json")
         )
+        if earlier is not None:
+            # In the record of the decision: what kind of question it was.
+            subject = {**subject, "after_unknown_outcome": True}
         # Which secrets this call would be handed, by name. Decided from the
         # policy's decision, and written into the record of that decision.
         secret_names = self._secret_names(execution, tool, decision)
@@ -1370,6 +1445,7 @@ class AgentRuntime:
                         reason=decision.reason,
                         plugin=tool.plugin,
                         risk=tool.risk.value,
+                        unknown_outcome=earlier or "",
                     )
                 )
             except Exception:
@@ -1379,6 +1455,12 @@ class AgentRuntime:
                 approved, method = answer.approved is True, str(answer.method)[:40]
             else:
                 approved, method = answer is True, "unspecified"
+            if earlier is not None and method != INTERACTIVE:
+                # A yes that no person typed for this request (an approval
+                # stored before the run, an approver that does not know the
+                # question) is not an answer to it. Enforced here, so an
+                # approver can't forget it.
+                approved = False
             self._emit(
                 execution,
                 EventType.APPROVAL_RESOLVED,
@@ -1393,10 +1475,28 @@ class AgentRuntime:
                 method=method,
                 **(granted if approved else subject),
             )
+            if not approved and earlier is not None:
+                who = (
+                    "a person declined to run it again"
+                    if method == INTERACTIVE
+                    else "no person could be asked whether to run it again"
+                )
+                return _error_result(
+                    call,
+                    EFFECT_UNKNOWN,
+                    f"{tool.name} was not run: {earlier}, and {who}. If a tool that only "
+                    "reads can show what happened, use it. Otherwise say in your answer "
+                    "what could not be confirmed",
+                )
             if not approved:
                 return _error_result(call, "approval_declined", "a human declined this tool call")
             if not recorded:
                 return self._unrecorded(execution, call)
+            if earlier is not None:
+                # A person has looked and said yes. The question is not
+                # asked again for this tool unless a call of it ends
+                # without an answer again.
+                self._unknown.get(execution.id, {}).pop(tool.name, None)
         else:
             if not await self._record(
                 execution,
@@ -1410,6 +1510,32 @@ class AgentRuntime:
         # 4. Execute. The last look at the stop check is here, after the
         # wait for a person that step 3 may have been.
         self._check_cancel(execution, cancel, stop=True)
+        # A tool that changes something: written down before its handler
+        # starts (ADR-0031). Not recorded means not run, as with the audit
+        # log. If this run ends inside the call (a stop, Ctrl-C, the
+        # process), the row is never closed, and that is what it says.
+        effect: int | None = None
+        if tool.changes_something and self._effects is not None:
+            try:
+                effect = await asyncio.to_thread(
+                    self._effects.begin,
+                    EffectStart(
+                        execution_id=execution.id,
+                        tool_call_id=_recordable(call.id, _RECORDABLE_CALL_ID),
+                        tool=tool.name,
+                        plugin=tool.plugin or "",
+                        repeat_safe=tool.repeat_safe,
+                    ),
+                )
+            except Exception as exc:
+                message = exc.message if isinstance(exc, StorageError) else type(exc).__name__
+                self._emit(execution, EventType.AUDIT_FAILED, record=EFFECT_RECORD, error=message)
+                return self._reject(
+                    execution,
+                    call,
+                    EFFECT_UNRECORDED,
+                    "the start of this call could not be written down, so the tool was not run",
+                )
         outcome = await self._until_stopped(
             execution,
             cancel,
@@ -1430,6 +1556,31 @@ class AgentRuntime:
         # to a tool leaves in a tool's result. The whole result is searched,
         # and only then cut to size: a result that was cut first could end
         # in the first half of a secret, which nothing would recognise.
+        if tool.changes_something:
+            # A timeout or a crash is not an answer: the handler may have
+            # done its work, or part of it. Any other failure is the tool
+            # saying what it did or refused.
+            answered = outcome.ok or outcome.error_code not in NO_ANSWER_CODES
+            if not answered and not tool.repeat_safe:
+                self._unknown.setdefault(execution.id, {})[tool.name] = (
+                    f"an earlier call of {tool.name} in this run ended without an answer "
+                    f"({outcome.error_code}), so what it changed is not known"
+                )
+            if effect is not None and self._effects is not None:
+                try:
+                    await asyncio.to_thread(
+                        self._effects.end,
+                        effect,
+                        answered=answered,
+                        code="" if answered else (outcome.error_code or ""),
+                    )
+                except Exception as exc:
+                    # The row stays open, which reads as unknown: the
+                    # cautious direction. Said, because it will be asked.
+                    message = exc.message if isinstance(exc, StorageError) else type(exc).__name__
+                    self._emit(
+                        execution, EventType.AUDIT_FAILED, record=EFFECT_RECORD, error=message
+                    )
         whole = outcome.content if outcome.complete is None else outcome.complete
         content = self._registry.bound(redact(whole, self._handed.get(execution.id, ())))
         if outcome.ok:
@@ -1578,26 +1729,137 @@ class AgentRuntime:
                 _S.BUDGET_EXHAUSTED, "max_total_tokens", f"token budget of {cap} exceeded"
             )
 
+    def _check_room(self, execution: Execution, request: ModelRequest) -> None:
+        """Before a model call: end the run if the call could take it past
+        its cost limit. The call is then not made.
+
+        The limit is ``max_cost``: the run's own, or what the spending
+        ledger's reservation left it. What the call can cost at most is
+        :meth:`_worst_case`, the bound a lost call is charged with: every
+        byte of the request as an input token, the whole output limit as
+        used, at the highest price among the models that may answer. It is
+        high on purpose. A run stops with money left that a real call would
+        not have used, and never after a call it could not pay for. With no
+        bound (a model that has no price), nothing can be compared, and the
+        call is not made either: before this check it was made once and the
+        run stopped when its cost could not be computed.
+
+        A run that is refused its **first** call did nothing. If what held
+        it is a remainder that grows back (what a day's budget or an
+        agent's budget had left, or what another run of the same assignment
+        holds, as the reservation says), the run ends as the ledger's own
+        refusal would have ended it, with that code: a queue hands such a
+        task back instead of counting an attempt. A limit that is the same
+        for every run, and any refusal after work was done, is
+        ``max_cost``: an attempt. One remainder does not grow back, what is
+        left of an engineering assignment's cost limit: a run it stops,
+        before its first call or a later one, ends with the code that fails
+        the assignment (``forge_cost_limit``).
+        """
+        cap = execution.limits.max_cost
+        if cap is None:
+            return
+        spent = self._known_cost(execution)
+        currency = execution.cost.currency
+        bound = self._worst_case(execution, request, self._provider.name, execution.model)
+        if bound is None:
+            unpriced = self._unpriced(execution)
+            self._limit(execution, "max_cost", f"cost unknown: no price for {unpriced}")
+            raise _Terminate(
+                _S.BUDGET_EXHAUSTED,
+                "cost_unknown",
+                "max_cost is set, and what the next model call can cost has no upper bound "
+                f"(no price for {unpriced}), so the call was not made",
+            )
+        if spent + bound <= cap:
+            return
+        reservation = self._reservations.get(execution.id)
+        source = "" if reservation is None else reservation.lowered_by
+        whose = {
+            "": "",
+            "workspace": " (what the workspace's budget had left for this run)",
+            "agent": (
+                f" (what the budget of agent {reservation.agent_id} had left for this run)"
+                if reservation is not None
+                else ""
+            ),
+            "assignment": " (what the cost limit of the assignment had left for this run)",
+            "assignment_held": (
+                " (what the cost limit of the assignment had left for this run, while another "
+                "of its runs holds a part of it)"
+            ),
+        }[source]
+        message = (
+            f"the next model call was not made: it can cost up to {format_money(bound)} "
+            f"{currency}, {format_money(spent)} {currency} is spent, and the cost limit of "
+            f"{format_money(cap)} {currency}{whose} leaves "
+            f"{format_money(max(cap - spent, Decimal(0)))} {currency}"
+        )
+        code = "max_cost"
+        if source == "assignment":
+            # What is left of an assignment's limit does not grow back, and
+            # no run of the assignment can go on with less than a call can
+            # cost. Before any call or after some, this is the ledger's
+            # "the limit is reached", which fails the assignment.
+            code = AssignmentBudgetExceeded.code
+        elif execution.iterations == 0 and reservation is not None and source:
+            # Nothing was asked of any model, and what is in the way passes
+            # by itself: the run was, in effect, not admitted.
+            code = {
+                "workspace": BudgetExceeded.code,
+                "agent": AgentBudgetExceeded.code,
+                "assignment_held": AssignmentBudgetHeld.code,
+            }[source]
+            if source == "agent":
+                execution.refused_agent = reservation.agent_id or None
+        self._limit(
+            execution,
+            code,
+            f"{format_money(spent)} + {format_money(bound)} > {format_money(cap)} {currency}",
+        )
+        raise _Terminate(_S.BUDGET_EXHAUSTED, code, message)
+
+    def _unpriced(self, execution: Execution) -> str:
+        """The models that may answer this run and have no price, as text."""
+        try:
+            names = [
+                f"{provider}/{model}"
+                for provider, model in candidate_models(self._provider, execution.model)
+                if self._prices.price_for(provider, model) is None
+            ]
+        except Exception:
+            names = []
+        return ", ".join(names) or "a model that may answer"
+
+    def _known_cost(self, execution: Execution) -> Decimal:
+        """What a run with a cost limit has spent. The run ends here if
+        that can't be computed.
+
+        Fail closed: a spending limit that can't be evaluated must not
+        behave like "no limit".
+        """
+        cost = execution.cost
+        if cost.total is not None:
+            return cost.total
+        unknown = ", ".join(
+            f"{entry.provider}/{entry.model} ({entry.unknown_reason})" for entry in cost.unknown
+        )
+        self._limit(execution, "max_cost", f"cost unknown: {unknown}")
+        raise _Terminate(
+            _S.BUDGET_EXHAUSTED,
+            "cost_unknown",
+            f"max_cost is set but the cost of this run can't be computed: {unknown}",
+        )
+
     def _check_cost(self, execution: Execution) -> None:
         cap = execution.limits.max_cost
         if cap is None:
             return
-        cost = execution.cost
-        if cost.total is None:
-            # Fail closed: a spending limit that can't be evaluated must not
-            # behave like "no limit".
-            unknown = ", ".join(
-                f"{entry.provider}/{entry.model} ({entry.unknown_reason})" for entry in cost.unknown
-            )
-            self._limit(execution, "max_cost", f"cost unknown: {unknown}")
-            raise _Terminate(
-                _S.BUDGET_EXHAUSTED,
-                "cost_unknown",
-                f"max_cost is set but the cost of this run can't be computed: {unknown}",
-            )
-        if cost.total > cap:
-            spent, allowed = format_money(cost.total), format_money(cap)
-            self._limit(execution, "max_cost", f"{spent} > {allowed} {cost.currency}")
+        total = self._known_cost(execution)
+        currency = execution.cost.currency
+        if total > cap:
+            spent, allowed = format_money(total), format_money(cap)
+            self._limit(execution, "max_cost", f"{spent} > {allowed} {currency}")
             whose = (
                 " (what the workspace's budget had left for this run)"
                 if execution.budget_cap is not None and cap == execution.budget_cap
@@ -1606,7 +1868,7 @@ class AgentRuntime:
             raise _Terminate(
                 _S.BUDGET_EXHAUSTED,
                 "max_cost",
-                f"cost budget of {allowed} {cost.currency} exceeded{whose}",
+                f"cost budget of {allowed} {currency} exceeded{whose}",
             )
 
     def _check_cancel(
