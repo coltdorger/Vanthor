@@ -1,0 +1,129 @@
+# ADR-0032 — An application layer: one place that builds a turn
+
+**Proposed 2026-12-22, for Phase 2, item A2. Not accepted. Nothing of it is
+built.** If the founder accepts it, it changes the dependency direction of
+AGENTS.md §5 and the module map of ARCHITECTURE.md by one row.
+
+## Context
+
+A turn needs about twenty things put together: a model, tools, a policy, an
+approver, an audit log and its key, limits, prices, a context builder, a
+session store, knowledge, a spending ledger, a stop check, secrets, a
+cleaner. `AgentRuntime` takes them as arguments and is the same for everyone.
+The putting together is not. It is written out by hand in three places:
+
+| Place | For |
+| --- | --- |
+| `_cmd_run` in `cli/main.py` | `vanthor run` |
+| `Conversation.turn` in `cli/chat.py` | `vanthor chat` |
+| the task run in `cli/worker.py` | a queued task |
+
+(A fourth, smaller one in `cli/chat.py` writes a summary after a turn.)
+
+That costs two things.
+
+- **An interface other than the terminal can't have a turn.** The local
+  control center (v0.10), voice (v0.13) and a phone would each have to
+  import `cli`, or be a fourth copy.
+- **A copy can lose something without a sign.** Most of the arguments have
+  a harmless default: leave out the stop check and nothing ever stops,
+  leave out the cleaner and a credential goes to the model. A1 broke the
+  copies in 27 ways. One of them, a policy that is not told of
+  `--deny-tool`, passed the 87 existing tests that touch it (devlog of
+  2026-12-22).
+
+The recordings of A1 also show that the copies already differ in ways nobody
+decided: `run --deny-tool` still offers the tool to the model and refuses
+the call, `chat --deny-tool` does not offer it.
+
+## Decision (proposed)
+
+### 1. A package `vanthor/application`, between the interfaces and the runtime
+
+```text
+cli  (and later: control center, voice)
+  → application
+    → runtime → context, gateway, tools, security, observability, memory → core
+```
+
+It begins with one module, `application/turn.py`. It may import what the
+runtime imports, and the runtime. It may not import `cli`, `config`,
+`plugins`, `forge` or any `memory/sqlite*` module, read `os.environ`, open
+a file or print. A test pins that, as for the other packages. Nothing below
+it may import it.
+
+### 2. What goes in, and what comes out
+
+- **`Turn`**, the question: scope, text, session and (optionally) the
+  revision the caller last saw, agent name, the features this turn is
+  permitted, and the cancellation token. The features are named one by one:
+  the tools denied, tools at all, memory, saving, streaming.
+- **`TurnParts`**, what the interface opened: the provider, stores,
+  approver, event sinks and so on. **No part has a default.** A caller that
+  has no stop check has to write `stop_check=None`. This is the control for
+  the quiet mistake above: the type checker finds what is left out.
+- **`TurnResult`**: how the turn ended, the answer, usage and cost, the
+  sources it was shown, each tool that ran and whether its outcome is known,
+  and whether the turn is stored, kept in memory only, or not kept.
+
+### 3. What stays where it is
+
+- **The command line** keeps parsing, opening the database and the key
+  file, building the provider, asking the person, turning Ctrl-C into a
+  cancellation, every line it prints, and exit codes.
+- **The runtime** keeps the loop, the limits, and the order of policy,
+  audit and effect. The service builds a runtime. It does not get between
+  the runtime and a tool, and it decides nothing about permission.
+- **The worker** is not touched before A5.
+- **What the assistant remembers** (pinned facts, summaries, recall) is
+  still collected by `cli/chat.py` in A2 and handed over. A4 gives it a
+  narrow interface and moves it.
+
+### 4. How it is moved
+
+`run` first, then `chat`, each its own commit. The recordings of A1 must
+match without being written again, and the in-memory half of the parity
+tests then uses the service instead of its hand-built copy. The old wiring
+stays in the file until A6, and one constant chooses between the two, so
+going back is a one-line change. The two never run for the same turn.
+
+The differences A1 found are carried over as they are. Which meaning
+`--deny-tool` should have is a question for A3, where there is one policy to
+put the answer in.
+
+### 5. The one new ability
+
+A caller may name the session revision it last saw. If the stored session
+has another one, the turn ends as `session_conflict` before the model is
+asked. Today a turn loads whatever is stored at that moment and answers from
+it, and only a change made while the turn runs is found, when it is saved.
+The command line does not name a revision, so nothing changes for it. An
+interface that keeps a page open needs it: the person there answers what
+they see, not what was stored since.
+
+## Alternatives
+
+- **Put the service in `runtime/`.** No new layer, and one import rule less
+  to keep. The runtime is now the part that enforces, and is handed
+  everything. A service in it would choose policies and context builders
+  for named interfaces, in the same package that must not know them. The
+  file is also 2,056 lines long already.
+- **A shared module in `cli/`.** The smallest change. It ends the copies
+  and not the first problem: a control center would import `argparse`
+  handlers to get a turn, and everything `cli` imports with them, the
+  plugin loader and Forge included.
+- **Leave it.** The copies cost nothing on the day they are written. There
+  are three, and v0.10 and v0.13 add two.
+- **A container that hands out services by name.** Rejected by the spec,
+  and for a reason: a missing part is then found when it is asked for, not
+  when the turn is built.
+
+## Consequences
+
+- One more package, and one more step to follow when reading how a turn
+  starts. That is a real cost for a codebase one person is learning.
+- `cli/main.py` and `cli/chat.py` get shorter only in A6, when the old
+  wiring goes. Until then there is more code, not less.
+- A new part of a turn has to be named by every interface, or the type
+  check fails. That is the intent, and it will be felt.
+- No migration, no dependency, no setting and no change of a command.
