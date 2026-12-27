@@ -12,7 +12,11 @@ import pytest
 from tests.parity.adapters import ask_cli, ask_in_memory
 from tests.parity.cases import CASES, CREDENTIAL
 from tests.parity.recorder import Normalizer, differences, written
+from vanthor.application import run_turn_sync
+from vanthor.cli import chat as chat_cli
+from vanthor.cli import main as main_cli
 from vanthor.cli import turns
+from vanthor.runtime.agent import AgentRuntime
 
 RECORDINGS = Path(__file__).parent / "recordings"
 # Set to 1 to write the recordings again from the command line. Every test
@@ -57,6 +61,27 @@ def test_the_command_does_what_was_recorded(case, service, tmp_path, monkeypatch
     was = recorded(case.name)
     assert differences(now["behavior"], was["behavior"]) == []
     assert differences(now["interface"], was["interface"]) == []
+
+
+@pytest.mark.parametrize("name", ["run-tool-success", "chat-tool-success"])
+def test_one_constant_chooses_and_a_turn_is_built_once(name, tmp_path, monkeypatch):
+    (case,) = (case for case in CASES if case.name == name)
+    built, module = [], main_cli if case.command == "run" else chat_cli
+    ask = run_turn_sync
+    monkeypatch.setattr(
+        module, "run_turn_sync", lambda *given: built.append("service") or ask(*given)
+    )
+    old = AgentRuntime.run_sync
+    monkeypatch.setattr(
+        AgentRuntime, "run_sync", lambda *given, **more: built.append("old") or old(*given, **more)
+    )
+    for service, by in ((True, "service"), (False, "old")):
+        built.clear()
+        monkeypatch.setattr(turns, "TURN_SERVICE", service)
+        directory = tmp_path / by
+        directory.mkdir()
+        ask_cli(case, directory, monkeypatch)
+        assert built == [by]
 
 
 @pytest.mark.parametrize("case", CASES, ids=str)
