@@ -5,11 +5,12 @@ line, typed input, a database in a temporary directory, and a real signal.
 Only the model is a mock.
 
 :func:`ask_in_memory` runs the same turns with no command line, no file and
-no database: the runtime, handed small stores that live in this process. It
-is what a second interface has to come to, built by hand. It is written
-without a line of ``vanthor.cli``, which is the point: Phase 2 (item A2)
-moves the building of a turn out of the command line, and then its service
-takes the place of the hand-built part here and has to come to the same.
+no database: the turn service (ADR-0032), handed small stores that live in
+this process. It is the second interface of VANTHOR, as small as one can be,
+and it is written without a line of ``vanthor.cli``. It opens more than a
+case permits (a tool that is denied, notes that are not to be read), because
+switching off what a turn does not permit is the service's work, not the
+interface's.
 
 Both return a :class:`Recording`. ``behavior`` is what the two must agree
 on. ``interface`` is what only a command has: its output, its exit code and
@@ -43,16 +44,21 @@ from tests.parity.recorder import (
 )
 from tests.plugin_helpers import Tty
 from vanthor.agents.assistant import remember_tool
+from vanthor.application import (
+    ConversationContext,
+    Keep,
+    ObjectiveContext,
+    Turn,
+    TurnParts,
+    run_turn_sync,
+)
 from vanthor.cli import main as main_cli
 from vanthor.config.settings import Settings
 from vanthor.context.assistant import (
-    ChatContextBuilder,
     ChatLayers,
     MemoryItem,
-    chat_system_prompt,
     fit_layers,
 )
-from vanthor.context.builder import ContextBuilder
 from vanthor.core.errors import StorageError
 from vanthor.core.messages import Message
 from vanthor.gateway.accounting import format_money
@@ -74,14 +80,11 @@ from vanthor.memory.sqlite_security import SQLiteSecurityStore
 from vanthor.memory.store import LoadedSession, Scope, SessionRecord, StoredMessage
 from vanthor.memory.usage import Reservation, RunRecord, RunUsage
 from vanthor.observability.events import EventBus
-from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import CancellationToken
-from vanthor.security.assistant import AssistantPolicy
 from vanthor.security.policy import ApprovalRequest, ApprovalResponse
 from vanthor.security.secrets import redactor
 from vanthor.security.workspace import WorkspacePermissionPolicy, WorkspacePolicy
 from vanthor.tools.builtin import builtin_registry
-from vanthor.tools.registry import ToolRegistry
 
 # Both adapters are handed this key, so a digest of a call's arguments is
 # the same text in both, and is compared instead of being blanked.
@@ -609,66 +612,54 @@ def ask_in_memory(case: Case, directory: Path, monkeypatch: pytest.MonkeyPatch) 
         builtin_allowlist=settings.allowed_tools,
         denied=() if chat else case.denied,
     )
+    limits, audited = settings.limits(), case.recorded or chat
+    if chat:
+        limits = limits.model_copy(
+            update={"timeout_seconds": max(limits.timeout_seconds, CHAT_TURN_SECONDS)}
+        )
     for line, answers in case.lines:
         token = CancellationToken()
-        registry = builtin_registry()
-        limits = settings.limits()
-        context = ContextBuilder(
-            budget=settings.context_budget(), max_output_tokens=settings.max_output_tokens
-        )
-        if chat:
-            registry = _chat_registry(case, stores, clean)
-            limits = limits.model_copy(
-                update={"timeout_seconds": max(limits.timeout_seconds, CHAT_TURN_SECONDS)}
-            )
-            caps = caps_for(settings.chat_context_chars)
-            context = ChatContextBuilder(
-                layers=fit_layers(_layers(case, stores), caps).layers,
-                caps=caps,
-                max_messages=settings.max_context_messages,
-                system_prompt=chat_system_prompt(registry.names()),
-                max_output_tokens=settings.max_output_tokens,
-            )
-        audited = case.recorded or chat
-        AgentRuntime(
-            provider=model,
-            registry=registry,
-            policy=(
-                AssistantPolicy(
-                    policy,
-                    asking={"remember"} & set(registry.names()),
-                    user_id=case.scope.user_id,
-                    workspace_id=case.scope.workspace_id,
-                    denied=case.denied,
-                )
-                if chat
-                else policy
+        run_turn_sync(
+            Turn(
+                scope=case.scope,
+                text=line,
+                agent_id="assistant" if chat else "default",
+                session_id=_session(case) if chat or case.history else None,
+                session_revision=None,
+                keep=(Keep.STORED if case.save else Keep.IN_MEMORY if chat else Keep.NOTHING),
+                tools=case.tools,
+                # For ``run`` the policy above denies it: see cli/main.py.
+                denied_tools=frozenset(case.denied if chat else ()),
+                memory=case.memory,
+                stream=chat,
+                limits=limits,
+                context=_context(case, stores, settings),
+                cancel=token,
             ),
-            approver=_Person(answers),
-            audit=stores if audited else None,
-            audit_key=AUDIT_KEY if audited else None,
-            model=settings.model or DEFAULT_MOCK_MODEL,
-            limits=limits,
-            events=EventBus(),
-            prices=settings.prices(),
-            stream=chat,
-            context=context,
-            sessions=stores if case.save or chat else None,  # type: ignore[arg-type]
-            knowledge=(
-                KnowledgeRetriever(stores, limit=settings.knowledge_top_k)  # type: ignore[arg-type]
-                if case.memory and stores.notes
-                else None
+            TurnParts(
+                provider=model,
+                model=settings.model or DEFAULT_MOCK_MODEL,
+                prices=settings.prices(),
+                registry=builtin_registry(),
+                own_tools=(remember_tool(stores.remember, clean=clean),) if chat else (),
+                policy=policy,
+                approver=_Person(answers),
+                audit=stores if audited else None,
+                audit_key=AUDIT_KEY if audited else None,
+                sessions=stores,  # type: ignore[arg-type]
+                in_memory_sessions=stores,  # type: ignore[arg-type]
+                knowledge=(
+                    KnowledgeRetriever(stores, limit=settings.knowledge_top_k)  # type: ignore[arg-type]
+                    if stores.notes
+                    else None
+                ),
+                spending=stores if case.recorded else None,
+                stop_check=why_stopped,
+                secrets=None,
+                clean=clean,
+                effects=None,
+                events=EventBus(),
             ),
-            spending=stores if case.recorded else None,
-            stop_check=why_stopped,
-            clean_context=clean,
-        ).run_sync(
-            line,
-            agent_id="assistant" if chat else "default",
-            session_id=_session(case) if chat or case.history else None,
-            user_id=case.scope.user_id,
-            workspace_id=case.scope.workspace_id,
-            cancel=token,
         )
     normal = Normalizer(directory)
     return Recording(
@@ -681,23 +672,25 @@ def ask_in_memory(case: Case, directory: Path, monkeypatch: pytest.MonkeyPatch) 
     )
 
 
-def _chat_registry(case: Case, stores: _Stores, clean: Callable[[str], str]) -> ToolRegistry:
-    registry = ToolRegistry()
-    if case.tools:
-        for tool in (
-            builtin_registry().get("calculator"),
-            remember_tool(stores.remember, clean=clean),
-        ):
-            if tool is not None and tool.name not in case.denied:
-                if tool.name == "remember" and not case.memory:
-                    continue
-                registry.register(tool)
-    return registry
+def _context(
+    case: Case, stores: _Stores, settings: Settings
+) -> ObjectiveContext | ConversationContext:
+    if case.command == "run":
+        return ObjectiveContext(
+            budget=settings.context_budget(), max_output_tokens=settings.max_output_tokens
+        )
+    caps = caps_for(settings.chat_context_chars)
+    return ConversationContext(
+        layers=fit_layers(_layers(stores), caps).layers,
+        caps=caps,
+        max_messages=settings.max_context_messages,
+        max_output_tokens=settings.max_output_tokens,
+    )
 
 
-def _layers(case: Case, stores: _Stores) -> ChatLayers:
-    if not case.memory:
-        return ChatLayers()
+def _layers(stores: _Stores) -> ChatLayers:
+    """Everything that is pinned, also for a case with memory off: that
+    nothing of it is sent then is the service's to see to."""
     return ChatLayers(
         pinned=tuple(
             MemoryItem("pinned", fact["id"], f"pinned note, {NOW:%Y-%m-%d}", fact["text"])
