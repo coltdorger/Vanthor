@@ -108,6 +108,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Coroutine, Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from re import fullmatch
@@ -123,6 +124,7 @@ from vanthor.core.errors import (
     BudgetExceeded,
     InvalidModelResponse,
     ProviderError,
+    SessionConflict,
     StorageError,
 )
 from vanthor.core.messages import Message, ToolCall, ToolResult, Usage
@@ -159,6 +161,7 @@ from vanthor.runtime.execution import (
     CancellationToken,
     Execution,
     ExecutionLimits,
+    ToolRun,
     new_id,
 )
 from vanthor.runtime.state import ExecutionState
@@ -341,6 +344,7 @@ class AgentRuntime:
         *,
         agent_id: str = "default",
         session_id: str | None = None,
+        session_revision: str | None = None,
         user_id: str = "local",
         workspace_id: str = "personal",
         tools: frozenset[str] | None = None,
@@ -352,6 +356,12 @@ class AgentRuntime:
         """Run one objective to a terminal state. Never raises for runtime
         failures; inspect ``execution.state`` and ``execution.error_code``.
 
+        ``session_revision`` is the revision of the session the caller last
+        saw (``NO_REVISION``: there was none). If the stored session has
+        another, the run fails as ``session_conflict`` before the model is
+        asked: the objective was written about a conversation that is no
+        longer the one it would be added to. None: the caller names none.
+
         ``delegated`` is what other agents answered for this run's task
         (ADR-0021). The runtime shows it to the model as untrusted data and
         does nothing else with it: it does not know where it came from.
@@ -362,6 +372,8 @@ class AgentRuntime:
         those calls end that way itself."""
         if not objective.strip():
             raise ValueError("objective must not be empty")
+        if session_revision is not None and self._sessions is None:
+            raise ValueError("a session revision needs a session store to compare it with")
         # CLI entry points reject earlier. Embedded callers can supply the
         # same cleaner. Never publish the rejected text in execution.created.
         rejected = self._clean_context is not None and self._clean_context(objective) != objective
@@ -450,7 +462,7 @@ class AgentRuntime:
                             _S.FAILED, "credential_in_prompt", "prompt contains a known credential"
                         )
                     await self._reserve_spending(execution)
-                    await self._load_session(execution)
+                    await self._load_session(execution, session_revision)
                     await self._retrieve_knowledge(execution)
                     await self._loop(execution, token)
             except _Terminate as stop:
@@ -790,7 +802,7 @@ class AgentRuntime:
                 "the user or workspace ID can't be used as a storage scope",
             ) from exc
 
-    async def _load_session(self, execution: Execution) -> None:
+    async def _load_session(self, execution: Execution, seen: str | None = None) -> None:
         """Put the session's stored messages in front of this run's objective.
 
         What comes back is untrusted data that the store has validated into
@@ -820,6 +832,12 @@ class AgentRuntime:
             # Running without the history would answer a different
             # conversation from the one the caller asked to continue.
             raise _Terminate(_S.FAILED, exc.code, exc.message) from exc
+        if seen is not None and loaded.revision != seen:
+            raise _Terminate(
+                _S.FAILED,
+                SessionConflict.code,
+                "the session has changed since it was last seen here; nothing was asked",
+            )
         stored = loaded.messages
         execution.messages[0:0] = [item.message for item in stored]
         execution.history_length = len(stored)
@@ -1536,6 +1554,10 @@ class AgentRuntime:
                     EFFECT_UNRECORDED,
                     "the start of this call could not be written down, so the tool was not run",
                 )
+        # On the run's record before it starts, as not answered. If the run
+        # ends inside the call, that stays, and is true.
+        started = ToolRun(call_id=call.id, tool=tool.name, changes_something=tool.changes_something)
+        execution.tool_runs.append(started)
         outcome = await self._until_stopped(
             execution,
             cancel,
@@ -1552,15 +1574,14 @@ class AgentRuntime:
                 ),
             ),
         )
-        # Before the result goes anywhere at all: no secret this run handed
-        # to a tool leaves in a tool's result. The whole result is searched,
-        # and only then cut to size: a result that was cut first could end
-        # in the first half of a secret, which nothing would recognise.
+        # A timeout or a crash is not an answer: the handler may have done
+        # its work, or part of it. Any other failure is the tool saying what
+        # it did or refused.
+        answered = outcome.ok or outcome.error_code not in NO_ANSWER_CODES
+        execution.tool_runs[-1] = replace(
+            started, answered=answered, ok=outcome.ok, code=outcome.error_code or ""
+        )
         if tool.changes_something:
-            # A timeout or a crash is not an answer: the handler may have
-            # done its work, or part of it. Any other failure is the tool
-            # saying what it did or refused.
-            answered = outcome.ok or outcome.error_code not in NO_ANSWER_CODES
             if not answered and not tool.repeat_safe:
                 self._unknown.setdefault(execution.id, {})[tool.name] = (
                     f"an earlier call of {tool.name} in this run ended without an answer "
@@ -1581,6 +1602,10 @@ class AgentRuntime:
                     self._emit(
                         execution, EventType.AUDIT_FAILED, record=EFFECT_RECORD, error=message
                     )
+        # Before the result goes anywhere at all: no secret this run handed
+        # to a tool leaves in a tool's result. The whole result is searched,
+        # and only then cut to size: a result that was cut first could end
+        # in the first half of a secret, which nothing would recognise.
         whole = outcome.content if outcome.complete is None else outcome.complete
         content = self._registry.bound(redact(whole, self._handed.get(execution.id, ())))
         if outcome.ok:
