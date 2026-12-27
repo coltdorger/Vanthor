@@ -12,6 +12,7 @@ import pytest
 from tests.parity.adapters import ask_cli, ask_in_memory
 from tests.parity.cases import CASES, CREDENTIAL
 from tests.parity.recorder import Normalizer, differences, written
+from vanthor.cli import turns
 
 RECORDINGS = Path(__file__).parent / "recordings"
 # Set to 1 to write the recordings again from the command line. Every test
@@ -35,8 +36,11 @@ def recorded(name: str) -> dict[str, Any]:
     return json.loads(_path(name).read_text(encoding="utf-8"))
 
 
+@pytest.mark.parametrize("service", [True, False], ids=["service", "old-wiring"])
 @pytest.mark.parametrize("case", CASES, ids=str)
-def test_the_command_does_what_was_recorded(case, tmp_path, monkeypatch):
+def test_the_command_does_what_was_recorded(case, service, tmp_path, monkeypatch):
+    """Both wirings, until item A6 removes the old one (ADR-0032)."""
+    monkeypatch.setattr(turns, "TURN_SERVICE", service)
     found = ask_cli(case, tmp_path, monkeypatch)
     now = {"case": case.name, "about": case.about, **vars(found)}
     if os.environ.get(RECORD) == "1":
