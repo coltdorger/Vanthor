@@ -84,6 +84,21 @@ def test_one_constant_chooses_and_a_turn_is_built_once(name, tmp_path, monkeypat
         assert built == [by]
 
 
+@pytest.mark.parametrize("name", ["chat-memory-off", "chat-tools-off", "chat-memory-on"])
+def test_chat_says_what_is_switched_off(name, tmp_path, monkeypatch):
+    """The conversation also hands over nothing that is switched off, so a
+    turn that said otherwise would show in no recording."""
+    (case,) = (case for case in CASES if case.name == name)
+    asked = []
+    ask = run_turn_sync
+    monkeypatch.setattr(
+        chat_cli, "run_turn_sync", lambda turn, parts: asked.append(turn) or ask(turn, parts)
+    )
+    ask_cli(case, tmp_path, monkeypatch)
+    assert asked
+    assert {(turn.memory, turn.tools) for turn in asked} == {(case.memory, case.tools)}
+
+
 @pytest.mark.parametrize("case", CASES, ids=str)
 def test_the_in_memory_run_does_the_same(case, tmp_path, monkeypatch):
     was = recorded(case.name)

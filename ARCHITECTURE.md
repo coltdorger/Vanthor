@@ -17,6 +17,9 @@ until a real need justifies them.
                  └──────┬───┬───┘
                         │   └──────► plugins/  manifest, discovery, loading (section 9)
                  ┌──────▼───────┐
+                 │ application/ │  builds one turn from what an interface opened (ADR-0032)
+                 └──────┬───────┘
+                 ┌──────▼───────┐
                  │  runtime/    │  VANTHOR CORE: execution record, state machine, agent loop
                  └──┬──┬──┬──┬──┘
        ┌────────────┘  │  │  └───────────────┐
@@ -37,7 +40,8 @@ until a real need justifies them.
 `runtime/`, and `memory/` imports nothing but `core/`. `gateway/` and `memory/` don't import each
 other: the embedder that retrieval uses is defined as a protocol in `memory/`, implemented in
 `gateway/` and wired together in `cli/`. `plugins/` sits beside the runtime: it imports only
-`tools/` and `core/`, and only `cli/` imports it.
+`tools/` and `core/`, and only `cli/` imports it. `application/` sits between the interfaces and
+the runtime: nothing below it imports it, and it imports no interface, setting or SQLite adapter.
 That keeps the loop the *only* place where they meet, and keeps each one testable on its own.
 
 ## 2. Modules
@@ -54,6 +58,7 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 | `agents/` | Agents (initial) | What one agent can do with another: the `delegate` tool, built for one claimed task (section 11). Imports `memory`, `tools` and `core`, and only `cli` imports it | `delegate_tool`, `DelegateArguments`, `DelegationRefused` |
 | `forge/` | Forge (initial) | Engineering assignments (section 12, ADR-0022). `checkout.py` reads which commit a registered checkout is at, from plain files under `.git`, and never runs git. Since slice 2: `files.py` (one file of a checkout, opened without following a link), `tools.py` (the four file tools, built only by `cli/forge_run.py` for one claimed task of one assignment, and only where `VANTHOR_FORGE_RUNS` is set: **off by default**, decision 7 is open), `diff.py` (a unified diff with `difflib`), `changeset.py` (the rows beside the checkout as it is). From 2026-12-11 to 2026-12-15 there was also `coder_process.py`, a second process exception that ran the Claude Code CLI as the coder (ADR-0026). It was switched off by ADR-0030, because nothing confined the process, and then removed: `cli/forge_run.py` still recognizes the provider word `claude_code` and refuses every task of such an agent. The types, the path rules and the store are in `memory/` (`forge.py`, `sqlite_forge.py`), the commands in `cli/forge.py`. Imports `memory`, `tools` and `core`, and only `cli` imports it | `read_checked_out`, `checkout_root`, `file_tools`, `read_file`, `write_file`, `file_diff`, `patch`, `assemble` |
 | `runtime/` | Core | Execution lifecycle, explicit state machine, bounded loop, limits, cancellation | `AgentRuntime`, `Execution`, `ExecutionState`, `ExecutionLimits`, `CancellationToken` |
+| `application/` | — | The use cases between an interface and the runtime (ADR-0032). `turn.py` builds the runtime for one turn of `vanthor run` or `vanthor chat`: a `Turn` is what is asked and permitted, `TurnParts` what the interface opened (no field has a default, so a part left out is an error and not a silent loss), `TurnResult` how it ended. It switches off what a turn does not permit and decides nothing about permission: policy, approval, audit and limits stay in the runtime. No I/O. A queued task does not use it yet (Phase 2, A5) | `Turn`, `TurnParts`, `TurnResult`, `run_turn` |
 | `observability/` | Sentinel / Command | Structured events and pluggable sinks | `Event`, `EventType`, `EventBus`, `ConsoleSink`, `JsonlSink`, `MemorySink` |
 | `config/` | — | Validated settings from `VANTHOR_*` environment variables | `Settings` |
 | `cli/` | Terminal (initial) | The `vanthor` command and demo scenarios. The only place that reads user files (`knowledge add`), loads plugins, stores a policy and asks a person (`ConsoleApprover`). Also the worker that runs queued tasks and queues what schedules owe (`agents run-due`, `agents work`, section 10) | `main()`, `run_due`, `work`, `LeaseKeeper`, `BackgroundApprover`, `StopRequest`, `RunLogSink` |

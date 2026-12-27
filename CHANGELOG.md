@@ -6,6 +6,19 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed (Phase 2, A2)
+
+- **One service builds a turn.** `vanthor run` and `vanthor chat` each put
+  the runtime together by hand. Both now ask `vanthor.application`, a new
+  layer between the command line and the runtime (ADR-0032), and a second
+  interface can ask it too without importing the command line. No part of a
+  turn has a default there, so one that is forgotten is an error instead of
+  a missing stop check. What the commands do is unchanged: the recordings
+  of A1 match without being written again. The old wiring stays behind one
+  constant until A6. New for a later interface: a turn can name the session
+  revision it last saw, and is refused as `session_conflict` before the
+  model is asked if the session has changed since.
+
 ### Added (Phase 2, A1)
 
 - **Recordings of what a turn does.** 38 cases of `vanthor run` and

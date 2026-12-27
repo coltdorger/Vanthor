@@ -176,6 +176,20 @@ def test_the_runtime_is_told_everything_it_can_be_told(monkeypatch):
     assert set(told) == accepts
 
 
+def test_each_part_is_handed_on_and_not_another(monkeypatch):
+    """The runs below use a few of the parts. This is all of them, as the
+    same object: ``secrets`` or ``effects`` lost here would show in no turn
+    of the command line, which has no plugin's secret in its recordings."""
+    names = [field.name for field in dataclasses.fields(TurnParts)]
+    own = {"registry", "own_tools", "policy", "sessions", "in_memory_sessions"}
+    marked = {name: object() for name in names if name not in own}
+    monkeypatch.setattr(service, "AgentRuntime", lambda **given: given)
+    told: Any = service._runtime(turn(), parts(**marked), ChatLayers())
+    renamed = {"clean": "clean_context"}
+    for name, part in marked.items():
+        assert told[renamed.get(name, name)] is part, name
+
+
 # ------------------------------------------------------------------- one turn
 def test_a_turn_answers_and_says_what_ran():
     given = parts(SUM, final("The result is 4."))
