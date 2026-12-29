@@ -60,7 +60,8 @@ from vanthor.agents.external import (
     DispatchRequest,
     simulated_bridges,
 )
-from vanthor.cli import chat_eval, locality, security
+from vanthor.application import ConversationContext, Keep, Turn, TurnParts, run_turn_sync
+from vanthor.cli import chat_eval, locality, security, turns
 from vanthor.cli import sessions as sessions_cli
 from vanthor.cli.approval import (
     ConsoleApprover,
@@ -1022,6 +1023,13 @@ class Conversation:
             # shown it, and the policy denies it too (decision 96).
             if tool is not None and name not in self.denied:
                 registry.register(tool)
+        built = self._own_tools()
+        for tool in built:
+            registry.register(tool)
+        return registry, frozenset(tool.name for tool in built)
+
+    def _own_tools(self) -> tuple[Tool, ...]:
+        """The assistant's own tools, as this turn may have them."""
         names = self._tool_names()
         built: list[Tool] = []
         if REMEMBER_TOOL in names:
@@ -1042,9 +1050,7 @@ class Conversation:
                         clean=self._clean(),
                     )
                 )
-        for tool in built:
-            registry.register(tool)
-        return registry, frozenset(tool.name for tool in built)
+        return tuple(built)
 
     # ---------------------------------------------------------------- layers
     def _reports(self, *, announce: bool) -> tuple[tuple[DelegatedResult, ...], dict[str, str]]:
@@ -1183,6 +1189,76 @@ class Conversation:
     def turn(self, line: str) -> Execution:
         layers, owners, ranks = self.layers(line, announce=True)
         fitted = fit_layers(layers, self.caps)
+        scope = self.scope
+        sink = ChatSink(self.out, self.err, live=self.stream)
+        approver = TurnApprover(self.approver, self.say)
+        token = CancellationToken()
+        if turns.TURN_SERVICE:
+            asked = Turn(
+                scope=scope,
+                text=line,
+                agent_id="assistant",
+                session_id=self.session_id,
+                session_revision=None,
+                keep=Keep.STORED if self.save else Keep.IN_MEMORY,
+                tools=self.tools,
+                denied_tools=self.denied,
+                memory=self.memory,
+                stream=self.stream,
+                limits=self.limits(),
+                context=ConversationContext(
+                    layers=fitted.layers,
+                    caps=self.caps,
+                    max_messages=self.settings.max_context_messages,
+                    max_output_tokens=self.settings.max_output_tokens,
+                ),
+                cancel=token,
+            )
+            parts = TurnParts(
+                provider=self.parts.provider,
+                model=self.parts.model,
+                prices=self.parts.prices,
+                registry=self.parts.registry,
+                own_tools=self._own_tools() if self.tools else (),
+                policy=self.parts.policy,
+                approver=approver,
+                audit=self.parts.audit,
+                audit_key=self.parts.audit_key,
+                sessions=self.sessions if self.save else None,
+                in_memory_sessions=None if self.save else self.sessions,
+                knowledge=self.parts.knowledge,
+                spending=self.parts.spending,
+                stop_check=self.stop_check,
+                secrets=self.parts.broker,
+                clean=self._clean(),
+                effects=None,
+                events=EventBus([sink]),
+            )
+            with handling_interrupts(InterruptHandler(token, self.err, announce=True)):
+                execution = run_turn_sync(asked, parts).execution
+        else:
+            execution = self._old_turn(line, fitted, sink, approver, token)
+        sink.shown(execution)
+        self._count(execution)
+        self.last = _Request(fitted, tuple(execution.knowledge), ranks)
+        if execution.succeeded:
+            # Once per task: an answer that was in front of a turn that
+            # completed is not put there again.
+            for result in fitted.layers.reports:
+                owner = owners.get(result.task_id)
+                if owner is not None:
+                    self.store.mark_reported(scope, owner)
+        return execution
+
+    def _old_turn(
+        self,
+        line: str,
+        fitted: Fitted,
+        sink: ChatSink,
+        approver: Approver,
+        token: CancellationToken,
+    ) -> Execution:
+        """The wiring before ADR-0032. Goes in item A6 (``cli/turns.py``)."""
         registry, built = self._registry()
         scope = self.scope
         policy = AssistantPolicy(
@@ -1192,12 +1268,11 @@ class Conversation:
             workspace_id=scope.workspace_id,
             denied=self.denied,
         )
-        sink = ChatSink(self.out, self.err, live=self.stream)
         runtime = AgentRuntime(
             provider=self.parts.provider,
             registry=registry,
             policy=policy,
-            approver=TurnApprover(self.approver, self.say),
+            approver=approver,
             audit=self.parts.audit,
             audit_key=self.parts.audit_key,
             model=self.parts.model,
@@ -1221,9 +1296,8 @@ class Conversation:
             secrets=self.parts.broker,
             clean_context=self._clean(),
         )
-        token = CancellationToken()
         with handling_interrupts(InterruptHandler(token, self.err, announce=True)):
-            execution = runtime.run_sync(
+            return runtime.run_sync(
                 line,
                 agent_id="assistant",
                 session_id=self.session_id,
@@ -1231,17 +1305,6 @@ class Conversation:
                 workspace_id=scope.workspace_id,
                 cancel=token,
             )
-        sink.shown(execution)
-        self._count(execution)
-        self.last = _Request(fitted, tuple(execution.knowledge), ranks)
-        if execution.succeeded:
-            # Once per task: an answer that was in front of a turn that
-            # completed is not put there again.
-            for result in fitted.layers.reports:
-                owner = owners.get(result.task_id)
-                if owner is not None:
-                    self.store.mark_reported(scope, owner)
-        return execution
 
     def _count(self, execution: Execution) -> None:
         totals = self.totals

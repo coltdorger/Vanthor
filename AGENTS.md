@@ -143,6 +143,9 @@ src/vanthor/
                   The types and the store are in memory/, the commands in cli/forge.py,
                   what the worker does for an assignment's task in cli/forge_run.py
   runtime/        execution record, state machine, the agent loop (Core)
+  application/    what an interface asks for, without the interface (ADR-0032).
+                  `turn.py`: builds the runtime for one turn from what is asked, what is
+                  permitted and what the interface opened, and says how it ended
   observability/  structured events and sinks
   config/         validated settings from VANTHOR_* env vars
   cli/            the `vanthor` command, the worker that runs queued tasks and
@@ -159,7 +162,11 @@ tests/parity      what a `run` and a `chat` turn do, recorded, and held against 
 ```
 
 **Dependency direction** (imports flow downward only):
-`cli → {runtime, plugins, agents, forge} → {context, gateway, tools, security, observability, memory} → core`.
+`cli → application → runtime → {context, gateway, tools, security, observability, memory} → core`,
+with `plugins`, `agents` and `forge` beside the runtime, imported only by `cli`.
+`application` imports no `cli`, `config`, `plugins`, `agents`, `forge` or SQLite adapter, and
+opens no file, setting or terminal: an interface opens what a turn needs and hands it in
+(ADR-0032). `cli` may still import the runtime itself.
 `gateway`, `tools`, `security` and `memory` must never import `runtime`.
 `plugins` imports only `tools` and `core`, and only `cli` imports `plugins`: the runtime is
 handed a registry and never loads code. It does not know whether a tool's handler runs in this

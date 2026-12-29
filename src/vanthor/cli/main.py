@@ -109,6 +109,7 @@ from pathlib import Path
 from typing import TextIO
 
 from vanthor import __version__
+from vanthor.application import Keep, ObjectiveContext, Turn, TurnParts, run_turn_sync
 from vanthor.cli import agents as agents_cli
 from vanthor.cli import audit as audit_cli
 from vanthor.cli import budget as budget_cli
@@ -116,7 +117,7 @@ from vanthor.cli import chat as chat_cli
 from vanthor.cli import endpoints as endpoints_cli
 from vanthor.cli import forge as forge_cli
 from vanthor.cli import knowledge as knowledge_cli
-from vanthor.cli import locality, security
+from vanthor.cli import locality, security, turns
 from vanthor.cli import members as members_cli
 from vanthor.cli import memory as memory_cli
 from vanthor.cli import plugins as plugins_cli
@@ -535,28 +536,6 @@ def _cmd_run(
         if (tool := registry.get(name)) is not None
         and security.tool_status(policy, tool) != "denied"
     ]
-    runtime = AgentRuntime(
-        provider=provider,
-        registry=registry,
-        policy=policy,
-        approver=ConsoleApprover(stdin=stdin, err=err, preapproved=args.approve),
-        audit=audit,
-        audit_key=audit_key,
-        model=model,
-        limits=settings.limits(),
-        events=events,
-        prices=prices,
-        stream=args.stream,
-        context=ContextBuilder(
-            budget=settings.context_budget(), max_output_tokens=settings.max_output_tokens
-        ),
-        sessions=store,
-        knowledge=retriever,
-        spending=spending,
-        stop_check=stop_cli.stop_check(stop_file),
-        secrets=broker,
-        clean_context=clean,
-    )
     if verbose:
         print(
             f"[VANTHOR] Runtime initialized (provider={provider.name}, "
@@ -568,15 +547,82 @@ def _cmd_run(
                 f"[VANTHOR] Provider {provider.name} can't stream: responses will arrive whole",
                 file=err,
             )
+    approver = ConsoleApprover(stdin=stdin, err=err, preapproved=args.approve)
     token = CancellationToken()
     with handling_interrupts(InterruptHandler(token, err, announce=not args.json)):
-        execution = runtime.run_sync(
-            args.objective,
-            session_id=session_id,
-            user_id=settings.user_id,
-            workspace_id=settings.workspace_id,
-            cancel=token,
-        )
+        if turns.TURN_SERVICE:
+            execution = run_turn_sync(
+                Turn(
+                    scope=settings.scope(),
+                    text=args.objective,
+                    agent_id="default",
+                    session_id=session_id,
+                    session_revision=None,
+                    keep=Keep.NOTHING if store is None else Keep.STORED,
+                    tools=True,
+                    # What --deny-tool names is in the policy: the tool is
+                    # still offered and each call refused (item A3 decides).
+                    denied_tools=frozenset(),
+                    memory=retriever is not None,
+                    stream=args.stream,
+                    limits=settings.limits(),
+                    context=ObjectiveContext(
+                        budget=settings.context_budget(),
+                        max_output_tokens=settings.max_output_tokens,
+                    ),
+                    cancel=token,
+                ),
+                TurnParts(
+                    provider=provider,
+                    model=model,
+                    prices=prices,
+                    registry=registry,
+                    own_tools=(),
+                    policy=policy,
+                    approver=approver,
+                    audit=audit,
+                    audit_key=audit_key,
+                    sessions=store,
+                    in_memory_sessions=None,
+                    knowledge=retriever,
+                    spending=spending,
+                    stop_check=stop_cli.stop_check(stop_file),
+                    secrets=broker,
+                    clean=clean,
+                    effects=None,
+                    events=events,
+                ),
+            ).execution
+        else:
+            runtime = AgentRuntime(
+                provider=provider,
+                registry=registry,
+                policy=policy,
+                approver=approver,
+                audit=audit,
+                audit_key=audit_key,
+                model=model,
+                limits=settings.limits(),
+                events=events,
+                prices=prices,
+                stream=args.stream,
+                context=ContextBuilder(
+                    budget=settings.context_budget(), max_output_tokens=settings.max_output_tokens
+                ),
+                sessions=store,
+                knowledge=retriever,
+                spending=spending,
+                stop_check=stop_cli.stop_check(stop_file),
+                secrets=broker,
+                clean_context=clean,
+            )
+            execution = runtime.run_sync(
+                args.objective,
+                session_id=session_id,
+                user_id=settings.user_id,
+                workspace_id=settings.workspace_id,
+                cancel=token,
+            )
 
     # Events a sink did not get (B08). Said on standard error whatever the
     # output is, and in the JSON summary. It changes nothing else: the run's

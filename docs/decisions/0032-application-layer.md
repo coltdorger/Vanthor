@@ -1,8 +1,9 @@
 # ADR-0032 — An application layer: one place that builds a turn
 
-**Proposed 2026-12-22, for Phase 2, item A2. Not accepted. Nothing of it is
-built.** If the founder accepts it, it changes the dependency direction of
-AGENTS.md §5 and the module map of ARCHITECTURE.md by one row.
+**Accepted 2026-12-27 by the founder ("New application layer"), for Phase 2,
+item A2. Proposed 2026-12-22.** It changes the dependency direction of
+AGENTS.md §5 and the module map of ARCHITECTURE.md by one row. Built on the
+day it was accepted; what the building added is in the last section.
 
 ## Context
 
@@ -18,7 +19,10 @@ The putting together is not. It is written out by hand in three places:
 | `Conversation.turn` in `cli/chat.py` | `vanthor chat` |
 | the task run in `cli/worker.py` | a queued task |
 
-(A fourth, smaller one in `cli/chat.py` writes a summary after a turn.)
+(A fourth, smaller one in `cli/chat.py` writes a summary after a turn, and
+a fifth in `cli/chat_eval.py` asks a model the questions of `vanthor chat eval`.
+Corrected on 2026-12-27: the proposal had missed the fifth. Neither is a
+turn of a person's, and A2 leaves both.)
 
 That costs two things.
 
@@ -36,7 +40,7 @@ The recordings of A1 also show that the copies already differ in ways nobody
 decided: `run --deny-tool` still offers the tool to the model and refuses
 the call, `chat --deny-tool` does not offer it.
 
-## Decision (proposed)
+## Decision
 
 ### 1. A package `vanthor/application`, between the interfaces and the runtime
 
@@ -127,3 +131,22 @@ they see, not what was stored since.
 - A new part of a turn has to be named by every interface, or the type
   check fails. That is the intent, and it will be felt.
 - No migration, no dependency, no setting and no change of a command.
+
+## Added while it was built (2026-12-27)
+
+- **The runtime records which tools it started** (`Execution.tool_runs`),
+  each with whether it answered. `TurnResult.effects` is that list. A
+  service that worked it out from events would have to guess what a missing
+  event means; the runtime writes the entry before the handler starts and
+  completes it when the handler answers, so a turn that ends inside a call
+  leaves the entry as it is: not answered.
+- **The revision check is in the runtime**, where the session is loaded.
+  The service comparing first and the runtime loading after would leave a
+  gap between the two.
+- **What a turn switches off is switched off in the service**, whatever the
+  parts hold: tools, a denied tool, what is remembered. An interface that
+  opens too much does not permit too much. The in-memory half of the parity
+  tests opens too much on purpose.
+- **A turn that is to be kept and has no store for it is refused**
+  (`ValueError`), before anything runs. Answering and then not keeping it
+  would be the quiet mistake this layer is there to end.

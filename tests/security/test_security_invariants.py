@@ -1041,13 +1041,13 @@ def test_the_import_scanner_sees_every_way_of_writing_an_import():
     assert "vanthor.cli" in scan("def f():\n    from vanthor import cli\n", "vanthor.core.x")
 
 
-# AGENTS.md §5: `cli -> {runtime, plugins, agents, forge} -> {context, gateway, tools,
-# security, observability, memory} -> core`, with imports flowing downward only. For each
+# AGENTS.md §5: `cli -> application -> runtime -> {context, gateway, tools, security,
+# observability, memory} -> core`, with plugins, agents and forge beside the runtime, with imports flowing downward only. For each
 # package, the packages above it, which it must never import. A provider
 # adapter, a tool, a policy or an event sink that could reach the runtime (or
 # the settings and CLI above it) could reach the things that are supposed to
 # constrain it.
-_ABOVE_THE_RUNTIME = ("vanthor.config", "vanthor.cli")
+_ABOVE_THE_RUNTIME = ("vanthor.application", "vanthor.config", "vanthor.cli")
 _LAYERS_ABOVE = {
     package: ("vanthor.runtime", *_ABOVE_THE_RUNTIME)
     for package in ("core", "gateway", "tools", "security", "observability", "context", "memory")
@@ -1058,7 +1058,17 @@ _LAYERS_ABOVE["runtime"] = _ABOVE_THE_RUNTIME
 # that it imports nothing but tools/ and core/ and that nothing below the CLI
 # imports it.
 _LAYERS_ABOVE["plugins"] = ("vanthor.runtime", *_ABOVE_THE_RUNTIME)
-_LAYERS_ABOVE["config"] = ("vanthor.cli",)
+_LAYERS_ABOVE["config"] = ("vanthor.application", "vanthor.cli")
+# application/ (ADR-0032) sits between the interfaces and the runtime.
+# tests/security/test_application_gate.py holds the other half: exactly which
+# modules it may import, and that it touches no file, setting or terminal.
+_LAYERS_ABOVE["application"] = (
+    "vanthor.plugins",
+    "vanthor.agents",
+    "vanthor.forge",
+    "vanthor.config",
+    "vanthor.cli",
+)
 # agents/ (ADR-0021) sits beside the runtime, like plugins/: the CLI builds
 # the delegate tool for one claimed task and hands the runtime a registry.
 # It never imports the runtime, the settings or the CLI.
