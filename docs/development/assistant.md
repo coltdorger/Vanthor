@@ -24,7 +24,7 @@ is one stored session called `assistant`, and the next `vanthor chat` continues 
 | `--no-save` | No turn, summary or recall of this conversation is stored: it lives in the process. A fact you approve or type with `/remember`, and a hand-off, are still stored |
 | `--no-memory` | Keep recent turns. Omit notes, summaries, retrieval, project knowledge, task reports and status. Reports wait for a later chat with memory enabled. Disable the model's `remember` tool |
 | `--no-tools` | Give the model no tools, including built-ins, plugins, `remember` and `hand_off`. Skip loading plugins and reject unsolicited calls |
-| `--deny-tool NAME` | Take away a tool for this conversation: `remember`, `hand_off`, a built-in tool or a plugin's |
+| `--deny-tool NAME` | Take away a tool for this conversation: `remember`, `hand_off`, a built-in tool or a plugin's. Work is not handed to an agent that has it either |
 | `--context-chars N` | The most one turn sends (default 48,000, or `VANTHOR_CHAT_CONTEXT_CHARS`) |
 | `--no-stream` | Print each answer when it is complete |
 | `--provider`, `--model` | Override `VANTHOR_CHAT_PROVIDER` and `VANTHOR_CHAT_MODEL` for this conversation |

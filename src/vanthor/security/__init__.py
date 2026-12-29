@@ -1,5 +1,6 @@
 """VANTHOR Sentinel (initial slice): permissions and approvals."""
 
+from vanthor.security.execution import ExecutionPolicy
 from vanthor.security.policy import (
     AllowlistPolicy,
     ApprovalRequest,
@@ -27,6 +28,7 @@ __all__ = [
     "Decision",
     "DenyAllPolicy",
     "DenyingApprover",
+    "ExecutionPolicy",
     "PermissionPolicy",
     "PluginGrant",
     "PolicyDecision",

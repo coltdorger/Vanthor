@@ -24,7 +24,8 @@ from vanthor.memory.agents import MAX_HAND_BACKS, AgentConfig, Claim
 from vanthor.memory.sqlite_agents import SQLiteAgentStore
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import CancellationToken
-from vanthor.security.policy import ApprovalRequest
+from vanthor.security.execution import ExecutionPolicy
+from vanthor.security.policy import ApprovalRequest, ApprovalResponse
 
 SCOPE = Scope(user_id="local", workspace_id="personal")
 OBJECTIVE = "Calculate 25 multiplied by 17"
@@ -615,6 +616,70 @@ def test_an_agent_with_attempts_left_is_tried_again_after_the_delay(monkeypatch)
     text = ok("agents", "task", task_id)
     assert "last error: max_iterations" in text
     assert "max_iterations" in ok("agents", "tasks")
+
+
+def _twice(change: tuple[str, ...]) -> tuple[dict, list[dict], list[dict]]:
+    """A task that needs a second attempt, with ``change`` made after the
+    first. The task, and the audit records of each attempt."""
+    ok("agents", "create", "tight", "--tool", "calculator", "--max-iterations", "1", "--yes")
+    task_id = enqueue("tight", OBJECTIVE, "--max-attempts", "2")
+    cli("agents", "run-due", "--retry-delay", "0", "--max-tasks", "1")
+    assert (task(task_id)["status"], task(task_id)["attempts"]) == ("queued", 1)
+    before = audit()
+    ok(*change)
+    cli("agents", "run-due", "--retry-delay", "0", "--max-tasks", "1")
+    stored = task(task_id)
+    assert stored["attempts"] == 2
+    first = {record["sequence"] for record in before}
+    return stored, before, [record for record in audit() if record["sequence"] not in first]
+
+
+def _types(records: list[dict]) -> list[str]:
+    return [record["type"] for record in records]
+
+
+def test_a_retry_does_not_get_back_a_tool_the_workspace_has_denied_since():
+    """A policy is of one run, and a retry is a run (ADR-0033)."""
+    _stored, before, after = _twice(("policy", "deny", "calculator"))
+    assert "policy.allowed" in _types(before)
+    assert "policy.denied" in _types(after) and "policy.allowed" not in _types(after)
+
+
+def test_a_retry_does_not_get_back_a_tool_the_agent_has_lost_since():
+    stored, before, after = _twice(("agents", "update", "tight", "--no-tools", "--yes"))
+    assert "policy.allowed" in _types(before)
+    assert "policy.allowed" not in _types(after)
+    # Not shown either: the model answered in words.
+    assert sorted(entry["tool_calls"] for entry in stored["runs"]) == [0, 1]
+
+
+def test_a_worker_denies_what_it_should_not_have_shown(monkeypatch):
+    """Not shown and not allowed are two controls. With the first one gone,
+    a tool the agent was not given is still not run."""
+    ok("agents", "create", "bare", "--yes")
+    task_id = enqueue("bare")
+    monkeypatch.setattr(ExecutionPolicy, "offered", lambda self, registry: registry)
+    assert run_due()[0] == EXIT_OK
+    assert "425" not in (task(task_id)["result"] or "")
+    (denied,) = [r["data"]["reason"] for r in audit() if r["type"] == "policy.denied"]
+    assert denied == "tool 'calculator' is not one of this agent's tools"
+
+
+def test_a_worker_believes_no_yes_that_somebody_was_not_there_to_say(monkeypatch):
+    """Whatever approver a worker is given, its policy knows that nobody is
+    there: an "interactive" yes is not one."""
+
+    async def yes(self, request):
+        return ApprovalResponse(approved=True, method="interactive")
+
+    monkeypatch.setattr(BackgroundApprover, "request", yes)
+    create()
+    ok("policy", "require-approval", "calculator", "--yes")
+    task_id = enqueue()
+    assert run_due()[0] == EXIT_OK
+    assert "425" not in (task(task_id)["result"] or "")
+    declined = [r["data"]["method"] for r in audit() if r["type"].startswith("approval.")]
+    assert declined == ["non_interactive"]
 
 
 # ================================================================ leases, from the worker's side

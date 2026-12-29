@@ -46,7 +46,7 @@ from vanthor.memory.usage import SpendingLedger
 from vanthor.observability.events import EventBus
 from vanthor.runtime.agent import AgentRuntime, StopCheck
 from vanthor.runtime.execution import CancellationToken, Execution, ExecutionLimits, ToolRun
-from vanthor.security.assistant import AssistantPolicy
+from vanthor.security.execution import ExecutionPolicy
 from vanthor.security.policy import Approver, PermissionPolicy
 from vanthor.security.secrets import SecretBroker
 from vanthor.tools.base import Tool
@@ -123,7 +123,12 @@ class TurnParts:
     # interface for this turn. Each call of one asks a person, whatever the
     # policy has stored (ADR-0024, section 14.8).
     own_tools: tuple[Tool, ...]
+    # What the workspace grants. The rest of the run's policy is built here
+    # from what the turn permits (ADR-0033).
     policy: PermissionPolicy
+    # Whether somebody is there who can answer. If not, no yes of the
+    # approver counts but one that was given before the run.
+    person: bool
     approver: Approver
     audit: AuditLog | None
     audit_key: bytes | None
@@ -205,20 +210,15 @@ def run_turn_sync(turn: Turn, parts: TurnParts) -> TurnResult:
 
 # ------------------------------------------------------------------ building
 def _runtime(turn: Turn, parts: TurnParts, layers: ChatLayers) -> AgentRuntime:
-    registry, own = _tools(turn, parts)
+    policy = _policy(turn, parts)
+    registry = _tools(turn, parts, policy)
     return AgentRuntime(
         provider=parts.provider,
         registry=registry,
-        policy=AssistantPolicy(
-            parts.policy,
-            asking=own,
-            user_id=turn.scope.user_id,
-            workspace_id=turn.scope.workspace_id,
-            denied=turn.denied_tools,
-        ),
+        policy=policy,
         model=parts.model,
         limits=turn.limits,
-        approver=parts.approver,
+        approver=policy.approver(parts.approver),
         context=_context(turn, layers, registry),
         events=parts.events,
         prices=parts.prices,
@@ -235,21 +235,34 @@ def _runtime(turn: Turn, parts: TurnParts, layers: ChatLayers) -> AgentRuntime:
     )
 
 
-def _tools(turn: Turn, parts: TurnParts) -> tuple[ToolRegistry, frozenset[str]]:
-    """The tools this turn offers, and which of them always ask a person."""
-    offered, own = ToolRegistry(), set()
-    if not turn.tools:
-        return offered, frozenset()
+def _policy(turn: Turn, parts: TurnParts) -> ExecutionPolicy:
+    return ExecutionPolicy(
+        workspace=parts.policy,
+        user_id=turn.scope.user_id,
+        workspace_id=turn.scope.workspace_id,
+        agent_tools=None,  # a queued task's turn does not come this way yet (A5)
+        tools=turn.tools,
+        denied_tools=turn.denied_tools,
+        own_tools=frozenset(tool.name for tool in _own_tools(turn, parts)),
+        person=parts.person,
+    )
+
+
+def _own_tools(turn: Turn, parts: TurnParts) -> tuple[Tool, ...]:
+    """With memory off nothing new is remembered either."""
+    return tuple(tool for tool in parts.own_tools if turn.memory or tool.name != REMEMBER_TOOL)
+
+
+def _tools(turn: Turn, parts: TurnParts, policy: ExecutionPolicy) -> ToolRegistry:
+    """The tools this turn offers."""
+    everything = ToolRegistry()
     for name in parts.registry.names():
         tool = parts.registry.get(name)
-        if tool is not None and name not in turn.denied_tools:
-            offered.register(tool)
-    for tool in parts.own_tools:
-        if tool.name in turn.denied_tools or (tool.name == REMEMBER_TOOL and not turn.memory):
-            continue
-        offered.register(tool)  # refuses a name that is taken
-        own.add(tool.name)
-    return offered, frozenset(own)
+        if tool is not None:
+            everything.register(tool)
+    for tool in _own_tools(turn, parts):
+        everything.register(tool)  # refuses a name that is taken
+    return policy.offered(everything)
 
 
 def _layers(turn: Turn) -> ChatLayers:

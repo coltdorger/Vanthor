@@ -45,7 +45,13 @@ from collections.abc import Iterable
 from typing import TextIO
 
 from vanthor.observability.events import terminal_safe
-from vanthor.security.policy import INTERACTIVE, ApprovalRequest, ApprovalResponse
+from vanthor.security.policy import (
+    INTERACTIVE,
+    NON_INTERACTIVE,
+    PREAPPROVED,
+    ApprovalRequest,
+    ApprovalResponse,
+)
 
 AFFIRMATIVE = frozenset({"y", "yes"})
 SHOW_ALL = frozenset({"show", "s", "all"})
@@ -57,9 +63,6 @@ MAX_ARGUMENTS_SHOWN = 40
 # The full view prints a long value over several lines of this width, each
 # marked as a continuation, so no terminal has to wrap one enormous line.
 FULL_VIEW_LINE_CHARS = 2000
-
-PREAPPROVED = "preapproved"
-NON_INTERACTIVE = "non_interactive"
 
 
 def is_interactive(stdin: TextIO, err: TextIO) -> bool:

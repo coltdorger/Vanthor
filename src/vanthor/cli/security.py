@@ -25,7 +25,7 @@ from __future__ import annotations
 import contextlib
 import getpass
 import hashlib
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -310,16 +310,13 @@ def withheld_tools(document: WorkspacePolicy, registry: ToolRegistry) -> frozens
     return frozenset(approved - set(registry.names()))
 
 
-def workspace_policy(
-    settings: Settings, document: WorkspacePolicy, *, denied: Iterable[str] = ()
-) -> WorkspacePermissionPolicy:
+def workspace_policy(settings: Settings, document: WorkspacePolicy) -> WorkspacePermissionPolicy:
     scope = settings.scope()
     return WorkspacePermissionPolicy(
         document,
         user_id=scope.user_id,
         workspace_id=scope.workspace_id,
         builtin_allowlist=settings.allowed_tools,
-        denied=denied,
     )
 
 

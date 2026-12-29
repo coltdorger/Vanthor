@@ -1,13 +1,13 @@
 # ADR-0033 — One execution policy: every layer can only narrow
 
-**Proposed 2026-12-29, for Phase 2, item A3. Not accepted. Nothing of it is
-built.**
+**Accepted 2026-12-29 by the founder ("Hide it everywhere, block hand-offs"),
+for Phase 2, item A3. Built the same day.**
 
 ## Context
 
 Four parties have a say in what a run may do: the workspace, the agent, the
 run itself, and the interface it was started from. Each says it in another
-place today.
+place today. ("Today" is before this record was built.)
 
 | Who | What they say | Where it is applied |
 | --- | --- | --- |
@@ -40,7 +40,7 @@ What was tried and is right: a tool the workspace denies after a task was
 queued is refused when the task runs. The worker opens the policy again for
 each task.
 
-## Decision (proposed)
+## Decision
 
 ### 1. One object, built once per run
 
@@ -118,3 +118,24 @@ is, the ceiling is the right answer.
 - The worker is changed in how it builds its policy, and in nothing else.
   The rest of it moves in A5.
 - No migration, no dependency and no new setting.
+
+## Added while it was built
+
+- **Whose wording.** A tool taken away is refused with the party that took
+  it: "this run has no tools", "is denied for this run", "is not one of this
+  agent's tools". Because such a tool isn't offered, the runtime answers
+  `unknown_tool` before it asks the policy. The policy's own refusal is what
+  is left if the offering is ever wrong.
+- **The hand-off is checked twice**: when the list of agents is made, and
+  again after the person's yes, because an agent can be given a tool while
+  the question is open. The conversation says at its start which agents are
+  left out, and because of which tool.
+- **`person=True` for `run` without a terminal.** Somebody typed the command,
+  or a script did. Which of the two is known only to the approver, and it
+  declines without a terminal, as before. `person=False` is for an interface
+  that is known to have nobody, which is the worker.
+- **What is not covered.** An external agent on the hand-off list has no
+  tools VANTHOR knows of, so there is nothing to compare. Those are simulated
+  today. A real bridge has to answer this question. And an agent that is
+  given a denied tool after the task was queued runs with it: that is a
+  person changing an agent, not a model getting round a flag.

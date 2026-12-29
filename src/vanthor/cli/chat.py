@@ -99,6 +99,7 @@ from vanthor.gateway.accounting import format_money
 from vanthor.gateway.factory import PROVIDER_NAMES_SHOWN, provider_name
 from vanthor.gateway.provider import ModelProvider
 from vanthor.gateway.streaming import StreamingModelProvider
+from vanthor.memory.agents import AgentRecord
 from vanthor.memory.assistant import (
     CHAT_TOOLS,
     DEFAULT_SESSION,
@@ -138,7 +139,7 @@ from vanthor.memory.store import (
 from vanthor.observability.events import Event, EventBus, EventType, render, terminal_safe
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import CancellationToken, Execution, ExecutionLimits
-from vanthor.security.assistant import AssistantPolicy
+from vanthor.security.execution import ExecutionPolicy
 from vanthor.security.policy import ApprovalRequest, ApprovalResponse, Approver
 from vanthor.security.secrets import redactor
 from vanthor.tools.base import Tool
@@ -827,6 +828,12 @@ class Conversation:
                 f"[CHAT] Tools that ask you every time: {', '.join(sorted(names))}. "
                 f"hand_off may hand work to: {listed or 'nobody (`vanthor chat allow AGENT`)'}."
             )
+            if HAND_OFF_TOOL in names:
+                for name, tools in sorted(self._kept_from().items()):
+                    self.say(
+                        f"[CHAT] Not to {name}: it has {', '.join(tools)}, which --deny-tool "
+                        "takes out of this conversation."
+                    )
         self.say("[CHAT] Type a line. /help lists the commands. Ctrl-D ends.")
 
     def inventory_line(self) -> str:
@@ -919,9 +926,35 @@ class Conversation:
                 )
                 continue
             agent = None if agents is None else agents.get_agent(self.scope, target.name)
-            if agent is not None and agent.status == "enabled":
+            if agent is None or agent.status != "enabled":
+                continue
+            if not self._has_denied(agent):
                 targets[target.name] = HandOffTarget(target.name, role=agent.config.description)
         return targets
+
+    def _has_denied(self, agent: AgentRecord) -> list[str]:
+        """The tools of ``agent`` that this conversation denies. Work is not
+        handed to an agent that has one: its task would run with the tool a
+        person took away here (ADR-0033, section 6)."""
+        return sorted(self.denied & set(agent.config.tools))
+
+    def _kept_from(self) -> dict[str, list[str]]:
+        """The agents on the list that are kept off it for that, and why."""
+        path = self._path()
+        agents = read_store(path) if has_agent_tables(path) else None
+        if agents is None or not self.denied:
+            return {}
+        found = {
+            target.name: agents.get_agent(self.scope, target.name)
+            for target in self.store.list_targets(self.scope)
+            if target.kind == "agent"
+        }
+        return {
+            name: tools
+            for name, agent in found.items()
+            if agent is not None and agent.status == "enabled"
+            if (tools := self._has_denied(agent))
+        }
 
     def _enqueue(self, agent: str, objective: str) -> Queued:
         """Queue one ordinary task for ``agent``, after a person's yes.
@@ -942,6 +975,11 @@ class Conversation:
             if found is None or found.status != "enabled":
                 raise HandOffRefused(
                     f"nothing was handed off: agent {agent} is gone or switched off"
+                )
+            if denied := self._has_denied(found):
+                raise HandOffRefused(
+                    f"nothing was handed off: agent {agent} has {', '.join(denied)}, which "
+                    "this conversation was started without (--deny-tool)"
                 )
             task = queue.enqueue(scope, agent, objective, actor=actor)
         except StorageError as exc:
@@ -1221,6 +1259,7 @@ class Conversation:
                 registry=self.parts.registry,
                 own_tools=self._own_tools() if self.tools else (),
                 policy=self.parts.policy,
+                person=True,
                 approver=approver,
                 audit=self.parts.audit,
                 audit_key=self.parts.audit_key,
@@ -1261,12 +1300,15 @@ class Conversation:
         """The wiring before ADR-0032. Goes in item A6 (``cli/turns.py``)."""
         registry, built = self._registry()
         scope = self.scope
-        policy = AssistantPolicy(
-            self.parts.policy,
-            asking=built,
+        policy = ExecutionPolicy(
+            workspace=self.parts.policy,
             user_id=scope.user_id,
             workspace_id=scope.workspace_id,
-            denied=self.denied,
+            agent_tools=None,
+            tools=self.tools,
+            denied_tools=self.denied,
+            own_tools=built,
+            person=True,
         )
         runtime = AgentRuntime(
             provider=self.parts.provider,

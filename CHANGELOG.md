@@ -6,6 +6,27 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed (Phase 2, A3)
+
+- **One execution policy per run** (ADR-0033). What the workspace, the
+  agent, the run and the interface say about a tool is now one object, and
+  the strictest answer wins. Only the workspace can grant.
+- **`vanthor run --deny-tool NAME` hides the tool**, as `vanthor chat`
+  did already. The model was shown it and refused. If a model names it all
+  the same, the audit record is `tool.rejected` and no longer
+  `policy.denied`. A tool the *workspace* doesn't grant is still shown and
+  refused with the reason.
+- **In a worker, a yes is believed only if it was given beforehand**,
+  whichever approver returned it.
+
+### Fixed (Phase 2, A3)
+
+- **A hand-off got round `--deny-tool`.** In `vanthor chat --deny-tool
+  calculator` the model could hand work to an agent that has the calculator,
+  and the task ran with it after a yes that didn't mention it. `hand_off`
+  now leaves such an agent out, refuses it again after the yes, and the
+  conversation says so when it starts.
+
 ### Changed (Phase 2, A2)
 
 - **One service builds a turn.** `vanthor run` and `vanthor chat` each put

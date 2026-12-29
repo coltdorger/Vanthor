@@ -51,7 +51,7 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 | `core/` | Core | Provider-independent conversation primitives and the error hierarchy | `Message`, `ToolCall`, `ToolResult`, `Usage`, `VanthorError` |
 | `gateway/` | Gateway | The provider interface and its adapters, streaming, model routing, and usage and cost accounting. Only adapters may import provider SDKs | `ModelProvider`, `StreamingModelProvider`, `ModelRequest`, `ModelResponse`, `ToolSpec`, `StreamEvent`, `StreamAccumulator`, `OllamaProvider`, `AnthropicProvider`, `BedrockProvider`, `ArithmeticMockProvider`, `ScriptedMockProvider`, `RoutingProvider`, `Route`, `UsageLedger`, `PriceTable`, `CostReport`, `build_provider`, `OllamaEmbedder` |
 | `tools/` | Nexus (initial) | Tool definitions, registration, argument validation, timed execution, result normalization | `Tool`, `ToolRegistry`, `RiskLevel`, `calculator_tool` |
-| `security/` | Sentinel (initial) | Permission policy (default deny), the per-workspace policy document and its evaluator, and human approval. Pure decisions, no I/O | `PermissionPolicy`, `AllowlistPolicy`, `WorkspacePolicy`, `WorkspacePermissionPolicy`, `PluginGrant`, `ToolRule`, `Approver`, `ApprovalResponse`, `DenyingApprover` |
+| `security/` | Sentinel (initial) | Permission policy (default deny), the per-workspace policy document and its evaluator, the one policy of a run, and human approval. Pure decisions, no I/O | `PermissionPolicy`, `AllowlistPolicy`, `WorkspacePolicy`, `WorkspacePermissionPolicy`, `ExecutionPolicy`, `PluginGrant`, `ToolRule`, `Approver`, `ApprovalResponse`, `DenyingApprover` |
 | `plugins/` | Nexus | The plugin manifest, discovery of available plugins, loading the ones a workspace enabled, and the host process their code runs in (section 9) | `PluginManifest`, `PluginCandidate`, `PluginSetup`, `discover`, `load`, `code_digest`, `host_process.load_hosted` |
 | `context/` | Memory (initial) | Assembles each model request: system prompt, history, tools, and retrieved knowledge as untrusted reference data. Keeps all of it within a budget | `ContextBuilder`, `ContextBudget`, `fit_to_budget`, `render_reference` |
 | `memory/` | Memory (initial) | Durable conversations and project knowledge, isolated by user and workspace: the storage protocols, their SQLite adapters with schema migrations, deterministic chunking, and retrieval (sections 7 and 8). Also workspace policies and the audit log (section 9), and registered agents with their task queue, run history, schedules, triggers and the stored event log of their runs (section 10), and delegations between agents with proposed knowledge and conflicts (section 11) | `Proposal`, `SQLiteProposalStore`, `find_conflicts`, `Delegations`, `DelegationRecord`, `Authority`, `DelegatedResult`, `SQLiteDelegationStore`, `AgentRegistry`, `TaskQueue`, `AgentConfig`, `TaskRecord`, `Claim`, `RunRecord`, `SQLiteAgentStore`, `ScheduleStore`, `ScheduleSpec`, `ScheduleRecord`, `SQLiteScheduleStore`, `TriggerStore`, `TriggerRecord`, `SQLiteTriggerStore`, `RunLog`, `EventRow`, `StoredEvent`, `stored_data`, `SQLiteRunLog`, `AuditLog`, `AuditEntry`, `AuditRecord`, `PolicyStore`, `SQLiteSecurityStore`, `SessionStore`, `Scope`, `SessionRecord`, `StoredMessage`, `SQLiteSessionStore`, `KnowledgeStore`, `DocumentRecord`, `SQLiteKnowledgeStore`, `chunk_text`, `KnowledgeRetriever`, `RetrievedChunk`, `Embedder` |
@@ -522,9 +522,17 @@ vanthor run                    (cli/security.py, before the model is called)
   log. Process isolation is a founder decision in ADR-0018.
 - **The policy document.** `tools` maps a tool to `allow` or `approval`. No rule is a denial.
   `plugins` maps a plugin to its grant. `WorkspacePermissionPolicy` denies, in order: a request
-  from another user or workspace, a tool named by `--deny-tool`, a built-in tool that is not in
+  from another user or workspace, a built-in tool that is not in
   `VANTHOR_ALLOWED_TOOLS`, a plugin tool whose plugin is not enabled here or that the grant does
   not list, and a tool with no rule. Evaluation is pure.
+- **One policy per run** (ADR-0033). `security/execution.py:ExecutionPolicy` is what the runtime
+  asks. It holds the workspace's policy, the agent's tools, what the run denies (`--deny-tool`,
+  `--no-tools`) and what the interface can do (its own tools, and whether a person is there). The
+  strictest answer wins, and only the workspace can say "allow". A tool that the agent, the run or
+  the interface takes away is not offered **and** is denied. One that the workspace does not grant
+  is offered and refused, so the model is told why and the refusal is audited. Where no person is
+  there, the only yes that counts is one given before the run. It is built new for each run, and a
+  retry is a run. The turn service builds it for `run` and `chat`, `cli/worker.py` for a task.
 - **One writer.** `cli/security.py:change_policy` is the only caller of `put_policy`, and only
   the `plugins` and `policy` commands call it. A widening change is confirmed by a person
   (typed, or `--yes`). `tests/security/` asserts the call graph.

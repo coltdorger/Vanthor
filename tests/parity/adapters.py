@@ -610,7 +610,6 @@ def ask_in_memory(case: Case, directory: Path, monkeypatch: pytest.MonkeyPatch) 
         user_id=case.scope.user_id,
         workspace_id=case.scope.workspace_id,
         builtin_allowlist=settings.allowed_tools,
-        denied=() if chat else case.denied,
     )
     limits, audited = settings.limits(), case.recorded or chat
     if chat:
@@ -628,8 +627,7 @@ def ask_in_memory(case: Case, directory: Path, monkeypatch: pytest.MonkeyPatch) 
                 session_revision=None,
                 keep=(Keep.STORED if case.save else Keep.IN_MEMORY if chat else Keep.NOTHING),
                 tools=case.tools,
-                # For ``run`` the policy above denies it: see cli/main.py.
-                denied_tools=frozenset(case.denied if chat else ()),
+                denied_tools=frozenset(case.denied),
                 memory=case.memory,
                 stream=chat,
                 limits=limits,
@@ -643,6 +641,7 @@ def ask_in_memory(case: Case, directory: Path, monkeypatch: pytest.MonkeyPatch) 
                 registry=builtin_registry(),
                 own_tools=(remember_tool(stores.remember, clean=clean),) if chat else (),
                 policy=policy,
+                person=True,
                 approver=_Person(answers),
                 audit=stores if audited else None,
                 audit_key=AUDIT_KEY if audited else None,

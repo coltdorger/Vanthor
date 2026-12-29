@@ -212,7 +212,8 @@ class WorkspacePermissionPolicy:
     undone by a stored policy. It says nothing about plugin tools: those are
     granted only by the workspace's own document.
 
-    ``denied`` removes tools for one run (``--deny-tool``), whatever else says.
+    What one run is not to have (``--deny-tool``) is not said here but in
+    :class:`~vanthor.security.execution.ExecutionPolicy`, which asks this one.
     """
 
     def __init__(
@@ -222,13 +223,11 @@ class WorkspacePermissionPolicy:
         user_id: str,
         workspace_id: str,
         builtin_allowlist: Iterable[str],
-        denied: Iterable[str] = (),
     ) -> None:
         self._document = document
         self._user_id = user_id
         self._workspace_id = workspace_id
         self._builtin = frozenset(builtin_allowlist)
-        self._denied = frozenset(denied)
 
     @property
     def document(self) -> WorkspacePolicy:
@@ -243,8 +242,6 @@ class WorkspacePermissionPolicy:
     def decide(self, tool: Tool) -> PolicyDecision:
         """The decision for ``tool`` in this policy's own workspace."""
         name = tool.name
-        if name in self._denied:
-            return PolicyDecision(Decision.DENY, f"tool {name!r} is denied for this run")
         capabilities: frozenset[str] = frozenset()
         if tool.plugin is None:
             if name not in self._builtin:

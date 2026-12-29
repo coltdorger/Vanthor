@@ -38,7 +38,7 @@
       "known_subtotal": "0.065",
       "by_model": [{"provider": "mock", "model": "mock-scripted-1", "cost": "0.065", "unknown_reason": null}]
      },
-     "calculator": "deny: tool 'calculator' is denied for this conversation"
+     "calculator": "deny: tool 'calculator' is denied for this run"
     },
     "requests": [
      {

@@ -158,6 +158,7 @@ from vanthor.observability.events import (
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import CancellationToken, Execution
 from vanthor.runtime.state import ExecutionState
+from vanthor.security.execution import ExecutionPolicy
 from vanthor.security.secrets import EnvironmentSecretBroker
 from vanthor.security.workspace import WorkspacePermissionPolicy
 from vanthor.tools.registry import ToolRegistry
@@ -189,7 +190,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="NAME",
-        help="remove a tool's grant from the permission policy (repeatable)",
+        help="take a tool away for this run: the model is not shown it and can't call it "
+        "(repeatable)",
     )
     run.add_argument(
         "--approve",
@@ -534,6 +536,7 @@ def _cmd_run(
         name
         for name in registry.names()
         if (tool := registry.get(name)) is not None
+        and name not in args.deny_tool
         and security.tool_status(policy, tool) != "denied"
     ]
     if verbose:
@@ -560,9 +563,7 @@ def _cmd_run(
                     session_revision=None,
                     keep=Keep.NOTHING if store is None else Keep.STORED,
                     tools=True,
-                    # What --deny-tool names is in the policy: the tool is
-                    # still offered and each call refused (item A3 decides).
-                    denied_tools=frozenset(),
+                    denied_tools=frozenset(args.deny_tool),
                     memory=retriever is not None,
                     stream=args.stream,
                     limits=settings.limits(),
@@ -579,6 +580,9 @@ def _cmd_run(
                     registry=registry,
                     own_tools=(),
                     policy=policy,
+                    # Someone typed the command. The approver knows whether
+                    # they are at a terminal, and declines if they aren't.
+                    person=True,
                     approver=approver,
                     audit=audit,
                     audit_key=audit_key,
@@ -594,10 +598,20 @@ def _cmd_run(
                 ),
             ).execution
         else:
+            narrowed = ExecutionPolicy(
+                workspace=policy,
+                user_id=settings.user_id,
+                workspace_id=settings.workspace_id,
+                agent_tools=None,
+                tools=True,
+                denied_tools=frozenset(args.deny_tool),
+                own_tools=frozenset(),
+                person=True,
+            )
             runtime = AgentRuntime(
                 provider=provider,
-                registry=registry,
-                policy=policy,
+                registry=narrowed.offered(registry),
+                policy=narrowed,
                 approver=approver,
                 audit=audit,
                 audit_key=audit_key,
@@ -738,7 +752,7 @@ def _open_background_run(
     no foreground plugin input or command-line approval. The audit log is
     always on.
     """
-    nothing = argparse.Namespace(approve=[], deny_tool=[], scenario=None, knowledge=None)
+    nothing = argparse.Namespace(approve=[], scenario=None, knowledge=None)
     try:
         # The local-only mark holds for work nobody watches too, with the
         # provider this run would really use (an agent's own, if it names
@@ -820,7 +834,7 @@ def _open_chat_run(
     is recorded. ``provider`` replaces the configured model (tests, and a
     caller that built one already): its key values are then not known here.
     """
-    nothing = argparse.Namespace(approve=[], deny_tool=[], scenario=None, knowledge=None)
+    nothing = argparse.Namespace(approve=[], scenario=None, knowledge=None)
     try:
         kept_local = "" if provider is not None else locality.provider_refusal(settings)
         if kept_local:
@@ -950,7 +964,7 @@ def _open_security(
                 terminal_safe(f"[AUDIT] Recording security decisions in {path} ({scope})"),
                 file=err,
             )
-    policy = security.workspace_policy(settings, loaded.document, denied=args.deny_tool)
+    policy = security.workspace_policy(settings, loaded.document)
     broker = secrets_cli.broker(settings, loaded.document)
     if announce and broker is not None:
         for row in secrets_cli.rows(loaded.document, os.environ):

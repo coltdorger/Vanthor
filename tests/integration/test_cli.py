@@ -33,8 +33,18 @@ def test_demo_run():
 
 def test_denied_tool():
     code, out, err = cli("run", "Calculate 25 multiplied by 17", "--deny-tool", "calculator")
+    # The model is not shown the tool (ADR-0033), so this one does not ask for
+    # it. One that asks all the same is the case "run-denied" of tests/parity.
+    assert code == EXIT_OK and "425" not in out
+    assert "Tool requested" not in err and "[TOOL]" not in err
+    assert "granted tools=none" in err
+
+
+def test_a_tool_the_workspace_does_not_grant_is_refused_and_the_model_is_told_why(monkeypatch):
+    monkeypatch.setenv("VANTHOR_ALLOWED_TOOLS", ",")
+    code, out, err = cli("run", "Calculate 25 multiplied by 17")
     assert code == EXIT_OK  # the execution completes; the model is told it was denied
-    assert "permission_denied" in out
+    assert "permission_denied" in out and "425" not in out
     assert "[POLICY] Denied" in err
 
 

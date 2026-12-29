@@ -101,8 +101,9 @@ src/vanthor/
                   streaming, model routing (the router, and named chains by purpose),
                   usage and cost accounting, the embedding client
   tools/          Tool definition, registry, validation/execution, builtin/ tools
-  security/       permission policies, per-workspace policy documents, approvals and the
-                  secrets broker (Sentinel)
+  security/       permission policies, per-workspace policy documents, the one policy of a
+                  run (`execution.py`, ADR-0033: only the workspace grants, everybody else
+                  narrows), approvals and the secrets broker (Sentinel)
   plugins/        the plugin manifest, discovery and loading, and the plugin host: the child
                   process an enabled plugin's code runs in (ADR-0019). The only place that
                   imports a module by a configured name, and the only place that starts a
@@ -693,7 +694,7 @@ changed bound is a line in the ADR). A piece that does not fit is left out whole
 cut. Lexical recall is computed in the process (`rank_by_words`, decision 82): there is
 no index table, so a delete has one place to delete from. Keep it that way or add the
 index and its delete together. **`remember` and `hand_off` exist only in a chat turn and
-always ask**: `AssistantPolicy` has no path that returns "allow" for them, `chat` has
+always ask**: `ExecutionPolicy` has no path that returns "allow" for them, `chat` has
 no `--approve`, and their handlers refuse a text they would have to change (a secret, a
 character a terminal does not show). Don't add a third tool, an argument beyond a name
 and a text, or a way to answer the question in advance, without a founder decision.
@@ -709,7 +710,9 @@ and don't let a fake's receipt be worded as if something ran.
 **Since the review (section 19.10):** a summary mark is this session's only while the
 message it ends at is still there (`message_anchor`, decision 95): never go back to
 counting messages, and never clear stale memory without a person's `memory forget`.
-`--deny-tool` removes any tool, from the registry and in the policy (96). A recalled
+`--deny-tool` removes any tool, from what is offered and in the policy (96), and
+`hand_off` refuses an agent that has one of them (ADR-0033): keep both checks, the list
+and the one after the yes. A recalled
 piece's speaker is its `role` column and its delimiter line, never text inside it, and
 a transcript line the harness did not write is broken up with `unlabelled` (102).
 Every line of an answer after the first goes behind `ANSWER_GUTTER`: only the harness

@@ -272,8 +272,12 @@ def test_tools_lists_this_workspaces_tools_and_what_policy_says(monkeypatch):
 def test_deny_tool_still_wins_for_one_run():
     enable()
     code, _, err = cli(*DEMO, "--deny-tool", WORD_COUNT)
-    assert code == EXIT_OK and f"[POLICY] Denied: tool '{WORD_COUNT}' is denied for this run" in err
-    assert audit()[-2]["type"] == "policy.denied"
+    # Taken away for this run: not shown, and a call by name finds no tool
+    # (ADR-0033). The plugin's other tool is still there, and still asks.
+    assert code == EXIT_OK and f"unknown tool: '{WORD_COUNT}'" in err
+    first, second = audit()[-2:]
+    assert (first["type"], first["data"]["tool"]) == ("tool.rejected", WORD_COUNT)
+    assert (second["type"], second["data"]["tool"]) == ("approval.declined", REMEMBER)
 
 
 # ---------------------------------------------------------------- disabling
@@ -582,9 +586,10 @@ def test_list_shows_records_and_takes_a_limit_and_a_type(monkeypatch):
     for bad in ("0", "10001"):
         code, _, err = cli("audit", "list", "--limit", bad)
         assert code == EXIT_USAGE and "--limit must be between" in err
-    cli(*DEMO, "--deny-tool", WORD_COUNT, "--quiet")
+    assert cli("policy", "deny", WORD_COUNT)[0] == EXIT_OK
+    cli(*DEMO, "--quiet")
     assert (
-        "reason=\"tool 'example_notes_word_count' is denied for this run\""
+        "reason=\"tool 'example_notes_word_count' is not granted by policy\""
         in cli("audit", "list")[1]
     )
     # Another workspace sees none of it.

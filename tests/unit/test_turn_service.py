@@ -106,6 +106,7 @@ def parts(*steps: Any, **changes: Any) -> TurnParts:
         "registry": builtin_registry(),
         "own_tools": (),
         "policy": AllowlistPolicy(["calculator"]),
+        "person": True,
         "approver": Person(),
         "audit": None,
         "audit_key": None,
@@ -181,10 +182,12 @@ def test_each_part_is_handed_on_and_not_another(monkeypatch):
     same object: ``secrets`` or ``effects`` lost here would show in no turn
     of the command line, which has no plugin's secret in its recordings."""
     names = [field.name for field in dataclasses.fields(TurnParts)]
-    own = {"registry", "own_tools", "policy", "sessions", "in_memory_sessions"}
+    own = {"registry", "own_tools", "policy", "person", "sessions", "in_memory_sessions"}
     marked = {name: object() for name in names if name not in own}
     monkeypatch.setattr(service, "AgentRuntime", lambda **given: given)
-    told: Any = service._runtime(turn(), parts(**marked), ChatLayers())
+    given = parts(**marked)
+    told: Any = service._runtime(turn(), given, ChatLayers())
+    assert told["policy"].workspace is given.policy
     renamed = {"clean": "clean_context"}
     for name, part in marked.items():
         assert told[renamed.get(name, name)] is part, name
@@ -242,7 +245,7 @@ def test_a_denied_tool_is_not_offered_and_not_run_when_asked_for_anyway():
 
 def test_the_policy_is_told_what_is_denied_too(monkeypatch):
     """Two controls: a registry that was opened too wide is not enough."""
-    monkeypatch.setattr(service, "_tools", lambda _turn, held: (held.registry, frozenset()))
+    monkeypatch.setattr(service, "_tools", lambda _turn, held, _policy: held.registry)
     given = parts(SUM, final("I can't."))
     result = run_turn_sync(turn(denied_tools=frozenset({"calculator"})), given)
     assert "calculator" in offered(given)[0]
@@ -269,6 +272,18 @@ def test_an_own_tool_asks_a_person_though_the_policy_allows_it():
     result = run_turn_sync(turn(), given)
     assert person.asked == ["hand_off"]
     assert ran == [] and result.effects == ()
+
+
+@pytest.mark.parametrize("person", [True, False])
+def test_a_yes_counts_only_where_the_interface_says_a_person_is(person):
+    """The approver says "interactive" either way (ADR-0033, section 4)."""
+    policy = AllowlistPolicy(["calculator"], approval_required=["calculator"])
+    approver = Person()
+    result = run_turn_sync(
+        turn(), parts(SUM, final("done"), policy=policy, approver=approver, person=person)
+    )
+    assert approver.asked == ["calculator"]
+    assert [ran.tool for ran in result.effects] == (["calculator"] if person else [])
 
 
 def test_memory_off_sends_nothing_remembered_and_remembers_nothing():
