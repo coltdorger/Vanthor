@@ -50,6 +50,8 @@ negative cases and scope limits. A row describes a target, not release status.
   service deployment, organization administration and public hosting.
 - [ADR-0025](docs/decisions/0025-v09-plan-home-assistant.md) remains design
   input for v0.13–v0.14. Authenticate devices and scope household data first.
+  Since 2026-12-31 **VANTHOR** names the whole system and **Winston** the assistant
+  a person talks to. Section 14 has his models, memory and wake words.
 - Existing security decisions still apply. A roadmap entry grants no authority
   to use live data, pay for inference, launch an unconfined coder or contact
   another service.

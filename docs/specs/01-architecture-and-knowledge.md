@@ -118,6 +118,11 @@ only after owner acceptance. Keep one authority per record and retain a
 rollback manifest. Preserve post-cutover edits separately before reverting.
 Never bulk-delete the old store as part of migration.
 
+**Winston's memory.** The assistant's memory belongs to him alone. Before K4,
+decide between a workspace of his own and an assistant ID in every key, and
+whether learned facts need approval
+([ADR-0025, section 14.8](../decisions/0025-v09-plan-home-assistant.md#148-winstons-own-memory)).
+
 ### K5 · M — continuity and correction
 
 Generate a project brief from goals, accepted decisions, unresolved questions,

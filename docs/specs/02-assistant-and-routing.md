@@ -80,6 +80,12 @@ Explicitly classify local endpoints using existing locality policy.
 | Local answer fails validation after a tool succeeds | Reuse the recorded result without repeating the tool |
 | Hosted request times out or streaming ends early | Reconcile spend, refuse incomplete calls and stop when retries are exhausted |
 
+**Two local models.** Register the quick model (GPU) and the long-thinking
+model (RAM) separately, with measured speed for each.
+[ADR-0025, section 14.6](../decisions/0025-v09-plan-home-assistant.md#146-when-winston-uses-the-ram-model-and-when-ergo)
+says which one a hard task should prefer. It selects a candidate and never
+replaces the steps above.
+
 ### R3 · M — benchmark before adaptation
 
 Version a synthetic corpus with simple chat, retrieval, arithmetic, tool calls,
