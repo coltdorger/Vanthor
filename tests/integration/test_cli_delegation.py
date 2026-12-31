@@ -21,6 +21,7 @@ import pytest
 
 from vanthor.cli import budget as budget_cli
 from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK, EXIT_USAGE, main
+from vanthor.gateway.mock import ArithmeticMockProvider
 from vanthor.memory.agents import MAX_CHAIN_DEPTH, MAX_CHAIN_TASKS
 from vanthor.memory.delegation import MAX_TREE_TASKS
 from vanthor.memory.sqlite import LATEST_VERSION, MIGRATIONS
@@ -441,8 +442,18 @@ def test_delegated_work_waits_for_a_payer_that_is_off_and_counts_against_both_bu
 # ================================================================ untrusted text
 def test_a_secret_in_a_delegated_objective_is_removed_before_it_is_stored(db, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", HARNESS_SECRET)
+    complete = ArithmeticMockProvider.complete
+
+    async def delegate_with_secret(self, request):
+        response = await complete(self, request)
+        for call in response.message.tool_calls:
+            if call.name == "delegate":
+                call.arguments["task"] += f" for {HARNESS_SECRET}"
+        return response
+
+    monkeypatch.setattr(ArithmeticMockProvider, "complete", delegate_with_secret)
     team()
-    lead = enqueue("lead", f"Ask math to calculate 2 plus 2 for {HARNESS_SECRET}")
+    lead = enqueue("lead", "Ask math to calculate 2 plus 2")
     code, _summary, err = run_due()
     assert code == EXIT_OK, err
     (child,) = shown("agents", "task", lead)["delegated"]
@@ -687,6 +698,22 @@ def test_a_tool_or_a_limit_taken_from_the_delegating_agent_is_taken_from_queued_
     assert created["data"]["tools"] == []
     assert created["data"]["limits"]["max_iterations"] == 3
     assert "tool.requested" not in [e["type"] for e in events(child["task"])]
+
+
+def test_a_retry_of_delegated_work_does_not_get_back_what_the_delegating_agent_lost(db):
+    team()
+    ok("agents", "update", "math", "--max-iterations", "1", "--max-attempts", "2", "--yes")
+    lead = enqueue()
+    run_due("--max-tasks", "1")
+    (child,) = shown("agents", "task", lead)["delegated"]
+    run_due("--max-tasks", "1", "--retry-delay", "0")
+    stored = shown("agents", "task", child["task"])
+    assert (stored["status"], stored["attempts"]) == ("queued", 1)
+    ok("agents", "update", "lead", "--tool", "delegate", "--yes")
+    run_due("--max-tasks", "1", "--retry-delay", "0")
+    assert shown("agents", "task", child["task"])["attempts"] == 2
+    created = [e for e in events(child["task"]) if e["type"] == "execution.created"]
+    assert [entry["data"]["tools"] for entry in created] == [["calculator"], []]
 
 
 def test_a_withdrawn_delegation_fails_the_work_that_is_still_queued(db):

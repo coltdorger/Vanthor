@@ -11,12 +11,28 @@ from vanthor.context.builder import ContextBuilder
 from vanthor.core.errors import EmbeddingError
 from vanthor.gateway.provider import ModelProvider
 from vanthor.memory import AuditLog, Retriever, SessionStore
-from vanthor.observability.events import EventBus, MemorySink
+from vanthor.observability.events import Event, EventBus, EventType, MemorySink
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import Execution, ExecutionLimits
 from vanthor.security.policy import AllowlistPolicy, Approver, PermissionPolicy
 from vanthor.tools.builtin import builtin_registry
 from vanthor.tools.registry import ToolRegistry
+
+
+@pytest.fixture
+def inject_event_objective(monkeypatch):
+    """Exercise sink redaction independently of the pre-dispatch prompt rejection."""
+    publish = EventBus.publish
+
+    def inject(text: str) -> None:
+        def with_objective(bus: EventBus, event: Event) -> None:
+            if event.type is EventType.EXECUTION_CREATED:
+                event = event.model_copy(update={"data": {**event.data, "objective": text}})
+            publish(bus, event)
+
+        monkeypatch.setattr(EventBus, "publish", with_objective)
+
+    return inject
 
 
 @pytest.fixture(autouse=True)

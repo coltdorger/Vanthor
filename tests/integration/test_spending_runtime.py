@@ -27,12 +27,21 @@ from vanthor.runtime.state import ExecutionState as S
 SCOPE = Scope(user_id="local", workspace_id="personal")
 D = Decimal
 CALL = ToolCall(id="c1", name="calculator", arguments={"operation": "add", "a": 1, "b": 2})
+# The model the runs here ask for. Its price is looked up before each call
+# (B10): a run under a limit whose model has no price makes no call.
+MODEL = "mock-scripted-1"
 # One dollar per token, in and out: a scripted response of 10 in and 5 out
 # tokens costs exactly 15, and one of 10 and 10 costs 20.
+#
+# Since B10 a call is only made when the most it can cost fits what the run
+# may still spend. At these prices that is some thousands (every byte of the
+# request, 2,048 on top, and the whole output limit: see ``bounds``), so the
+# budgets here are in the hundred thousands where they used to be in the
+# hundreds. What the scripted calls cost is as before.
 PRICES = PriceTable(
     prices=(
         ModelPrice(
-            model="mock-scripted-1",
+            model=MODEL,
             input_per_million=D(1_000_000),
             output_per_million=D(1_000_000),
         ),
@@ -58,7 +67,20 @@ def budget(ledger: SQLiteUsageStore, period: str, amount: str, currency: str = "
 
 def harness(provider, ledger, *, max_cost: str | None = None, prices=PRICES, **kw) -> Harness:
     limits = ExecutionLimits(max_cost=None if max_cost is None else D(max_cost))
+    kw.setdefault("model", MODEL)
     return Harness(provider, limits=limits, prices=prices, spending=ledger, **kw)
+
+
+def bounds(script, objective: str = "Calculate 25 multiplied by 17") -> list[D]:
+    """The most each model call of a run of ``script`` can cost at ``PRICES``,
+    from the requests a run with no limit sent: a token for every byte of
+    the request, 2,048 for what a host adds, and the whole output limit."""
+    provider = ScriptedMockProvider(list(script))
+    assert Harness(provider, model=MODEL, prices=PRICES).run(objective).succeeded
+    return [
+        D(len(request.model_dump_json().encode("utf-8")) + 2048 + request.max_output_tokens)
+        for request in provider.requests
+    ]
 
 
 def day(ledger: SQLiteUsageStore) -> tuple[D, D, D]:
@@ -75,18 +97,18 @@ def events(h: Harness, type_: E) -> list[dict]:
 
 
 def test_a_run_reserves_then_settles_what_it_cost(ledger):
-    budget(ledger, "day", "100")
+    budget(ledger, "day", "100000")
     h = harness(ScriptedMockProvider([tool_use(CALL), final("3")]), ledger)
     execution = h.run()
     assert execution.state is S.COMPLETED
     # What was left of the day became the run's cost limit.
-    assert execution.budget_cap == D(100) and execution.limits.max_cost == D(100)
-    assert events(h, E.BUDGET_RESERVED) == [{"cap": "100", "currency": "USD"}]
+    assert execution.budget_cap == D(100000) and execution.limits.max_cost == D(100000)
+    assert events(h, E.BUDGET_RESERVED) == [{"cap": "100000", "currency": "USD"}]
     assert events(h, E.BUDGET_SETTLED) == [{"charged": "35", "currency": "USD", "cost_known": True}]
-    assert day(ledger) == (D(35), D(0), D(65))
+    assert day(ledger) == (D(35), D(0), D(99965))
     # The ledger write comes after the run's own last event, and is rendered.
     assert h.sink.types()[-2:] == [E.EXECUTION_COMPLETED, E.BUDGET_SETTLED]
-    assert "[BUDGET] Reserved 100 USD" in rendered(h, E.BUDGET_RESERVED)
+    assert "[BUDGET] Reserved 100000 USD" in rendered(h, E.BUDGET_RESERVED)
     assert render(h.sink.events[-1]) == "[BUDGET] Recorded: 35 USD counted"
     (row,) = ledger.report(SCOPE, by="model", since_day="2000-01-01")
     assert (row.provider, row.model, row.calls, row.input_tokens, row.output_tokens) == (
@@ -99,27 +121,38 @@ def test_a_run_reserves_then_settles_what_it_cost(ledger):
 
 
 def test_the_runs_own_max_cost_is_capped_by_what_the_budget_has_left(ledger):
-    budget(ledger, "day", "30")
-    h = harness(ScriptedMockProvider([tool_use(CALL), final("3")]), ledger, max_cost="500")
+    first, second = bounds([tool_use(CALL), final("3")])
+    # Room for the first call, and after it not for the second.
+    room = first + 10
+    assert D(20) + second > room
+    budget(ledger, "day", str(room))
+    provider = ScriptedMockProvider([tool_use(CALL), final("3")])
+    h = harness(provider, ledger, max_cost="500000")
     execution = h.run()
-    # 20 for the first call is inside 30. 35 after the second is not.
+    # The first call fits what the day has, and cost 20. The second could
+    # cost more than what is left after it, and is not made. (Before B10 it
+    # was made, and the day ended 5 below zero.)
     assert (execution.state, execution.error_code) == (S.BUDGET_EXHAUSTED, "max_cost")
     assert "what the workspace's budget had left" in (execution.error_message or "")
-    assert execution.limits.max_cost == D(30)
-    assert day(ledger) == (D(35), D(0), D(-5))
-    # And the next run is not admitted: no model call is made for it.
+    assert execution.limits.max_cost == room and len(provider.requests) == 1
+    assert day(ledger) == (D(20), D(0), room - 20)
+    # And the next run finds less than one call can cost: no model call is
+    # made for it, and it ends as a run the budget did not admit.
     provider = ScriptedMockProvider([final("never")])
     refused = harness(provider, ledger)
     execution = refused.run()
     assert (execution.state, execution.error_code) == (S.BUDGET_EXHAUSTED, "workspace_budget")
     assert provider.requests == [] and execution.model_calls == 0
     assert events(refused, E.LIMIT_REACHED)[0]["limit"] == "workspace_budget"
-    assert not execution.spending_reserved and not events(refused, E.BUDGET_SETTLED)
-    assert day(ledger) == (D(35), D(0), D(-5))
+    # Something was left, so it held a reservation. It gave it back whole.
+    assert events(refused, E.BUDGET_SETTLED) == [
+        {"charged": "0", "currency": "USD", "cost_known": True}
+    ]
+    assert day(ledger) == (D(20), D(0), room - 20)
 
 
 def test_a_smaller_max_cost_than_the_budget_is_what_is_reserved(ledger):
-    budget(ledger, "day", "100")
+    budget(ledger, "day", "100000")
     seen: list[tuple[D, D, D]] = []
 
     class Looking(ScriptedMockProvider):
@@ -127,15 +160,18 @@ def test_a_smaller_max_cost_than_the_budget_is_what_is_reserved(ledger):
             seen.append(day(ledger))
             return await super().complete(request)
 
-    execution = harness(Looking([final("ok")]), ledger, max_cost="40").run()
-    assert execution.succeeded and seen == [(D(0), D(40), D(60))]
+    execution = harness(Looking([final("ok")]), ledger, max_cost="40000").run()
+    assert execution.succeeded and seen == [(D(0), D(40000), D(60000))]
 
 
 def test_two_runs_at_once_share_the_budget_and_neither_can_take_it_all(ledger):
-    """Two runs start together against a budget of 50. Each asks for 40.
-    Together they are admitted for no more than 50, and the one that came
-    second is held to the 10 that was left."""
-    budget(ledger, "day", "50")
+    """Two runs start together. Each asks for enough for both of its calls,
+    and the budget has that once, and room for one more call. Together they
+    are admitted for no more than the budget, and the one that came second
+    is held to what was left."""
+    one_call, next_call = bounds([tool_use(CALL), final("3")], "a")
+    asked = D(20) + next_call
+    budget(ledger, "day", str(asked + one_call))
     both_started = threading.Barrier(2)
 
     class Meeting(ScriptedMockProvider):
@@ -145,7 +181,7 @@ def test_two_runs_at_once_share_the_budget_and_neither_can_take_it_all(ledger):
             return await super().complete(request)
 
     def one() -> Harness:
-        return harness(Meeting([tool_use(CALL), final("3")]), ledger, max_cost="40")
+        return harness(Meeting([tool_use(CALL), final("3")]), ledger, max_cost=str(asked))
 
     first, second = one(), one()
 
@@ -154,26 +190,41 @@ def test_two_runs_at_once_share_the_budget_and_neither_can_take_it_all(ledger):
 
     executions = asyncio.run(together())
     caps = sorted(execution.budget_cap for execution in executions)
-    assert caps == [D(10), D(40)]
+    assert caps == [one_call, asked]
     by_cap = {execution.budget_cap: execution for execution in executions}
-    # The run with 40 finished (35). The run with 10 was stopped after the
-    # one call that passed its reservation (20).
-    assert by_cap[D(40)].state is S.COMPLETED
-    assert (by_cap[D(10)].state, by_cap[D(10)].error_code) == (S.BUDGET_EXHAUSTED, "max_cost")
-    spent, reserved, _left = day(ledger)
+    # The run with enough finished (35). The other made the one call it had
+    # room for (20) and was stopped before its second.
+    assert by_cap[asked].state is S.COMPLETED
+    held = by_cap[one_call]
+    assert (held.state, held.error_code, held.model_calls) == (S.BUDGET_EXHAUSTED, "max_cost", 1)
+    spent, reserved, left = day(ledger)
     assert (spent, reserved) == (D(55), D(0))
-    # Over by 5: the one call of the second run that crossed its own line.
-    # Never by a whole second run's worth.
-    assert spent - D(50) <= D(20)
+    # Not over at all. (Before B10: over by the one call of the second run
+    # that crossed its own line.)
+    assert left >= 0
+
+
+# The model these runs ask for has a price, so their calls are made. The
+# scripted mock answers under its own name, which has none here: an answer
+# whose cost can't be computed, which is what the two tests below are about.
+# (Before B10 they got there with a model that had no price at all. Such a
+# run now makes no call: ``test_a_model_with_no_price_makes_no_call``.)
+ASKED = "asked-for-1"
+ASKED_ONLY = PriceTable(
+    prices=(
+        ModelPrice(model=ASKED, input_per_million=D(1_000_000), output_per_million=D(1_000_000)),
+    )
+)
 
 
 def test_unknown_cost_fails_closed_under_a_budget_and_counts_in_full(ledger):
-    budget(ledger, "day", "100")
-    unpriced = PriceTable(
-        prices=(ModelPrice(model="other", input_per_million=1, output_per_million=1),)
-    )
+    budget(ledger, "day", "100000")
     h = harness(
-        ScriptedMockProvider([tool_use(CALL), final("3")]), ledger, max_cost="30", prices=unpriced
+        ScriptedMockProvider([tool_use(CALL), final("3")]),
+        ledger,
+        max_cost="30000",
+        prices=ASKED_ONLY,
+        model=ASKED,
     )
     execution = h.run()
     # No max_cost problem of its own would have stopped a run without a
@@ -182,20 +233,39 @@ def test_unknown_cost_fails_closed_under_a_budget_and_counts_in_full(ledger):
     assert (execution.state, execution.error_code) == (S.BUDGET_EXHAUSTED, "cost_unknown")
     assert execution.model_calls == 1 and execution.tool_calls == 0
     assert events(h, E.BUDGET_SETTLED) == [
-        {"charged": "30", "currency": "USD", "cost_known": False}
+        {"charged": "30000", "currency": "USD", "cost_known": False}
     ]
     assert "its cost is unknown" in (render(h.sink.events[-1]) or "")
-    assert day(ledger) == (D(30), D(0), D(70))
+    assert day(ledger) == (D(30000), D(0), D(70000))
     (estimate,) = ledger.status(SCOPE).estimates
-    assert (estimate.cost, estimate.charged) == (None, D(30))
+    assert (estimate.cost, estimate.charged) == (None, D(30000))
 
 
 def test_unknown_cost_fails_closed_even_when_the_run_has_no_max_cost(ledger):
-    budget(ledger, "day", "100")
-    h = harness(ScriptedMockProvider([tool_use(CALL), final("3")]), ledger, prices=PriceTable())
+    budget(ledger, "day", "100000")
+    h = harness(
+        ScriptedMockProvider([tool_use(CALL), final("3")]), ledger, prices=ASKED_ONLY, model=ASKED
+    )
     execution = h.run()
     assert (execution.state, execution.error_code) == (S.BUDGET_EXHAUSTED, "cost_unknown")
-    assert day(ledger) == (D(100), D(0), D(0))
+    assert execution.model_calls == 1
+    assert day(ledger) == (D(100000), D(0), D(0))
+
+
+@pytest.mark.parametrize("max_cost", [None, "30000"])
+def test_a_model_with_no_price_makes_no_call(ledger, max_cost):
+    """What a call to it would cost can't be bounded, so under a budget it
+    is not made, and nothing is charged. (Before B10 it was made once, and
+    the whole reservation was charged for it.)"""
+    budget(ledger, "day", "100000")
+    provider = ScriptedMockProvider([tool_use(CALL), final("3")])
+    h = harness(provider, ledger, max_cost=max_cost, prices=PriceTable())
+    execution = h.run()
+    assert (execution.state, execution.error_code) == (S.BUDGET_EXHAUSTED, "cost_unknown")
+    assert provider.requests == [] and execution.model_calls == 0
+    assert events(h, E.BUDGET_SETTLED) == [{"charged": "0", "currency": "USD", "cost_known": True}]
+    assert day(ledger) == (D(0), D(0), D(100000))
+    assert ledger.status(SCOPE).estimates == ()
 
 
 def test_a_budget_in_another_currency_starts_nothing(ledger):
@@ -238,7 +308,7 @@ def test_usage_is_recorded_for_the_workspace_the_run_ran_in(ledger):
     ],
 )
 def test_a_run_that_does_not_complete_still_settles(ledger, script, limits, state):
-    budget(ledger, "day", "1000")
+    budget(ledger, "day", "100000")
     calls = [
         tool_use(ToolCall(id=f"c{n}", name="calculator", arguments=CALL.arguments))
         if not isinstance(item, ProviderError) and item.message.tool_calls
@@ -247,12 +317,15 @@ def test_a_run_that_does_not_complete_still_settles(ledger, script, limits, stat
     ]
     h = Harness(
         ScriptedMockProvider(calls),
+        model=MODEL,
         limits=ExecutionLimits(max_provider_retries=0, **limits),
         prices=PRICES,
         spending=ledger,
     )
     execution = h.run()
     assert execution.state is state
+    # Each of the three ended for its own reason, and not for the budget.
+    assert execution.error_code in {"provider_error", "max_iterations", "invalid_model_response"}
     assert len(events(h, E.BUDGET_SETTLED)) == 1
     assert ledger.status(SCOPE).open_runs == ()
     (row,) = ledger.report(SCOPE, by="day", since_day="2000-01-01")
@@ -260,7 +333,7 @@ def test_a_run_that_does_not_complete_still_settles(ledger, script, limits, stat
 
 
 def test_a_cancelled_and_a_timed_out_run_settle(ledger):
-    budget(ledger, "day", "1000")
+    budget(ledger, "day", "100000")
 
     class Slow:
         """Never answers, and says when its call has begun."""
@@ -282,7 +355,8 @@ def test_a_cancelled_and_a_timed_out_run_settle(ledger):
     slow = Slow()
     timed_out = Harness(
         slow,
-        limits=ExecutionLimits(timeout_seconds=0.5, max_cost=D(7)),
+        model=MODEL,
+        limits=ExecutionLimits(timeout_seconds=0.5, max_cost=D(7000)),
         prices=PRICES,
         spending=ledger,
     )
@@ -290,7 +364,7 @@ def test_a_cancelled_and_a_timed_out_run_settle(ledger):
     assert slow.started.is_set(), "the run timed out before its model call"
 
     waiting = Slow()
-    cancelled = harness(waiting, ledger, max_cost="9")
+    cancelled = harness(waiting, ledger, max_cost="9000")
 
     async def scenario() -> None:
         task = asyncio.create_task(cancelled.runtime.run("x"))
@@ -306,11 +380,17 @@ def test_a_cancelled_and_a_timed_out_run_settle(ledger):
     asyncio.run(scenario())
     for h in (timed_out, cancelled):
         # A call that was in flight may have cost something nobody saw: the
-        # cost is unknown, and the whole reservation counts.
+        # cost is unknown, and the most the call can have cost is counted.
+        # That is inside the reservation, or the call would not have been
+        # made. (Before B10 these runs had limits of 7 and 9, far below one
+        # call, asked for a model with no price, and were charged the limit.)
         assert [e["cost_known"] for e in events(h, E.BUDGET_SETTLED)] == [False]
     assert ledger.status(SCOPE).open_runs == ()
     estimates = sorted((r.state, r.charged) for r in ledger.status(SCOPE).estimates)
-    assert estimates == [("cancelled", D(9)), ("timed_out", D(7))]
+    (most_x,) = bounds([final("x")], "x")
+    (most,) = bounds([final("x")])
+    assert estimates == [("cancelled", most_x), ("timed_out", most)]
+    assert most_x <= D(9000) and most <= D(7000)
 
 
 def test_a_run_cancelled_before_it_starts_reserves_nothing(ledger):
@@ -357,11 +437,11 @@ def test_a_ledger_that_cannot_admit_means_no_run(ledger, error, code):
     "error", [StorageError("the usage database failed: locked"), RuntimeError("x")]
 )
 def test_a_settlement_that_fails_leaves_the_reservation_counting(ledger, error):
-    budget(ledger, "day", "100")
+    budget(ledger, "day", "100000")
     h = harness(
         ScriptedMockProvider([final("ok")]),
         Broken(on="settle", inner=ledger, error=error),
-        max_cost="40",
+        max_cost="40000",
     )
     execution = h.run()
     # The answer was produced and is returned. What can't be done is the
@@ -370,11 +450,11 @@ def test_a_settlement_that_fails_leaves_the_reservation_counting(ledger, error):
     (failed,) = events(h, E.BUDGET_FAILED)
     assert failed["error"] in {"the usage database failed: locked", "RuntimeError"}
     assert "keeps counting" in (render(h.sink.events[-1]) or "")
-    assert day(ledger) == (D(0), D(40), D(60))
+    assert day(ledger) == (D(0), D(40000), D(60000))
 
 
 def test_the_ledger_write_does_not_block_the_event_loop(ledger):
-    budget(ledger, "day", "100")
+    budget(ledger, "day", "100000")
     ticked = threading.Event()
     threads: set[str] = set()
 
@@ -459,7 +539,7 @@ def lost(message: str = "timed out after it was sent") -> ProviderError:
 @pytest.mark.parametrize("stream", [False, True])
 def test_under_a_cost_limit_a_call_that_may_have_been_billed_is_not_retried(ledger, stream):
     provider = ScriptedMockProvider([lost(), final("a second billed call")])
-    h = harness(provider, ledger, max_cost="30", stream=stream, model="mock-scripted-1")
+    h = harness(provider, ledger, max_cost="30000", stream=stream, model="mock-scripted-1")
     execution = h.run()
     assert (execution.state, execution.error_code) == (S.BUDGET_EXHAUSTED, "cost_unknown")
     # The point: one request went out, not two.
@@ -475,8 +555,8 @@ def test_under_a_cost_limit_a_call_that_may_have_been_billed_is_not_retried(ledg
 def test_a_budget_alone_is_a_limit_that_refuses_the_blind_retry(ledger):
     """No max_cost of the run's own: what the budget's reservation left the
     run is its limit, and it is protected the same way."""
-    budget(ledger, "day", "100")
-    budget(ledger, "run", "40")
+    budget(ledger, "day", "100000")
+    budget(ledger, "run", "40000")
     provider = ScriptedMockProvider([lost(), final("a second billed call")])
     h = harness(provider, ledger, model="mock-scripted-1")
     execution = h.run()
@@ -488,7 +568,7 @@ def test_a_budget_alone_is_a_limit_that_refuses_the_blind_retry(ledger):
 
 def test_it_is_also_refused_after_calls_that_were_paid_for(ledger):
     provider = ScriptedMockProvider([tool_use(CALL), lost(), final("3")])
-    h = harness(provider, ledger, max_cost="100", model="mock-scripted-1")
+    h = harness(provider, ledger, max_cost="100000", model="mock-scripted-1")
     execution = h.run()
     assert (execution.state, execution.error_code) == (S.BUDGET_EXHAUSTED, "cost_unknown")
     assert len(provider.requests) == 2 and execution.tool_calls == 1
@@ -509,7 +589,7 @@ def test_a_failure_that_cant_have_cost_anything_is_retried_under_a_limit(ledger)
     cost is still known, so the limit can still be evaluated."""
     refused = ProviderError("HTTP 503", retryable=True)
     provider = ScriptedMockProvider([refused, final("recovered")])
-    h = harness(provider, ledger, max_cost="30")
+    h = harness(provider, ledger, max_cost="30000")
     execution = h.run()
     assert (execution.state, execution.result) == (S.COMPLETED, "recovered")
     assert len(provider.requests) == 2 and execution.cost.total == D(15)
@@ -542,7 +622,7 @@ def test_a_chain_does_not_fall_back_past_a_lost_paid_call_under_a_limit(ledger):
         ],
         chain="work",
     )
-    h = harness(router, ledger, max_cost="30", model="mock-scripted-1")
+    h = harness(router, ledger, max_cost="30000", model="mock-scripted-1")
     execution = h.run()
     assert (execution.state, execution.error_code) == (S.BUDGET_EXHAUSTED, "cost_unknown")
     assert len(first.requests) == 1 and second.requests == []

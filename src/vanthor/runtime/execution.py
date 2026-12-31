@@ -93,6 +93,27 @@ class CancellationToken:
         return self._cancelled
 
 
+@dataclass(frozen=True, slots=True)
+class ToolRun:
+    """One tool that was started in a run, and what is known of its end.
+
+    Only for a call that policy (and a person, where one was asked) let
+    through: a refused call ran nothing and is not here.
+    """
+
+    call_id: str
+    tool: str
+    # Every risk but ``read_only``, as the tool declares of itself.
+    changes_something: bool
+    # False: it was stopped, timed out or crashed, so what it did, or how
+    # much of it, is not known (ADR-0031).
+    answered: bool = False
+    ok: bool = False
+    # The error code of a call that did not succeed. Empty for one that did,
+    # and for one the run ended inside of.
+    code: str = ""
+
+
 @dataclass
 class Execution:
     """Mutable execution state, owned and mutated only by the runtime."""
@@ -131,6 +152,9 @@ class Execution:
     context_dropped: int = 0
     iterations: int = 0
     tool_calls: int = 0
+    # The tools that were really started, in order. ``tool_calls`` also
+    # counts the calls that were refused.
+    tool_runs: list[ToolRun] = field(default_factory=list)
     # Every model response is recorded here once, by the runtime. Token totals
     # and cost are both derived from it, so they can't disagree.
     ledger: UsageLedger = field(default_factory=UsageLedger)

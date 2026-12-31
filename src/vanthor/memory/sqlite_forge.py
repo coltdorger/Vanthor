@@ -60,13 +60,11 @@ assignment (slice 2), which this store implements.
 * **Reading is separate from changing.** ``read_only=True`` is the store of
   a command that only looks: it creates and migrates nothing, and a
   database from before migration 15 has no repository and no assignment.
-* **The change set is written once per write.** A row of
-  ``forge_changes``, its audit record and the file itself are one step:
-  the store checks the write under its lock against the assignment as it
-  is then (its state, its paths, its bounds, what the last row of the path
-  left), inserts, and only then lets the file be written. A write that is
-  refused, or a file that could not be written, undoes the step and leaves
-  ``forge.refused``. No statement updates or deletes a row.
+* **The change set is written once per write.** A durable batch intent
+  survives rollback of the publication transaction (ADR-0029). Only
+  verified files get committed change rows and audit records. Recovery
+  can restore the ledger but never writes checkout bytes. No statement
+  updates or deletes a change row.
 * **A push is recorded before it is made** (slice 5, section 20).
   :meth:`SQLiteForgeStore.start_push` is the intent: under the write lock
   it reads the assignment (``ready``), the registration (the one that was
@@ -88,6 +86,8 @@ assignment (slice 2), which this store implements.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import secrets
 import uuid
@@ -104,6 +104,8 @@ from vanthor.memory.audit import (
     FORGE_ASSIGNMENT_CANCELLED,
     FORGE_ASSIGNMENT_CREATED,
     FORGE_BASE_CHECKED,
+    FORGE_BATCH_ABANDONED,
+    FORGE_BATCH_RECONCILED,
     FORGE_CHECKS_READ,
     FORGE_FILE_WRITTEN,
     FORGE_FIX_QUEUED,
@@ -194,6 +196,7 @@ from vanthor.memory.forge import (
     write_refusal,
 )
 from vanthor.memory.knowledge import content_hash
+from vanthor.memory.members import same_account
 from vanthor.memory.sqlite import DEFAULT_BUSY_TIMEOUT_SECONDS, Connection, SQLiteDatabase
 from vanthor.memory.sqlite_agents import (
     CHANGES_VERSION,
@@ -201,6 +204,7 @@ from vanthor.memory.sqlite_agents import (
     FORGE_VERSION,
     PUSH_VERSION,
     REVIEWS_VERSION,
+    STAGE_REVISION_VERSION,
     STAGES_VERSION,
     _get_agent,
     _get_task,
@@ -215,6 +219,7 @@ from vanthor.memory.sqlite_agents import (
     insert_task,
     readable_version,
 )
+from vanthor.memory.sqlite_members import four_eyes
 from vanthor.memory.sqlite_security import append_record
 from vanthor.memory.sqlite_usage import assignment_charged, limit_reached
 from vanthor.memory.store import IDENTIFIER_PATTERN, Scope
@@ -403,11 +408,17 @@ _SQL_STAGE_OF_TASK = (
     "SELECT CAST(assignment_id AS BLOB), CAST(stage AS BLOB) FROM forge_stages "
     "WHERE user_id = ? AND workspace_id = ? AND task_id = ?"
 )
+# The revision of its agent a stage's task was queued for (ADR-0027): what
+# the run of that task is compared with before anything of it starts.
+_SQL_STAGE_REVISION = (
+    "SELECT CAST(agent_revision AS BLOB) FROM forge_stages "
+    "WHERE user_id = ? AND workspace_id = ? AND task_id = ?"
+)
 # The one statement that makes a stage: with the task queued for it.
 _SQL_INSERT_STAGE = (
     "INSERT INTO forge_stages "
-    "(user_id, workspace_id, assignment_id, stage, task_id, created_at) "
-    "VALUES (?, ?, ?, ?, ?, ?)"
+    "(user_id, workspace_id, assignment_id, stage, task_id, created_at, agent_revision) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?)"
 )
 # A plan is written once: the statement names the stage and that no plan
 # is there yet.
@@ -514,6 +525,53 @@ _SQL_LIST_CHANGES = (
     f"SELECT {_SQL_CHANGE_COLUMNS} FROM forge_changes "  # noqa: S608 - constants only
     "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? ORDER BY seq LIMIT ?"
 )
+# A non-empty intent blocks publication until reconciliation (ADR-0029).
+_PARTIAL = (
+    "partial or uncertain Forge write batch. Inspect the checkout, then run "
+    "forge changes ID --reconcile. No files will be overwritten by recovery"
+)
+# A writer whose batch was resolved between its two transactions.
+_SUPERSEDED = (
+    "this write was superseded before it began: its change set was reconciled in "
+    "between. Read the file again before writing it"
+)
+_INTENT_VERSION = 26
+_SQL_INTENT = (
+    "SELECT CAST(batch_id AS BLOB), CAST(writes AS BLOB) FROM forge_write_intents "
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? "
+    "AND (batch_id != '' OR writes != '')"
+)
+_SQL_BEGIN_INTENT = (
+    "INSERT INTO forge_write_intents (user_id, workspace_id, assignment_id, batch_id, writes) "
+    "VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id, workspace_id, assignment_id) "
+    "DO UPDATE SET batch_id = excluded.batch_id, writes = excluded.writes "
+    "WHERE batch_id = '' AND writes = ''"
+)
+_SQL_END_INTENT = (
+    "UPDATE forge_write_intents SET batch_id = '', writes = '' "
+    "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ?"
+)
+
+
+def _decode_batch(document: bytes) -> list[PendingWrite]:
+    raw = json.loads(document)
+    if not isinstance(raw, list) or not 0 < len(raw) <= MAX_WRITES:
+        raise ValueError("invalid batch")
+    return [PendingWrite.model_validate(item) for item in raw]
+
+
+def _matches(item: PendingWrite | Change, data: bytes | None) -> bool:
+    return (
+        data is not None
+        and len(data) == item.after_bytes
+        and hashlib.sha256(data).hexdigest() == item.after_sha256
+    )
+
+
+def _original(item: PendingWrite, data: bytes | None) -> bool:
+    return data == (None if item.before_text is None else item.before_text.encode("utf-8"))
+
+
 # What the bounds are worked out from, under the write lock: no file's text.
 _SQL_CHANGE_SIZES = (
     "SELECT CAST(seq AS BLOB), CAST(path AS BLOB), CAST(after_sha256 AS BLOB), "
@@ -682,7 +740,8 @@ _SQL_FIX_WORKING = (
 # the new task's first run reads it again. Never the planning stage: a
 # plan is written once.
 _SQL_STAGE_AGAIN = (
-    "UPDATE forge_stages SET task_id = ?, checked_at = NULL, checked_run = 0, created_at = ? "
+    "UPDATE forge_stages SET task_id = ?, checked_at = NULL, checked_run = 0, "
+    "created_at = ?, agent_revision = ? "
     "WHERE user_id = ? AND workspace_id = ? AND assignment_id = ? AND stage = ? "
     "AND stage IN ('working', 'reviewing')"
 )
@@ -724,6 +783,24 @@ class ForgeRefused(StorageError):
     def __init__(self, reason: RefusalReason, message: str) -> None:
         super().__init__(message)
         self.reason: RefusalReason = reason
+
+
+def _held_to_four_eyes(
+    connection: Connection, scope: Scope, assignment: Assignment, actor: str, does: str
+) -> None:
+    """The four-eyes rule at one of Forge's gates (ADR-0024, section 9.2):
+    where a workspace has it on, the account that created an assignment is
+    not the account that approves it, approves its plan, pushes it or starts
+    a fix round for it. Compared here, under the write lock of the write
+    that would approve, from the two recorded accounts. An assignment with
+    no recorded creator compares with nobody."""
+    if four_eyes(connection, scope) and same_account(actor, assignment.created_by):
+        raise ForgeRefused(
+            "four_eyes",
+            f"assignment {assignment.id} was created by {assignment.created_by}, and this "
+            f"workspace has the four-eyes rule on: another account {does}. Nothing was "
+            "written",
+        )
 
 
 def plan_hmac(key: bytes, text: str) -> str:
@@ -1316,6 +1393,15 @@ class SQLiteForgeStore:
             before = _get_push(connection, scope, assignment_id)
         except StorageError as exc:
             raise ForgeRefused("invalid", exc.message) from exc
+        # Who may, before what state it is in: a person the four-eyes rule
+        # turns away is told that, and nothing about the assignment's
+        # interrupted write (ADR-0029).
+        _held_to_four_eyes(connection, scope, assignment, actor, "pushes it")
+        if (
+            readable_version(self._database, connection) >= _INTENT_VERSION
+            and connection.execute(_SQL_INTENT, key).fetchone()
+        ):
+            raise ForgeRefused("invalid", _PARTIAL)
         approval = assignment.approval
         # Slice 6: a fix round that has not been pushed yet. Its push goes
         # on from the push before it, as one more commit on the branch.
@@ -1985,6 +2071,7 @@ class SQLiteForgeStore:
             repo = _get_repo(connection, scope, assignment.repo)
         except StorageError as exc:
             raise ForgeRefused("invalid", exc.message) from exc
+        _held_to_four_eyes(connection, scope, assignment, actor, "starts a fix round for it")
         approval = assignment.approval
         if (
             assignment.status != "checks_failed"
@@ -2354,6 +2441,7 @@ class SQLiteForgeStore:
             assignment = _existing(connection, scope, assignment_id)
         except StorageError as exc:
             raise ForgeRefused("invalid", exc.message) from exc
+        _held_to_four_eyes(connection, scope, assignment, actor, "approves it")
         if assignment.status != "draft" or not may_move(assignment.status, "approved"):
             raise ForgeRefused(
                 "not_draft",
@@ -2649,6 +2737,32 @@ class SQLiteForgeStore:
             raise StorageError(f"the stored stage of task {task_id} is not valid and can't be used")
         return assignment_id, stage  # type: ignore[return-value]  # checked above
 
+    def stage_revision(self, scope: Scope, task_id: str) -> str | None:
+        """The revision of its agent that the stage of ``task_id`` was
+        queued for (ADR-0027), or None for a task that is no stage's (any
+        more). ``""`` for a stage that was queued before migration 25:
+        nothing stored says which agent a person approved for it, and a
+        current agent record can't prove it afterwards, so the answer is
+        "none", and such a stage is not run.
+
+        Forge wrote the value in the write that queued the task, and a fix
+        round replaces task and value together: for one task it never
+        changes. So a run compares it once, with the agent its claim was
+        granted for, and needs no lock for that."""
+        with self._database.transaction(write=False) as connection:
+            version = readable_version(self._database, connection)
+            if version < STAGES_VERSION:
+                return None
+            if version < STAGE_REVISION_VERSION:
+                row = connection.execute(
+                    _SQL_STAGE_OF_TASK, (scope.user_id, scope.workspace_id, task_id)
+                ).fetchone()
+                return None if row is None else ""
+            row = connection.execute(
+                _SQL_STAGE_REVISION, (scope.user_id, scope.workspace_id, task_id)
+            ).fetchone()
+        return None if row is None else _shown(row[0])
+
     def open_stages(self, scope: Scope) -> tuple[str, ...]:
         """The assignments of ``scope`` whose stage's task is still open
         (``planning`` or ``working``), oldest first: what :meth:`settle_stage` is
@@ -2739,6 +2853,11 @@ class SQLiteForgeStore:
                         plan, failure = None, "plan_not_shown"
                     if failure is None:
                         failure = why_not_plan(plan)
+                elif (
+                    readable_version(self._database, connection) >= _INTENT_VERSION
+                    and connection.execute(_SQL_INTENT, key).fetchone()
+                ):
+                    failure = "invalid"
                 elif (
                     readable_version(self._database, connection) >= CHANGES_VERSION
                     and connection.execute(_SQL_CHANGE_SIZES, key).fetchone() is None
@@ -3386,6 +3505,7 @@ class SQLiteForgeStore:
             stage = _get_stage(connection, scope, assignment_id, "planning")
         except StorageError as exc:
             raise ForgeRefused("invalid", exc.message) from exc
+        _held_to_four_eyes(connection, scope, assignment, actor, "approves its plan")
         approval = assignment.approval
         if (
             assignment.status != "plan_ready"
@@ -3634,6 +3754,11 @@ class SQLiteForgeStore:
             state = connection.execute(_SQL_ASSIGNMENT_STATE, key).fetchone()
             if state is None:
                 raise StorageError(f"there is no assignment {assignment_id} for {scope}")
+            if (
+                readable_version(self._database, connection) >= _INTENT_VERSION
+                and connection.execute(_SQL_INTENT, key).fetchone()
+            ):
+                raise StorageError(_PARTIAL)
             changed = connection.execute(_SQL_CANCEL, (_stamp(now), actor, *key)).rowcount
             if changed != 1:
                 return False
@@ -3680,7 +3805,19 @@ class SQLiteForgeStore:
             if readable_version(self._database, connection) < CHANGES_VERSION:
                 return ()
             rows = connection.execute(_SQL_LIST_CHANGES, (*key, MAX_LIST_LIMIT)).fetchall()
-        return tuple(_stored_change(assignment_id, row) for row in rows)
+            pending = (
+                connection.execute(_SQL_INTENT, key).fetchone()
+                if readable_version(self._database, connection) >= _INTENT_VERSION
+                else None
+            )
+        changes = tuple(_stored_change(assignment_id, row) for row in rows)
+        if pending:
+            try:
+                paths = [item.path for item in _decode_batch(pending[1])]
+            except (ValueError, TypeError):
+                paths = ["unknown"]
+            return (*changes, *(InvalidRow(id=path, status="partial") for path in paths))
+        return changes
 
     def record_write(
         self,
@@ -3689,60 +3826,294 @@ class SQLiteForgeStore:
         write: PendingWrite,
         *,
         apply: Callable[[], None],
+        read: Callable[[str], bytes | None],
     ) -> WriteAnswer:
-        """Record one write of one file, and let it happen
-        (:class:`~vanthor.memory.forge.Changes`).
+        """Persist one complete intent, then publish under a second write lock.
 
-        Under the write lock: the assignment is read again and must be in a
-        state that writes, the path is asked against the approval as it is
-        stored (``.git``, the lists that take away, then the writable
-        patterns), the bounds are worked out from the rows, and the file
-        must be what the path's last row left. Then the row and its audit
-        record are inserted and ``apply`` writes the file, all in one step.
-        If any of it fails the step is undone and a ``forge.refused``
-        record is written in its place: no row without its file's write
-        having been tried, and no row for a write that did not happen.
+        Recheck authority and bounds under both locks. The batch identifier
+        fences a writer if reconciliation ran between the transactions.
+        Only the final commit removes the intent alongside the rows and audit.
 
-        Raises :class:`StorageError` only for an assignment that does not
-        exist. Every refusal is an answer.
+        One write is one file. The intent is stored as a list of one, the
+        form recovery reads: a database may hold a batch of several files
+        from the coder import that was removed, and ``reconcile`` still
+        resolves it. Nothing publishes several any more (review finding
+        R10): that path wrote each file before it looked at the next.
         """
-        answer: WriteAnswer | None = None
-        refusal: FileRefused | None = None
+        key = (scope.user_id, scope.workspace_id, assignment_id)
+        writes = [write]
+        batch_id = uuid.uuid4().hex
+
+        def refuse(connection: Connection, exc: FileRefused, *, partial: bool) -> WriteAnswer:
+            reason = exc.reason or "write_failed"
+            _record_refusal(
+                self._database,
+                connection,
+                scope,
+                assignment_id,
+                reason,
+                FORGE_ACTOR,
+                self._clock(),
+                what=WRITE_TOOL,
+                task_id=write.task_id,
+                execution_id=write.execution_id,
+            )
+            return WriteAnswer(
+                accepted=False,
+                reason=reason,
+                partial=partial,
+                message=_PARTIAL if partial else exc.message,
+            )
+
         with self._database.transaction(write=True) as connection:
-            now = self._clock()
-            state = connection.execute(
-                _SQL_ASSIGNMENT_STATE, (scope.user_id, scope.workspace_id, assignment_id)
-            ).fetchone()
-            if state is None or _ASSIGNMENT_ID.fullmatch(assignment_id) is None:
+            if (
+                not _ASSIGNMENT_ID.fullmatch(assignment_id)
+                or connection.execute(_SQL_ASSIGNMENT_STATE, key).fetchone() is None
+            ):
                 raise StorageError(f"there is no assignment {assignment_id} for {scope}")
+            if connection.execute(_SQL_INTENT, key).fetchone():
+                return refuse(connection, FileRefused("state", _PARTIAL), partial=True)
+            try:
+                self._preview(connection, scope, assignment_id, writes, recovering=False)
+            except FileRefused as exc:
+                return refuse(connection, exc, partial=False)
+            connection.execute(
+                _SQL_BEGIN_INTENT,
+                (*key, batch_id, json.dumps([item.model_dump(mode="json") for item in writes])),
+            )
+
+        with self._database.transaction(write=True) as connection:
+            row = connection.execute(_SQL_INTENT, key).fetchone()
+            if not row or row[0] != batch_id.encode():
+                # The batch this writer began was resolved in between (a
+                # reconcile found the checkout untouched and discarded it),
+                # and perhaps another began. This writer is fenced and has
+                # written nothing, so that is what it is told: "partial"
+                # would send it to look for damage that is not there
+                # (review finding R8). Whatever stands in the intent's
+                # place is not this writer's and is left as it is.
+                return refuse(connection, FileRefused("state", _SUPERSEDED), partial=False)
+            attempted = False
             try:
                 with self._database.step(connection):
-                    answer = self._write(connection, scope, assignment_id, write, apply, now)
+                    now = self._clock()
+                    answer = self._write(connection, scope, assignment_id, write, now)
+                    attempted = True
+                    try:
+                        apply()
+                    except FileRefused as exc:
+                        # Descriptor preconditions fail before mutation,
+                        # and so does a write whose run had left.
+                        if exc.reason in {"hash_mismatch", "link", "abandoned"}:
+                            attempted = False
+                        raise
+                    if not all(_matches(item, read(item.path)) for item in writes):
+                        raise FileRefused("write_failed", _PARTIAL)
+                    connection.execute(_SQL_END_INTENT, key)
+                return answer
             except FileRefused as exc:
-                refusal = exc
+                failure = exc
             except OSError:
-                refusal = FileRefused("write_failed", "the file could not be written")
+                failure = FileRefused("write_failed", "the file could not be written")
             except StorageError:
-                refusal = FileRefused("failed", "the write could not be recorded")
-            if refusal is not None:
-                _record_refusal(
-                    self._database,
+                failure = FileRefused("failed", "the write could not be recorded")
+
+            # A failed overwrite may have restored the original. A new file
+            # may instead be empty or torn. Never guess from the exception.
+            partial = attempted
+            if attempted:
+                try:
+                    partial = not all(_original(item, read(item.path)) for item in writes)
+                except (FileRefused, OSError):
+                    partial = True
+            if not partial:
+                connection.execute(_SQL_END_INTENT, key)
+            return refuse(connection, failure, partial=partial)
+
+    def _preview(
+        self,
+        connection: Connection,
+        scope: Scope,
+        assignment_id: str,
+        writes: list[PendingWrite],
+        *,
+        recovering: bool,
+    ) -> None:
+        if not 0 < len(writes) <= MAX_WRITES or len({w.path for w in writes}) != len(writes):
+            raise FileRefused("invalid", "invalid write batch")
+        projected: list[PendingWrite] = []
+        for item in writes:
+            if (item.task_id, item.execution_id) != (writes[0].task_id, writes[0].execution_id):
+                raise FileRefused("invalid", "inconsistent write batch")
+            self._write(
+                connection,
+                scope,
+                assignment_id,
+                item,
+                self._clock(),
+                recovering=recovering,
+                preview=projected,
+            )
+            projected.append(item)
+
+    def reconcile(
+        self,
+        scope: Scope,
+        assignment_id: str,
+        *,
+        checkout: str,
+        read: Callable[[str], bytes | None],
+        actor: str = FORGE_ACTOR,
+    ) -> bool:
+        """Resolve an interruption without ever publishing checkout bytes.
+
+        Recover facts even after loss of the writer lease. All untouched
+        means discard, all published means commit exactly once. Otherwise
+        keep the entire intent and require inspection.
+
+        What it asks is whether the stored batch and the checkout can be
+        trusted as a record (the batch decodes, belongs to this approval
+        and task, stays inside the approval's paths and bounds, and every
+        file is either as it was or as intended). It does not ask whether
+        a write would be allowed now: it makes none. A batch it resolves
+        leaves ``forge.batch.reconciled`` with ``actor``, in the same
+        write. One it can't resolve is left as it is: a person inspects
+        the files, and :meth:`abandon_batch` is the way out.
+        """
+        key = (scope.user_id, scope.workspace_id, assignment_id)
+        with self._database.transaction(write=True) as connection:
+            row = connection.execute(_SQL_INTENT, key).fetchone()
+            if row is None:
+                return True
+            try:
+                writes = _decode_batch(row[1])
+                self._preview(connection, scope, assignment_id, writes, recovering=True)
+                if any(item.checkout != checkout for item in writes):
+                    return False
+                assignment = _existing(connection, scope, assignment_id)
+                approval = assignment.approval
+                if approval is None:
+                    return False
+                # Include prior writes on other paths. A batch cannot make
+                # an already inconsistent change set whole.
+                latest: dict[str, Change] = {}
+                for stored in connection.execute(_SQL_LIST_CHANGES, (*key, MAX_LIST_LIMIT)):
+                    change = _stored_change(assignment_id, stored)
+                    if not isinstance(change, Change) or write_refusal(approval, change.path):
+                        return False
+                    latest[change.path] = change
+                for item in writes:
+                    latest.pop(item.path, None)
+                if any(not _matches(c, read(c.path)) for c in latest.values()):
+                    return False
+                observed = [(item, read(item.path)) for item in writes]
+                published = all(_matches(item, data) for item, data in observed)
+                if not published and not all(_original(item, data) for item, data in observed):
+                    return False
+            except (FileRefused, OSError, ValueError, TypeError):
+                return False
+            now = self._clock()
+            if published:
+                for item in writes:
+                    self._write(connection, scope, assignment_id, item, now, recovering=True)
+            connection.execute(_SQL_END_INTENT, key)
+            append_record(
+                connection,
+                scope,
+                AuditEntry(
+                    type=FORGE_BATCH_RECONCILED,
+                    actor=actor,
+                    data={
+                        "assignment": assignment_id,
+                        "repo": assignment.repo,
+                        "outcome": "recorded" if published else "discarded",
+                        "files": len(writes),
+                    },
+                ),
+                now,
+            )
+            return True
+
+    def abandon_batch(
+        self, scope: Scope, assignment_id: str, *, actor: str, confirmation: str
+    ) -> int | None:
+        """End an interrupted write batch that :meth:`reconcile` can't
+        resolve, with its record, in one write (ADR-0029, amendment).
+        Returns how many files the batch named (0 for one that can't be
+        decoded), or None when no batch is pending. Raises
+        :class:`StorageError` when there is no such assignment.
+
+        **No file is read, written or removed.** The stored batch is
+        cleared, and an assignment that was still in a stage fails: its
+        checkout may now hold bytes no row of the change set explains, so
+        nothing more is written, reviewed or pushed for it. What is left
+        for a person is to look at the checkout and cancel the assignment,
+        which gives the checkout back.
+
+        A decision, not a repair: only the command line calls this, after
+        a person at a terminal said yes. A writer that is between its two
+        transactions when this runs finds its batch gone and writes
+        nothing (the same fence as for :meth:`reconcile`)."""
+        key = (scope.user_id, scope.workspace_id, assignment_id)
+        with self._database.transaction(write=True) as connection:
+            now = self._clock()
+            state = connection.execute(_SQL_ASSIGNMENT_STATE, key).fetchone()
+            if state is None:
+                raise StorageError(f"there is no assignment {assignment_id} for {scope}")
+            if readable_version(self._database, connection) < _INTENT_VERSION:
+                return None
+            row = connection.execute(_SQL_INTENT, key).fetchone()
+            if row is None:
+                return None
+            try:
+                files, decoded = len(_decode_batch(row[1])), True
+            except (ValueError, TypeError):
+                files, decoded = 0, False
+            before, repo = _shown(state[0]), _shown(state[1])
+            failed = (
+                before in STAGE_ROLE and connection.execute(_SQL_STAGE_FAILED, key).rowcount == 1
+            )
+            if (
+                failed
+                and before == "reviewing"
+                and readable_version(self._database, connection) >= REVIEWS_VERSION
+            ):
+                _end_review(self._database, connection, scope, assignment_id, "invalid", "", now)
+            connection.execute(_SQL_END_INTENT, key)
+            named = {
+                "assignment": (
+                    assignment_id if _ASSIGNMENT_ID.fullmatch(assignment_id) else "(not an id)"
+                ),
+                "repo": repo if _NAME.fullmatch(repo) else "(not a name)",
+            }
+            append_record(
+                connection,
+                scope,
+                AuditEntry(
+                    type=FORGE_BATCH_ABANDONED,
+                    actor=actor,
+                    data={
+                        **named,
+                        "was": before if before in _STATES else "(not a status)",
+                        "files": files,
+                        "decoded": decoded,
+                        "confirmation": confirmation,
+                    },
+                ),
+                now,
+            )
+            if failed:
+                append_record(
                     connection,
                     scope,
-                    assignment_id,
-                    refusal.reason or "write_failed",
-                    FORGE_ACTOR,
+                    AuditEntry(
+                        type=FORGE_STAGE_FAILED,
+                        actor=FORGE_ACTOR,
+                        data={**named, "stage": before, "reason": "invalid"},
+                    ),
                     now,
-                    what=WRITE_TOOL,
-                    task_id=write.task_id,
-                    execution_id=write.execution_id,
                 )
-        if refusal is not None or answer is None:
-            failed = refusal or FileRefused("failed", "the write could not be recorded")
-            return WriteAnswer(
-                accepted=False, reason=failed.reason or "write_failed", message=failed.message
-            )
-        return answer
+            return files
 
     def _write(
         self,
@@ -3750,8 +4121,10 @@ class SQLiteForgeStore:
         scope: Scope,
         assignment_id: str,
         write: PendingWrite,
-        apply: Callable[[], None],
         now: datetime,
+        *,
+        recovering: bool = False,
+        preview: list[PendingWrite] | None = None,
     ) -> WriteAnswer:
         what = f"assignment {assignment_id}"
         try:
@@ -3759,16 +4132,25 @@ class SQLiteForgeStore:
         except StorageError as exc:
             raise FileRefused("invalid", f"the stored {what} can't be read") from exc
         approval = assignment.approval
-        if assignment.status not in WRITABLE_STATES or approval is None:
+        recover_failed = recovering and assignment.status == "failed"
+        if (assignment.status not in WRITABLE_STATES and not recover_failed) or approval is None:
             raise FileRefused(
                 "state", f"{what} is {assignment.status}: nothing is written for it (any more)"
             )
         if write.checkout != approval.checkout:
             raise FileRefused("state", f"{what} was approved for another checkout")
-        if approval.sandbox:
+        if approval.sandbox and not recovering:
             # Decision 98, as `why_not_open` asks it for a read: asked only
             # for an assignment approved as the sandbox's, so that nothing
             # changes for any other.
+            #
+            # Not asked by recovery (ADR-0029, amendment). The mark is
+            # permission to go on writing, and recovery writes no file: it
+            # records what a write that was allowed when it began left
+            # behind, or drops it. A mark cleared meanwhile still stops the
+            # next run and the push. Asking here made a cleared mark the
+            # one state in which an interrupted batch could be neither
+            # recovered nor cancelled.
             try:
                 repo = _get_repo(connection, scope, assignment.repo)
             except StorageError as exc:
@@ -3796,14 +4178,17 @@ class SQLiteForgeStore:
         # own task, still held under the lease the queue gave this run. A
         # tool built for another task, or kept by a run that is over,
         # writes nothing.
-        try:
-            stale = _run_refusal(
-                connection, scope, assignment_id, "working", write.task_id, write.lease_token
-            )
-        except StorageError as exc:
-            raise FileRefused("invalid", f"the stored task of {what} can't be read") from exc
-        if stale is not None:
-            raise FileRefused(*stale)
+        if recovering and stage.task_id != write.task_id:
+            raise FileRefused("invalid", "the batch belongs to another task")
+        if not recovering:
+            try:
+                stale = _run_refusal(
+                    connection, scope, assignment_id, "working", write.task_id, write.lease_token
+                )
+            except StorageError as exc:
+                raise FileRefused("invalid", f"the stored task of {what} can't be read") from exc
+            if stale is not None:
+                raise FileRefused(*stale)
         # Asked again here, from the stored approval and today's built-in
         # lists: whatever the tool checked, no row names a path that is
         # not writable.
@@ -3838,6 +4223,9 @@ class SQLiteForgeStore:
                 f"the change set of {what} has a row that can't be read: nothing more is "
                 "written for it",
             ) from exc
+        for earlier in preview or ():
+            highest += 1
+            latest[earlier.path] = (earlier.after_sha256, earlier.after_bytes)
         if len(rows) >= MAX_WRITES or highest >= MAX_WRITES:
             raise FileRefused("bound", f"{what} has made its {MAX_WRITES} writes")
         last = latest.get(write.path)
@@ -3859,6 +4247,8 @@ class SQLiteForgeStore:
                 f"the files {what} changes would be {total} bytes together: the most is "
                 f"{bounds.max_total_bytes}",
             )
+        if preview is not None:
+            return WriteAnswer(accepted=True)
         seq = highest + 1
         connection.execute(
             _SQL_INSERT_CHANGE,
@@ -3903,9 +4293,6 @@ class SQLiteForgeStore:
             ),
             now,
         )
-        # Last, inside the step: a file that can't be written undoes the
-        # row and the record above.
-        apply()
         return WriteAnswer(accepted=True, seq=seq, files=len(latest), total_bytes=total)
 
     def record_tool_refusal(
@@ -4426,12 +4813,13 @@ def _queue_stage(
         )
     where = (scope.user_id, scope.workspace_id, assignment_id, stage)
     if again:
-        if connection.execute(_SQL_STAGE_AGAIN, (task_id, _stamp(now), *where)).rowcount != 1:
+        values = (task_id, _stamp(now), agent.revision, *where)
+        if connection.execute(_SQL_STAGE_AGAIN, values).rowcount != 1:
             raise ForgeRefused(
                 "invalid", f"assignment {assignment_id} has no {stage} stage to go on from"
             )
         return task_id
-    connection.execute(_SQL_INSERT_STAGE, (*where, task_id, _stamp(now)))
+    connection.execute(_SQL_INSERT_STAGE, (*where, task_id, _stamp(now), agent.revision))
     return task_id
 
 

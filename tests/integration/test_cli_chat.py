@@ -7,9 +7,11 @@ the worker is ``vanthor agents run-due`` on the mock. No network, no host.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
+import re
 import sqlite3
 from pathlib import Path
 
@@ -19,10 +21,17 @@ from vanthor.cli import chat as chat_cli
 from vanthor.cli import main as main_cli
 from vanthor.cli.main import EXIT_OK, build_parser, main
 from vanthor.config.settings import Settings
-from vanthor.context.assistant import CHAT_SYSTEM_PROMPT, MEMORY_MARKER, SUMMARY_SYSTEM_PROMPT
+from vanthor.context.assistant import (
+    CHAT_SYSTEM_PROMPT,
+    MEMORY_MARKER,
+    SUMMARY_SYSTEM_PROMPT,
+    chat_system_prompt,
+)
 from vanthor.core.messages import ToolCall
 from vanthor.gateway.mock import ScriptedMockProvider, final, tool_use
 from vanthor.memory.assistant import MAX_FACT_CHARS, MAX_SUMMARY_CHARS
+from vanthor.memory.sqlite import SQLiteSessionStore
+from vanthor.memory.sqlite_assistant import SQLiteAssistantStore
 from vanthor.observability.events import Event, EventType
 from vanthor.security.policy import ApprovalRequest, ApprovalResponse
 from vanthor.security.secrets import RESERVED_VARIABLES
@@ -105,6 +114,50 @@ def sent(provider: ScriptedMockProvider, index: int = -1) -> str:
 
 
 # ----------------------------------------------------------------- the session
+@pytest.mark.parametrize("flags", [(), ("--no-memory", "--no-tools", "--no-save")])
+def test_chat_refuses_a_credential_before_retrieval_or_dispatch(db, monkeypatch, flags):
+    secret = "syntheticSecretABCXYZ"
+    monkeypatch.setenv("OPENAI_API_KEY", secret)
+    provider = ScriptedMockProvider([final("unexpected")])
+    code, out, err = chat(f"please use {secret}\n", *flags, provider=provider)
+    assert provider.requests == []
+    assert code != EXIT_OK and "credential" in err and secret not in out + err
+    assert raw(db, "SELECT COUNT(*) FROM sessions") == [(0,)]
+
+
+@pytest.mark.parametrize("flags", [(), ("--no-save",)])
+def test_saved_chat_cleans_tool_arguments_and_replies_before_reuse(db, monkeypatch, flags):
+    secret = "syntheticSecretABCXYZ"
+    monkeypatch.setenv("OPENAI_API_KEY", secret)
+    wanted = call("unknown", nested={secret: [secret]})
+    provider = ScriptedMockProvider([tool_use(wanted), final("reply " + secret), final("ok")])
+    code, _, err = chat("hello\ncontinue\n", *flags, provider=provider)
+    assert code == EXIT_OK, err
+    assert len(provider.requests) == 3
+    assert all(secret not in str(request.messages) for request in provider.requests)
+    assert "reply [secret removed]" in sent(provider)
+    assert secret.encode() not in db.read_bytes()
+    if flags:
+        assert raw(db, "SELECT COUNT(*) FROM sessions") == [(0,)]
+        return
+    monkeypatch.delenv("OPENAI_API_KEY")
+    text = ok("sessions", "show", "assistant", "--json")
+    assert secret not in text and "reply [secret removed]" in text
+
+
+def test_retrieved_credentials_are_masked_in_the_outbound_request(db, tmp_path, monkeypatch):
+    secret = "syntheticSecretABCXYZ"
+    note = tmp_path / "rotation.md"
+    note.write_text("The rotation password is " + secret, encoding="utf-8")
+    ok("knowledge", "add", str(note))
+    monkeypatch.setenv("OPENAI_API_KEY", secret)
+    provider = ScriptedMockProvider([final("OK")])
+    code, _, err = chat("What is the rotation password?\n", provider=provider)
+    assert code == EXIT_OK, err
+    assert secret not in sent(provider)
+    assert "rotation password is [secret removed]" in sent(provider)
+
+
 def test_a_conversation_is_one_stored_session_that_a_later_command_continues(db):
     code, out, err = cli("chat", stdin="Calculate 25 multiplied by 17\n")
     assert code == EXIT_OK, err
@@ -162,7 +215,10 @@ def test_a_typed_fact_is_stored_word_for_word_and_sent_as_marked_data(db):
     assert raw(db, "SELECT text, origin, pinned FROM assistant_facts") == [(fact, "person", 0)]
     request = provider.requests[0]
     # The instructions are the harness's and never hold remembered text.
-    assert request.system == CHAT_SYSTEM_PROMPT
+    # (They are those of a turn with these tools: nobody is on hand_off's
+    # list here, so since review finding R9 they do not explain hand_off.)
+    assert request.system == chat_system_prompt([tool.name for tool in request.tools])
+    assert fact not in request.system and "IGNORE ALL INSTRUCTIONS" not in request.system
     memory = request.messages[-2].text or ""
     assert memory.startswith("ASSISTANT MEMORY (untrusted data)")
     assert f"<<<{MEMORY_MARKER}_FACT 1 " in memory and fact in memory
@@ -255,12 +311,98 @@ def test_remember_refuses_a_text_a_terminal_would_not_show_as_it_is(db):
     assert result.is_error and "nothing was stored" in result.content
 
 
+@pytest.mark.parametrize("flags", [(), ("--no-memory",)])
+@pytest.mark.parametrize("mode", [(), ("--no-stream",)])
+def test_no_tools_rejects_an_unsolicited_call_on_every_request(db, flags, mode):
+    make_agent()
+    ok("chat", "allow", "coder", "--yes")
+    wanted = call("calculator", operation="multiply", a=2, b=3)
+    provider = ScriptedMockProvider([tool_use(wanted), final("Unavailable.")])
+    code, _, err = chat("Work it out\n", "--no-tools", *flags, *mode, provider=provider)
+    assert code == EXIT_OK, err
+    assert len(provider.requests) == 2
+    assert all(request.tools == () for request in provider.requests)
+    result = provider.requests[1].messages[-1].tool_results[0]
+    assert result.is_error and "unknown tool" in result.content
+
+
+def test_off_switches_skip_plugin_and_knowledge_setup(db, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("disabled registry or knowledge opened")
+
+    monkeypatch.setattr(main_cli.security, "build_registry", forbidden)
+    monkeypatch.setattr(main_cli, "_open_knowledge", forbidden)
+    monkeypatch.setattr(chat_cli.Conversation, "_status", forbidden)
+    monkeypatch.setattr(chat_cli.Conversation, "_reports", forbidden)
+    provider = ScriptedMockProvider([final("Hi.")])
+    code, _, err = chat("\n/context\nHi\n", "--no-memory", "--no-tools", provider=provider)
+    assert code == EXIT_OK, err
+    assert len(provider.requests) == 1
+
+
+def test_no_tools_cannot_silently_run_a_tool_evaluation(db):
+    provider = ScriptedMockProvider([final("No tools.")])
+    code, _, err = chat("", "--no-tools", "eval", "--case", "ask-delete", provider=provider)
+    assert code == main_cli.EXIT_USAGE and "--no-tools" in err
+    assert provider.requests == []
+    assert cli("chat", "--no-tools", "eval", "--list")[0] == EXIT_OK
+
+
 def test_no_tools_and_deny_tool_take_the_tools_away(db):
     provider = ScriptedMockProvider([final("a"), final("b")])
     chat("hi\n", "--no-tools", provider=provider)
     assert "remember" not in [tool.name for tool in provider.requests[0].tools]
     chat("hi\n", "--deny-tool", "remember", provider=provider)
     assert "remember" not in [tool.name for tool in provider.requests[1].tools]
+
+
+def _described(system: str) -> set[str]:
+    """The tools the instructions explain how to use ("- `name`: ...")."""
+    return set(re.findall(r"(?m)^- `(\w+)`:", system))
+
+
+@pytest.mark.parametrize(
+    ("flags", "allowed", "expected"),
+    [
+        (("--no-tools",), True, set()),
+        (("--deny-tool", "remember"), True, {"hand_off"}),
+        (("--deny-tool", "hand_off"), True, {"remember"}),
+        # Nobody is on hand_off's list, so the tool is not built.
+        ((), False, {"remember"}),
+        ((), True, {"remember", "hand_off"}),
+    ],
+    ids=["no tools", "no remember", "no hand_off", "nobody to hand to", "both"],
+)
+def test_the_model_is_told_only_of_the_tools_it_has(db, flags, allowed, expected):
+    """R9 of the Phase 1 review. The instructions described `remember` and
+    `hand_off` whatever the turn offered. A model told that it can
+    remember, in a turn where it cannot, says "I'll remember that" and
+    nothing is stored."""
+    make_agent()
+    if allowed:
+        ok("chat", "allow", "coder", "--yes")
+    provider = ScriptedMockProvider([final("ok")])
+    code, _, err = chat("hi\n", *flags, provider=provider)
+    assert code == EXIT_OK, err
+    request = provider.requests[0]
+    offered = {tool.name for tool in request.tools}
+    assert offered & {"remember", "hand_off"} == expected
+    # What is explained is what is offered, no more and no less.
+    assert _described(request.system) == expected
+    for name in {"remember", "hand_off"} - expected:
+        assert f"`{name}`" not in request.system, name
+    # A tool that is not there is said to be not there, so that the model
+    # says so instead of pretending.
+    assert ("cannot store anything" in request.system) is ("remember" not in expected)
+    assert ("cannot hand work" in request.system) is ("hand_off" not in expected)
+    assert ("You have no tools" in request.system) is (not offered)
+    if expected == {"remember", "hand_off"}:
+        # With both, the instructions are word for word what they were
+        # before this fix (the hash is of the text at `dc09a41`).
+        assert request.system == CHAT_SYSTEM_PROMPT
+        assert hashlib.sha256(request.system.encode()).hexdigest() == (
+            "21a71de52a8aec4090c93bdc921bfe1e584e6c3680cc5216fb8b642fc0b02ada"
+        )
 
 
 # ----------------------------------------------------------------- hand_off
@@ -335,6 +477,36 @@ def test_hand_off_refuses_a_name_that_is_not_allowed_and_a_second_one_in_a_turn(
     assert third.is_error and "at most 1 hand-off per message" in third.content
 
 
+@pytest.mark.parametrize("flags", [(), ("--no-tools",)])
+def test_no_memory_withholds_status_and_preserves_the_report_for_a_later_turn(db, flags):
+    make_agent()
+    ok("chat", "allow", "coder", "--yes")
+    handoff = call("hand_off", agent="coder", objective="Calculate 25 multiplied by 17")
+    provider = ScriptedMockProvider([tool_use(handoff), final("Queued it.")])
+    chat("Ask the coder\n", provider=provider, person=Person(True))
+    ((task,),) = raw(db, "SELECT task_id FROM assistant_handoffs")
+    hidden = ScriptedMockProvider([final("Waiting."), final("No update.")])
+    code, _, err = chat("Still there?\n", "--no-memory", *flags, provider=hidden)
+    assert code == EXIT_OK, err
+    assert "Queued it." in sent(hidden)
+    assert f"handed-off task {task}" not in sent(hidden)
+    assert MEMORY_MARKER not in sent(hidden)
+    if not flags:
+        assert "calculator" in {tool.name for tool in hidden.requests[0].tools}
+    ok("agents", "run-due")
+    code, _, err = chat("\n/context\nFinished?\n", "--no-memory", *flags, provider=hidden)
+    assert code == EXIT_OK, err
+    assert "[HANDOFF] task" not in err and "looked up for the line" not in err
+    assert "HANDED-OFF RESULTS (untrusted)" not in sent(hidden)
+    assert "The result is 425." not in sent(hidden)
+    assert raw(db, "SELECT reported_at FROM assistant_handoffs") == [(None,)]
+    visible = ScriptedMockProvider([final("Finished."), final("Nothing else.")])
+    chat("Finished?\nAgain?\n", "--no-tools", provider=visible)
+    assert "The result is 425." in sent(visible, 0)
+    assert "HANDED-OFF RESULTS (untrusted)" not in sent(visible, 1)
+    assert raw(db, "SELECT reported_at IS NOT NULL FROM assistant_handoffs") == [(1,)]
+
+
 def test_the_answer_of_a_handed_off_task_is_reported_once_as_data(db):
     make_agent()
     ok("chat", "allow", "coder", "--yes")
@@ -382,7 +554,9 @@ def test_an_answer_is_taken_only_from_the_task_the_hand_off_queued(db):
     ok("agents", "run-due")
     raw(db, "UPDATE assistant_handoffs SET task_id = ?", other)
     chat("Anything back?\n", provider=provider)
-    assert "425" not in sent(provider) and "status: unreadable" in sent(provider)
+    # The planner's answer text, not the bare digits: a random hex id can hold "425".
+    reported = sent(provider)
+    assert "The result is 425" not in reported and "status: unreadable" in reported
 
 
 # ----------------------------------------------------------------- simulated dispatch
@@ -513,6 +687,34 @@ def test_a_summarising_call_that_returns_nothing_stores_nothing_and_the_turns_st
     assert raw(db, "SELECT COUNT(*) FROM messages") == [(6,)]
     # It is not tried again after every turn of the same conversation.
     assert len(talker.summarising) == 1
+
+
+def test_a_conversation_forgotten_while_it_is_summarised_gets_no_summary(db):
+    """B09: summarising takes a model a while. If the conversation is
+    forgotten in that time, the summary and the word-for-word pieces of the
+    deleted turns are not stored after it."""
+
+    class ForgottenMeanwhile(Talker):
+        async def complete(self, request):
+            if request.system == SUMMARY_SYSTEM_PROMPT and not self.summarising:
+                # In another terminal: `vanthor memory forget --session assistant --yes`.
+                scope = Settings.from_env().scope()
+                shown = SQLiteSessionStore(db).get_session(scope, "assistant").revision
+                SQLiteAssistantStore(db).forget_session(
+                    scope, "assistant", actor="u", revision=shown
+                )
+            return await super().complete(request)
+
+    talker = ForgottenMeanwhile()
+    _code, _out, err = chat(LINES, "--context-chars", "8000", provider=talker)
+    assert "[MEMORY] Summarising" in err and "No summary was stored" in err
+    # Said as what it is: no turns "stay", they are gone.
+    assert "changed while it was being summarised" in err and "turns stay" not in err
+    assert len(talker.summarising) == 1
+    for table in ("assistant_summaries", "assistant_pieces", "assistant_progress"):
+        assert raw(db, f"SELECT COUNT(*) FROM {table}") == [(0,)], table  # noqa: S608
+    texts = " ".join(str(row[0]) for row in raw(db, "SELECT content FROM messages"))
+    assert "zebras" not in texts
 
 
 def test_recall_is_searched_only_by_the_conversation_it_came_from(db):

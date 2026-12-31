@@ -46,3 +46,48 @@ registerable without editing the loop (FOUNDATION §6.4).
 Validation happens before authorization, so policies see typed data. Unexposed tools look
 "unknown" to the model. Crash details are never leaked. Destructive tools must require approval
 at registration time.
+
+## Amendment, 2026-12-16 (Phase 1, B11): what a timeout may say, and tools that change things
+
+`execute()` runs a synchronous handler in a thread, and Python can't end a
+thread. When the tool's timeout passes, or the run is stopped or
+interrupted, the runtime goes on and the handler runs to its end behind it.
+Measured with Forge's `repo_write`, which was synchronous: the model was
+told "tool timed out", the file did not exist, and 1.2 seconds later the
+file was written.
+
+Two rules follow. Neither changes what a handler is handed: `ToolContext`
+is the same six fields of plain data, and the invariant tests that pin
+them are untouched.
+
+- **A `tool_timeout` does not say that nothing happened.** Its message now
+  ends: "A change the tool had already begun may still be completed: look
+  at the result before asking for it again". True for every tool, and the
+  only honest thing to say about a thread.
+- **A tool that changes something is a coroutine that passes its
+  cancellation on.** A coroutine handler is really cancelled by its
+  timeout and by a stop. If its work blocks, that work runs in a thread
+  through `off_loop()` (`tools/registry.py`), which hands the work one
+  question, "has my caller left?", and sets the answer on cancellation.
+  The work asks at the last moment before the change. `repo_write` is the
+  first such tool (ADR-0029, amendment of the same date). A synchronous
+  handler remains right for a tool that only reads or computes.
+
+*Considered and dropped: telling every handler through `ToolContext`* (a
+function the handler can ask, set by the registry). It worked, and it
+failed two security invariant tests, rightly: what a handler is handed is
+plain data and nothing that leads back into the harness, and widening that
+is a decision for the founder, not a side effect of a repair. The rule
+above gets the same result with nothing new handed to a handler.
+
+*Considered and dropped: the tool starting its own thread.* Forge's tools
+module would have imported `asyncio` and `threading`. A security test pins
+that module's imports so that nothing under `forge/` can start anything,
+and `asyncio` can start a process. So `off_loop()` lives with the registry,
+which already runs handlers in threads, and a module that is not allowed to
+start things is handed it by the module that builds its tools
+(`cli/forge_run.py`), as one function.
+
+*Not done:* `delegate`, `remember` and `hand_off` are still synchronous
+handlers that write one row. See the devlog of this date.
+

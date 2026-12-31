@@ -356,7 +356,8 @@ one's stdout is the fact from the document, which the mock can only have got fro
   resumed session retrieves poorly, because the words that matter are in the history.
 - BM25 statistics are computed over the whole index, all scopes together. Another scope's
   documents can therefore change the *order* of your results slightly. They can never appear in
-  them. A per-scope index (or PostgreSQL) removes this.
+  them. A per-scope index (or PostgreSQL) removes this. *(No longer true: the review fix M1
+  below made the index one table per scope. Noted here on 2026-12-16.)*
 - Deleting a document's rows from the FTS5 index scans the index. Fine for thousands of chunks.
 - Semantic search is a linear scan in Python, and every query calls the embedding backend once.
 - Changing the chunk size setting does not re-chunk stored documents. Remove and add them again.

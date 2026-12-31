@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -208,8 +209,10 @@ def test_clearing_a_budget_is_a_widening_change(db):
 
 # ---------------------------------------------------------------- runs
 def test_a_run_under_a_budget_is_recorded_and_counted(db):
-    set_budget("day", "1000")
-    set_budget("run", "500")
+    # Room for the run's model calls, which are asked about before they are
+    # made (B10): at a dollar a token one call can cost some thousands.
+    set_budget("day", "1000000")
+    set_budget("run", "500000")
     code, result = summary()
     assert code == EXIT_OK and result["cost"]["total"] == str(RUN_TOKENS)
 
@@ -218,7 +221,7 @@ def test_a_run_under_a_budget_is_recorded_and_counted(db):
     assert (day["spent"], day["reserved"], day["available"]) == (
         str(RUN_TOKENS),
         "0",
-        str(1000 - RUN_TOKENS),
+        str(1000000 - RUN_TOKENS),
     )
     assert status["open_runs"] == [] and status["estimates"] == [] and status["warnings"] == []
 
@@ -232,28 +235,49 @@ def test_a_run_under_a_budget_is_recorded_and_counted(db):
 
 
 def test_the_console_shows_what_was_reserved_and_recorded(db):
-    set_budget("day", "1000")
-    set_budget("run", "500")
+    set_budget("day", "1000000")
+    set_budget("run", "500000")
     code, _, err = cli(*RUN)
     assert code == EXIT_OK
     assert "[BUDGET] Enforcing this workspace's budget in" in err
-    assert "[BUDGET] Reserved 500 USD of the workspace's budget" in err
+    assert "[BUDGET] Reserved 500000 USD of the workspace's budget" in err
     assert f"[BUDGET] Recorded: {RUN_TOKENS} USD counted" in err
 
 
 def test_a_run_is_capped_by_what_the_budget_has_left(db):
+    """Before B10 this test set a day's budget of 100, saw the first run
+    pass it by the one call that crossed it (``max_cost``), and the day end
+    below zero. A call that could pass what is left is no longer made."""
     set_budget("day", "100")
+    # 100 is less than one model call can cost at a dollar a token. The run
+    # is held to it and makes no call: it is, in effect, not admitted.
+    code, result = summary()
+    assert code == EXIT_EXECUTION_FAILED
+    assert (result["state"], result["error_code"]) == ("budget_exhausted", "workspace_budget")
+    assert result["model_calls"] == 0
+    assert "what the workspace's budget had left" in result["error_message"]
+    assert shown()["budgets"][0]["available"] == "100"
+
+    # With room for the first call and not for the second, the run makes the
+    # one, is stopped before the other, and the day does not go below zero.
+    said = re.search(r"can cost up to (\d+) USD", result["error_message"])
+    assert said is not None
+    set_budget("day", str(int(said.group(1)) + 10))
     code, result = summary()
     assert code == EXIT_EXECUTION_FAILED
     assert (result["state"], result["error_code"]) == ("budget_exhausted", "max_cost")
+    assert result["model_calls"] == 1
     assert "what the workspace's budget had left" in result["error_message"]
+    day = shown()["budgets"][0]
+    assert day["spent"] == result["cost"]["total"] and float(day["available"]) > 0
 
-    # The day is spent: the next run is not started, and no model is called.
+    # A day with nothing left starts no run, and no model is called.
+    set_budget("day", day["spent"])
     code, result = summary()
     assert code == EXIT_EXECUTION_FAILED
     assert (result["state"], result["error_code"]) == ("budget_exhausted", "workspace_budget")
     assert result["model_calls"] == 0 and "has nothing left" in result["error_message"]
-    assert float(shown()["budgets"][0]["available"]) < 0
+    assert shown()["budgets"][0]["available"] == "0"
 
 
 def test_the_smaller_of_the_run_limits_wins(db, monkeypatch):
@@ -262,7 +286,10 @@ def test_the_smaller_of_the_run_limits_wins(db, monkeypatch):
     monkeypatch.setenv("VANTHOR_MAX_COST", "100000")
     code, result = summary()
     assert code == EXIT_EXECUTION_FAILED and result["error_code"] == "max_cost"
-    assert "100 USD" in result["error_message"]
+    # Since B10 the limit is asked before the call: 100 is less than one
+    # call can cost here, so none is made, and the message names the limit.
+    assert result["model_calls"] == 0
+    assert "the cost limit of 100 USD" in result["error_message"]
 
 
 def test_a_model_without_a_price_is_not_started_under_a_budget(db, monkeypatch, tmp_path):
@@ -340,13 +367,16 @@ def test_release_names_a_recorded_run_and_asks(db):
     code, _, err = cli("budget", "release", "exe_0000000000000000", "--yes")
     assert code == EXIT_EXECUTION_FAILED and "no run exe_0000000000000000 is recorded" in err
 
-    set_budget("month", "1000")
-    set_budget("run", "500")
-    _, result = summary()
+    # Room for the run's model calls (B10): it has to be a run that
+    # completed and settled what it cost, not one that was refused its call.
+    set_budget("month", "1000000")
+    set_budget("run", "500000")
+    code, result = summary()
+    assert code == EXIT_OK and result["cost"]["total"] == str(RUN_TOKENS)
     code, _, err = cli("budget", "release", result["execution_id"], "--yes")
     assert code == EXIT_EXECUTION_FAILED and "there is nothing to release" in err
 
-    # A run that reserved 500 two hours ago and never reported back: killed,
+    # A run that reserved 500000 two hours ago and never reported back: killed,
     # as far as anyone can tell. It still counts, until a person says otherwise.
     # Never before the start of this month, though: in the first two hours of a
     # month, "two hours ago" is last month, and the month's budget would not
@@ -374,7 +404,7 @@ def test_release_names_a_recorded_run_and_asks(db):
     assert audit()[-1]["type"] == "budget.released"
     assert audit()[-1]["data"] == {"run": "exe_lost", "confirmation": "preapproved"}
     after = next(b for b in shown()["budgets"] if b["period"] == "month")["available"]
-    assert float(after) == float(spent_with) + 500
+    assert float(after) == float(spent_with) + 500000
 
 
 def test_setting_a_period_budget_without_a_run_limit_says_what_that_means(db):

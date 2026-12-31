@@ -17,7 +17,8 @@ by ``tests/security/test_status_gate.py``:
   look does not repair.
 * **Nothing is decided.** There is no flag that approves, retries, releases
   or cancels, and no "approve all". Each gate keeps its own command and its
-  own ``--sha256``: the inbox names that command and stops there.
+  own question, which only a person at a terminal answers (ADR-0026,
+  decision 13): the inbox names that command and stops there.
 * **Nothing listens and nothing is sent.** No socket, no server, no web page
   (decision 7). ``--json`` is the seam for whatever reads this later.
 * **No text a model wrote is on the screen.** The screen has counts, IDs and
@@ -120,12 +121,20 @@ class Waiting:
 # A function of the command that owns a gate: what waits there, for one
 # workspace, read without changing anything.
 Source = Callable[[Path, Scope], tuple[Waiting, ...]]
+# A function of a command that owns a store: lines for the screen's notes,
+# for one workspace, read without changing anything. In the harness's words
+# and with counts only.
+Noting = Callable[[Path, Scope], tuple[str, ...]]
 # Why runs are stopped, or None: the stop command's own question. The view
 # is handed it and uses only whether there is an answer. The answer's words
 # name the stop file's path, so they are not printed here and are not in the
 # JSON document (decision 70): `vanthor stop --status` is the command that
 # says where the file is and why it counts.
 Stopped = Callable[[], str | None]
+# Whether the account at the command line may be shown another workspace of
+# the same user (``--all-workspaces``): the members command's own question
+# (ADR-0024, section 9). The view is handed it and reads no members list.
+MayLook = Callable[[Scope], bool]
 _RUNS_HELD = (
     "SET: no run starts, and running ones end before their next step "
     "(`vanthor stop --status` says why, `vanthor stop --clear` removes it)"
@@ -196,11 +205,13 @@ def run(
     sources: Sequence[Source],
     stopped: Stopped,
     sleep: Callable[[float], None] = time.sleep,
+    noting: Sequence[Noting] = (),
+    may_look: MayLook | None = None,
 ) -> int:
     try:
         if args.command == "inbox":
             return _inbox(args, settings, out, err, sources)
-        return _status(args, settings, out, err, sources, stopped, sleep)
+        return _status(args, settings, out, err, sources, stopped, sleep, noting, may_look)
     except StorageError as exc:
         print(terminal_safe(f"error: {exc.message}"), file=err)
         return EXIT_FAILED
@@ -307,10 +318,18 @@ def _known_version(path: Path) -> int | None:
 
 
 def _look(
-    settings: Settings, scope: Scope, sources: Sequence[Source], stopped: Stopped, *, limit: int
+    settings: Settings,
+    scope: Scope,
+    sources: Sequence[Source],
+    stopped: Stopped,
+    *,
+    limit: int,
+    noting: Sequence[Noting] = (),
 ) -> _Snapshot:
     path, now = settings.database_path(), budget_cli.now()
     notes: list[str] = []
+    for note in noting:
+        notes.extend(note(path, scope))
     try:
         size: int | None = path.stat().st_size if path.is_file() else None
     except OSError:
@@ -650,7 +669,9 @@ def _json(snapshot: _Snapshot) -> dict[str, object]:
 
 
 # ---------------------------------------------------------------- status
-def _scopes(args: argparse.Namespace, settings: Settings) -> tuple[list[Scope], int]:
+def _scopes(
+    args: argparse.Namespace, settings: Settings, may_look: MayLook | None = None
+) -> tuple[list[Scope], int, int]:
     """The workspaces to draw, and how many stored names were left out.
 
     A stored workspace name is whatever a row holds. One that is not a name
@@ -660,17 +681,25 @@ def _scopes(args: argparse.Namespace, settings: Settings) -> tuple[list[Scope], 
     """
     own = settings.scope()
     if not args.all_workspaces:
-        return [own], 0
+        return [own], 0, 0
     # This user's workspaces and no other user's. The one the command was
     # started in is shown also when nothing is stored for it.
     names = set(read_workspaces(settings.database_path(), own.user_id)) | {own.workspace_id}
     scopes: list[Scope] = []
+    closed = 0
     for name in sorted(names):
         try:
-            scopes.append(Scope(user_id=own.user_id, workspace_id=name))
+            scope = Scope(user_id=own.user_id, workspace_id=name)
         except ValueError:
             continue
-    return scopes, len(names) - len(scopes)
+        if scope != own and may_look is not None and not may_look(scope):
+            # A workspace with a members list shows itself only to an
+            # account with a role that reads there (ADR-0024, section 9).
+            # It is counted, so that a missing screen is not "nothing there".
+            closed += 1
+            continue
+        scopes.append(scope)
+    return scopes, len(names) - len(scopes) - closed, closed
 
 
 def _unreadable_words(count: int) -> str:
@@ -685,17 +714,24 @@ def _screen(
     settings: Settings,
     sources: Sequence[Source],
     stopped: Stopped,
+    noting: Sequence[Noting] = (),
+    may_look: MayLook | None = None,
 ) -> list[str]:
     """One draw, as lines. Everything is read before a line exists, so a
     read that fails leaves nothing half drawn."""
-    scopes, unreadable = _scopes(args, settings)
+    scopes, unreadable, closed = _scopes(args, settings, may_look)
     snapshots = [
-        _look(settings, scope, sources, stopped, limit=DEFAULT_INBOX_LIMIT) for scope in scopes
+        _look(settings, scope, sources, stopped, limit=DEFAULT_INBOX_LIMIT, noting=noting)
+        for scope in scopes
     ]
     if args.json:
         documents = [_json(snapshot) for snapshot in snapshots]
         shown: object = (
-            {"workspaces": documents, "unreadable_workspaces": unreadable}
+            {
+                "workspaces": documents,
+                "unreadable_workspaces": unreadable,
+                "workspaces_not_shown": closed,
+            }
             if args.all_workspaces
             else documents[0]
         )
@@ -707,6 +743,14 @@ def _screen(
         lines.extend(terminal_safe(line) for line in _lines(snapshot))
     if unreadable:
         lines.extend(("", f"{'note':<{_LABEL_WIDTH}}{_unreadable_words(unreadable)}"))
+    if closed:
+        lines.extend(
+            (
+                "",
+                f"{'note':<{_LABEL_WIDTH}}{closed} workspace(s) have a members list on which "
+                "this account has no role that reads: not shown",
+            )
+        )
     return lines
 
 
@@ -718,9 +762,11 @@ def _status(
     sources: Sequence[Source],
     stopped: Stopped,
     sleep: Callable[[float], None],
+    noting: Sequence[Noting] = (),
+    may_look: MayLook | None = None,
 ) -> int:
     if args.watch is None:
-        for line in _screen(args, settings, sources, stopped):
+        for line in _screen(args, settings, sources, stopped, noting, may_look):
             print(line, file=out)
         return EXIT_OK
     if not 1 <= args.watch <= MAX_WATCH_SECONDS:
@@ -732,7 +778,7 @@ def _status(
         print("error: --watch draws a screen: it does not go with --json", file=err)
         return EXIT_USAGE
     try:
-        return _watch(args, settings, out, sources, stopped, sleep)
+        return _watch(args, settings, out, sources, stopped, sleep, noting, may_look)
     except KeyboardInterrupt:
         # Ctrl-C is how a watch ends: not an error.
         print(file=out)
@@ -756,6 +802,8 @@ def _watch(
     sources: Sequence[Source],
     stopped: Stopped,
     sleep: Callable[[float], None],
+    noting: Sequence[Noting] = (),
+    may_look: MayLook | None = None,
 ) -> int:
     """Draw, wait, draw again. Left only by an exception.
 
@@ -771,7 +819,7 @@ def _watch(
     drawn = False
     while True:
         try:
-            lines = _screen(args, settings, sources, stopped)
+            lines = _screen(args, settings, sources, stopped, noting, may_look)
         except StorageError as exc:
             if not drawn:
                 raise

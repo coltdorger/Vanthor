@@ -1233,7 +1233,7 @@ that a model wrote it and that it should be read first.
 |---|---|
 | `forge.file.written` | The assignment, the repository's name, the row's number, created or changed, the size, both hashes of the file, how many files and bytes the change set has now, the task, and an HMAC of the path under the audit key |
 | `forge.patch.exported` | The assignment, the patch's SHA-256, the number of files, the size. Never where the file was written |
-| `forge.refused` | Now also for a tool: `what` (the tool's name), the assignment, the task, and one word of `path`, `git`, `unreadable`, `protected`, `not_writable`, `link`, `outside`, `bound`, `hash_mismatch`, `not_text`, `state`, `invalid`, `write_failed`, `failed` |
+| `forge.refused` | Now also for a tool: `what` (the tool's name), the assignment, the task, and one word of `path`, `git`, `unreadable`, `protected`, `not_writable`, `link`, `outside`, `bound`, `hash_mismatch`, `not_text`, `state`, `invalid`, `write_failed`, `failed`, and since 2026-12-16 `abandoned` (ADR-0029, amendment of that date) |
 
 Never a path, and never a file's text. The path is a model's text, so it is in the log
 only as a keyed digest: with the key a person can check "was it this path", and without
@@ -2128,6 +2128,21 @@ by its runs", and "REACHED" when it is), and the JSON has `cost_counted`.
    with, as `max_cost` has always worked. So an assignment with a limit of 135 whose
    reviewer's one answer costs 15 when 5 was left ends at 145, failed. The bound on the
    overshoot is one call, per run.
+
+   *Amended 2026-12-21 (Phase 1, B10 part A): the limit is not passed.* `max_cost` is asked
+   before each model call, with the most the call can cost (ADR-0012, amendment of that
+   date). The assignment above ends at 130, failed, and the reviewer's call is not made.
+   Two things follow. An assignment now fails for its limit with some of it left, when
+   what is left is less than the next call can cost, so "reached" on `forge assign show`
+   is only printed when the charges are the limit or more, and a failed assignment with
+   money left is told the rule on that line. And the run that is stopped ends with
+   `forge_cost_limit`, before its first call or a later one: what is left of an
+   assignment's limit does not grow back, so its task is not tried again and the stage
+   fails with `cost_limit`. (Without this the run would end with `max_cost`, the charges
+   would be under the limit, and the stage would fail as `task_failed`: the limit would
+   have done it and nothing would say so.) The one remainder that does grow back is what
+   another run of the same assignment holds: a first call it leaves no room for ends as
+   `forge_cost_held`, and the task waits (18.12, M1).
 3. **A cost limit needs a price for every model that may answer** (`no_price`). A run
    whose cost can't be computed can't be held to a limit of money, so it is not started,
    and the assignment fails saying which model has no price. With the mock provider that
@@ -3925,7 +3940,8 @@ answer to decision 61, and it contains choices only the founder should confirm.
     assignment that reaches it fails with `cost_limit`, in every stage, the review
     included.** Three choices are inside this, each explained in 18.6: (a) the limit
     fails an assignment in `reviewing` too, the one exception to decision 75; (b) it can
-    be passed by one model call per run, because cost is known after a call; (c) a limit
+    be passed by one model call per run, because cost is known after a call (no longer:
+    amended 2026-12-21 in 18.6, the call that could pass it is not made); (c) a limit
     needs a price for every model that may answer, and a run without one is not started
     (`no_price`). **Recommendation:** confirm all three. If you would rather keep a
     change set whose review did not fit, say so and (a) becomes "`ready`, verdict
@@ -4560,5 +4576,22 @@ Numbered on from 138 (21.12 has what was wrong in each case).
   speaks to a second host, GitHub's log storage, never with the token (decision 125,
   the founder's). The scrubbing of credential shapes is a filter, so the sandbox's
   workflow must hold no secret.
+- **The gates take no `--yes` since 2026-12-09** (ADR-0026, decision 13, built as
+  recommended and revertible). Sections 10, 15, 17, 20 and 21 and decisions 32, 55 and
+  132 above describe `--yes` with `--sha256` as the way to pass a gate without a
+  terminal. That way is closed: `forge assign approve`, `forge plan approve`, `forge
+  push`, `forge fix` and `forge repo sandbox NAME` (setting the mark) refuse `--yes`
+  and ask only a person at a terminal. `--sha256` is still a pin at the four gates.
+  The sections are left as they were written, and this is the sentence that overrides
+  them. The limit: a program that makes itself a pseudo-terminal passes as a terminal
+  (ADR-0026, section 13.4).
+- **Since 2026-12-11 the coder's stage has a second way to run** (ADR-0026, the founder's
+  decision of that day, a sandbox experiment): for an agent whose provider word is
+  `claude_code`, the Claude Code CLI works in a copy of the checkout and VANTHOR writes
+  what it changed through `record_write`. Decision 1 (no agent's test runs here) holds:
+  the CLI gets no shell tool. Decision 5 holds without a new rule: `provider_refusal`
+  allows it for the sandbox only. Decision 7's promise that a model writes a file only
+  through `repo_write` is kept in its effect (the same store call, rules and records) and
+  not in its letter (the tool loop does not run).
 - Nothing in this plan has been tried with a real model. Slices 1 and 2 are built, and
   neither involves one.

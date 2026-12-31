@@ -1,8 +1,12 @@
 # ADR-0015: Experimental CLI bridge
 
 - **Date:** 2026-11-25
-- **Status:** Experimental. Off by default, outside the `vanthor` package, with exit criteria below.
-  It is not "Accepted": nothing else may build on it.
+- **Status:** **Removed on 2026-12-11.** `experimental/`, its tests and its containment test are
+  gone from the repository (they are in git history). Its exit criteria asked for removal or a new
+  ADR, and [ADR-0026](0026-claude-code-coder-bridge.md), decision 14, is that ADR: Forge's coder
+  bridge (`src/vanthor/forge/coder_process.py`) is the successor, with a narrower job (one Forge
+  stage, edit tools only, sandbox repository only). The text below is kept as the record of the
+  experiment. Was: experimental, off by default, outside the `vanthor` package.
 - **Deciders:** the founder chose to build it and accepted the charter exception. claude designed
   the containment under the founder's delegation. The points the founder should look at first are
   under "Decisions to confirm".

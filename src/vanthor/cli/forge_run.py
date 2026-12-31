@@ -80,6 +80,15 @@ allows none of them: ``cli/security.load_policy``), and for
 ``repo_write`` an approval a person stored with the agent beforehand: the
 worker asks nobody.
 
+**A coder named ``claude_code`` is never run.** ADR-0026 let such an
+agent's working stage be run by one process of the Claude Code CLI. ADR-0030
+switched that off, because nothing confined the process, and the code that
+started it has since been removed (ADR-0030, amendment of 2026-12-15). The
+provider word is still recognized, here and in ``gateway/factory.py``, for
+one purpose: an agent or an assignment that was stored with it stays
+readable, and :func:`prepare` refuses its task with a constant answer
+before anything of the checkout is read. It never falls back to a model.
+
 This module and ``cli/forge.py`` are the only ones that open the forge
 store or import the ``forge`` package, and only this one calls
 :func:`vanthor.forge.tools.file_tools`.
@@ -90,6 +99,7 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -97,13 +107,21 @@ from vanthor.cli import budget as budget_cli
 from vanthor.cli import security
 from vanthor.config.settings import Settings, env_name
 from vanthor.context.builder import change_frame_chars
-from vanthor.core.errors import AssignmentBudgetExceeded, StorageError
+from vanthor.core.errors import (
+    AssignmentBudgetExceeded,
+    StorageError,
+)
+from vanthor.forge import files
 from vanthor.forge.changeset import assemble, review_diff
 from vanthor.forge.checkout import CheckoutError, checkout_root, read_checked_out
 from vanthor.forge.tools import file_tools
-from vanthor.memory.agents import AgentRecord, Claim
+from vanthor.memory.agents import (
+    AgentRecord,
+    Claim,
+)
 from vanthor.memory.delegated import DelegatedResult
 from vanthor.memory.forge import (
+    CODER_PROCESS_PROVIDER,
     FILE_TOOLS,
     MAX_REVIEW_DIFF_CHARS,
     REVIEW_CONTEXT_LINES,
@@ -127,7 +145,7 @@ from vanthor.memory.usage import (
     AssignmentSpending,
     SpendingLedger,
 )
-from vanthor.tools.registry import ToolRegistry
+from vanthor.tools.registry import ToolRegistry, off_loop
 
 # The names a stage's run may be given, and that no other run has.
 TOOL_NAMES: frozenset[str] = frozenset(FILE_TOOLS)
@@ -155,6 +173,25 @@ LOCAL_ONLY = "runs only with the mock provider or with Ollama on this machine"
 # assignment's cost limit. A task that ends with it is not tried again:
 # no day ends for an assignment's limit.
 COST_LIMIT_CODE = AssignmentBudgetExceeded.code
+
+
+# The Claude Code coder (ADR-0026) is recognized and never run (ADR-0030).
+# The error code of a task that is not a coder's stage and whose agent names
+# it: such an agent has no model, so there is nothing to run the task with.
+CODER_ONLY_CODE = "forge_coder_process_only"
+# What a person is told when the working stage of such a coder is refused.
+# A constant: no setting, no approval and no file on this machine changes it.
+CODER_REMOVED = (
+    "the Claude Code coder is not part of this build of VANTHOR: the bridge that "
+    "started it was removed until a separately approved and verified confinement "
+    "design exists (ADR-0030). Name an agent with a model provider as the "
+    "repository's coder, then create and approve a new assignment"
+)
+
+
+def runs_coder_process(agent: AgentRecord) -> bool:
+    """Whether ``agent`` names the Claude Code CLI instead of a model."""
+    return agent.config.provider == CODER_PROCESS_PROVIDER
 
 
 class NotRun(Exception):
@@ -388,6 +425,29 @@ def prepare(
             "stage_closed",
             f"{what} is {now}, not {stage}: its {stage} task is not run (any more)",
         )
+    # ADR-0027. The stage is run by the agent a person was shown, at the
+    # revision Forge stored in the write that queued this task, or not at
+    # all. Compared with the agent of the claim, which is the agent this
+    # run is built from: an edit after the claim changes neither. A stage
+    # from before the revision was stored (``""``) names no agent anybody
+    # approved, and is not run either. The assignment fails with the
+    # refusal (a review ends without a verdict), so nothing waits in the
+    # queue for an approval that can't be given in place.
+    try:
+        bound = store.stage_revision(scope, task.id)
+    except StorageError as exc:
+        raise refused("invalid", exc.message) from exc
+    if not bound or bound != claim.agent.revision:
+        why = (
+            f"agent {claim.agent.id} was changed after the {stage} task of {what} was queued"
+            if bound
+            else f"the {stage} task of {what} was queued before agent revisions were stored"
+        )
+        raise refused(
+            "agents_changed",
+            f"{why}, and a person approved another state of it: the task was not run. "
+            "Create and approve a new assignment",
+        )
     if repo is None or repo.status != "registered":
         raise refused(
             "repo_removed",
@@ -446,6 +506,20 @@ def prepare(
                 "VANTHOR_PRICE_TABLE: a run whose cost can't be computed is not started. Add "
                 "a price (0 for a model that costs nothing)",
             )
+    # An agent that names the Claude Code CLI has no model, and nothing here
+    # starts that CLI (ADR-0030). Refused with a constant answer before
+    # anything of the checkout is read, and never run by another model.
+    if runs_coder_process(claim.agent):
+        if stage != "working":
+            raise refused(
+                "coder_process_only",
+                f"agent {claim.agent.id} names the Claude Code CLI (provider "
+                f"{CODER_PROCESS_PROVIDER}), which is the coder of an assignment and nothing "
+                f"else: the {stage} task of {what} was not run",
+            )
+        raise refused(
+            "coder_process_off", f"the working task of {what} was not run: {CODER_REMOVED}"
+        )
     if reviewing:
         return _prepare_review(store, scope, claim, assignment, ledger, clean, refused)
     taken = sorted(TOOL_NAMES & set(registry.names()))
@@ -469,6 +543,28 @@ def prepare(
         commit = ""
     try:
         store.check_base(scope, assignment_id, task_id=task.id, commit=commit)
+        # A reclaimed task can inherit writes from a previous attempt.
+        # HEAD alone cannot show drift in those files. Check them before
+        # the coder sees the checkout, even if it will edit other paths.
+        if stage == "working":
+            if not store.reconcile(
+                scope,
+                assignment_id,
+                checkout=approval.checkout,
+                read=partial(files.read_file, root),
+            ):
+                raise refused(
+                    "invalid",
+                    f"partial or uncertain write batch. Inspect the checkout and run "
+                    f"forge changes {assignment_id} --reconcile",
+                )
+            view = assemble(store.list_changes(scope, assignment_id), approval)
+            if view.problems:
+                raise refused(
+                    "invalid",
+                    "the previous change set is incomplete or differs from the checkout. "
+                    "Inspect the checkout and forge changes before continuing",
+                )
     except ForgeRefused as exc:
         # The store recorded it, and failed the assignment with it.
         raise NotRun(exc.reason, exc.message) from exc
@@ -484,6 +580,10 @@ def prepare(
             # answers a tool only while this run holds the task.
             lease_token=claim.lease_token,
             write=stage == "working",
+            # How a write leaves the event loop, and how it learns that the
+            # run stopped waiting for it (B11). The tools module starts
+            # nothing itself, so it is handed this.
+            off_loop=off_loop,
         )
     except (ValueError, OSError) as exc:
         raise refused("invalid", f"the file tools of {what} could not be built: {exc}") from exc

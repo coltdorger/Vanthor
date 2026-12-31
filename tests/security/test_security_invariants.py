@@ -6,6 +6,7 @@ something is wrong with the harness's security posture, not just its behavior.
 
 import ast
 import json
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -240,12 +241,21 @@ def test_no_os_process_calls_or_attribute_eval():
     assert offenders == {}
 
 
-# The one recorded exception to "no subprocess in src/" (ADR-0019, decided by
-# the founder on 2026-11-26): the plugin host starts a child process for an
-# approved plugin. It is one file and one module. Adding a second entry, or a
-# second module to this one, is a new decision for the founder and a new ADR,
-# and test_the_subprocess_exception_is_exactly_one_file fails until this
-# constant, AGENTS.md and the ADR all say the same thing.
+# The recorded exception to "no subprocess in src/": one file, a founder's
+# decision and an ADR.
+#
+# * ADR-0019, decided by the founder on 2026-11-26: the plugin host starts a
+#   child process for an approved plugin.
+#
+# There was a second one from 2026-12-11 to 2026-12-15: the Claude Code
+# coder bridge of ADR-0026 (``forge/coder_process.py``, ``subprocess`` and
+# ``ctypes``). ADR-0030 switched it off because nothing confined its child,
+# and the file was then removed with the founder's approval. Bringing it
+# back needs a separately approved and verified confinement design.
+#
+# Adding a second entry, or a module to this one, is a new decision for the
+# founder and a new ADR, and test_the_subprocess_exception_is_exactly_one_file
+# fails until this constant, AGENTS.md and the ADR all say the same thing.
 PROCESS_EXCEPTION = {HOST: {"subprocess"}}
 # Ways to start a process that don't import the subprocess module.
 PROCESS_STARTERS = {
@@ -304,11 +314,13 @@ def test_no_shell_or_unsafe_deserialization_modules():
 
 
 def test_the_subprocess_exception_is_exactly_one_file():
-    # The allowance itself is pinned: one file, one module.
+    # The allowance itself is pinned: one file, and what it may import.
     assert {"plugins/host_process.py": {"subprocess"}} == PROCESS_EXCEPTION
     # It is used (an allowance nobody needs any more must be removed)...
     importers = {name for name, text in _sources() if "subprocess" in _forbidden_imports(text)}
     assert importers == {"plugins/host_process.py"}
+    # ...nothing in src/ loads ctypes (only the removed bridge did)...
+    assert {name for name, text in _sources() if "ctypes" in _forbidden_imports(text)} == set()
     # ...and written down where agents and people read the rules.
     repo = SRC.parents[1]
     rules = (repo / "AGENTS.md").read_text(encoding="utf-8")
@@ -316,8 +328,24 @@ def test_the_subprocess_exception_is_exactly_one_file():
     assert rules.count("host_process.py") == 1
     adr = repo / "docs" / "decisions" / "0019-plugin-host-process.md"
     assert "src/vanthor/plugins/host_process.py" in adr.read_text(encoding="utf-8")
-    # The wheel ships nothing else that could start one: experimental/ is
-    # outside src/ (ADR-0015, tests/security/test_experimental_containment.py).
+    # The second one is gone, from the source and from the rules: the rules
+    # name no other file that may start a process, and say where the removal
+    # is recorded. The bridge's ADR is kept as history and says it ended.
+    assert not (SRC / "forge" / "coder_process.py").exists()
+    assert "coder_process.py" not in rules
+    assert "A second recorded exception" not in rules
+    assert "ADR-0030" in rules
+    bridge = (repo / "docs" / "decisions" / "0026-claude-code-coder-bridge.md").read_text(
+        encoding="utf-8"
+    )
+    assert "this claude code sub can be the forge" in bridge
+    assert "Superseded by ADR-0030" in bridge and "removed on 2026-12-15" in bridge
+    # The wheel ships nothing else that could start one: the experimental
+    # bridge of ADR-0015 was removed on 2026-12-11 (ADR-0026, decision 14),
+    # and only the vanthor package is built.
+    assert not (repo / "experimental").exists()
+    project = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
+    assert project["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"] == ["src/vanthor"]
 
 
 def _process_start_offences(source: str, *, host: bool = False) -> list[str]:
@@ -361,7 +389,7 @@ def test_nothing_else_in_source_starts_a_process():
     offenders = {
         name: found
         for name, text in _sources()
-        if (found := _process_start_offences(text, host=name == HOST))
+        if (found := _process_start_offences(text, host=name in PROCESS_EXCEPTION))
     }
     assert offenders == {}
 
@@ -1013,13 +1041,13 @@ def test_the_import_scanner_sees_every_way_of_writing_an_import():
     assert "vanthor.cli" in scan("def f():\n    from vanthor import cli\n", "vanthor.core.x")
 
 
-# AGENTS.md §5: `cli -> {runtime, plugins, agents, forge} -> {context, gateway, tools,
-# security, observability, memory} -> core`, with imports flowing downward only. For each
+# AGENTS.md §5: `cli -> application -> runtime -> {context, gateway, tools, security,
+# observability, memory} -> core`, with plugins, agents and forge beside the runtime, with imports flowing downward only. For each
 # package, the packages above it, which it must never import. A provider
 # adapter, a tool, a policy or an event sink that could reach the runtime (or
 # the settings and CLI above it) could reach the things that are supposed to
 # constrain it.
-_ABOVE_THE_RUNTIME = ("vanthor.config", "vanthor.cli")
+_ABOVE_THE_RUNTIME = ("vanthor.application", "vanthor.config", "vanthor.cli")
 _LAYERS_ABOVE = {
     package: ("vanthor.runtime", *_ABOVE_THE_RUNTIME)
     for package in ("core", "gateway", "tools", "security", "observability", "context", "memory")
@@ -1030,7 +1058,17 @@ _LAYERS_ABOVE["runtime"] = _ABOVE_THE_RUNTIME
 # that it imports nothing but tools/ and core/ and that nothing below the CLI
 # imports it.
 _LAYERS_ABOVE["plugins"] = ("vanthor.runtime", *_ABOVE_THE_RUNTIME)
-_LAYERS_ABOVE["config"] = ("vanthor.cli",)
+_LAYERS_ABOVE["config"] = ("vanthor.application", "vanthor.cli")
+# application/ (ADR-0032) sits between the interfaces and the runtime.
+# tests/security/test_application_gate.py holds the other half: exactly which
+# modules it may import, and that it touches no file, setting or terminal.
+_LAYERS_ABOVE["application"] = (
+    "vanthor.plugins",
+    "vanthor.agents",
+    "vanthor.forge",
+    "vanthor.config",
+    "vanthor.cli",
+)
 # agents/ (ADR-0021) sits beside the runtime, like plugins/: the CLI builds
 # the delegate tool for one claimed task and hands the runtime a registry.
 # It never imports the runtime, the settings or the CLI.

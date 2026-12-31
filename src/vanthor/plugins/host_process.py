@@ -407,13 +407,16 @@ class _Process:
         proc = self.proc
         if proc.returncode is not None:
             return True
-        if hasattr(os, "waitid"):
+        # The platform is asked by name, so that a type checker checks each
+        # branch for the platform it runs on (B07). ``hasattr`` stays for
+        # the one POSIX that may lack the function (macOS before 3.13).
+        if sys.platform != "win32" and hasattr(os, "waitid"):
             try:
                 state = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
             except ChildProcessError:  # pragma: no cover - collected behind this class's back
                 return True
             return state is not None
-        return proc.poll() is not None  # pragma: no cover - no waitid on this platform
+        return proc.poll() is not None
 
     def stop(self, *, polite: bool = False) -> None:
         """End the child and everything in its process group, and clean up.
@@ -449,10 +452,10 @@ class _Process:
                     with contextlib.suppress(ProtocolError, OSError, ValueError):
                         self._send_if_free(encode_frame({"type": "exit"}, limit=MAX_CALL_FRAME))
                     self.ended.wait(EXIT_GRACE_SECONDS)
-                elif hasattr(os, "killpg"):
+                elif sys.platform != "win32":
                     self._signal_group(signal.SIGTERM)
                     self.ended.wait(TERMINATE_GRACE_SECONDS)
-            if hasattr(os, "killpg"):
+            if sys.platform != "win32":
                 self._signal_group(signal.SIGKILL)
             else:
                 # Windows: this ends the host process itself. What it
@@ -469,9 +472,11 @@ class _Process:
 
     def _signal_group(self, signum: int) -> None:
         # The child was started as the leader of a new session, so its
-        # process group ID is its process ID.
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(self.proc.pid, signum)
+        # process group ID is its process ID. Windows has no process group
+        # to signal: :meth:`stop` ends the host process itself there.
+        if sys.platform != "win32":
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(self.proc.pid, signum)
 
     def _send_if_free(self, frame: bytes) -> None:
         stream = self.proc.stdin

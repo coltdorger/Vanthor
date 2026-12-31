@@ -42,6 +42,23 @@ uv run mypy                 # strict type check
 uv run pytest --cov         # tests + coverage
 ```
 
+## Recordings of a turn
+
+`tests/parity/recordings` holds what 38 `run` and `chat` cases do: the
+output, what the model was sent, which tools ran, the events and what was
+stored. A failing test there names each place that differs. If the change is
+one you meant, write the recordings again and read the difference before you
+commit it:
+
+```bash
+RECORD_PARITY=1 uv run pytest tests/parity -k the_command_does   # fails on purpose
+git diff tests/parity/recordings
+uv run pytest tests/parity
+```
+
+In PowerShell, set the variable first: `$env:RECORD_PARITY = 1`, and
+`Remove-Item Env:RECORD_PARITY` afterwards.
+
 ## Editors
 
 - **Cursor / VS Code:** select the interpreter at `.venv` (`uv sync` creates it). The project

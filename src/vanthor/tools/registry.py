@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, cast
@@ -126,9 +127,18 @@ class ToolRegistry:
             # a tool bug and must not escape into the runtime.
             whole = serialize_output(output)
         except TimeoutError:
+            # Not "nothing happened". A synchronous handler runs in a thread
+            # that can't be ended and goes on behind this answer, and a
+            # coroutine may have handed work to one. What such a tool had
+            # begun it may finish, and the caller must not be told
+            # otherwise (Phase 1, B11).
             return ExecutionOutcome(
                 ok=False,
-                content=_error_json("tool_timeout", f"tool timed out after {limit:g}s"),
+                content=_error_json(
+                    "tool_timeout",
+                    f"tool timed out after {limit:g}s. A change the tool had already begun "
+                    "may still be completed: look at the result before asking for it again",
+                ),
                 error_code="tool_timeout",
             )
         except ToolExecutionError as exc:
@@ -158,7 +168,10 @@ class ToolRegistry:
             return result
         # Sync handlers run in a worker thread so they can't block the event loop.
         # Note: Python can't kill a thread, so a timed-out sync handler keeps
-        # running in the background. Long-running tools should be async.
+        # running in the background, and the event loop waits for it when it
+        # closes. A tool that changes something should be a coroutine that
+        # passes its cancellation on to its own blocking work: see
+        # ``off_loop`` below, which Forge's ``repo_write`` is handed.
         sync_handler = cast(Callable[[BaseModel, ToolContext], ToolOutput], tool.handler)
         return await asyncio.to_thread(sync_handler, arguments, context)
 
@@ -190,3 +203,25 @@ def bound_output(text: str) -> str:
 
 def _error_json(code: str, message: str) -> str:
     return json.dumps({"error": {"code": code, "message": message}})
+
+
+async def off_loop[T](work: Callable[[Callable[[], bool]], T]) -> T:
+    """Run blocking ``work`` in a thread, and tell it when its caller left.
+
+    For a coroutine tool that changes something (Phase 1, B11). ``work`` is
+    called with one question, ``caller_left``. It answers ``True`` once the
+    coroutine that awaits this was cancelled, which is what the tool's
+    timeout and a stop of the run both do to a coroutine handler. The work
+    asks it as the last thing before its change, and makes no change after
+    a ``True``: the caller has been told the call is over.
+
+    What this does not do is end the thread. Work that is past its question
+    finishes, after this has raised, and the event loop waits for it when
+    it closes.
+    """
+    left = threading.Event()
+    try:
+        return await asyncio.to_thread(work, left.is_set)
+    except asyncio.CancelledError:
+        left.set()
+        raise

@@ -45,6 +45,8 @@ from tests.integration.test_cli_forge_run import (
     draft,
     files,
     forge_trail,
+    in_person,
+    in_person_ok,
     ok,
     raw,
     refusals,
@@ -104,7 +106,7 @@ def ready(
     team()
     register(root, REPO)
     if marked:
-        ok("forge", "repo", "sandbox", REPO, "--yes")
+        in_person_ok("forge", "repo", "sandbox", REPO)
     if linked:
         link()
     if title:
@@ -128,7 +130,7 @@ def ready(
 
 
 def push(assignment: str, *options: str):
-    return cli("forge", "push", assignment, "--yes", "--sha256", PATCH_HASH, *options)
+    return in_person("forge", "push", assignment, "--sha256", PATCH_HASH, *options)
 
 
 def everything_stored(db: Path) -> bytes:  # noqa: F811
@@ -316,7 +318,8 @@ def test_a_ready_change_set_becomes_one_commit_and_one_draft_pull_request(
         "forge.pr.opened",
     ]
     started, pushed, opened = push_records()
-    assert started["data"]["confirmation"] == "preapproved"
+    # Gate 3 is answered at a terminal, and in no other way (ADR-0026, decision 13).
+    assert started["data"]["confirmation"] == "interactive"
     assert started["data"]["patch_sha256"] == PATCH_HASH
     assert pushed["data"]["commit"] == commit
     assert (opened["data"]["number"], opened["data"]["draft"], opened["data"]["opened"]) == (
@@ -383,12 +386,23 @@ def test_nothing_is_asked_of_github_before_a_yes_and_the_intent_is_recorded_firs
     assert hub.seen == [] and push_records() == []
     assert status(assignment) == "ready"
 
-    # --yes alone is not a yes to this change set.
-    code, _out, err = cli("forge", "push", assignment, "--yes")
-    assert code == EXIT_USAGE and "--sha256" in err
-    code, _out, err = cli("forge", "push", assignment, "--yes", "--sha256", "0" * 64)
+    # --yes is not a yes to this change set: not alone, not with the patch
+    # hash `forge show` prints, not on a terminal. Refused before anything
+    # is shown, and not one request is made.
+    for flags in (("--yes",), ("--yes", "--sha256", PATCH_HASH)):
+        for run in (cli, in_person):
+            code, out, err = run("forge", "push", assignment, *flags)
+            assert code == EXIT_USAGE and out == "", flags
+            assert "this gate needs a person at a terminal" in err and "takes no --yes" in err
+            assert "CHANGE SET" not in err and "[y/N]" not in err
+    assert hub.seen == [] and push_records() == [] and status(assignment) == "ready"
+    # The hash without a terminal is a pin, not an answer.
+    code, _out, err = cli("forge", "push", assignment, "--sha256", PATCH_HASH)
+    assert code != EXIT_OK and "there is no terminal to ask on" in err
+    assert hub.seen == [] and push_records() == []
+    code, _out, err = in_person("forge", "push", assignment, "--sha256", "0" * 64)
     assert code == EXIT_USAGE and "not the patch hash" in err
-    code, _out, err = cli("forge", "push", assignment, "--yes", "--sha256", PATCH_HASH[:12])
+    code, _out, err = in_person("forge", "push", assignment, "--sha256", PATCH_HASH[:12])
     assert code == EXIT_USAGE
     assert hub.seen == [] and push_records() == []
 
@@ -442,7 +456,7 @@ def test_an_assignment_that_is_not_ready_is_not_pushed(
     Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
     team()
     register(checkout, REPO)
-    ok("forge", "repo", "sandbox", REPO, "--yes")
+    in_person_ok("forge", "repo", "sandbox", REPO)
     link()
     monkeypatch.setenv(VARIABLE, TOKEN)
     assignment = draft(tmp_path, REPO)
@@ -958,7 +972,7 @@ def test_the_worker_makes_no_request_and_holds_no_token(
     models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=CODER_SCRIPT)
     team()
     register(checkout, REPO)
-    ok("forge", "repo", "sandbox", REPO, "--yes")
+    in_person_ok("forge", "repo", "sandbox", REPO)
     link()
     (checkout / "src" / "calc.py").write_text(CALC, encoding="utf-8", newline="\n")
     assignment = draft(tmp_path, REPO)

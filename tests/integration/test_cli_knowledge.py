@@ -488,7 +488,9 @@ def test_a_database_that_is_not_a_database_is_an_error_not_a_crash(db, notes):
         code, _, err = cli("knowledge", *command)
         assert code == 1 and err.splitlines()[-1].startswith("error: the knowledge database at")
     code, _, err = cli("run", QUESTION)
-    assert code == EXIT_USAGE and "error: the knowledge database at" in err
+    # A run checks the credentials policy before opening project knowledge.
+    assert code == EXIT_USAGE and "error: the security database at" in err
+    assert "Traceback" not in err
 
 
 def test_stored_text_is_made_safe_for_the_terminal(tmp_path, db):

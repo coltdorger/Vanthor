@@ -10,6 +10,12 @@ Two rules for everything here:
   the command line (``run --approve TOOL``, ``plugins enable --yes``). A flag
   is something a person typed or put in a script. It is not something a model
   can produce: the model's output never becomes an argument of this process.
+* **A gate needs a person, not a flag.** An agent with a shell beside
+  VANTHOR (a coding assistant driving it, for one) can type a flag as well
+  as a person can. The four gates of Forge and its sandbox mark therefore
+  ask through :func:`confirm_in_person`, which takes no yes from the command line at
+  all (ADR-0026, decision 13). What this can't tell is a person at a
+  terminal from a program that made itself a terminal (a pty): see there.
 
 What is shown comes from two kinds of source and is kept visibly apart. The
 tool's name, plugin and risk are the harness's own facts. The arguments were
@@ -39,7 +45,13 @@ from collections.abc import Iterable
 from typing import TextIO
 
 from vanthor.observability.events import terminal_safe
-from vanthor.security.policy import ApprovalRequest, ApprovalResponse
+from vanthor.security.policy import (
+    INTERACTIVE,
+    NON_INTERACTIVE,
+    PREAPPROVED,
+    ApprovalRequest,
+    ApprovalResponse,
+)
 
 AFFIRMATIVE = frozenset({"y", "yes"})
 SHOW_ALL = frozenset({"show", "s", "all"})
@@ -52,16 +64,12 @@ MAX_ARGUMENTS_SHOWN = 40
 # marked as a continuation, so no terminal has to wrap one enormous line.
 FULL_VIEW_LINE_CHARS = 2000
 
-INTERACTIVE = "interactive"
-PREAPPROVED = "preapproved"
-NON_INTERACTIVE = "non_interactive"
-
 
 def is_interactive(stdin: TextIO, err: TextIO) -> bool:
     """Whether a person can be shown a question on ``err`` and answer on ``stdin``."""
     try:
         return bool(stdin.isatty()) and bool(err.isatty())
-    except (AttributeError, ValueError):  # a closed or minimal stream
+    except (AttributeError, OSError, ValueError):  # a closed or minimal stream
         return False
 
 
@@ -84,6 +92,23 @@ def confirm(question: str, *, stdin: TextIO, err: TextIO, assume_yes: bool) -> t
     return is_yes(line), INTERACTIVE
 
 
+def confirm_in_person(question: str, *, stdin: TextIO, err: TextIO) -> tuple[bool, str]:
+    """Ask a yes/no question that only a person at a terminal can answer.
+
+    For a gate (ADR-0026, decision 13). There is deliberately no
+    ``assume_yes`` here and no other way to hand in an answer: nothing a
+    command line says reaches this function as a yes. With no terminal on
+    both ``stdin`` and ``err`` the answer is no, and nothing is asked. The
+    method is never ``preapproved``: an audit record of a gate says
+    ``interactive`` or there is no record of an approval.
+
+    **Known limit:** "a terminal" is what the operating system says of the
+    two streams. A program that runs this command inside a pseudo-terminal
+    it made, and types the ``y`` there, is a terminal to this check.
+    """
+    return confirm(question, stdin=stdin, err=err, assume_yes=False)
+
+
 class ConsoleApprover:
     """The CLI's :class:`~vanthor.security.policy.Approver`.
 
@@ -98,7 +123,10 @@ class ConsoleApprover:
         self._preapproved = frozenset(preapproved)
 
     async def request(self, request: ApprovalRequest) -> ApprovalResponse:
-        if request.tool_name in self._preapproved:
+        # An approval given before the run was for the tool's calls, not
+        # for running it again after one of them ended without an answer
+        # (ADR-0031): that question goes to a person or is declined.
+        if request.tool_name in self._preapproved and not request.unknown_outcome:
             return ApprovalResponse(approved=True, method=PREAPPROVED)
         if not is_interactive(self._stdin, self._err):
             return ApprovalResponse(approved=False, method=NON_INTERACTIVE)
@@ -128,12 +156,17 @@ class ConsoleApprover:
         return await _read_line(self._stdin)
 
 
-def _header(request: ApprovalRequest) -> str:
+def _header(request: ApprovalRequest) -> list[str]:
     origin = f"plugin {request.plugin}" if request.plugin else "built-in"
-    return (
+    asked = (
         f"[APPROVAL] The model wants to call {request.tool_name} ({origin}, risk: "
         f"{request.risk or 'unknown'})"
     )
+    if not request.unknown_outcome:
+        return [asked]
+    # The harness's own sentence about the earlier call, before anything
+    # the model wrote: it is what this question is about.
+    return [f"[APPROVAL] AGAIN, AFTER AN UNKNOWN OUTCOME: {request.unknown_outcome}", asked]
 
 
 def _encoded(value: object) -> str:
@@ -147,7 +180,7 @@ def describe(request: ApprovalRequest) -> tuple[list[str], bool]:
     sanitized: the caller prints each line through ``terminal_safe``, which
     also keeps a newline inside a value from starting a line of its own.
     """
-    lines = [_header(request)]
+    lines = _header(request)
     cut = False
     names = sorted(request.arguments)
     if not names:
@@ -173,7 +206,7 @@ def describe(request: ApprovalRequest) -> tuple[list[str], bool]:
 
 def describe_in_full(request: ApprovalRequest) -> list[str]:
     """Every argument, complete. A long value continues on marked lines."""
-    lines = [_header(request), "[APPROVAL] All of its arguments, in full:"]
+    lines = [*_header(request), "[APPROVAL] All of its arguments, in full:"]
     for name in sorted(request.arguments):
         text = f"{_encoded(name)}: {_encoded(request.arguments[name])}"
         pieces = [

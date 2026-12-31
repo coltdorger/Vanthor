@@ -131,6 +131,11 @@ KNOWLEDGE_PROPOSED = "knowledge.proposed"
 KNOWLEDGE_PROPOSAL_SKIPPED = "knowledge.proposal_skipped"
 KNOWLEDGE_PROPOSAL_ACCEPTED = "knowledge.proposal_accepted"
 KNOWLEDGE_PROPOSAL_REJECTED = "knowledge.proposal_rejected"
+# v0.8 slice 8 (ADR-0024, decision 124): the store refused to accept a
+# proposal under its write lock because of the four-eyes rule. Written in a
+# write of its own after the refused one was undone, as ``forge.refused``
+# is: the proposal, the tasks, the reason. Never the text.
+KNOWLEDGE_PROPOSAL_REFUSED = "knowledge.proposal_refused"
 # v0.7: Forge (ADR-0022, slice 1). Registering a repository and every move
 # of an assignment is a person's decision, recorded in the write that makes
 # it: names, IDs, a commit, counts, and keyed digests. Never a requirement's
@@ -157,6 +162,15 @@ FORGE_REFUSED = "forge.refused"
 # reason, never the path.
 FORGE_FILE_WRITTEN = "forge.file.written"
 FORGE_PATCH_EXPORTED = "forge.patch.exported"
+# Phase 1 (ADR-0029 and its amendment): what became of an interrupted write
+# batch. ``forge.batch.reconciled``: recovery found every file of the batch
+# untouched (``discarded``) or every file as intended (``recorded``, with a
+# ``forge.file.written`` record each in the same write), and cleared it.
+# ``forge.batch.abandoned``: a person, asked at a terminal, ended a batch
+# recovery could not resolve. No file was touched by either. Both name the
+# assignment and a count of files, never a path.
+FORGE_BATCH_RECONCILED = "forge.batch.reconciled"
+FORGE_BATCH_ABANDONED = "forge.batch.abandoned"
 # v0.7 slice 3: the dry run. A stage's task is queued by the write that
 # approves (the requirement's approval names it, and ``forge.plan.approved``
 # does for the coder's). What the harness then works out from the stored row
@@ -216,6 +230,17 @@ FORGE_PR_OPENED = "forge.pr.opened"
 FORGE_CHECKS_READ = "forge.checks.read"
 FORGE_SYNC_FAILED = "forge.sync.failed"
 FORGE_FIX_QUEUED = "forge.fix.queued"
+# v0.8: the Claude Code coder bridge (ADR-0026, section 11), which was
+# removed (ADR-0030, amendment of 2026-12-15). Nothing writes these two
+# types now. The words stay named here because an audit log is append-only:
+# a log written while the bridge existed still holds them, and a reader of
+# it should find what they meant. ``forge.coder_process.started`` was
+# written before the process started, in the write that counted the run
+# against the user's limit per UTC day. ``forge.coder_process.ended`` held
+# one word for how it ended and counts. Never a path, the prompt or
+# anything the process printed.
+FORGE_CODER_STARTED = "forge.coder_process.started"
+FORGE_CODER_ENDED = "forge.coder_process.ended"
 # v0.8 slice 4: the assistant (ADR-0024, sections 14 and 19). A record
 # holds counts, IDs, a kind and a keyed digest of a text, never the text:
 # a fact, a summary and a handed-off objective are a person's or a model's
@@ -234,6 +259,28 @@ ASSISTANT_TARGET_REMOVED = "assistant.target.removed"
 ASSISTANT_HANDOFF = "assistant.handoff"
 ASSISTANT_DISPATCH_SIMULATED = "assistant.dispatch.simulated"
 WORKSPACE_LOCAL_ONLY = "workspace.local_only"
+# v0.8 slice 8: workspaces as tenants (ADR-0024, section 9; 9.5 is what was built). A
+# change of a workspace's members list or of its four-eyes rule is a
+# person's decision, recorded in the write that makes it: the account, the
+# role, what it was. ``role.refused``: a command was not started because the
+# account that typed it has no role that may: the command's name (never its
+# arguments), the role the account has, and what the command needs. A
+# command that was allowed leaves no record of its own: every record it
+# writes carries the role in the field ``actor_role``. ``audit.exported``:
+# records were written to a file a person named: the first and last
+# sequence number, the count, the head hash and the file's SHA-256, never
+# the path. ``audit.retention``: how long records are meant to be kept was
+# stated or withdrawn. It is a statement: nothing deletes a record.
+# ``report.written``: a report of a task or an assignment was written to a
+# file: which, the file's SHA-256, and whether it holds a model's answers.
+MEMBERS_ADDED = "members.added"
+MEMBERS_CHANGED = "members.changed"
+MEMBERS_REMOVED = "members.removed"
+MEMBERS_FOUR_EYES = "members.four_eyes"
+ROLE_REFUSED = "role.refused"
+AUDIT_EXPORTED = "audit.exported"
+AUDIT_RETENTION = "audit.retention"
+REPORT_WRITTEN = "report.written"
 
 
 class _Frozen(BaseModel):

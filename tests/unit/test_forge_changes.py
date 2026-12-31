@@ -390,9 +390,9 @@ class Meddling:
         self._store, self._meddle = store, meddle
         self.path = store.path
 
-    def record_write(self, scope, assignment_id, pending, *, apply):
+    def record_write(self, scope, assignment_id, pending, *, apply, read):
         self._meddle()
-        return self._store.record_write(scope, assignment_id, pending, apply=apply)
+        return self._store.record_write(scope, assignment_id, pending, apply=apply, read=read)
 
     def record_tool_refusal(self, *args, **kwargs):
         return self._store.record_tool_refusal(*args, **kwargs)
@@ -435,6 +435,27 @@ def test_a_file_that_changes_between_the_look_and_the_write_is_not_written(appro
     assert SQLiteSecurityStore(db).verify(FORGE_SCOPE).ok
 
 
+def test_failed_file_flush_cannot_commit_a_successful_write(
+    calls, approved, checkout, db, monkeypatch
+):
+    store, assignment = approved
+    sync = os.fsync
+    attempts = []
+
+    def fail_once(fd):
+        attempts.append(os.fstat(fd).st_size)
+        if len(attempts) == 1:
+            raise OSError(5, "I/O")
+        sync(fd)
+
+    monkeypatch.setattr(files.os, "fsync", fail_once)
+    assert refused(write(calls, "src/calc.py", ADDED, CALC))
+    assert attempts == [len(ADDED), len(CALC)]
+    assert (checkout / "src/calc.py").read_bytes() == CALC.encode()
+    assert store.list_changes(FORGE_SCOPE, assignment.id) == ()
+    assert not records(db, FORGE_FILE_WRITTEN)
+
+
 def test_a_write_that_fails_halfway_is_put_back_and_leaves_no_row(
     calls, approved, checkout, db, monkeypatch
 ):
@@ -459,11 +480,14 @@ def test_a_write_that_fails_halfway_is_put_back_and_leaves_no_row(
         (FORGE_REFUSED, "write_failed")
     ]
     assert FORGE_FILE_WRITTEN not in [kind for kind, _data in records(db)]
-    # If even putting it back fails, the refusal is the same.
+    # An unsuccessful restoration leaves an explicit, blocking marker.
     monkeypatch.setattr(files, "_write_all", lambda *_: (_ for _ in ()).throw(OSError(5, "I/O")))
-    assert refused(write(calls, "src/calc.py", ADDED, CALC))
-    assert refused(write(calls, "src/brand-new.py", "x\n"))
-    assert store.list_changes(FORGE_SCOPE, assignment.id) == ()
+    assert "partial" in refused(write(calls, "src/calc.py", ADDED, CALC))
+    assert "partial" in refused(write(calls, "src/brand-new.py", "x\n"))
+    assert not (checkout / "src/brand-new.py").exists()
+    (marker,) = store.list_changes(FORGE_SCOPE, assignment.id)
+    assert marker.status == "partial"
+    assert FORGE_FILE_WRITTEN not in [kind for kind, _data in records(db)]
 
 
 def test_a_row_is_never_written_without_its_audit_record(
@@ -599,7 +623,11 @@ def test_the_store_checks_a_write_itself_whatever_the_tool_checked(approved, che
 
     def answer(**changes: object):
         return store.record_write(
-            FORGE_SCOPE, assignment.id, _pending(checkout, **{**mine, **changes}), apply=apply
+            FORGE_SCOPE,
+            assignment.id,
+            _pending(checkout, **{**mine, **changes}),
+            apply=apply,
+            read=lambda _: b"x" * 200_000,
         )
 
     # Not the stage's task, or not under its lease: nothing is written.
@@ -612,16 +640,24 @@ def test_the_store_checks_a_write_itself_whatever_the_tool_checked(approved, che
     assert answer(path="tests/security/x.py").reason == "protected"
     assert answer(path="src/.env").reason == "unreadable"
     assert answer(checkout="/srv/another").reason == "state"
-    assert answer(after_bytes=200_000).accepted is True and applied == ["written"]
+    assert answer(
+        after_bytes=200_000, after_sha256=content_hash("x" * 200_000)
+    ).accepted is True and applied == ["written"]
     # A second first write of a path the change set already has.
     assert answer().reason == "hash_mismatch"
     with pytest.raises(StorageError, match="there is no assignment"):
-        store.record_write(FORGE_SCOPE, "fa_ffffffffffff", _pending(checkout), apply=apply)
+        store.record_write(
+            FORGE_SCOPE, "fa_ffffffffffff", _pending(checkout), apply=apply, read=lambda _: None
+        )
     with pytest.raises(StorageError, match="there is no assignment"):
-        store.record_write(FORGE_SCOPE, "not an id", _pending(checkout), apply=apply)
+        store.record_write(
+            FORGE_SCOPE, "not an id", _pending(checkout), apply=apply, read=lambda _: None
+        )
     other = Scope(user_id="local", workspace_id="beta")
     with pytest.raises(StorageError, match="there is no assignment"):
-        store.record_write(other, assignment.id, _pending(checkout), apply=apply)
+        store.record_write(
+            other, assignment.id, _pending(checkout), apply=apply, read=lambda _: None
+        )
     assert applied == ["written"]
     # What a write can't be at all is refused before the store is asked.
     for bad in (
@@ -644,6 +680,7 @@ def test_the_store_checks_a_write_itself_whatever_the_tool_checked(approved, che
         FORGE_SCOPE,
         assignment.id,
         _pending(checkout, path="src/y.py", **mine),
+        read=lambda _: None,
         apply=lambda: (_ for _ in ()).throw(PermissionError(13, "denied")),
     )
     assert (result.accepted, result.reason) == (False, "write_failed")
@@ -651,6 +688,7 @@ def test_the_store_checks_a_write_itself_whatever_the_tool_checked(approved, che
         FORGE_SCOPE,
         assignment.id,
         _pending(checkout, path="src/y.py", **mine),
+        read=lambda _: None,
         apply=lambda: (_ for _ in ()).throw(FileRefused("link", "a link")),
     )
     assert (result.accepted, result.reason, result.message) == (False, "link", "a link")
@@ -803,7 +841,9 @@ def test_a_look_at_a_version_15_database_finds_no_change_set_and_changes_nothing
     assert found is not None and found.status == "approved"
     assert len(looking.list_repos(FORGE_SCOPE)) == 1
     with pytest.raises(StorageError, match="reading only"):
-        looking.record_write(FORGE_SCOPE, assignment.id, _pending(checkout), apply=lambda: None)
+        looking.record_write(
+            FORGE_SCOPE, assignment.id, _pending(checkout), apply=lambda: None, read=lambda _: None
+        )
     assert raw(db, "PRAGMA user_version") == [(15,)]
     assert raw(db, "SELECT type, name, sql FROM sqlite_master ORDER BY name") == schema
     # The first store that writes brings it up to date, and nothing existing changed.

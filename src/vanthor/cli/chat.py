@@ -60,7 +60,8 @@ from vanthor.agents.external import (
     DispatchRequest,
     simulated_bridges,
 )
-from vanthor.cli import chat_eval, locality, security
+from vanthor.application import ConversationContext, Keep, Turn, TurnParts, run_turn_sync
+from vanthor.cli import chat_eval, locality, security, turns
 from vanthor.cli import sessions as sessions_cli
 from vanthor.cli.approval import (
     ConsoleApprover,
@@ -81,17 +82,24 @@ from vanthor.context.assistant import (
     Fitted,
     MemoryItem,
     SummaryContextBuilder,
+    chat_system_prompt,
     fit_layers,
     summary_objective,
     unlabelled,
 )
 from vanthor.context.budget import ContextBudget, fit_to_budget
-from vanthor.core.errors import ConfigurationError, StorageError, VanthorError
+from vanthor.core.errors import (
+    ConfigurationError,
+    SessionConflict,
+    StorageError,
+    VanthorError,
+)
 from vanthor.core.messages import Message, Role
 from vanthor.gateway.accounting import format_money
 from vanthor.gateway.factory import PROVIDER_NAMES_SHOWN, provider_name
 from vanthor.gateway.provider import ModelProvider
 from vanthor.gateway.streaming import StreamingModelProvider
+from vanthor.memory.agents import AgentRecord
 from vanthor.memory.assistant import (
     CHAT_TOOLS,
     DEFAULT_SESSION,
@@ -116,6 +124,7 @@ from vanthor.memory.audit import arguments_digest
 from vanthor.memory.delegated import DelegatedResult, prepared
 from vanthor.memory.knowledge import chunk_text
 from vanthor.memory.recall import RecallView
+from vanthor.memory.redaction import clean_message
 from vanthor.memory.retrieval import Embedder, KnowledgeRetriever, RetrievedChunk
 from vanthor.memory.sqlite_agents import has_agent_tables
 from vanthor.memory.sqlite_assistant import SQLiteAssistantStore, has_assistant_tables
@@ -130,7 +139,7 @@ from vanthor.memory.store import (
 from vanthor.observability.events import Event, EventBus, EventType, render, terminal_safe
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import CancellationToken, Execution, ExecutionLimits
-from vanthor.security.assistant import AssistantPolicy
+from vanthor.security.execution import ExecutionPolicy
 from vanthor.security.policy import ApprovalRequest, ApprovalResponse, Approver
 from vanthor.security.secrets import redactor
 from vanthor.tools.base import Tool
@@ -210,10 +219,12 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     chat.add_argument(
         "--no-memory",
         action="store_true",
-        help="send only the recent turns that fit: no notes, no summaries, no retrieval, "
-        "and nothing is summarised",
+        help="send only recent turns, without notes, summaries, retrieval, task reports "
+        "or status. Leave reports pending and skip summarisation",
     )
-    chat.add_argument("--no-tools", action="store_true", help="without remember and hand_off")
+    chat.add_argument(
+        "--no-tools", action="store_true", help="disable all model tools, including plugins"
+    )
     chat.add_argument(
         "--deny-tool",
         action="append",
@@ -310,6 +321,8 @@ def run(
             return _targets(args, settings, out, err, stdin)
         chosen = chat_settings(args, settings)
         if args.action == "eval":
+            if args.no_tools and not args.list:
+                raise ConfigurationError("chat eval requires hand_off and cannot use --no-tools")
             return chat_eval.run(
                 args,
                 chosen,
@@ -473,8 +486,9 @@ class EphemeralSessions:
     sees the turns before it.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, clean: Callable[[str], str] | None = None) -> None:
         self._messages: dict[str, list[StoredMessage]] = {}
+        self._clean = clean
 
     def load_session(self, scope: Scope, session_id: str) -> LoadedSession:
         return LoadedSession(messages=tuple(self._messages.get(session_id, ())))
@@ -493,12 +507,17 @@ class EphemeralSessions:
         title: str,
         expected_revision: str | None = None,
     ) -> SessionRecord:
+        if self._clean:
+            messages = tuple(clean_message(message, self._clean) for message in messages)
         held = self._messages.setdefault(session_id, [])
         now = datetime.now().astimezone()
         for message in messages:
             held.append(
                 StoredMessage(
-                    position=len(held), execution_id=execution_id, created_at=now, message=message
+                    position=len(held),
+                    execution_id=execution_id,
+                    created_at=now,
+                    message=message,
                 )
             )
         return SessionRecord(
@@ -809,6 +828,12 @@ class Conversation:
                 f"[CHAT] Tools that ask you every time: {', '.join(sorted(names))}. "
                 f"hand_off may hand work to: {listed or 'nobody (`vanthor chat allow AGENT`)'}."
             )
+            if HAND_OFF_TOOL in names:
+                for name, tools in sorted(self._kept_from().items()):
+                    self.say(
+                        f"[CHAT] Not to {name}: it has {', '.join(tools)}, which --deny-tool "
+                        "takes out of this conversation."
+                    )
         self.say("[CHAT] Type a line. /help lists the commands. Ctrl-D ends.")
 
     def inventory_line(self) -> str:
@@ -882,6 +907,8 @@ class Conversation:
         if not self.tools:
             return set()
         names = set(CHAT_TOOLS) - self.denied
+        if not self.memory:
+            names.discard(REMEMBER_TOOL)
         # A plugin's tool of the same name is the plugin's: no chat tool
         # is built beside it.
         return {name for name in names if self.parts.registry.get(name) is None}
@@ -899,9 +926,35 @@ class Conversation:
                 )
                 continue
             agent = None if agents is None else agents.get_agent(self.scope, target.name)
-            if agent is not None and agent.status == "enabled":
+            if agent is None or agent.status != "enabled":
+                continue
+            if not self._has_denied(agent):
                 targets[target.name] = HandOffTarget(target.name, role=agent.config.description)
         return targets
+
+    def _has_denied(self, agent: AgentRecord) -> list[str]:
+        """The tools of ``agent`` that this conversation denies. Work is not
+        handed to an agent that has one: its task would run with the tool a
+        person took away here (ADR-0033, section 6)."""
+        return sorted(self.denied & set(agent.config.tools))
+
+    def _kept_from(self) -> dict[str, list[str]]:
+        """The agents on the list that are kept off it for that, and why."""
+        path = self._path()
+        agents = read_store(path) if has_agent_tables(path) else None
+        if agents is None or not self.denied:
+            return {}
+        found = {
+            target.name: agents.get_agent(self.scope, target.name)
+            for target in self.store.list_targets(self.scope)
+            if target.kind == "agent"
+        }
+        return {
+            name: tools
+            for name, agent in found.items()
+            if agent is not None and agent.status == "enabled"
+            if (tools := self._has_denied(agent))
+        }
 
     def _enqueue(self, agent: str, objective: str) -> Queued:
         """Queue one ordinary task for ``agent``, after a person's yes.
@@ -922,6 +975,11 @@ class Conversation:
             if found is None or found.status != "enabled":
                 raise HandOffRefused(
                     f"nothing was handed off: agent {agent} is gone or switched off"
+                )
+            if denied := self._has_denied(found):
+                raise HandOffRefused(
+                    f"nothing was handed off: agent {agent} has {', '.join(denied)}, which "
+                    "this conversation was started without (--deny-tool)"
                 )
             task = queue.enqueue(scope, agent, objective, actor=actor)
         except StorageError as exc:
@@ -995,15 +1053,24 @@ class Conversation:
 
     def _registry(self) -> tuple[ToolRegistry, frozenset[str]]:
         registry = ToolRegistry()
+        if not self.tools:
+            return registry, frozenset()
         for name in self.parts.registry.names():
             tool = self.parts.registry.get(name)
             # --deny-tool takes any tool out of the turn: the model is not
             # shown it, and the policy denies it too (decision 96).
             if tool is not None and name not in self.denied:
                 registry.register(tool)
+        built = self._own_tools()
+        for tool in built:
+            registry.register(tool)
+        return registry, frozenset(tool.name for tool in built)
+
+    def _own_tools(self) -> tuple[Tool, ...]:
+        """The assistant's own tools, as this turn may have them."""
         names = self._tool_names()
         built: list[Tool] = []
-        if REMEMBER_TOOL in names and self.memory:
+        if REMEMBER_TOOL in names:
             built.append(remember_tool(self._store_fact, clean=self._clean()))
         if HAND_OFF_TOOL in names:
             targets = self._targets()
@@ -1021,9 +1088,7 @@ class Conversation:
                         clean=self._clean(),
                     )
                 )
-        for tool in built:
-            registry.register(tool)
-        return registry, frozenset(tool.name for tool in built)
+        return tuple(built)
 
     # ---------------------------------------------------------------- layers
     def _reports(self, *, announce: bool) -> tuple[tuple[DelegatedResult, ...], dict[str, str]]:
@@ -1108,11 +1173,14 @@ class Conversation:
     ) -> tuple[ChatLayers, dict[str, str], tuple[tuple[str, int | None, int | None], ...]]:
         """The layers for a turn that sends ``line`` (None: no line is
         known yet, so nothing is retrieved)."""
-        reports, owners = self._reports(announce=announce)
         if not self.memory:
-            return ChatLayers(reports=reports, status=self._status()), owners, ()
+            return ChatLayers(), {}, ()
+        reports, owners = self._reports(announce=announce)
+        clean = self._clean()
         pinned = tuple(
-            MemoryItem("pinned", fact.id, f"pinned note, {fact.created_at:%Y-%m-%d}", fact.text)
+            MemoryItem(
+                "pinned", fact.id, f"pinned note, {fact.created_at:%Y-%m-%d}", clean(fact.text)
+            )
             for fact in reversed(self.store.list_facts(self.scope))
             if fact.pinned
         )
@@ -1121,7 +1189,7 @@ class Conversation:
         ranks: list[tuple[str, int | None, int | None]] = []
         if not self._stale:
             summaries = tuple(
-                MemoryItem("summary", item.id, _covers(item), item.text)
+                MemoryItem("summary", item.id, _covers(item), clean(item.text))
                 for item in self.store.list_summaries(self.scope, self.session_id)
             )
         if line is not None:
@@ -1138,8 +1206,8 @@ class Conversation:
                     MemoryItem(
                         "fact" if hit.document_id.startswith("fct_") else "turn",
                         hit.document_id,
-                        hit.title,
-                        hit.text,
+                        clean(hit.title),
+                        clean(hit.text),
                     )
                 )
                 ranks.append((hit.document_id, hit.lexical_rank, hit.semantic_rank))
@@ -1159,50 +1227,56 @@ class Conversation:
     def turn(self, line: str) -> Execution:
         layers, owners, ranks = self.layers(line, announce=True)
         fitted = fit_layers(layers, self.caps)
-        registry, built = self._registry()
         scope = self.scope
-        policy = AssistantPolicy(
-            self.parts.policy,
-            asking=built,
-            user_id=scope.user_id,
-            workspace_id=scope.workspace_id,
-            denied=self.denied,
-        )
         sink = ChatSink(self.out, self.err, live=self.stream)
-        runtime = AgentRuntime(
-            provider=self.parts.provider,
-            registry=registry,
-            policy=policy,
-            approver=TurnApprover(self.approver, self.say),
-            audit=self.parts.audit,
-            audit_key=self.parts.audit_key,
-            model=self.parts.model,
-            limits=self.limits(),
-            events=EventBus([sink]),
-            prices=self.parts.prices,
-            stream=self.stream,
-            context=ChatContextBuilder(
-                layers=fitted.layers,
-                caps=self.caps,
-                max_messages=self.settings.max_context_messages,
-                max_output_tokens=self.settings.max_output_tokens,
-            ),
-            sessions=self.sessions,
-            knowledge=self.parts.knowledge if self.memory else None,
-            spending=self.parts.spending,
-            stop_check=self.stop_check,
-            secrets=self.parts.broker,
-        )
+        approver = TurnApprover(self.approver, self.say)
         token = CancellationToken()
-        with handling_interrupts(InterruptHandler(token, self.err, announce=True)):
-            execution = runtime.run_sync(
-                line,
+        if turns.TURN_SERVICE:
+            asked = Turn(
+                scope=scope,
+                text=line,
                 agent_id="assistant",
                 session_id=self.session_id,
-                user_id=scope.user_id,
-                workspace_id=scope.workspace_id,
+                session_revision=None,
+                keep=Keep.STORED if self.save else Keep.IN_MEMORY,
+                tools=self.tools,
+                denied_tools=self.denied,
+                memory=self.memory,
+                stream=self.stream,
+                limits=self.limits(),
+                context=ConversationContext(
+                    layers=fitted.layers,
+                    caps=self.caps,
+                    max_messages=self.settings.max_context_messages,
+                    max_output_tokens=self.settings.max_output_tokens,
+                ),
                 cancel=token,
             )
+            parts = TurnParts(
+                provider=self.parts.provider,
+                model=self.parts.model,
+                prices=self.parts.prices,
+                registry=self.parts.registry,
+                own_tools=self._own_tools() if self.tools else (),
+                policy=self.parts.policy,
+                person=True,
+                approver=approver,
+                audit=self.parts.audit,
+                audit_key=self.parts.audit_key,
+                sessions=self.sessions if self.save else None,
+                in_memory_sessions=None if self.save else self.sessions,
+                knowledge=self.parts.knowledge,
+                spending=self.parts.spending,
+                stop_check=self.stop_check,
+                secrets=self.parts.broker,
+                clean=self._clean(),
+                effects=None,
+                events=EventBus([sink]),
+            )
+            with handling_interrupts(InterruptHandler(token, self.err, announce=True)):
+                execution = run_turn_sync(asked, parts).execution
+        else:
+            execution = self._old_turn(line, fitted, sink, approver, token)
         sink.shown(execution)
         self._count(execution)
         self.last = _Request(fitted, tuple(execution.knowledge), ranks)
@@ -1214,6 +1288,65 @@ class Conversation:
                 if owner is not None:
                     self.store.mark_reported(scope, owner)
         return execution
+
+    def _old_turn(
+        self,
+        line: str,
+        fitted: Fitted,
+        sink: ChatSink,
+        approver: Approver,
+        token: CancellationToken,
+    ) -> Execution:
+        """The wiring before ADR-0032. Goes in item A6 (``cli/turns.py``)."""
+        registry, built = self._registry()
+        scope = self.scope
+        policy = ExecutionPolicy(
+            workspace=self.parts.policy,
+            user_id=scope.user_id,
+            workspace_id=scope.workspace_id,
+            agent_tools=None,
+            tools=self.tools,
+            denied_tools=self.denied,
+            own_tools=built,
+            person=True,
+        )
+        runtime = AgentRuntime(
+            provider=self.parts.provider,
+            registry=registry,
+            policy=policy,
+            approver=approver,
+            audit=self.parts.audit,
+            audit_key=self.parts.audit_key,
+            model=self.parts.model,
+            limits=self.limits(),
+            events=EventBus([sink]),
+            prices=self.parts.prices,
+            stream=self.stream,
+            context=ChatContextBuilder(
+                layers=fitted.layers,
+                caps=self.caps,
+                max_messages=self.settings.max_context_messages,
+                # The instructions name the tools this turn offers, and
+                # only those (review finding R9).
+                system_prompt=chat_system_prompt(registry.names()),
+                max_output_tokens=self.settings.max_output_tokens,
+            ),
+            sessions=self.sessions,
+            knowledge=self.parts.knowledge if self.memory else None,
+            spending=self.parts.spending,
+            stop_check=self.stop_check,
+            secrets=self.parts.broker,
+            clean_context=self._clean(),
+        )
+        with handling_interrupts(InterruptHandler(token, self.err, announce=True)):
+            return runtime.run_sync(
+                line,
+                agent_id="assistant",
+                session_id=self.session_id,
+                user_id=scope.user_id,
+                workspace_id=scope.workspace_id,
+                cancel=token,
+            )
 
     def _count(self, execution: Execution) -> None:
         totals = self.totals
@@ -1241,6 +1374,11 @@ class Conversation:
             return
         try:
             self._summarise()
+        except SessionConflict as exc:
+            # Forgotten, rewound or continued elsewhere while the model
+            # wrote. Nothing is wrong with summarising: the next turn looks
+            # at the conversation as it is then.
+            self.say(f"[MEMORY] No summary was stored ({exc.message}).")
         except VanthorError as exc:
             self._summary_failed = True
             self.say(f"[MEMORY] No summary was stored ({exc.message}). The older turns stay.")
@@ -1281,7 +1419,9 @@ class Conversation:
             limits=self.settings.limits(),
             prices=self.parts.prices,
             context=SummaryContextBuilder(
-                text=text, what=what, max_output_tokens=self.settings.max_output_tokens
+                text=self._clean()(text),
+                what=what,
+                max_output_tokens=self.settings.max_output_tokens,
             ),
             spending=self.parts.spending,
             stop_check=self.stop_check,
@@ -1304,7 +1444,10 @@ class Conversation:
         return self._clean()(execution.result or "").strip()[:MAX_SUMMARY_CHARS]
 
     def _summarise(self) -> None:
-        stored = self.sessions.load_messages(self.scope, self.session_id)
+        # With the revision these messages have: the summary is stored only
+        # if the conversation is still this one when the model is done.
+        loaded = self.sessions.load_session(self.scope, self.session_id)
+        stored = loaded.messages
         if not stored:
             return
         # What the recent-turns layer is sure to have room for: the total
@@ -1369,6 +1512,7 @@ class Conversation:
             covers_to=last.created_at,
             pieces=pieces,
             actor="assistant",
+            revision=loaded.revision,
             anchor=message_anchor(last),
         )
         self._embed("turn", [(piece.id, piece.text) for piece in kept_pieces])
@@ -1450,7 +1594,7 @@ class Conversation:
             )
             for chunk in request.knowledge:
                 self.say(f"    {chunk.ref}  {chunk.title}")
-        elif line is None or line:
+        elif self.memory and (line is None or line):
             self.say(
                 f"  project knowledge: looked up for the line when it is sent, at most "
                 f"{caps.retrieved // 2} characters"
@@ -1644,11 +1788,14 @@ def _converse(
         return EXIT_FAILED
     memory = not args.no_memory
     embedder = build_embedder(settings) if memory else None
-    parts = open_parts(settings, err, provider=provider)
+    parts = open_parts(settings, err, provider=provider, memory=memory, tools=not args.no_tools)
     store = open_assistant(settings)
     save = not args.no_save
-    stored_sessions = sessions_cli.open_store(settings.database_path())
-    sessions: SessionStore | EphemeralSessions = stored_sessions if save else EphemeralSessions()
+    clean = redactor(parts.stored_text_secrets())
+    stored_sessions = sessions_cli.open_store(settings.database_path(), clean=clean)
+    sessions: SessionStore | EphemeralSessions = (
+        stored_sessions if save else EphemeralSessions(clean)
+    )
     # One reader for the prompt and for a question inside a turn, so that a
     # question left unanswered does not swallow the next line.
     typed = SharedInput(stdin)
@@ -1688,10 +1835,16 @@ def _converse(
         pasted = ahead or (interactive and input_waiting(stdin))
         line = raw.strip()
         if not line:
+            if not memory:
+                continue
             # An empty line is enough to hear about handed-off work.
             reports, _owners = conversation._reports(announce=True)
             if reports:
                 conversation.say("[HANDOFF] Your next line shows the assistant these answers.")
+            continue
+        if clean(line) != line:
+            conversation.say("[CHAT] Input contains a known credential. Remove it and retry.")
+            failed = True
             continue
         if line.startswith("/"):
             if not conversation.command(

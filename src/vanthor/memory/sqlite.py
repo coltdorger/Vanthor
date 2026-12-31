@@ -37,6 +37,7 @@ from pydantic import ValidationError
 
 from vanthor.core.errors import SessionConflict, StorageError
 from vanthor.core.messages import Message, Role
+from vanthor.memory.redaction import clean_message
 from vanthor.memory.store import (
     IDENTIFIER_PATTERN,
     NO_REVISION,
@@ -1257,6 +1258,116 @@ MIGRATIONS: tuple[Migration, ...] = (
             "PRAGMA user_version = 23",
         ),
     ),
+    # v0.8 slice 8: workspaces as tenants (ADR-0024, section 9; 9.5 is what was built).
+    #
+    # ``workspace_members``: an operating-system account and one of four
+    # roles, per workspace. ``account_key`` is the name without regard to
+    # case (:func:`vanthor.memory.members.account_key`) and is the key, so
+    # one account is on a list once however it is spelled. A workspace with
+    # no row has no list, and behaves as it did before the table existed.
+    #
+    # ``workspace_rules``: one row per workspace for what it states beside
+    # its members. ``four_eyes``: who created or queued a thing does not
+    # approve its gates. ``audit_keep_days``: how long audit records are
+    # meant to be kept, which is reported and never enforced (nothing
+    # deletes an audit record).
+    #
+    # ``agent_tasks.queued_by``: the actor that put a task in the queue, so
+    # that the four-eyes rule has a second account to compare with. '' is a
+    # task from before the column existed: nothing is recorded for it, and
+    # nothing is compared.
+    #
+    # A version 23 database is read as it is by a store that only looks: no
+    # statement of a looking store names the column or either table without
+    # asking first whether it is there (sqlite_agents.READABLE_VERSIONS).
+    Migration(
+        version=24,
+        name="workspaces as tenants: members, rules, and who queued a task",
+        statements=(
+            """
+            CREATE TABLE workspace_members (
+                user_id      TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                account_key  TEXT NOT NULL,
+                account      TEXT NOT NULL,
+                role         TEXT NOT NULL
+                             CHECK (role IN ('owner', 'operator', 'requester', 'auditor')),
+                added_at     TEXT NOT NULL,
+                added_by     TEXT NOT NULL,
+                PRIMARY KEY (user_id, workspace_id, account_key)
+            )
+            """,
+            """
+            CREATE TABLE workspace_rules (
+                user_id         TEXT    NOT NULL,
+                workspace_id    TEXT    NOT NULL,
+                four_eyes       INTEGER NOT NULL DEFAULT 0 CHECK (four_eyes IN (0, 1)),
+                audit_keep_days INTEGER
+                                CHECK (audit_keep_days IS NULL
+                                       OR audit_keep_days BETWEEN 1 AND 36500),
+                updated_at      TEXT    NOT NULL,
+                updated_by      TEXT    NOT NULL,
+                PRIMARY KEY (user_id, workspace_id)
+            )
+            """,
+            "ALTER TABLE agent_tasks ADD COLUMN queued_by TEXT NOT NULL DEFAULT ''",
+            "PRAGMA user_version = 24",
+        ),
+    ),
+    Migration(
+        version=25,
+        name="forge: bind queued stages to agent revisions",
+        statements=(
+            "ALTER TABLE forge_stages ADD COLUMN agent_revision TEXT NOT NULL DEFAULT ''",
+            "PRAGMA user_version = 25",
+        ),
+    ),
+    Migration(
+        version=26,
+        name="forge: pending checkout write batches",
+        statements=(
+            "CREATE TABLE forge_write_intents ("
+            "user_id TEXT NOT NULL, workspace_id TEXT NOT NULL, assignment_id TEXT NOT NULL, "
+            "batch_id TEXT NOT NULL, writes TEXT NOT NULL, "
+            "PRIMARY KEY (user_id, workspace_id, assignment_id))",
+            "PRAGMA user_version = 26",
+        ),
+    ),
+    Migration(
+        version=27,
+        name="agents: tool calls that may have changed something (ADR-0031)",
+        statements=(
+            # One row per call of a tool that is not read-only, written
+            # before its handler starts. ``outcome`` is '' while the call is
+            # open, then 'answered' or 'unknown'. A row that stays '' is a
+            # call nobody saw the end of. No arguments and no result: a
+            # fact about a call, not its content.
+            """
+            CREATE TABLE agent_task_effects (
+                user_id TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                run INTEGER NOT NULL,
+                seq INTEGER NOT NULL,
+                execution_id TEXT NOT NULL,
+                tool_call_id TEXT NOT NULL,
+                tool TEXT NOT NULL,
+                plugin TEXT NOT NULL DEFAULT '',
+                repeat_safe INTEGER NOT NULL DEFAULT 0,
+                started_at TEXT NOT NULL,
+                ended_at TEXT,
+                outcome TEXT NOT NULL DEFAULT '',
+                code TEXT NOT NULL DEFAULT '',
+                reviewed_at TEXT,
+                reviewed_by TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (user_id, workspace_id, task_id, run, seq),
+                FOREIGN KEY (user_id, workspace_id, task_id)
+                    REFERENCES agent_tasks (user_id, workspace_id, id)
+            )
+            """,
+            "PRAGMA user_version = 27",
+        ),
+    ),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 
@@ -1288,6 +1399,9 @@ _SQL_RENAME_SESSION = (
     "UPDATE sessions SET title = ? WHERE user_id = ? AND workspace_id = ? AND id = ?"
 )
 _SQL_DELETE_SESSION = "DELETE FROM sessions WHERE user_id = ? AND workspace_id = ? AND id = ?"
+_SQL_SESSION_REVISION = (
+    "SELECT revision FROM sessions WHERE user_id = ? AND workspace_id = ? AND id = ?"
+)
 _SQL_LOAD_MESSAGES = (
     "SELECT position, execution_id, created_at, role, content FROM messages "
     "WHERE user_id = ? AND workspace_id = ? AND session_id = ? ORDER BY position"
@@ -1560,8 +1674,10 @@ class SQLiteSessionStore:
         *,
         busy_timeout_seconds: float = DEFAULT_BUSY_TIMEOUT_SECONDS,
         clock: Callable[[], datetime] = _now,
+        clean: Callable[[str], str] | None = None,
     ) -> None:
         self._database = SQLiteDatabase(path, busy_timeout_seconds=busy_timeout_seconds)
+        self._clean = clean
         self._clock = clock
         self._database.prepare()
 
@@ -1577,7 +1693,7 @@ class SQLiteSessionStore:
         row = connection.execute(
             _SQL_GET_SESSION, (scope.user_id, scope.workspace_id, sid)
         ).fetchone()
-        return None if row is None else _session_record(scope, row)
+        return None if row is None else _session_record(scope, row, self._clean)
 
     def _touch(
         self, connection: sqlite3.Connection, scope: Scope, sid: str, *, message_count: int
@@ -1611,14 +1727,16 @@ class SQLiteSessionStore:
             rows = connection.execute(
                 _SQL_LIST_SESSIONS, (scope.user_id, scope.workspace_id, limit)
             ).fetchall()
-        return tuple(_session_record(scope, row) for row in rows)
+        return tuple(_session_record(scope, row, self._clean) for row in rows)
 
     def load_messages(self, scope: Scope, session_id: str) -> tuple[StoredMessage, ...]:
         with self._transaction(write=False) as connection:
             rows = connection.execute(
                 _SQL_LOAD_MESSAGES, (scope.user_id, scope.workspace_id, session_id)
             ).fetchall()
-        return tuple(_stored_message(session_id, index, row) for index, row in enumerate(rows))
+        return tuple(
+            _stored_message(session_id, index, row, self._clean) for index, row in enumerate(rows)
+        )
 
     def load_session(self, scope: Scope, session_id: str) -> LoadedSession:
         # One transaction, so the revision is the one these messages have.
@@ -1629,12 +1747,20 @@ class SQLiteSessionStore:
             ).fetchall()
         return LoadedSession(
             messages=tuple(
-                _stored_message(session_id, index, row) for index, row in enumerate(rows)
+                _stored_message(session_id, index, row, self._clean)
+                for index, row in enumerate(rows)
             ),
             revision=NO_REVISION if record is None else record.revision,
         )
 
     # ================================================================ writing
+    def _title(self, text: str) -> str:
+        # Remove secrets before normalizing whitespace, then check the
+        # normalized text before title_from can cut through a match.
+        if self._clean is not None:
+            text = self._clean(" ".join(self._clean(text).split()))
+        return title_from(text)
+
     def append_messages(
         self,
         scope: Scope,
@@ -1658,6 +1784,8 @@ class SQLiteSessionStore:
             # builder. It is not history, and stored data must never be able
             # to speak in its place.
             raise StorageError("system messages are never stored in a session")
+        if self._clean is not None:
+            messages = tuple(clean_message(message, self._clean) for message in messages)
         key = (scope.user_id, scope.workspace_id, session_id)
         with self._transaction(write=True) as connection:
             existing = self._get(connection, scope, session_id)
@@ -1678,7 +1806,7 @@ class SQLiteSessionStore:
                 )
             now = self._clock().isoformat()
             if existing is None:
-                connection.execute(_SQL_INSERT_SESSION, (*key, title_from(title), now, now, 0))
+                connection.execute(_SQL_INSERT_SESSION, (*key, self._title(title), now, now, 0))
             connection.executemany(
                 _SQL_INSERT_MESSAGE,
                 [
@@ -1700,7 +1828,7 @@ class SQLiteSessionStore:
         return saved
 
     def rename_session(self, scope: Scope, session_id: str, title: str) -> bool:
-        cleaned = title_from(title)
+        cleaned = self._title(title)
         if not cleaned:
             raise ValueError("a session title must not be empty")
         with self._transaction(write=True) as connection:
@@ -1729,6 +1857,52 @@ class SQLiteSessionStore:
             # a conversation doesn't depend on a pragma being switched on.
             connection.execute(_SQL_DELETE_MESSAGES_FROM, (*key, 0))
             return connection.execute(_SQL_DELETE_SESSION, key).rowcount > 0
+
+
+def session_revision(connection: sqlite3.Connection, scope: Scope, session_id: str) -> str:
+    """The revision a session has now, read **inside the caller's
+    transaction**: :data:`~vanthor.memory.store.NO_REVISION` when there is
+    no such session.
+
+    For the stores that keep something made of a session's messages in the
+    same file. Compared inside a write transaction with the revision the
+    messages were read at, it says whether they are still those messages.
+    The statement stays here: this module is the one that names the table.
+    """
+    row = connection.execute(
+        _SQL_SESSION_REVISION, (scope.user_id, scope.workspace_id, session_id)
+    ).fetchone()
+    return NO_REVISION if row is None else str(row[0])
+
+
+def delete_session_at(
+    connection: sqlite3.Connection, scope: Scope, session_id: str, *, revision: str
+) -> int:
+    """**Inside the caller's write transaction**, delete a session and its
+    messages if the session is still at ``revision``. Returns how many
+    messages went.
+
+    For a deletion that is more than this store's rows (``vanthor memory
+    forget --session`` also deletes what the assistant made of the turns):
+    the caller owns the transaction, so both parts are committed together or
+    not at all.
+
+    ``revision`` is what the caller was shown: the token of the session it
+    read, or :data:`~vanthor.memory.store.NO_REVISION` when there was no
+    session. Anything else by now (messages added, rewound, rewritten, or a
+    session begun where there was none) raises :class:`SessionConflict`
+    before a row is touched: a yes to one conversation is not a yes to
+    another of the same name.
+    """
+    if session_revision(connection, scope, session_id) != revision:
+        raise SessionConflict(
+            f"session {session_id} is not the conversation this command read: "
+            "it was changed in the meantime"
+        )
+    key = (scope.user_id, scope.workspace_id, session_id)
+    removed = connection.execute(_SQL_DELETE_MESSAGES_FROM, (*key, 0)).rowcount
+    connection.execute(_SQL_DELETE_SESSION, key)
+    return int(removed)
 
 
 def schema_version(connection: sqlite3.Connection) -> int:
@@ -1767,13 +1941,15 @@ def _timestamp(value: object) -> datetime:
         raise StorageError("a stored timestamp is not a valid date and time") from exc
 
 
-def _session_record(scope: Scope, row: tuple[object, ...]) -> SessionRecord:
+def _session_record(
+    scope: Scope, row: tuple[object, ...], clean: Callable[[str], str] | None
+) -> SessionRecord:
     session_id, title, created_at, updated_at, message_count, revision = row
     try:
         return SessionRecord(
             id=str(session_id),
             scope=scope,
-            title=str(title),
+            title=clean(str(title)) if clean else str(title),
             created_at=_timestamp(created_at),
             updated_at=_timestamp(updated_at),
             message_count=message_count,  # type: ignore[arg-type]  # validated by the model
@@ -1783,7 +1959,9 @@ def _session_record(scope: Scope, row: tuple[object, ...]) -> SessionRecord:
         raise StorageError("a stored session record is not valid") from exc
 
 
-def _stored_message(session_id: str, index: int, row: tuple[object, ...]) -> StoredMessage:
+def _stored_message(
+    session_id: str, index: int, row: tuple[object, ...], clean: Callable[[str], str] | None
+) -> StoredMessage:
     """Turn a row back into a message, trusting nothing about it.
 
     The file may have been edited since VANTHOR wrote it. The error names the
@@ -1803,5 +1981,5 @@ def _stored_message(session_id: str, index: int, row: tuple[object, ...]) -> Sto
         position=index,
         execution_id=str(execution_id),
         created_at=_timestamp(created_at),
-        message=message,
+        message=clean_message(message, clean) if clean else message,
     )

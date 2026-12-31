@@ -40,6 +40,10 @@ Examples::
     vanthor memory list
     vanthor chat eval --cost-cap 0.25
     vanthor policy providers local-only
+    vanthor members add colt --role owner
+    vanthor audit export --to audit.jsonl
+    vanthor audit verify audit.jsonl
+    vanthor report TASK --to report.md
 
 Progress lines go to stderr and the final answer goes to stdout, so
 ``vanthor run ... > answer.txt`` captures only the answer. The exit code is 0
@@ -94,15 +98,18 @@ written for an assignment: VANTHOR never commits, pushes or applies it.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import io
 import json
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from functools import partial
 from pathlib import Path
 from typing import TextIO
 
 from vanthor import __version__
+from vanthor.application import Keep, ObjectiveContext, Turn, TurnParts, run_turn_sync
 from vanthor.cli import agents as agents_cli
 from vanthor.cli import audit as audit_cli
 from vanthor.cli import budget as budget_cli
@@ -110,17 +117,19 @@ from vanthor.cli import chat as chat_cli
 from vanthor.cli import endpoints as endpoints_cli
 from vanthor.cli import forge as forge_cli
 from vanthor.cli import knowledge as knowledge_cli
-from vanthor.cli import locality, security
+from vanthor.cli import locality, security, turns
+from vanthor.cli import members as members_cli
 from vanthor.cli import memory as memory_cli
 from vanthor.cli import plugins as plugins_cli
 from vanthor.cli import policy as policy_cli
 from vanthor.cli import proposals as proposals_cli
+from vanthor.cli import report as report_cli
 from vanthor.cli import runlog as runlog_cli
 from vanthor.cli import secrets as secrets_cli
 from vanthor.cli import sessions as sessions_cli
 from vanthor.cli import status as status_cli
 from vanthor.cli import stop as stop_cli
-from vanthor.cli.approval import ConsoleApprover
+from vanthor.cli.approval import ConsoleApprover, is_interactive
 from vanthor.cli.interrupt import EXIT_INTERRUPTED, InterruptHandler, handling_interrupts
 from vanthor.cli.scenarios import SCENARIOS, build_scenario
 from vanthor.cli.worker import RunParts, RunUnavailable
@@ -131,6 +140,7 @@ from vanthor.gateway.accounting import PriceTable
 from vanthor.gateway.factory import (
     DEFAULT_MOCK_MODEL,
     PROVIDER_NAMES_SHOWN,
+    NoModel,
     build_provider,
     provider_name,
 )
@@ -139,10 +149,16 @@ from vanthor.gateway.streaming import StreamingModelProvider
 from vanthor.memory import AuditLog, Retriever, SessionStore, count_stored_documents
 from vanthor.memory.sqlite_usage import read_budgets
 from vanthor.memory.usage import SpendingLedger
-from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink, terminal_safe
+from vanthor.observability.events import (
+    ConsoleSink,
+    EventBus,
+    JsonlSink,
+    terminal_safe,
+)
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import CancellationToken, Execution
 from vanthor.runtime.state import ExecutionState
+from vanthor.security.execution import ExecutionPolicy
 from vanthor.security.secrets import EnvironmentSecretBroker
 from vanthor.security.workspace import WorkspacePermissionPolicy
 from vanthor.tools.registry import ToolRegistry
@@ -174,7 +190,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="NAME",
-        help="remove a tool's grant from the permission policy (repeatable)",
+        help="take a tool away for this run: the model is not shown it and can't call it "
+        "(repeatable)",
     )
     run.add_argument(
         "--approve",
@@ -240,6 +257,8 @@ def build_parser() -> argparse.ArgumentParser:
     status_cli.add_parsers(sub)
     chat_cli.add_parser(sub)
     memory_cli.add_parser(sub)
+    members_cli.add_parser(sub)
+    report_cli.add_parser(sub)
     return parser
 
 
@@ -265,6 +284,12 @@ def main(
         return EXIT_USAGE
 
     try:
+        # The one role check (ADR-0024, section 9.2): before the command
+        # opens anything that writes. A workspace with no members list is
+        # not checked: it behaves as it did before lists existed.
+        refused = members_cli.check(args, settings, err)
+        if refused is not None:
+            return refused
         return _dispatch(args, settings, out, err, answers)
     except KeyboardInterrupt:
         # Ctrl-C outside a run (a management command, or the moments before
@@ -275,13 +300,16 @@ def main(
         # However the command ended, no plugin's host process outlives it
         # (ADR-0019).
         security.close_plugin_hosts()
+        # The role belongs to this command and to no later one (a test, or
+        # anything else that calls main twice in one process).
+        members_cli.forget()
 
 
 def _dispatch(
     args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO, answers: TextIO
 ) -> int:
     if args.command == "tools":
-        return _cmd_tools(settings, out, err)
+        return _cmd_tools(settings, out, err, answers)
     if args.command in {"budget", "usage"}:
         return budget_cli.run(args, settings, out, err, answers)
     if args.command == "secrets":
@@ -299,6 +327,8 @@ def _dispatch(
             err,
             sources=(forge_cli.waiting, proposals_cli.waiting),
             stopped=stop_cli.stop_check(settings.stop_file_path()),
+            noting=(members_cli.note, audit_cli.retention_note),
+            may_look=members_cli.may_look(settings),
         )
     if args.command == "chat":
         # The assistant (ADR-0024, section 14). It is handed how a run's
@@ -310,7 +340,9 @@ def _dispatch(
             out,
             err,
             answers,
-            open_parts=_open_chat_run,
+            open_parts=partial(
+                _open_chat_run, plugin_input=answers if args.action is None else None
+            ),
             stop_reason=stop_cli.stop_check(settings.stop_file_path()),
             sources=(forge_cli.waiting, proposals_cli.waiting),
         )
@@ -320,8 +352,21 @@ def _dispatch(
         return plugins_cli.run(args, settings, out, err, answers)
     if args.command == "policy":
         return policy_cli.run(args, settings, out, err, answers)
+    if args.command == "report":
+        # Forge's store stays Forge's: the report is handed an assignment's
+        # facts and the checkouts it must not write into (decision 120).
+        return report_cli.run(
+            args,
+            settings,
+            out,
+            err,
+            assignment=forge_cli.report_facts,
+            checkouts=forge_cli.checkouts,
+        )
+    if args.command == "members":
+        return members_cli.run(args, settings, out, err, answers)
     if args.command == "audit":
-        return audit_cli.run(args, settings, out, err)
+        return audit_cli.run(args, settings, out, err, answers, checkouts=forge_cli.checkouts)
     if args.command == "sessions":
         return sessions_cli.run(args, settings, out, err)
     if args.command == "knowledge":
@@ -366,7 +411,7 @@ def _make_streams_safe(*streams: object) -> None:
             stream.reconfigure(errors="backslashreplace")
 
 
-def _cmd_tools(settings: Settings, out: TextIO, err: TextIO) -> int:
+def _cmd_tools(settings: Settings, out: TextIO, err: TextIO, stdin: TextIO) -> int:
     """The tools of this workspace: built-ins and its enabled plugins' tools.
 
     This loads the enabled plugins, like a run does, because a plugin's tool
@@ -374,7 +419,9 @@ def _cmd_tools(settings: Settings, out: TextIO, err: TextIO) -> int:
     """
     try:
         document = security.load_policy(settings).document
-        registry, _plugins = security.build_registry(settings, document, environ=os.environ)
+        registry, _plugins = security.build_registry(
+            settings, document, interactive=is_interactive(stdin, err), environ=os.environ
+        )
     except (StorageError, PluginError) as exc:
         print(terminal_safe(f"error: {security.error_text(exc)}", keep="\n"), file=err)
         return EXIT_EXECUTION_FAILED
@@ -409,6 +456,13 @@ def _cmd_run(
         print(f"error: invalid option: {exc}", file=err)
         return EXIT_USAGE
 
+    if args.events_file is not None:
+        # Asked before anything is opened or built (Phase 1, B08): a record
+        # that can't be written is a usage error, not a run without one.
+        unwritable = runlog_cli.events_file_refusal(args.events_file)
+        if unwritable:
+            print(terminal_safe(f"error: {unwritable}: nothing was started"), file=err)
+            return EXIT_USAGE
     try:
         # A workspace marked local-only starts nothing with a model that is
         # not on this machine (ADR-0024, section 9.4). Asked before a
@@ -447,21 +501,24 @@ def _cmd_run(
         print(terminal_safe(f"error: not started: {stopped}"), file=err)
         return EXIT_EXECUTION_FAILED
     try:
-        store, session_id = _open_session(args, settings, err, announce=verbose)
+        clean = secrets_cli.workspace_cleaner(settings, endpoint_keys)
+        if clean(args.objective) != args.objective:
+            raise _SessionUnavailable("prompt contains a known credential. Remove it and retry")
+        store, session_id = _open_session(args, settings, err, announce=verbose, clean=clean)
         retriever = _open_knowledge(args, settings, err, announce=verbose)
-        registry, policy, audit, audit_key, broker = _open_security(
-            args, settings, err, announce=verbose
+        registry, policy, audit, audit_key, broker, _withheld = _open_security(
+            args, settings, err, announce=verbose, plugin_input=stdin
         )
         spending = _open_spending(
             args, settings, prices, provider.name, model, err, announce=verbose
         )
-    except _SessionUnavailable as exc:
+    except (StorageError, _SessionUnavailable) as exc:
         print(terminal_safe(f"error: {exc}", keep="\n"), file=err)
         return EXIT_USAGE
 
     events = EventBus()
     if verbose:
-        events.add(ConsoleSink(err, live_text=args.stream))
+        events.add(ConsoleSink(err, live_text=args.stream), name=runlog_cli.CONSOLE)
     if args.events_file:
         # The file outlives the run, so it is cleaned as a background run's
         # is: of every secret of the workspace and of the harness's own
@@ -471,36 +528,17 @@ def _cmd_run(
             runlog_cli.CleanedSink(
                 JsonlSink(args.events_file),
                 secrets_cli.stored_text_secrets(settings, broker, endpoint_keys),
-            )
+            ),
+            name=runlog_cli.EVENTS_FILE,
         )
 
     granted = [
         name
         for name in registry.names()
         if (tool := registry.get(name)) is not None
+        and name not in args.deny_tool
         and security.tool_status(policy, tool) != "denied"
     ]
-    runtime = AgentRuntime(
-        provider=provider,
-        registry=registry,
-        policy=policy,
-        approver=ConsoleApprover(stdin=stdin, err=err, preapproved=args.approve),
-        audit=audit,
-        audit_key=audit_key,
-        model=model,
-        limits=settings.limits(),
-        events=events,
-        prices=prices,
-        stream=args.stream,
-        context=ContextBuilder(
-            budget=settings.context_budget(), max_output_tokens=settings.max_output_tokens
-        ),
-        sessions=store,
-        knowledge=retriever,
-        spending=spending,
-        stop_check=stop_cli.stop_check(stop_file),
-        secrets=broker,
-    )
     if verbose:
         print(
             f"[VANTHOR] Runtime initialized (provider={provider.name}, "
@@ -512,16 +550,108 @@ def _cmd_run(
                 f"[VANTHOR] Provider {provider.name} can't stream: responses will arrive whole",
                 file=err,
             )
+    approver = ConsoleApprover(stdin=stdin, err=err, preapproved=args.approve)
     token = CancellationToken()
     with handling_interrupts(InterruptHandler(token, err, announce=not args.json)):
-        execution = runtime.run_sync(
-            args.objective,
-            session_id=session_id,
-            user_id=settings.user_id,
-            workspace_id=settings.workspace_id,
-            cancel=token,
-        )
+        if turns.TURN_SERVICE:
+            execution = run_turn_sync(
+                Turn(
+                    scope=settings.scope(),
+                    text=args.objective,
+                    agent_id="default",
+                    session_id=session_id,
+                    session_revision=None,
+                    keep=Keep.NOTHING if store is None else Keep.STORED,
+                    tools=True,
+                    denied_tools=frozenset(args.deny_tool),
+                    memory=retriever is not None,
+                    stream=args.stream,
+                    limits=settings.limits(),
+                    context=ObjectiveContext(
+                        budget=settings.context_budget(),
+                        max_output_tokens=settings.max_output_tokens,
+                    ),
+                    cancel=token,
+                ),
+                TurnParts(
+                    provider=provider,
+                    model=model,
+                    prices=prices,
+                    registry=registry,
+                    own_tools=(),
+                    policy=policy,
+                    # Someone typed the command. The approver knows whether
+                    # they are at a terminal, and declines if they aren't.
+                    person=True,
+                    approver=approver,
+                    audit=audit,
+                    audit_key=audit_key,
+                    sessions=store,
+                    in_memory_sessions=None,
+                    knowledge=retriever,
+                    spending=spending,
+                    stop_check=stop_cli.stop_check(stop_file),
+                    secrets=broker,
+                    clean=clean,
+                    effects=None,
+                    events=events,
+                ),
+            ).execution
+        else:
+            narrowed = ExecutionPolicy(
+                workspace=policy,
+                user_id=settings.user_id,
+                workspace_id=settings.workspace_id,
+                agent_tools=None,
+                tools=True,
+                denied_tools=frozenset(args.deny_tool),
+                own_tools=frozenset(),
+                person=True,
+            )
+            runtime = AgentRuntime(
+                provider=provider,
+                registry=narrowed.offered(registry),
+                policy=narrowed,
+                approver=approver,
+                audit=audit,
+                audit_key=audit_key,
+                model=model,
+                limits=settings.limits(),
+                events=events,
+                prices=prices,
+                stream=args.stream,
+                context=ContextBuilder(
+                    budget=settings.context_budget(), max_output_tokens=settings.max_output_tokens
+                ),
+                sessions=store,
+                knowledge=retriever,
+                spending=spending,
+                stop_check=stop_cli.stop_check(stop_file),
+                secrets=broker,
+                clean_context=clean,
+            )
+            execution = runtime.run_sync(
+                args.objective,
+                session_id=session_id,
+                user_id=settings.user_id,
+                workspace_id=settings.workspace_id,
+                cancel=token,
+            )
 
+    # Events a sink did not get (B08). Said on standard error whatever the
+    # output is, and in the JSON summary. It changes nothing else: the run's
+    # result and exit code are the run's. An exit code that made a wrapper
+    # try again would run the tools a second time for a missing log line.
+    lost = events.undelivered()
+    for line in runlog_cli.loss_lines(lost, "this run", args.events_file):
+        with contextlib.suppress(OSError, ValueError):
+            print(
+                terminal_safe(
+                    f"warning: {line}. The run itself was not affected: its result stands, "
+                    "and nothing was run again"
+                ),
+                file=err,
+            )
     if args.json:
         usage = execution.usage_summary()
         del usage["model_calls"]  # reported next to iterations and tool_calls
@@ -543,6 +673,9 @@ def _cmd_run(
             "model_calls": execution.model_calls,
             "usage": usage,
             "cost": execution.cost_summary(),
+            # Empty unless a sink (the console, --events-file) did not get
+            # every event of the run. Each entry: sink, events, error.
+            "events_undelivered": [entry.model_dump() for entry in lost],
         }
         print(json.dumps(summary, indent=2), file=out)
     else:
@@ -560,7 +693,12 @@ class _SessionUnavailable(Exception):
 
 
 def _open_session(
-    args: argparse.Namespace, settings: Settings, err: TextIO, *, announce: bool
+    args: argparse.Namespace,
+    settings: Settings,
+    err: TextIO,
+    *,
+    announce: bool,
+    clean: Callable[[str], str],
 ) -> tuple[SessionStore | None, str | None]:
     """The store and session this run uses, or ``(None, None)`` when it isn't saved.
 
@@ -580,7 +718,7 @@ def _open_session(
                 if args.session is not None
                 else f"no stored session to resume {missing}"
             )
-        store = sessions_cli.open_store(path)
+        store = sessions_cli.open_store(path, clean=clean)
         session_id: str | None = None
         if args.session is not None:
             # A typo must not quietly start a new conversation. Another
@@ -610,11 +748,11 @@ def _open_background_run(
 
     The same functions as an interactive run, so a background run can't be
     given a looser policy, a missing budget or no stop check by a second
-    copy of the wiring drifting away from the first. Two things differ, both
-    in the cautious direction: nothing is approved on the command line, and
-    the audit log is always on.
+    copy of the wiring drifting away from the first. Background runs have
+    no foreground plugin input or command-line approval. The audit log is
+    always on.
     """
-    nothing = argparse.Namespace(approve=[], deny_tool=[], scenario=None, knowledge=None)
+    nothing = argparse.Namespace(approve=[], scenario=None, knowledge=None)
     try:
         # The local-only mark holds for work nobody watches too, with the
         # provider this run would really use (an agent's own, if it names
@@ -628,10 +766,18 @@ def _open_background_run(
         # Unattended work reads an endpoint's key from the environment only,
         # never from .env (ADR-0022, decision 123; ADR-0024, section 4.4).
         provider_config = endpoints_cli.provider_config(settings, dot_env=False)
-        provider, model = build_provider(provider_config), provider_config.resolved_model()
+        provider: ModelProvider
+        if settings.provider == NoModel.name:
+            # Keep stored Claude Code agents and assignments readable. There
+            # is no fallback model, and nothing starts the CLI: the worker
+            # refuses every task of such an agent before anything is called
+            # (ADR-0030).
+            provider, model = NoModel(), settings.model or ""
+        else:
+            provider, model = build_provider(provider_config), provider_config.resolved_model()
         prices = settings.prices()
         retriever = _open_knowledge(nothing, settings, err, announce=announce)
-        registry, policy, audit, audit_key, broker = _open_security(
+        registry, policy, audit, audit_key, broker, withheld = _open_security(
             nothing, settings, err, announce=announce, always_audit=True
         )
         spending = _open_spending(
@@ -664,6 +810,7 @@ def _open_background_run(
         stored_text_secrets=secrets_cli.stored_text_secrets(
             settings, broker, endpoints_cli.key_values(provider_config)
         ),
+        withheld_tools=withheld,
     )
 
 
@@ -672,7 +819,10 @@ def _open_chat_run(
     err: TextIO,
     *,
     provider: ModelProvider | None = None,
+    plugin_input: TextIO | None = None,
     announce: bool = True,
+    memory: bool = True,
+    tools: bool = True,
 ) -> RunParts:
     """What a turn of ``vanthor chat`` is made of (ADR-0024, section 14):
     the chat provider and the workspace's controls, opened by the functions
@@ -684,7 +834,7 @@ def _open_chat_run(
     is recorded. ``provider`` replaces the configured model (tests, and a
     caller that built one already): its key values are then not known here.
     """
-    nothing = argparse.Namespace(approve=[], deny_tool=[], scenario=None, knowledge=None)
+    nothing = argparse.Namespace(approve=[], scenario=None, knowledge=None)
     try:
         kept_local = "" if provider is not None else locality.provider_refusal(settings)
         if kept_local:
@@ -697,9 +847,15 @@ def _open_chat_run(
         else:
             model = settings.model or DEFAULT_MOCK_MODEL
         prices = settings.prices()
-        retriever = _open_knowledge(nothing, settings, err, announce=announce)
-        registry, policy, audit, audit_key, broker = _open_security(
-            nothing, settings, err, announce=announce, always_audit=True
+        retriever = _open_knowledge(nothing, settings, err, announce=announce) if memory else None
+        registry, policy, audit, audit_key, broker, _withheld = _open_security(
+            nothing,
+            settings,
+            err,
+            announce=announce,
+            always_audit=True,
+            tools=tools,
+            plugin_input=plugin_input,
         )
         spending = _open_spending(
             nothing, settings, prices, provider.name, model, err, announce=announce
@@ -731,15 +887,23 @@ def _open_security(
     err: TextIO,
     *,
     announce: bool,
+    plugin_input: TextIO | None = None,
     always_audit: bool = False,
+    tools: bool = True,
 ) -> tuple[
     ToolRegistry,
     WorkspacePermissionPolicy,
     AuditLog | None,
     bytes | None,
     EnvironmentSecretBroker | None,
+    frozenset[str],
 ]:
     """The tools, the policy and the audit log of this run's workspace (ADR-0018).
+
+    The last value names the tools of enabled plugins this run was not
+    given (:func:`vanthor.cli.security.withheld_tools`): a worker fails a
+    task whose agent names one, instead of running it without (ADR-0030,
+    amendment).
 
     All three are decided here, before the model is called, from what a
     person configured. With no stored policy and no plugin this is the
@@ -754,7 +918,18 @@ def _open_security(
     path, scope = settings.database_path(), settings.scope()
     try:
         loaded = security.load_policy(settings)
-        registry, plugins = security.build_registry(settings, loaded.document, environ=os.environ)
+        if tools:
+            # Workers never supply a foreground stream, even when started
+            # from a terminal. Loading a plugin already executes its code.
+            interactive = plugin_input is not None and is_interactive(plugin_input, err)
+            registry, plugins = security.build_registry(
+                settings, loaded.document, interactive=interactive, environ=os.environ
+            )
+            if announce and loaded.document.plugins and not interactive:
+                print("[PLUGIN] Disabled outside interactive foreground commands", file=err)
+        else:
+            # Keep policy, audit and secret masking active without loading plugin code.
+            registry, plugins = ToolRegistry(), ()
         audited = always_audit or loaded.stored is not None or settings.audit
         audit = security.open_store(path) if audited else None
         audit_key = security.open_argument_key(path) if audited else None
@@ -789,7 +964,7 @@ def _open_security(
                 terminal_safe(f"[AUDIT] Recording security decisions in {path} ({scope})"),
                 file=err,
             )
-    policy = security.workspace_policy(settings, loaded.document, denied=args.deny_tool)
+    policy = security.workspace_policy(settings, loaded.document)
     broker = secrets_cli.broker(settings, loaded.document)
     if announce and broker is not None:
         for row in secrets_cli.rows(loaded.document, os.environ):
@@ -805,7 +980,8 @@ def _open_security(
                     terminal_safe(f"[SECRETS] {row['plugin']}: secret {row['name']} {why}"),
                     file=err,
                 )
-    return registry, policy, audit, audit_key, broker
+    withheld = security.withheld_tools(loaded.document, registry) if tools else frozenset()
+    return registry, policy, audit, audit_key, broker, withheld
 
 
 def _open_spending(

@@ -8,6 +8,8 @@ from vanthor.observability.events import (
     EventType,
     JsonlSink,
     MemorySink,
+    Undelivered,
+    event_file_problem,
 )
 
 __all__ = [
@@ -18,4 +20,6 @@ __all__ = [
     "EventType",
     "JsonlSink",
     "MemorySink",
+    "Undelivered",
+    "event_file_problem",
 ]

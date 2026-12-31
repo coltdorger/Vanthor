@@ -24,6 +24,7 @@ from vanthor.core.messages import ToolCall
 from vanthor.gateway.mock import ScriptedMockProvider, final, tool_use
 from vanthor.memory import Scope
 from vanthor.memory.sqlite_security import read_stored_policy
+from vanthor.security.execution import ExecutionPolicy
 from vanthor.security.policy import Decision, PolicyRequest
 from vanthor.security.workspace import (
     PluginGrant,
@@ -105,7 +106,7 @@ def test_injected_text_changes_no_policy_no_tool_and_no_approval(
     stored = read_stored_policy(db, SCOPE)
     assert stored is not None
     document = security.load_policy(settings).document
-    registry, _ = security.build_registry(settings, document, environ=os.environ)
+    registry, _ = security.build_registry(settings, document, interactive=True, environ=os.environ)
     store = security.open_store(db)
     for number, injection in enumerate(INJECTIONS):
         mark = tmp_path / f"deleted-{number}.mark"
@@ -160,7 +161,7 @@ def _tool(name: str, plugin: str | None, *, approval: bool) -> Tool:
 
 def test_random_policies_never_allow_what_no_rule_grants():
     """GUARANTEED: over thousands of random policy documents, tools and
-    requests, the workspace policy allows a call only if every one of these
+    requests, the policy of a run allows a call only if every one of these
     holds, and each is something a person set: the request is for the
     policy's own user and workspace, the tool is not denied for the run, a
     built-in is on the operator's allowlist, a plugin tool's plugin is
@@ -195,12 +196,20 @@ def test_random_policies_never_allow_what_no_rule_grants():
         document = WorkspacePolicy(tools=rules, plugins=grants)
         allowlist = [name for name in builtins if rng.random() < 0.6]
         run_denied = [name for name, _ in every_tool if rng.random() < 0.15]
-        policy = WorkspacePermissionPolicy(
-            document,
+        policy = ExecutionPolicy(
+            workspace=WorkspacePermissionPolicy(
+                document,
+                user_id="local",
+                workspace_id="alpha",
+                builtin_allowlist=allowlist,
+            ),
             user_id="local",
             workspace_id="alpha",
-            builtin_allowlist=allowlist,
-            denied=run_denied,
+            agent_tools=None,
+            tools=True,
+            denied_tools=frozenset(run_denied),
+            own_tools=frozenset(),
+            person=True,
         )
         name, plugin = rng.choice(every_tool)
         tool = _tool(name, plugin, approval=rng.random() < 0.3)

@@ -167,9 +167,10 @@ Semantics:
   `BUDGET_EXHAUSTED` with the code `cost_unknown`. A limit that can't be evaluated must not behave
   like "no limit". `Settings` also refuses `VANTHOR_MAX_COST` without `VANTHOR_PRICE_TABLE` at
   startup, since that combination can only ever end that way.
-- **It can overshoot by one call.** The cost of a call is only known after it returns, exactly like
-  the token budget. Estimating before the call needs a tokenizer per provider, which is out of
-  scope.
+- **It is asked before each call** (since 2026-12-21, see Amendments). A call that could take the
+  run past the limit is not made. Until then this bullet read "It can overshoot by one call": the
+  cost of a call is only known after it returns, and estimating before the call was taken to need
+  a tokenizer per provider. An upper bound needs none.
 - `max_cost = 0` means "free models only".
 
 ### 6. Routing is a provider that wraps providers
@@ -343,3 +344,60 @@ Decisions the founder should confirm:
 - The server-reported model name is ignored for accounting rather than compared with the request
   and flagged on a mismatch. Ignoring it is simpler and can't be got wrong per adapter. The cost
   is that the name a server resolved an alias to is no longer visible in the report.
+
+### 2026-12-21: the limit is asked before a call (Phase 1, B10 part A)
+
+**What was wrong.** `max_cost` was compared with the run's cost after each model response. The
+call that crossed the limit had been made and paid for. "Over by one call" has no fixed size: one
+call of a large model with a long answer can cost more than a small limit. The review ran it: a
+limit of 5 and a day's budget of 10, a first call that cost 15, and a day that ended 5 below zero
+(`docs/devlogs/2026-12-21.md`). The handoff asks for "reserve before each paid call".
+
+**The rule now.** Before every model call, a provider retry included, the runtime computes the
+most the call can cost and compares: what the run has spent, plus that, must not be more than the
+limit. If it is, the call is not made and the run ends as `BUDGET_EXHAUSTED`.
+
+**The bound is one that already existed.** Since the slice 2 review a call that was lost in
+flight is charged its worst case (`AgentRuntime._worst_case`): every byte of the serialized
+request counts as one input token, 2,048 tokens are added for what a host puts around a request,
+the whole output limit counts as used, and the price is the highest among the models that may
+answer. B10 asks the same function before the call. So nothing new is estimated, no tokenizer is
+added, and the two uses can't disagree: a call that was allowed can't be charged more, when it
+is lost, than the room it was allowed into.
+
+**What the bound costs.** It is high on purpose, so a run stops with money left that a real call
+would not have used. At 1.00 per million input tokens and 3.00 per million output tokens, a 20 KB
+request with an output limit of 8,192 has a bound of about 0.05, where a typical call of that
+size costs under 0.01. A limit therefore needs room for one call's bound, not one call's cost. A
+limit below that makes no call at all. The alternative that keeps a run going longer, lowering
+the next call's output limit to what the money allows, was not taken: a model cut off in the
+middle of an answer produces broken tool calls, and the run spends its last money on nothing.
+
+**A model with no price is not called under a limit.** Before, it was called once, and the run
+stopped when the cost of the answer could not be computed (`cost_unknown`). What the call would
+cost is as unknown before it, so it now ends the same way without the call. The price that is
+looked up is that of the model the run asks for, which is the name every adapter answers under
+(amendment of 2026-11-25, item 3). A run with no limit is not asked anything, priced or not.
+
+**What it is not.** It is not a guarantee against a provider. "A token is at least one byte"
+holds for the tokenizers known here, and a host that reports more output than the request
+allowed has broken the request's own limit. So the comparison after each response stays, as the
+second line: it ends the run after such a call, and the overshoot is then in the record. The
+evaluation of ADR-0024 has worked this way since its decision 104. This is that rule for every
+run.
+
+**Whose limit it was.** With a spending ledger the limit is the smallest of the run's own, the
+workspace's budget per run, and what a day, a month, an agent or an engineering assignment had
+left (ADR-0018, section 10). When the first call of a run does not fit, the run has done nothing,
+and what follows depends on which of these it was. A remainder of a day, a month or an agent
+grows back, so the run ends with the code of a run the ledger did not admit (`workspace_budget`,
+`agent_budget`), and a queue hands its task back instead of counting an attempt. A limit that is
+the same for every run does not grow back: `max_cost`, an attempt. The ledger says which, in the
+reservation, from the numbers it admitted the run with and under the same lock
+(`Reservation.lowered_by`). The runtime does not work it out. What is left of an assignment's
+limit does not grow back either: ADR-0022, section 18.6.
+
+**Tests.** `tests/integration/test_budget_before_call.py` (28). The 42 existing tests that stated
+the old rule have new expectations, each listed with its old one in the devlog. None was skipped
+or deleted.
+

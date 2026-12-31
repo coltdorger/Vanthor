@@ -6,6 +6,392 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed (Phase 2, A3)
+
+- **One execution policy per run** (ADR-0033). What the workspace, the
+  agent, the run and the interface say about a tool is now one object, and
+  the strictest answer wins. Only the workspace can grant.
+- **`vanthor run --deny-tool NAME` hides the tool**, as `vanthor chat`
+  did already. The model was shown it and refused. If a model names it all
+  the same, the audit record is `tool.rejected` and no longer
+  `policy.denied`. A tool the *workspace* doesn't grant is still shown and
+  refused with the reason.
+- **In a worker, a yes is believed only if it was given beforehand**,
+  whichever approver returned it.
+
+### Fixed (Phase 2, A3)
+
+- **A hand-off got round `--deny-tool`.** In `vanthor chat --deny-tool
+  calculator` the model could hand work to an agent that has the calculator,
+  and the task ran with it after a yes that didn't mention it. `hand_off`
+  now leaves such an agent out, refuses it again after the yes, and the
+  conversation says so when it starts.
+
+### Changed (Phase 2, A2)
+
+- **One service builds a turn.** `vanthor run` and `vanthor chat` each put
+  the runtime together by hand. Both now ask `vanthor.application`, a new
+  layer between the command line and the runtime (ADR-0032), and a second
+  interface can ask it too without importing the command line. No part of a
+  turn has a default there, so one that is forgotten is an error instead of
+  a missing stop check. What the commands do is unchanged: the recordings
+  of A1 match without being written again. The old wiring stays behind one
+  constant until A6. New for a later interface: a turn can name the session
+  revision it last saw, and is refused as `session_conflict` before the
+  model is asked if the session has changed since.
+
+### Added (Phase 2, A1)
+
+- **Recordings of what a turn does.** 38 cases of `vanthor run` and
+  `vanthor chat`, recorded from the real command and compared on every test
+  run, and the same cases through the runtime in memory. No behavior
+  changed. Phase 2 moves code out of the command line, and these say
+  whether a move changed anything.
+
+### Fixed (Phase 1 review, small findings)
+
+- **R8. A Forge writer that lost its turn is told so.** A write whose batch
+  was reconciled between its two transactions wrote nothing and was told
+  "partial or uncertain write batch, inspect the checkout". It is now told
+  that nothing was written and that the write was superseded.
+- **R9. The assistant is told only of the tools a turn offers.** With
+  `--no-tools`, `--deny-tool`, or nobody on `hand_off`'s list, the
+  instructions still explained `remember` and `hand_off`. A model told it
+  can remember, where it cannot, says so to the person and nothing is
+  stored. The instructions are now built from the turn's tools, and say in
+  one sentence what is not available. With both tools they are word for
+  word what they were.
+- **R10. A Forge write is one file.** The store could still publish a
+  batch of several files, a path left from the coder import that was
+  removed. It had no caller, and it wrote the first file before it looked
+  at the second. The path is removed. A batch of several files that an
+  older version left in a database is still reconciled.
+- **S7. Measured and kept: the write lock is held while a Forge file is
+  written.** No behavior changed. The hold is 5 ms for a file of the
+  largest size against a busy timeout of 5 seconds, and it is what keeps a
+  reconcile from judging a file that is half written. A test now holds
+  that behavior and its price, and ADR-0029 has the numbers. Found on the
+  way: `audit export` holds the same lock for about a second per 100,000
+  records.
+- **A credential in a Forge requirement is refused before it is stored.**
+  `forge assign create` now refuses a title or a requirement that contains
+  a credential this machine knows, as `agents enqueue` refuses an
+  objective. Until now the text was stored, printed by `assign show`,
+  approved, and refused only when the worker took the stage's task.
+- **No new agent names the Claude Code CLI.** `agents create` and
+  `agents update` refuse `--provider claude_code` where it is typed. They
+  used to store it and print the agent like any other, and every task of
+  that agent then failed. An agent that has the word from before is still
+  shown, and `agents update NAME --provider ...` gives it a model.
+- **A task is not run without a tool its agent was given, whatever the
+  reason the tool is gone.** A task whose agent names a tool that is no
+  tool of the workspace any more (its plugin was disabled or removed)
+  fails with `tool_unavailable` before a model is asked, and is not tried
+  again by itself. It used to run without the tool, with one line on the
+  worker's error stream, and end as completed. A tool the policy does not
+  grant is a different case and unchanged: its calls are refused in the
+  run.
+
+### Changed (Phase 1, B10 part B): a tool call that ended without an answer is not repeated without a person
+
+- **In a run, the same tool is not run again on the model's word.** After a
+  call of a tool that changes something timed out or failed unexpectedly, a
+  later call of that tool needs a yes typed at a terminal. An approval
+  given beforehand does not count. In a background run the call is refused
+  with `effect_unknown`. It used to run, and a tool that sends something
+  could deliver twice.
+- **A task is not tried again by itself after such a call.** With attempts
+  left, a task whose run failed after an unanswered call, or whose worker
+  died inside one, is `failed (effect_unknown)`. **This changes behavior:**
+  such tasks used to go back in the queue.
+- **`vanthor agents retry` asks.** It refuses a task with such calls until
+  it is given `--effects-reviewed`, which lists them and asks at a
+  terminal. There is no `--yes` for it. `vanthor agents task` shows the
+  calls, and its JSON has `effects_unknown`.
+- **A later run of the task is told** what earlier runs left without an
+  answer, in a note the harness adds to the objective.
+- A tool can declare `repeat_safe`. Forge's `repo_write` does. A plugin's
+  declaration is ignored.
+- Migration 27 adds the table `agent_task_effects`. A version 26 database
+  is still read. [ADR-0031](docs/decisions/0031-effects-with-an-unknown-outcome.md).
+
+### Changed (Phase 1, B10 part A): a cost limit is asked before a model call
+
+- **A model call that could pass a cost limit is not made.** `max_cost`, a
+  workspace's budgets, an agent's budget and an engineering assignment's
+  cost limit were looked at after each model call, so each could be passed
+  by the call that reached it. Before each call the runtime now computes
+  the most it can cost (the request's size and the whole output limit, at
+  the dearest price among the models that may answer) and does not make a
+  call that does not fit. **This changes behavior:** a run stops earlier,
+  with money left; a limit below one call's upper bound makes no call; a
+  model with no price is not called under a limit (it used to be called
+  once).
+- **A task at the end of a budget waits.** A background task whose first
+  model call does not fit what the day's or the agent's budget has left is
+  handed back, as a task the budget did not admit. It used to make the
+  call, pass the budget and fail.
+- **An assignment fails for its cost limit without passing it.** The run
+  that is stopped ends with `forge_cost_limit`, and `forge assign show`
+  says the rule where "REACHED" would not be true.
+- ADR-0012, ADR-0018, ADR-0020 and ADR-0022 are amended. 42 existing tests
+  stated the old rule and have new expectations, listed in
+  `docs/devlogs/2026-12-21.md`.
+
+### Fixed (Phase 1, B12)
+
+- **Cancellation tests observe readiness.** The test that stops a run in
+  another process waited one second and assumed the run had started. On a
+  slow start it failed on a correct program. It now reads the run's events
+  file, and is repeated with an interpreter that starts 2.5 seconds late.
+  Four in-process tests and two of B11's tests wait for an event in place
+  of a pause. Tests only: no behavior changed.
+- **One capability matrix.** `docs/development/capability-matrix.md` says
+  what is shipped, with dated evidence and the owner of each gap, and a
+  test fails when a command has no row or a linked file is gone. README,
+  ARCHITECTURE (section 13) and SECURITY no longer say that Bedrock,
+  summaries, audit export, per-agent budgets and retention are missing, or
+  that search statistics are shared between scopes.
+
+### Fixed (Phase 1, B11)
+
+- **A file write no longer begins after its caller was told the call is
+  over.** The work of Forge's `repo_write` runs in a thread. When the
+  tool's timeout passed or the run was stopped while the write waited for
+  the database, the model was told "tool timed out" and the file was
+  written afterwards. `repo_write` is now a coroutine: a timeout or a stop
+  cancels it, its thread is told, and the thread asks under the store's
+  write lock before a byte changes. A write that had not begun is refused
+  with the new reason `abandoned` and leaves no intent. A write that had
+  begun is finished and recorded. What a tool is handed (`ToolContext`) is
+  unchanged, and Forge's tools module still starts nothing itself: the
+  new `off_loop()` of the registry module is handed to it.
+- **A `tool_timeout` no longer reads as "nothing happened".** Its message
+  now says that a change the tool had already begun may still be
+  completed, and to look before asking again.
+- A stop between two files already kept the second from being written. A
+  test pins it now.
+- The other half of B11, the import of several files after a coding
+  process had ended, no longer exists: that code was removed with the
+  Claude Code bridge (R7).
+
+### Fixed (Phase 1, B09)
+
+- **Forgetting a conversation deletes what was shown, in one write.**
+  `vanthor memory forget --session NAME` asked about a number of messages
+  and then deleted whatever the conversation held by the time of the
+  answer, in two separate writes: a turn that arrived in between was
+  deleted unseen, and an interruption between the writes left the turns
+  with their memory gone and an audit record that said "forgotten". Now
+  the turns, the summaries, recalled pieces, embeddings, hand-off records
+  and the audit record are one transaction, and it is bound to the
+  revision of the conversation that the command read. If the conversation
+  changed since, nothing is deleted, the command says what changed and
+  exits with 1, and running it again asks about the current state. This
+  holds with `--yes` too. The audit record now also carries the number of
+  messages. `SQLiteAssistantStore.forget_session` takes the revision as a
+  required argument.
+
+### Fixed (Phase 1, B08)
+
+- **Events that were not delivered are reported.** `--events-file` pointed
+  at a directory used to lose every event of a run without a word, with
+  exit code 0. A path below a file ended `vanthor run` in a traceback.
+  Now `vanthor run`, `agents run-due` and `agents work` refuse an events
+  file they can't open for appending before anything starts (exit code 2).
+  Events lost during a run are counted per sink: `vanthor run` warns on
+  standard error and lists them under `events_undelivered` in `--json`,
+  and its exit code stays the run's. The worker reports a problem (exit
+  code 1) and an `events_undelivered` count per task. No result changes
+  and nothing is run again.
+
+### Fixed (Phase 1, B07)
+
+- The plugin host's platform branches type-check for Windows.
+  `mypy --platform win32` reported 12 errors (7 in the plugin host, 5 in
+  the since removed coder bridge) because the code probed for POSIX
+  functions with `hasattr`, which a type checker cannot follow. It asks
+  `sys.platform` now. Behavior is the same on Linux, macOS and Windows.
+  CI type-checks for Windows in the Linux job and natively in the Windows
+  job, so this cannot come back unseen (review finding R6).
+
+### Removed (Phase 1 review)
+
+- **R7. The Claude Code coder bridge.** ADR-0030 had switched it off. The
+  code that copied a checkout and started the Claude Code CLI
+  (`forge/coder_process.py`), the function that called it, the count of its
+  runs per day, the line of `vanthor status` about them and its tests are
+  deleted, so the restriction no longer depends on one guard staying in
+  place. `subprocess` is allowed in one file again (the plugin host).
+  `VANTHOR_CLAUDE_CODE_PATH` is no longer a setting: it is ignored if set.
+  An agent stored with `--provider claude_code` is still read and shown,
+  and every task of it is refused (`forge_coder_process_off` for a coder's
+  stage, `forge_coder_process_only` otherwise) without asking a model. See
+  the second amendment in
+  [ADR-0030](docs/decisions/0030-process-isolation.md).
+
+### Fixed (Phase 1 review, workers)
+
+- **R3.** A worker no longer runs a task whose agent names a tool of an
+  enabled plugin. Workers load no plugin (ADR-0030), and such a task used
+  to end as `completed` without the tool and without a word. It now fails
+  with `tool_unavailable`, asks no model, and is not retried by itself.
+  Run the work in the foreground, or take the tool from the agent. See the
+  amendment in [ADR-0030](docs/decisions/0030-process-isolation.md).
+
+### Fixed (Phase 1 review, recovery)
+
+- **R2.** Recovery of an interrupted Forge write no longer needs the
+  sandbox mark, so a mark cleared while a batch was pending does not leave
+  an assignment that can be neither recovered nor cancelled. New:
+  `vanthor forge changes ID --abandon` ends a batch that recovery can't
+  resolve, after a yes at a terminal. It fails the assignment, records
+  `forge.batch.abandoned`, and reads and changes no file.
+- **R4.** `forge changes ID --reconcile` (and `--abandon`) now need the
+  `decide` permission, like `forge assign cancel`. The plain listing still
+  needs `read`. A batch that recovery resolves leaves a
+  `forge.batch.reconciled` record with the account that ran it.
+  See the amendment in [ADR-0029](docs/decisions/0029-forge-write-recovery.md).
+
+### Fixed (Phase 1 review)
+
+- **R1.** The agent revision of a Forge stage is now checked by Forge when
+  the stage's run is prepared, and no longer by the task queue. A stage
+  whose agent changed after queueing (or that was queued before schema 25)
+  is refused with `forge_agents_changed`: a planning or working assignment
+  fails with a recorded reason, and a review ends without a verdict. Nothing
+  stays queued, so `agents run-due` no longer reports the same blocked task
+  on every round. `agents retry` accepts such a task again and the run
+  refuses it. See the amendment in
+  [ADR-0027](docs/decisions/0027-forge-stage-revisions.md).
+- **R12.** `forge push` compares the four-eyes rule before it looks at an
+  interrupted write, so an account the rule turns away is told only that.
+
+### Security (Phase 1, B06)
+
+- Workers omit all plugin code. Trusted plugins require an interactive foreground
+  terminal for `tools`, `run` and `chat`. The Claude Code bridge refuses launches
+  pending independently verified OS confinement. See
+  [ADR-0030](docs/decisions/0030-process-isolation.md).
+
+### Fixed (Phase 1, B05)
+
+- Forge records the entire write batch before changing the checkout. A
+  retry checks the files before dispatch. Use `vanthor forge changes ID`
+  to inspect a partial batch and `vanthor forge changes ID --reconcile`
+  to repair matching database records without editing the checkout.
+  See [ADR-0029](docs/decisions/0029-forge-write-recovery.md).
+
+### Security (Phase 1, B04)
+
+- Reject prompts containing known credentials before dispatch. Mask saved
+  replies, structured messages, session reads and memory exports. Retained
+  JSONL `model.delta` events now omit `data.text`. Consumers can read the
+  cleaned answer from the completion event. See [ADR-0028](docs/decisions/0028-credential-handling.md).
+
+### Fixed (Phase 1, B03)
+
+- Chat's `--no-tools` disables all model tools and skips plugin loading.
+  `--no-memory` withholds optional context, including status and hand-off
+  reports. Pending reports remain available when memory is enabled again.
+  The dispatch evaluation rejects `--no-tools` except when listing cases.
+
+### Fixed (Phase 1, B02)
+
+- Forge records the agent revision on each queued stage. A changed or missing
+  revision stops the stage from running (see "Phase 1 review" above for where
+  the check is made). Stop workers before upgrading to schema
+  25. Older queued stages need [fresh approval](docs/runbooks/forge-with-claude-code.md#fresh-approval-for-a-blocked-stage).
+
+### Fixed (Phase 1, B01)
+
+- Ollama's output limit now takes precedence over tool calls in both whole and
+  streamed replies. A truncated response retains reported usage and ends as
+  `output_truncated` before tool dispatch. Unknown Ollama stop reasons and
+  normalized end-of-turn replies carrying calls fail as `invalid_model_response`.
+
+### Added (v0.8 slice 8: workspaces as tenants, ADR-0024 section 9 and 9.5)
+
+**A role is a recorded rule for honest use, not a security boundary.** Whoever can read
+the database file can read everything in it. A role decides which person may type which
+command, and puts that on the record.
+
+- **`vanthor members add ACCOUNT --role ROLE | remove ACCOUNT | list`**: a members list
+  per workspace, by operating-system account, with one of four roles (owner, operator,
+  requester, auditor). Each change is asked and audited. The first account on a list
+  must be an owner, and the last owner can't be removed or given another role.
+- **A workspace without a members list behaves exactly as before.** Nothing is checked
+  and nothing new is recorded.
+- **One role check** for every command, before it starts. A command the table does not
+  know needs an owner. A refusal names the roles the command is for and is an audit
+  record (`role.refused`: the command's name, never its arguments).
+- **`actor_role`** in every audit record a listed person causes: the role they acted in.
+- **`vanthor members four-eyes on|off`** (off by default). With it on, the account that
+  created an assignment or queued a task does not approve its own: the assignment, the
+  plan, the push, a fix round, and a knowledge proposal. Compared in the store, in the
+  write that approves.
+- **`vanthor audit export --to FILE [--since] [--until]`**: the audit log as JSON Lines
+  with a manifest beside it (`FILE.manifest.json`: counts, first and last hash, the
+  file's SHA-256). The export is itself a record. Owner and auditor.
+- **`vanthor audit verify FILE`**: checks an exported file's hash chain and its manifest
+  with no database, on any machine. It says what it can't know: whether records before
+  the first or after the last are missing.
+- **`vanthor audit retention [--days N | --clear]`**: how long the workspace says it
+  keeps audit records. **Stated and reported, never enforced**: no command deletes an
+  audit record, and `vanthor status` says how old the oldest one is.
+- **`vanthor report TASK | --assignment ID --to FILE [--with-answers]`**: one Markdown
+  file about a task or an assignment, written by the harness from stored rows and audit
+  records. No model writes a word of it. A requester gets one only for what they asked
+  for.
+- `vanthor status` says that a workspace has a members list, and
+  `--all-workspaces` shows a listed workspace only to an account that reads there.
+- **Migration 24**: `workspace_members`, `workspace_rules`, and one column,
+  `agent_tasks.queued_by`. A version 23 database is read as it is by every command that
+  only looks.
+- `docs/development/tenants.md` documents all of it.
+
+**Nothing is deleted** by this slice except a row of the members list on
+`members remove`. No new setting, no dependency, nothing that listens.
+
+### Changed (v0.8 slice 8, after an independent review: ADR-0024 section 9.6, decisions 123 to 137)
+
+- **`vanthor chat`, `vanthor run --session ID` and `vanthor run --resume` need an
+  owner** in a workspace with a members list. A requester could read and write the
+  assistant's memory through the conversation and continue another account's session:
+  a session records no account. A requester's `vanthor run "..."` still starts a new
+  one.
+- **A four-eyes refusal of a knowledge proposal is an audit record**
+  (`knowledge.proposal_refused`, reason `four_eyes`), written after the refused write
+  was undone, as `forge.refused` is.
+- **`vanthor audit verify FILE` is stricter**: a line with a key an export does not
+  have, or with a key twice (at any depth), is refused. A file with a header and no
+  record fails (`EMPTY`). A leading UTF-8 byte order mark is read past and named. The
+  output says that the header's dates are under no hash, and the manifest check
+  compares them.
+- **`vanthor stop --clear` is refused from another workspace** when the brake was set
+  in a workspace that has a members list: the stop file now records who set it and
+  where. A brake of a workspace without a list, and a stop file made by hand, are
+  released as before.
+- **`members four-eyes on` and `audit retention --days | --clear` ask first** (`--yes`
+  where there is no terminal), like every other change to a list or a rule. *Scripts
+  that call them need `--yes` now.*
+- **A database written by a newer VANTHOR is refused by the role check**, as the
+  documentation already said. `vanthor stop` still works.
+- **`role.refused` is recorded once for an account and a command in a UTC hour.** A
+  timer whose account is not on the list no longer adds a record a minute.
+- `audit export --since/--until` take `YYYY-MM-DD` or a full time with a `T`, and
+  nothing else: `20261211` was read as midnight and is now refused.
+- An export whose `audit.exported` record can't be written is removed again, with its
+  manifest.
+- An account on a members list may be `name@domain`, as a machine joined to a directory
+  reports it. Names are compared in Unicode form NFC, and `ß` counts as `ss`.
+- Documented: the two paths where one person still passes the four-eyes rule (a
+  schedule or trigger, and the creator of a Forge assignment for proposals from it), the
+  two records that carry no `actor_role`, that the timer's account must be owner or
+  operator, and two known limits (a locked database refuses after 5 seconds also in a
+  workspace without a list; paths are compared exactly on a file system that ignores
+  case).
+
 ### Added (the Amazon Bedrock provider, ADR-0023, PR #98, merged into v0.8)
 
 - **`--provider bedrock`**: Amazon Bedrock's Converse API with a Bedrock API key
@@ -19,6 +405,123 @@ All notable changes to VANTHOR are documented here. The format follows
   Its key is removed from everything a run stores. `VANTHOR_MAX_OUTPUT_TOKENS` is one
   setting, as ADR-0023 and ADR-0024 (decision 42) both defined it.
 - The message for a provider name that is none now lists `bedrock` too.
+### Security (the Claude Code coder: fixes after the independent review, ADR-0026 B.6)
+
+- **A tripwire on the real checkout (M1).** Before the CLI starts, every file of the
+  checkout (by SHA-256) and what git runs or is configured by (`.git/config`, `HEAD`,
+  `hooks/`, `info/`) is recorded. After it ended, and before VANTHOR writes anything, it
+  is compared, with the run's own directory beside the copy. Any difference: nothing is
+  taken, the task fails for good, `forge.coder_process.ended` says `outside_write` with
+  a new count `outside`. **Not a confinement**: a read outside the copy and a write
+  anywhere else on the machine are still seen by nothing. ADR-0026, B.6.1, says so in
+  plain words, and B.6.2 proposes an operating-system boundary that is not built.
+- **Windows: nothing runnable in the CLI's directory (M2).** `.exe .com .dll .msi .scr
+  .lnk` at any depth and `.bat .cmd .ps1 .vbs .js` at the root of the copy are never
+  copied and never taken back.
+- **Windows: no start without a job object (M3).** The job is made before the process.
+  None, or a process that can't be put into it: `ended: no_job`, nothing taken.
+- **The init check reads more (L1)**: the copy as the only directory, no skill, no
+  command, only built-in plugins, telemetry off. Recorded again from Claude Code 2.1.345.
+- **The copy is below a private directory beside the data directory (L2)**, mode 0700,
+  not in the machine's temporary directory, and nothing starts below a `CLAUDE.md`,
+  `AGENTS.md` or `.mcp.json`.
+- **The daily limit is per user, over all workspaces (L3).**
+- **The program is resolved once (L4)** and started by its real path, and not if the
+  file changed since `prepare` (`program_changed`).
+- **Token counts from the CLI are cut to 0..10^9, and the `ended` record is written
+  whatever else fails (L5).**
+- **Changed: the output cap (L6)** is 8 MiB for one line and 256 MiB in all, was 4 MiB
+  in all. With `--verbose` every file the CLI reads is printed, and an ordinary run on
+  a larger repository would have burned one of the six runs. Nothing of it is kept.
+- **`DISABLE_TELEMETRY=1` is set for the child (L7)**, and SECURITY.md says that the CLI
+  writes into the real `~/.claude`.
+- **The runbook's check C1** has a second part the founder runs once, signed in: the
+  CLI is asked to read and to write outside its directory, and both must be refused.
+
+### Added (Forge: Claude Code as the coder, ADR-0026, a sandbox experiment)
+
+- **The founder's decision of 2026-12-11** ("this claude code sub can be the forge"): the
+  coder's stage of a Forge assignment on the **sandbox repository** can be run by the
+  Claude Code CLI, signed in to his own subscription. Off unless a person sets the new
+  setting `VANTHOR_CLAUDE_CODE_PATH`, has `VANTHOR_FORGE_RUNS` on and creates an agent
+  with the provider word `claude_code` and a named model. `claude_code` is not a model
+  provider: `vanthor run --provider claude_code` and every task that is not a coder's
+  stage are refused.
+- **`src/vanthor/forge/coder_process.py`, the second recorded `subprocess` exception**
+  (AGENTS.md §2). One `Popen`, an argument list, no shell, the prompt on stdin:
+  `-p --restricted --safe-mode --tools Read,Edit,Write,Glob,Grep --permission-mode
+  acceptEdits --permission-prompts none --strict-mcp-config --disable-slash-commands
+  --no-chrome --no-session-persistence --max-turns 40 --output-format stream-json
+  --verbose --model NAME`. Flags checked against Claude Code 2.1.340 and 2.1.345, the
+  tested range; another version is ended before its first model call.
+- **A copy, a scrubbed environment, a checked start.** The CLI works in a temporary copy
+  of what the coder may read (no `.git`, `CLAUDE.md`, `AGENTS.md`, `.claude`,
+  `.mcp.json`; at most 2,000 files and 20 MB). It gets no `VANTHOR_*` variable, no key,
+  token, AWS or GitHub variable. Its `system/init` event must report exactly the five
+  tools, no MCP server, `acceptEdits` and no API key, or the process is ended. 15 minutes
+  and 4 MB of output at most, the process tree ended (a job object on Windows).
+- **Its edits become a change set only through `record_write`**, with Forge's path rules
+  and bounds. One refused path (outside the writable patterns, protected, a link, `.git`,
+  not UTF-8, a file it was never shown) means nothing is kept. Deletions are ignored.
+- **At most 6 runs per UTC day**, counted under the write lock (per user since the
+  review fixes below). Audit
+  records `forge.coder_process.started` and `forge.coder_process.ended` (no path, no
+  prompt, no output). `vanthor status` shows the day's count, and the usage ledger has
+  the run under `claude_code` with its tokens and a cost of 0: the price table must name
+  `claude_code/MODEL` with a price of exactly 0, written by a person.
+- **The gates are unchanged**, and gate 1's sheet names the CLI, the model, the consumer
+  subscription and the daily limit.
+- **Not verified:** anything after the CLI's first model call (the development container
+  is not signed in, and the tests use a fake `claude`), and all of it on Windows. See
+  ADR-0026, "As built", and the runbook's new section "Claude Code as the coder".
+
+### Removed
+
+- **ADR-0015's experimental CLI bridge** (`experimental/`, `tests/experimental/`, its
+  containment test and its entries in `pyproject.toml`), as its exit criteria and
+  ADR-0026's decision 14 say. It is in git history.
+
+### Changed
+
+- **The bridge's ADR is ADR-0026.** It was written as ADR-0025 on 2026-12-09; `main` gave
+  that number to the v0.9 plan the same day. Every reference to the bridge or to
+  "decision 13" (the gates need a terminal) now says ADR-0026.
+
+### Security (Forge: a gate needs a person at a terminal)
+
+- **`forge assign approve`, `forge plan approve`, `forge push` and `forge fix` take no
+  `--yes` any more**, and neither does `forge repo sandbox NAME` when it sets the mark
+  (ADR-0026, decision 13: built as recommended, revertible; the founder has not
+  objected and has not yet answered in words). Each took `--yes`, the four gates
+  together with a `--sha256` that the matching `show` prints, so an agent with a shell
+  beside VANTHOR (Claude Code driving it, for one) could pass a gate in one line, and
+  the audit log said `confirmation=preapproved` afterwards. Now each refuses the flag
+  before it looks at anything (`this gate needs a person at a terminal`, exit code 2)
+  and asks through `confirm_in_person` in `cli/approval.py`, which has no way to be
+  handed a yes and asks only where stdin and stderr are both a terminal. Their audit
+  records can only say `confirmation=interactive`.
+- **Why the sandbox mark as well**: it is the consent to a repository's text being
+  sent to a hosted model provider, it took a bare `--yes` with no hash, and marking
+  again after a `--clear` (the emergency stop) lets an assignment that was approved
+  while marked go on with no other question.
+- **`--sha256` stays at the four gates, as a pin**: it never answered the question,
+  it only refuses when the text is not the one with that hash.
+- **Breaking, for scripts**: a script that passed a Forge gate with `--yes --sha256`
+  now gets exit code 2. There is no replacement, on purpose.
+- **Known limit, stated in ADR-0026 section 13.4 and SECURITY.md**: a terminal is not
+  a person. A program that makes a pseudo-terminal (`script`, `expect`, a pty) and
+  types the `y` passes, and is recorded as `interactive`. What is closed is the flag,
+  not a deliberate fake.
+- **Not changed**: every other command with `--yes` (budgets, policy rules, agents,
+  schedules, triggers, plugins, secrets, registrations, the GitHub link, knowledge
+  proposals, `chat allow`, `memory forget`, `agents prune`). ADR-0026 section 13.5
+  lists each with what it grants and a recommendation.
+- Tests: the gate tests answer on a terminal instead of passing `--yes` (two streams
+  that say they are terminals, and in `tests/security/test_forge_gate.py` the real
+  CLI on a real pseudo-terminal where the platform has one). No assertion was
+  loosened: `preapproved` became `interactive` for a gate, and "`--yes` needs
+  `--sha256`" became "`--yes` is refused, with or without the hash, with or without
+  a terminal". Three new tests hold the shape from the source.
 
 ### Added (v0.8 slice 4: the assistant, with simulated dispatch)
 
@@ -143,8 +646,8 @@ model was used: every test runs on the mock or a scripted provider.**
   passes `--yes`, that what Claude Code may run decides nothing, and that its window
   gets neither `VANTHOR_FORGE_RUNS` nor a key. Not run on Windows, with a real model or
   against the real GitHub.
-- **ADR-0025: a Claude Code coder bridge for Forge**
-  (`docs/decisions/0025-claude-code-coder-bridge.md`). **Proposed, founder to read:
+- **ADR-0026: a Claude Code coder bridge for Forge**
+  (`docs/decisions/0026-claude-code-coder-bridge.md`). **Proposed, founder to read:
   nothing is built.** A design for Forge to start the Claude Code CLI, signed in to the
   founder's subscription, as the coder of one stage on an approved sandbox assignment:
   a second named process exception in one file, the exact headless command line

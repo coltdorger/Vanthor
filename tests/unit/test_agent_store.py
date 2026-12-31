@@ -1007,6 +1007,8 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
     sessions = SQLiteSessionStore(db)
     connection = sqlite3.connect(db)
     for table in (
+        # Migration 27 (ADR-0031): the recorded tool calls of a task.
+        "agent_task_effects",
         "agent_run_events",
         "agent_triggers",
         "agent_schedules",
@@ -1026,6 +1028,7 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
         "forge_repos",
         # And migration 16 (ADR-0022, slice 2): the change set of an assignment.
         "forge_changes",
+        "forge_write_intents",
         # And migration 17 (ADR-0022, slice 3): the stages of an assignment.
         "forge_stages",
         # And migration 18 (ADR-0022, slice 4): the review of an assignment.
@@ -1048,6 +1051,10 @@ def test_an_older_database_is_migrated_and_keeps_its_data(db):
         "assistant_targets",
         "assistant_handoffs",
         "workspace_marks",
+        # And migration 24 (ADR-0024, slice 8): the members list and the
+        # workspace's rules. (Its column of `agent_tasks` goes with the table.)
+        "workspace_members",
+        "workspace_rules",
     ):
         connection.execute(f"DROP TABLE {table}")
     # And migration 10's column on the ledger, so that this is a version 6

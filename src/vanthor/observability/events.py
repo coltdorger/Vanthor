@@ -8,7 +8,10 @@ runtime never prints.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
+import os
 import sys
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -70,26 +73,71 @@ class EventSink(Protocol):
     def handle(self, event: Event) -> None: ...
 
 
+class Undelivered(BaseModel):
+    """What one sink did not get: how many events, and why the first failed.
+
+    ``error`` is the exception's class and, for an error of the operating
+    system, its own short text ("IsADirectoryError: Is a directory"). Never
+    the exception's whole message: for anything else that message is
+    arbitrary text, and it may repeat what an event held.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    sink: str
+    events: int = Field(ge=1)
+    error: str
+
+
+def described(exc: BaseException) -> str:
+    """An exception as it is reported for a sink: see :class:`Undelivered`."""
+    name = type(exc).__name__
+    text = exc.strerror if isinstance(exc, OSError) else None
+    return f"{name}: {text}" if text else name
+
+
 class EventBus:
     """Fan events out to sinks.
 
-    A failing sink must never break an execution, so sink errors are swallowed
-    and counted.
+    A failing sink must never break an execution, so sink errors are
+    swallowed. They are not forgotten: each is counted for its sink, with
+    the reason of the first, and :meth:`undelivered` says so afterwards.
+    Whoever built the bus reports it (Phase 1, B08: a file that could not
+    be written used to lose a whole run's events without a word).
+
+    A sink that failed is still handed the next event. A full disk that has
+    room again takes events again, and the count says how many are missing
+    in between.
     """
 
     def __init__(self, sinks: Iterable[EventSink] = ()) -> None:
-        self._sinks = list(sinks)
+        self._sinks: list[tuple[str, EventSink]] = []
+        self._lost: dict[str, tuple[int, str]] = {}
         self.sink_errors = 0
+        for sink in sinks:
+            self.add(sink)
 
-    def add(self, sink: EventSink) -> None:
-        self._sinks.append(sink)
+    def add(self, sink: EventSink, *, name: str | None = None) -> None:
+        """Add a sink. ``name`` is what it is called when it loses an event
+        (the name of its class if none is given)."""
+        self._sinks.append((name or type(sink).__name__, sink))
 
     def publish(self, event: Event) -> None:
-        for sink in self._sinks:
+        for name, sink in self._sinks:
             try:
                 sink.handle(event)
-            except Exception:
+            except Exception as exc:
                 self.sink_errors += 1
+                count, first = self._lost.get(name, (0, described(exc)))
+                self._lost[name] = (count + 1, first)
+
+    def undelivered(self) -> tuple[Undelivered, ...]:
+        """The sinks that did not get every event, in the order they first
+        failed. Empty when every sink got everything."""
+        return tuple(
+            Undelivered(sink=name, events=count, error=error)
+            for name, (count, error) in self._lost.items()
+        )
 
 
 class MemorySink:
@@ -105,12 +153,54 @@ class MemorySink:
         return [e.type for e in self.events]
 
 
+def event_file_problem(path: Path) -> str | None:
+    """Why events can't be appended to ``path``, or None when nothing is
+    known to be in the way.
+
+    A command asks this **before it starts anything**, so that a path that
+    is a directory, or below a file, or not this account's to write, is a
+    usage error and not a run whose record is missing (Phase 1, B08).
+
+    It leaves nothing behind. A file that is there is opened for appending
+    and closed, which changes nothing in it. A file that is not there is
+    not created: the place it would be made in is looked at instead (the
+    nearest directory that exists must be a directory this account may
+    write). A run that is then refused for another reason leaves no empty
+    events file, and one that names a secret leaves no file at all.
+
+    So this is a check, not a promise. A place that looks writable and is
+    not (a full disk, a rule the operating system does not tell
+    ``os.access``) fails at the first event, where the bus counts it.
+    """
+    try:
+        if path.exists():
+            with path.open("a", encoding="utf-8"):
+                pass
+            return None
+        place = path.parent
+        while not place.exists() and place != place.parent:
+            place = place.parent
+        if not place.is_dir():
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR))
+        if not os.access(place, os.W_OK | os.X_OK):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+    except OSError as exc:
+        return described(exc)
+    return None
+
+
 class JsonlSink:
-    """Appends one JSON object per event to a file (machine-readable audit log)."""
+    """Appends one JSON object per event to a file (machine-readable audit log).
+
+    Building one never raises. A file that can't be written fails in
+    :meth:`handle`, where the bus counts it: ask :func:`event_file_problem`
+    first to refuse such a path before a run.
+    """
 
     def __init__(self, path: Path) -> None:
         self._path = path
-        path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            path.parent.mkdir(parents=True, exist_ok=True)
 
     def handle(self, event: Event) -> None:
         with self._path.open("a", encoding="utf-8") as fh:

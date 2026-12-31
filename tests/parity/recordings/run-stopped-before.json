@@ -1,0 +1,106 @@
+{
+ "case": "run-stopped-before",
+ "about": "the stop file is there before the command starts",
+ "behavior": {"turns": [], "stored": {"scopes": [], "messages": [], "audit": [], "usage": [], "facts": []}},
+ "interface": {
+  "arguments": ["run", "Calculate 25 multiplied by 17", "--json", "--save"],
+  "typed": [],
+  "exit_code": 1,
+  "stdout": [],
+  "stderr": ["error: not started: the stop file <directory>/STOP exists (remove it, or run `vanthor stop --clear`, to go on)"],
+  "audit_chain_ok": null,
+  "rows": {},
+  "files": ["STOP", "prices.json", "vanthor.db.audit-key"]
+ },
+ "refused_before_the_runtime": "the command looks for the stop file before it opens anything",
+ "in_memory": {
+  "turns": [
+   {
+    "outcome": {
+     "execution_id": "<exe 1>",
+     "user_id": "local",
+     "workspace_id": "personal",
+     "agent_id": "default",
+     "session_id": "<ses 1>",
+     "provider": "mock",
+     "model": "mock-arithmetic-1",
+     "available_tools": ["calculator"],
+     "limits": {"max_iterations": 8, "max_tool_calls": 16, "timeout_seconds": 60.0, "max_total_tokens": null, "max_provider_retries": 1, "max_cost": null},
+     "state": "cancelled",
+     "result": null,
+     "error_code": "stopped",
+     "error_message": "the stop file <directory>/STOP exists (remove it, or run `vanthor stop --clear`, to go on)",
+     "cancelled_by": "stop_file",
+     "iterations": 0,
+     "tool_calls": 0,
+     "resumed_messages": 0,
+     "session_saved": false,
+     "messages_left_out": 0,
+     "knowledge": [],
+     "usage": {"model_calls": 0, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "by_model": []},
+     "cost": {"currency": "USD", "total": "0", "known_subtotal": "0", "by_model": []},
+     "calculator": "allow: tool 'calculator' is granted by policy"
+    },
+    "requests": [],
+    "tools_run": [],
+    "events": [
+     {
+      "type": "execution.created",
+      "execution_id": "<exe 1>",
+      "sequence": 0,
+      "data": {
+       "session_id": "<ses 1>",
+       "agent_id": "default",
+       "objective": "Calculate 25 multiplied by 17",
+       "tools": ["calculator"],
+       "limits": {"max_iterations": 8, "max_tool_calls": 16, "timeout_seconds": 60.0, "max_total_tokens": null, "max_provider_retries": 1, "max_cost": null}
+      }
+     },
+     {"type": "execution.state_changed", "execution_id": "<exe 1>", "sequence": 1, "data": {"from": "created", "to": "running"}},
+     {
+      "type": "limit.reached",
+      "execution_id": "<exe 1>",
+      "sequence": 2,
+      "data": {"limit": "stop", "detail": "the stop file <directory>/STOP exists (remove it, or run `vanthor stop --clear`, to go on)"}
+     },
+     {"type": "execution.state_changed", "execution_id": "<exe 1>", "sequence": 3, "data": {"from": "running", "to": "cancelled"}},
+     {
+      "type": "usage.reported",
+      "execution_id": "<exe 1>",
+      "sequence": 4,
+      "data": {
+       "model_calls": 0,
+       "input_tokens": 0,
+       "output_tokens": 0,
+       "total_tokens": 0,
+       "by_model": [],
+       "cost": {"currency": "USD", "total": "0", "known_subtotal": "0", "by_model": []}
+      }
+     },
+     {
+      "type": "execution.failed",
+      "execution_id": "<exe 1>",
+      "sequence": 5,
+      "data": {
+       "state": "cancelled",
+       "code": "stopped",
+       "message": "the stop file <directory>/STOP exists (remove it, or run `vanthor stop --clear`, to go on)",
+       "iterations": 0,
+       "tool_calls": 0,
+       "model_calls": 0,
+       "input_tokens": 0,
+       "output_tokens": 0
+      }
+     }
+    ]
+   }
+  ],
+  "stored": {
+   "scopes": [["local", "personal"]],
+   "messages": [],
+   "audit": [{"sequence": 1, "type": "run.cancelled", "actor": "runtime", "execution_id": "<exe 1>", "data": {"source": "stop_file"}}],
+   "usage": [],
+   "facts": []
+  }
+ }
+}

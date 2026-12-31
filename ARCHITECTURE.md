@@ -17,6 +17,9 @@ until a real need justifies them.
                  └──────┬───┬───┘
                         │   └──────► plugins/  manifest, discovery, loading (section 9)
                  ┌──────▼───────┐
+                 │ application/ │  builds one turn from what an interface opened (ADR-0032)
+                 └──────┬───────┘
+                 ┌──────▼───────┐
                  │  runtime/    │  VANTHOR CORE: execution record, state machine, agent loop
                  └──┬──┬──┬──┬──┘
        ┌────────────┘  │  │  └───────────────┐
@@ -37,7 +40,8 @@ until a real need justifies them.
 `runtime/`, and `memory/` imports nothing but `core/`. `gateway/` and `memory/` don't import each
 other: the embedder that retrieval uses is defined as a protocol in `memory/`, implemented in
 `gateway/` and wired together in `cli/`. `plugins/` sits beside the runtime: it imports only
-`tools/` and `core/`, and only `cli/` imports it.
+`tools/` and `core/`, and only `cli/` imports it. `application/` sits between the interfaces and
+the runtime: nothing below it imports it, and it imports no interface, setting or SQLite adapter.
 That keeps the loop the *only* place where they meet, and keeps each one testable on its own.
 
 ## 2. Modules
@@ -47,13 +51,14 @@ That keeps the loop the *only* place where they meet, and keeps each one testabl
 | `core/` | Core | Provider-independent conversation primitives and the error hierarchy | `Message`, `ToolCall`, `ToolResult`, `Usage`, `VanthorError` |
 | `gateway/` | Gateway | The provider interface and its adapters, streaming, model routing, and usage and cost accounting. Only adapters may import provider SDKs | `ModelProvider`, `StreamingModelProvider`, `ModelRequest`, `ModelResponse`, `ToolSpec`, `StreamEvent`, `StreamAccumulator`, `OllamaProvider`, `AnthropicProvider`, `BedrockProvider`, `ArithmeticMockProvider`, `ScriptedMockProvider`, `RoutingProvider`, `Route`, `UsageLedger`, `PriceTable`, `CostReport`, `build_provider`, `OllamaEmbedder` |
 | `tools/` | Nexus (initial) | Tool definitions, registration, argument validation, timed execution, result normalization | `Tool`, `ToolRegistry`, `RiskLevel`, `calculator_tool` |
-| `security/` | Sentinel (initial) | Permission policy (default deny), the per-workspace policy document and its evaluator, and human approval. Pure decisions, no I/O | `PermissionPolicy`, `AllowlistPolicy`, `WorkspacePolicy`, `WorkspacePermissionPolicy`, `PluginGrant`, `ToolRule`, `Approver`, `ApprovalResponse`, `DenyingApprover` |
+| `security/` | Sentinel (initial) | Permission policy (default deny), the per-workspace policy document and its evaluator, the one policy of a run, and human approval. Pure decisions, no I/O | `PermissionPolicy`, `AllowlistPolicy`, `WorkspacePolicy`, `WorkspacePermissionPolicy`, `ExecutionPolicy`, `PluginGrant`, `ToolRule`, `Approver`, `ApprovalResponse`, `DenyingApprover` |
 | `plugins/` | Nexus | The plugin manifest, discovery of available plugins, loading the ones a workspace enabled, and the host process their code runs in (section 9) | `PluginManifest`, `PluginCandidate`, `PluginSetup`, `discover`, `load`, `code_digest`, `host_process.load_hosted` |
 | `context/` | Memory (initial) | Assembles each model request: system prompt, history, tools, and retrieved knowledge as untrusted reference data. Keeps all of it within a budget | `ContextBuilder`, `ContextBudget`, `fit_to_budget`, `render_reference` |
 | `memory/` | Memory (initial) | Durable conversations and project knowledge, isolated by user and workspace: the storage protocols, their SQLite adapters with schema migrations, deterministic chunking, and retrieval (sections 7 and 8). Also workspace policies and the audit log (section 9), and registered agents with their task queue, run history, schedules, triggers and the stored event log of their runs (section 10), and delegations between agents with proposed knowledge and conflicts (section 11) | `Proposal`, `SQLiteProposalStore`, `find_conflicts`, `Delegations`, `DelegationRecord`, `Authority`, `DelegatedResult`, `SQLiteDelegationStore`, `AgentRegistry`, `TaskQueue`, `AgentConfig`, `TaskRecord`, `Claim`, `RunRecord`, `SQLiteAgentStore`, `ScheduleStore`, `ScheduleSpec`, `ScheduleRecord`, `SQLiteScheduleStore`, `TriggerStore`, `TriggerRecord`, `SQLiteTriggerStore`, `RunLog`, `EventRow`, `StoredEvent`, `stored_data`, `SQLiteRunLog`, `AuditLog`, `AuditEntry`, `AuditRecord`, `PolicyStore`, `SQLiteSecurityStore`, `SessionStore`, `Scope`, `SessionRecord`, `StoredMessage`, `SQLiteSessionStore`, `KnowledgeStore`, `DocumentRecord`, `SQLiteKnowledgeStore`, `chunk_text`, `KnowledgeRetriever`, `RetrievedChunk`, `Embedder` |
 | `agents/` | Agents (initial) | What one agent can do with another: the `delegate` tool, built for one claimed task (section 11). Imports `memory`, `tools` and `core`, and only `cli` imports it | `delegate_tool`, `DelegateArguments`, `DelegationRefused` |
-| `forge/` | Forge (initial) | Engineering assignments (section 12, ADR-0022). `checkout.py` reads which commit a registered checkout is at, from plain files under `.git`, and never runs git. Since slice 2: `files.py` (one file of a checkout, opened without following a link), `tools.py` (the four file tools, built only by `cli/forge_run.py` for one claimed task of one assignment, and only where `VANTHOR_FORGE_RUNS` is set: **off by default**, decision 7 is open), `diff.py` (a unified diff with `difflib`), `changeset.py` (the rows beside the checkout as it is). The types, the path rules and the store are in `memory/` (`forge.py`, `sqlite_forge.py`), the commands in `cli/forge.py`. Imports `memory`, `tools` and `core`, and only `cli` imports it | `read_checked_out`, `checkout_root`, `file_tools`, `read_file`, `write_file`, `file_diff`, `patch`, `assemble` |
+| `forge/` | Forge (initial) | Engineering assignments (section 12, ADR-0022). `checkout.py` reads which commit a registered checkout is at, from plain files under `.git`, and never runs git. Since slice 2: `files.py` (one file of a checkout, opened without following a link), `tools.py` (the four file tools, built only by `cli/forge_run.py` for one claimed task of one assignment, and only where `VANTHOR_FORGE_RUNS` is set: **off by default**, decision 7 is open), `diff.py` (a unified diff with `difflib`), `changeset.py` (the rows beside the checkout as it is). From 2026-12-11 to 2026-12-15 there was also `coder_process.py`, a second process exception that ran the Claude Code CLI as the coder (ADR-0026). It was switched off by ADR-0030, because nothing confined the process, and then removed: `cli/forge_run.py` still recognizes the provider word `claude_code` and refuses every task of such an agent. The types, the path rules and the store are in `memory/` (`forge.py`, `sqlite_forge.py`), the commands in `cli/forge.py`. Imports `memory`, `tools` and `core`, and only `cli` imports it | `read_checked_out`, `checkout_root`, `file_tools`, `read_file`, `write_file`, `file_diff`, `patch`, `assemble` |
 | `runtime/` | Core | Execution lifecycle, explicit state machine, bounded loop, limits, cancellation | `AgentRuntime`, `Execution`, `ExecutionState`, `ExecutionLimits`, `CancellationToken` |
+| `application/` | — | The use cases between an interface and the runtime (ADR-0032). `turn.py` builds the runtime for one turn of `vanthor run` or `vanthor chat`: a `Turn` is what is asked and permitted, `TurnParts` what the interface opened (no field has a default, so a part left out is an error and not a silent loss), `TurnResult` how it ended. It switches off what a turn does not permit and decides nothing about permission: policy, approval, audit and limits stay in the runtime. No I/O. A queued task does not use it yet (Phase 2, A5) | `Turn`, `TurnParts`, `TurnResult`, `run_turn` |
 | `observability/` | Sentinel / Command | Structured events and pluggable sinks | `Event`, `EventType`, `EventBus`, `ConsoleSink`, `JsonlSink`, `MemorySink` |
 | `config/` | — | Validated settings from `VANTHOR_*` environment variables | `Settings` |
 | `cli/` | Terminal (initial) | The `vanthor` command and demo scenarios. The only place that reads user files (`knowledge add`), loads plugins, stores a policy and asks a person (`ConsoleApprover`). Also the worker that runs queued tasks and queues what schedules owe (`agents run-due`, `agents work`, section 10) | `main()`, `run_due`, `work`, `LeaseKeeper`, `BackgroundApprover`, `StopRequest`, `RunLogSink` |
@@ -95,7 +100,9 @@ Key design choices:
 - **Bounded by construction.** `max_iterations`, `max_tool_calls`, `max_total_tokens` and a
   wall-clock `timeout_seconds` (via `asyncio.timeout`) together guarantee termination. Per-tool
   timeouts sit inside the global one. `max_cost` is an optional money-denominated bound on top
-  (section 4.2).
+  (section 4.2). A synchronous tool runs in a thread that a timeout or a stop can't end, so
+  a tool that changes something is a coroutine that passes its cancellation on to its
+  blocking work through `off_loop()` (ADR-0005, amendment of 2026-12-16).
 - **Explicit state machine.** Legal transitions live in one table (`runtime/state.py`). An illegal
   transition raises, and every transition emits an event (ADR-0006).
 - **Validation before authorization.** Arguments are parsed into the tool's Pydantic model before
@@ -206,8 +213,14 @@ ModelResponse ──► UsageLedger.record(provider, model, usage)      one plac
 - **Unknown is `None`, never zero.** A model with no price, or a paid model whose provider didn't
   report token counts, makes the total unknown. Free has to be stated by pricing a model at `0`.
 - Money is `Decimal` end to end and a string in JSON.
-- `max_cost` ends a run as `BUDGET_EXHAUSTED` (`max_cost`) once the cost passes it, and as
-  `BUDGET_EXHAUSTED` (`cost_unknown`) if the cost can't be computed. It fails closed.
+- `max_cost` is asked **before each model call** (Phase 1, B10; ADR-0012, amendment of
+  2026-12-21): what the run has spent plus the most the call can cost must fit it, or the
+  call is not made and the run ends as `BUDGET_EXHAUSTED` (`max_cost`). "The most" is the
+  bound a lost call was already charged with: every byte of the request as a token, the
+  whole output limit, the dearest model that may answer. With no bound (a model without a
+  price) the run ends as `cost_unknown`, without the call. The comparison after each
+  response is still made, for a provider that reports more than it was asked for. It fails
+  closed.
 
 ### 4.3 Streaming (ADR-0013)
 
@@ -325,7 +338,8 @@ variable read.
   emits can change policy, limits or exposed tools during a run. Retrieved project knowledge is
   the same kind of data: it reaches the model as a delimited reference message and reaches nothing
   else (section 8). `tests/security/` enforces these invariants, plus "no
-  eval/exec/pickle in src, and subprocess in exactly one file" (the plugin host, ADR-0019).
+  eval/exec/pickle in src, and subprocess in exactly one file" (the plugin host, ADR-0019. A
+  second, Forge's Claude Code coder bridge of ADR-0026, was removed on 2026-12-15, ADR-0030).
 
 ## 6. Observability
 
@@ -333,6 +347,19 @@ Each execution emits a strictly ordered `Event` stream (`sequence` 0..n, UTC tim
 execution ID). Rendering is a sink concern. `ConsoleSink` prints the tagged lines you see in the
 CLI, `JsonlSink` writes an audit log, and `MemorySink` drives tests. A failing sink can never break
 an execution. Later sinks will write to the database and feed Mission Control.
+
+**A sink's failure is swallowed, and it is not silent** (Phase 1, B08). `EventBus` counts each
+event a sink did not get, per sink, with the reason of the first, and `undelivered()` says so
+after the run. The two commands that write events outside the database report it. `vanthor run`
+prints a `warning:` on standard error and puts `events_undelivered` in its `--json` summary, and
+**keeps the run's exit code**: a completed run still exits 0, because an exit code that made a
+wrapper try again would run the tools a second time for a missing log line. `agents run-due` and
+`agents work` add a problem to their summary (exit code 1, as for a stored log they could not
+write) and an `events_undelivered` count to the task's entry. The task is recorded as it ended
+and is not due again. Both commands **refuse to start** with an `--events-file` that can't be
+opened for appending (a directory, a path below a file, no permission): exit code 2, before a
+model is asked or a task is claimed. Not covered: `vanthor chat`, whose only sink is the
+terminal a person is looking at.
 
 `model.delta` carries a piece of streamed text and only appears when streaming is on (section
 4.3). `ConsoleSink` ignores it unless asked to show live text, and strips control characters when
@@ -484,17 +511,28 @@ vanthor run                    (cli/security.py, before the model is called)
   `sys.meta_path` that serves the package and its submodules from the snapshot. Python's own
   file finder, which trusts `__pycache__`, never sees an approved plugin. Links, pipes and
   devices inside a package are refused before anything is opened.
-- **A plugin's code runs in a host process** (ADR-0019, below). With
+- **Plugin execution requires a foreground terminal** (ADR-0030). Both
+  standard input and standard error must be terminals. Only `run`, `chat`
+  and `tools` can load approved plugins. The default uses a host process
+  (ADR-0019, below). With
   `VANTHOR_PLUGIN_ISOLATION=in_process` it runs inside VANTHOR instead, for debugging.
-- **In-process plugins are trusted code.** Nothing above confines what an imported package does.
+- **Both plugin modes require trusted code.** Nothing above confines what an imported package does.
   The guarantees are about the model: a plugin's tool exists only in a workspace that enabled
   the plugin, and every call goes through validation, policy, approval, limits and the audit
   log. Process isolation is a founder decision in ADR-0018.
 - **The policy document.** `tools` maps a tool to `allow` or `approval`. No rule is a denial.
   `plugins` maps a plugin to its grant. `WorkspacePermissionPolicy` denies, in order: a request
-  from another user or workspace, a tool named by `--deny-tool`, a built-in tool that is not in
+  from another user or workspace, a built-in tool that is not in
   `VANTHOR_ALLOWED_TOOLS`, a plugin tool whose plugin is not enabled here or that the grant does
   not list, and a tool with no rule. Evaluation is pure.
+- **One policy per run** (ADR-0033). `security/execution.py:ExecutionPolicy` is what the runtime
+  asks. It holds the workspace's policy, the agent's tools, what the run denies (`--deny-tool`,
+  `--no-tools`) and what the interface can do (its own tools, and whether a person is there). The
+  strictest answer wins, and only the workspace can say "allow". A tool that the agent, the run or
+  the interface takes away is not offered **and** is denied. One that the workspace does not grant
+  is offered and refused, so the model is told why and the refusal is audited. Where no person is
+  there, the only yes that counts is one given before the run. It is built new for each run, and a
+  retry is a run. The turn service builds it for `run` and `chat`, `cli/worker.py` for a task.
 - **One writer.** `cli/security.py:change_policy` is the only caller of `put_policy`, and only
   the `plugins` and `policy` commands call it. A widening change is confirmed by a person
   (typed, or `--yes`). `tests/security/` asserts the call graph.
@@ -549,7 +587,8 @@ vanthor run                    (cli/security.py, before the model is called)
 - **The runtime does not know.** It is handed a registry of `Tool` objects. A hosted plugin's
   tools are proxies whose handler writes the call to the child's pipe. Policy, approval, audit,
   limits and redaction are the same code paths as for a built-in.
-- **`plugins/host_process.py` is the one file in `src/` that may start a process.** One
+- **`plugins/host_process.py` is the only file in `src/` that may start a process**
+  (the second, `forge/coder_process.py` of ADR-0026, was removed on 2026-12-15). One
   `Popen`, an argument list of constants, no shell. `tests/security/test_security_invariants.py`
   pins the exception.
 - **Length-prefixed JSON, both ways.** Four bytes of length, then one JSON object. Every frame
@@ -580,6 +619,9 @@ vanthor run
        reserve (BEGIN IMMEDIATE): min(max_cost, run budget, left today, left this month)
            ─► that is this run's max_cost            refused ─► budget_exhausted, no model call
        before each model call and each tool call: cancelled? stop file?
+       before each model call: spent + the most this call can cost > max_cost?
+           ─► budget_exhausted, the call is not made   (a first call that does not fit what a
+              day or an agent had left: the code of "not admitted", and a queued task waits)
        before a plugin tool runs: broker reads the mapped variables ─► ToolContext.secrets
        every tool result: the values handed out in this run are replaced by "[secret removed]"
        finally: settle (the reservation becomes what the run cost), audit run.cancelled if it was
@@ -588,8 +630,8 @@ vanthor run
 ```
 
 - **Budgets are reservations.** A run takes its share of the budget under the database's write
-  lock before it calls a model, is held to it by the existing `max_cost` check, and reports
-  what it cost when it ends. Runs admitted together can't hold more than the budget between
+  lock before it calls a model, is held to it by the `max_cost` check before each model call,
+  and reports what it cost when it ends. Runs admitted together can't hold more than the budget between
   them. An unknown cost counts as the whole reservation, and so does a run that never reported
   back, until a person runs `vanthor budget release`. Days and months are UTC.
   `memory/usage.py` has the protocols (`SpendingLedger` for a run, `BudgetStore` for the CLI),
@@ -659,7 +701,9 @@ vanthor agents run-due         (cli/worker.py: started by cron, Task Scheduler o
   document. An ID is never reused and there is no delete.
 - **Background means a later process.** Nothing stays up. `run-due` runs the due tasks one
   after the other and exits, and the operating system's scheduler is what starts it. It opens
-  no listener and starts no process (plugin hosts aside, as in every run).
+  no listener and starts no process at all. ADR-0030 also excludes
+  in-process plugins from the worker. Only foreground `tools`, `run` and `chat`
+  with interactive input and error streams may register trusted plugin tools.
 - **A claim, a lease and a token.** A task is claimed in one write transaction, so two workers
   can't both get it. The claim has an end time that a living worker keeps moving and a random
   token that every later write names. A worker that died stops moving it, and the next start
@@ -671,6 +715,17 @@ vanthor agents run-due         (cli/worker.py: started by cron, Task Scheduler o
   before its first model call because of the budget, the stop file or a cancellation did
   nothing and is handed back without using an attempt, at most 8 times, waiting twice as long
   each time. Any other early end is a counted attempt.
+- **Attempts left are not enough when a tool call has no known outcome** (ADR-0031). The
+  runtime hands every call of a tool that is not read-only to an `EffectLog` before the
+  handler starts and closes it after. The worker's log writes to `agent_task_effects`
+  (`memory/sqlite_effects.py`), bound to its claim like every other write to a task. The
+  queue reads those rows inside the write that ends a run (`finish`) or takes a task back
+  (`recover_expired`): a row that is open, or closed as `tool_timeout` or `tool_crashed`, of a
+  tool that is not `repeat_safe`, makes the task `failed (effect_unknown)` instead of queued.
+  `retry_task` refuses such a task until a person said they looked. The rows belong to the
+  queue and not to the run log because they decide something: the log is evidence that may be
+  cut and pruned on its own terms. The runtime keeps the same rule inside one run with no
+  store at all: after such a call, the tool needs an approval whose method is `interactive`.
 - **The runtime is unchanged.** It already took `agent_id`, `tools`, `limits` and an approver.
   A background run is built by `cli/main.py` from the functions `vanthor run` uses, so there is
   one wiring of policy, plugins, budget and stop check, not two.
@@ -921,7 +976,8 @@ vanthor forge assign approve ID                                a person         
         cli/forge.py   reads the rows with a store that can't write
                        reads the commit from DIR/.git      (forge/checkout.py)
                        prints the requirement as data, the repository, the commit,
-                       the agents, the bounds. Asks (or --yes with --sha256)
+                       the agents, the bounds. Asks a person at a terminal
+                       (--yes is refused: ADR-0026, decision 13)
                        reads the commit again
         memory/sqlite_forge.py, one write transaction:
                        compares the text's hash, the registration's revision,
@@ -1111,7 +1167,7 @@ vanthor forge sync ID [--logs]                              a person, each time
                        + forge.checks.read   (or fail_sync: + forge.sync.failed, one word)
 
 vanthor forge fix ID                                        a person: gate 3b
-        cli/forge.py   shows the stored failure text, asks (--yes needs its --sha256)
+        cli/forge.py   shows the stored failure text, asks at a terminal (--yes refused)
         memory/sqlite_forge.py   start_fix: checks_failed -> working, forge_rounds,
                        the coder's task (fix_objective)   + forge.fix.queued
 vanthor agents run-due      the coder, then the reviewer: 12.2, unchanged
@@ -1162,21 +1218,64 @@ It prints counts, IDs and what a person typed, never a model's text. Nothing lis
 counts runs that have usage lines of more than one route of a chain: a count of runs, and
 a lower bound (decisions 56 and 67).
 
+### 12.6 Workspaces as tenants (ADR-0024, sections 9 and 9.5)
+
+**A role is a recorded rule for honest use, not a security boundary.** There is no
+authentication: the account is what the environment reports, and the database is a file.
+
+```text
+vanthor <any command>
+  cli/main.main
+    └─ cli/members.check(args)           once, before _dispatch
+         ├─ NEEDS[command]               what the command needs: one word (unclassified: admin)
+         ├─ memory/sqlite_members.read_membership     read-only, no migration
+         │     no list ─────────────────► the command runs, as before lists existed
+         ├─ memory/members.may(role, need)             the table MAY, nothing configurable
+         │     no  ─► error, a `role.refused` record, exit 1
+         └─ yes ─► set_role_in_force(actor, scope, role)
+                      └─ memory/sqlite_security.append_record adds `actor_role`
+                         to every record this person causes in this workspace
+
+a gate (forge assign approve | plan approve | push | fix, proposals accept)
+  the store, under its write lock: four_eyes(connection, scope) and
+  same_account(actor, who created or queued it) ─► refused, recorded
+
+vanthor audit export --to FILE     SQLiteSecurityStore.export_records: rows read under the
+                                   write lock, memory/audit_export.render (bytes, "\n"),
+                                   cli/outfile.write_new (O_EXCL), FILE.manifest.json,
+                                   then the `audit.exported` record: one write
+vanthor audit verify FILE          memory/audit_export.parse + verify_run. No database
+vanthor audit retention            a number in workspace_rules. Reported. Deletes nothing
+vanthor report TASK | --assignment ID --to FILE
+                                   cli/report.py: read-only stores, the audit rows that
+                                   name it, cli/forge.report_facts handed in by main.py.
+                                   No provider, no runtime: no model writes a report
+```
+
+Migration 24 adds `workspace_members`, `workspace_rules` and one column,
+`agent_tasks.queued_by`. No table of this slice is read by a tool, the runtime or
+anything outside `cli/` and `memory/`.
+
 ## 13. Deliberately not built yet
 
-More hosted providers (Bedrock is ADR-0023, on its own branch), extended thinking, prompt caching and image input for the Anthropic
+What *is* built, with dated evidence and the owner of each gap, is in the
+[capability matrix](docs/development/capability-matrix.md). This list was checked against the
+code on 2026-12-16 (Phase 1, B12): Bedrock, the assistant's summaries, audit export, per-agent
+budgets and the retention of tasks and their events had been built and were still listed here.
+
+More hosted providers (Anthropic, Bedrock and OpenAI-compatible endpoints exist), extended thinking, prompt caching and image input for the Anthropic
 adapter (ADR-0014 section 7), retry backoff, an async HTTP client for Ollama streaming, a PostgreSQL store for sessions and knowledge, a vector index (retrieval scans every stored vector), ingestion of PDF, HTML or code, retrieval that uses the conversation as well as the objective, a knowledge tool the model can call, summarizing or
-compacting old history, session and knowledge retention and encryption at rest,
+compacting the history of a plain run (the assistant summarizes the older turns of `vanthor chat`: ADR-0024), session and knowledge retention and encryption at rest,
 an HTTP API, sandboxed code execution, spending limits
 per user across workspaces, routing with health memory. From the v0.4 plan
 (ADR-0018, ADR-0019): a file and network sandbox for the plugin host, resource limits for it, ending a plugin's process tree on Windows, a secret store other than environment variables
 (keyring), authentication, killing a built-in tool that is running, plugin event handlers and integrations, policy rules per agent or
-per argument, and audit export and anchoring. From the v0.5 plan (ADR-0020): schedules in
+per argument, and anchoring the audit log outside the machine that writes it (`vanthor audit export` exists). From the v0.5 plan (ADR-0020): schedules in
 local time or with cron syntax, an end date or a maximum number of firings for a schedule,
-passing a task's result to the task a trigger queues, a rate limit for triggers, retention
-of stored events, per-agent budgets and policy
-rules, an agent's own memory across tasks, an approval inbox for calls that need a person,
-task retention, and a check of stored agents against the audit log. From the v0.6 plan
+passing a task's result to the task a trigger queues, a rate limit for triggers, per-agent policy
+rules, an agent's own memory across tasks, an approval that waits for a person across runs
+(`vanthor inbox` shows what waits and decides nothing), and a check of stored agents against
+the audit log. From the v0.6 plan
 (ADR-0021): a share of the budget per child or a cost limit per tree, cancelling the
 children of a parent that failed, stopping a child that is running when its parent stops
 waiting, checking the final answer of the task a person queued, a verifier with tools, a

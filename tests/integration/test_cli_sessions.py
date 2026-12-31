@@ -11,9 +11,14 @@ from pathlib import Path
 
 import pytest
 
+from tests.contract import fake_ollama
+from tests.contract.fake_http import ScriptedHttpServer
 from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK, EXIT_USAGE, main
 from vanthor.core.messages import Message
 from vanthor.memory import Scope, SQLiteSessionStore
+from vanthor.security.secrets import REDACTED
+
+CANARY = "syntheticFrontHalfQZXsyntheticBackHalf"
 
 
 def cli(*argv: str) -> tuple[int, str, str]:
@@ -46,6 +51,79 @@ def saved(objective: str = "Calculate 25 multiplied by 17") -> str:
 
 
 # ---------------------------------------------------------------- opt-in
+@pytest.mark.parametrize("flags", [("--save",), ("--no-save", "--stream")])
+def test_known_credentials_never_reach_a_provider_or_event_file(db, tmp_path, monkeypatch, flags):
+    monkeypatch.setenv("VANTHOR_SANDBOX_TOKEN", CANARY)
+    path = tmp_path / "events.jsonl"
+    with ScriptedHttpServer() as server:
+        server.enqueue(fake_ollama.text_reply("unexpected"))
+        monkeypatch.setenv("VANTHOR_OLLAMA_BASE_URL", server.url)
+        code, out, err = cli(
+            "run",
+            "Try " + CANARY,
+            "--provider",
+            "ollama",
+            "--model",
+            "local-test",
+            "--events-file",
+            str(path),
+            *flags,
+        )
+        assert server.requests == []
+    assert code != EXIT_OK and "credential" in err and CANARY not in out + err
+    assert not path.exists() and session_ids() == []
+
+
+def test_split_credential_stays_out_of_session_and_retained_events(db, tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", CANARY)
+    path = tmp_path / "events.jsonl"
+    with ScriptedHttpServer() as server:
+        server.enqueue(fake_ollama.text_stream("answer " + CANARY[:18], CANARY[18:] + " end"))
+        monkeypatch.setenv("VANTHOR_OLLAMA_BASE_URL", server.url)
+        code, out, err = cli(
+            "run",
+            "hello",
+            "--provider",
+            "ollama",
+            "--model",
+            "local-test",
+            "--stream",
+            "--save",
+            "--events-file",
+            str(path),
+        )
+    assert code == EXIT_OK, err
+    assert CANARY in out
+    text = path.read_text(encoding="utf-8")
+    events = [json.loads(line) for line in text.splitlines()]
+    assert CANARY[:18] not in text and CANARY[18:] not in text
+    assert events[-1]["data"]["result"] == f"answer {REDACTED} end"
+    monkeypatch.delenv("OPENAI_API_KEY")
+    (sid,) = session_ids()
+    exported = json.loads(cli("sessions", "show", sid, "--json")[1])
+    assert exported["messages"][-1]["text"] == f"answer {REDACTED} end"
+    assert CANARY.encode() not in db.read_bytes()
+
+
+def test_old_session_is_masked_on_read_and_resume_without_rewriting_it(db, monkeypatch):
+    sid = saved("Calculate 2 plus 2 with " + CANARY)
+    monkeypatch.setenv("OPENAI_API_KEY", CANARY)
+    for args in [("list",), ("show", sid)]:
+        code, text, _ = cli("sessions", *args, "--json")
+        assert code == EXIT_OK and CANARY not in text and REDACTED in text
+    with ScriptedHttpServer() as server:
+        server.enqueue(fake_ollama.text_reply("OK"))
+        monkeypatch.setenv("VANTHOR_OLLAMA_BASE_URL", server.url)
+        code, _, err = cli(
+            "run", "continue", "--session", sid, "--provider", "ollama", "--model", "local-test"
+        )
+        assert code == EXIT_OK, err
+        assert CANARY not in str(server.requests[0].json())
+    assert cli("sessions", "rename", sid, "new " + CANARY)[0] != EXIT_OK
+    monkeypatch.delenv("OPENAI_API_KEY")
+    assert CANARY in cli("sessions", "show", sid, "--json")[1]
+
+
 def test_a_plain_run_stores_nothing_and_creates_no_file(db):
     code, out, err = cli("run", "Calculate 25 multiplied by 17")
     assert code == EXIT_OK and out.strip() == "VANTHOR: The result is 425."
@@ -194,9 +272,12 @@ def test_a_broken_database_is_reported_not_a_traceback(db):
     db.parent.mkdir(parents=True)
     db.write_bytes(b"not a database at all, just bytes " * 50)
     code, out, err = cli("run", "Calculate 1 plus 1", "--save")
-    assert code == EXIT_USAGE and out == "" and err.startswith("error: the session database at")
+    # The credential check reads the workspace policy before opening a session.
+    assert code == EXIT_USAGE and out == "" and err.startswith("error: the security database at")
+    assert "Traceback" not in err
     code, _, err = cli("sessions", "list")
-    assert code == 1 and err.startswith("error: the session database at")
+    assert code == 1 and err.startswith("error: the security database at")
+    assert "Traceback" not in err
 
 
 # ---------------------------------------------------------------- inspect

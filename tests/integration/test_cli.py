@@ -33,8 +33,18 @@ def test_demo_run():
 
 def test_denied_tool():
     code, out, err = cli("run", "Calculate 25 multiplied by 17", "--deny-tool", "calculator")
+    # The model is not shown the tool (ADR-0033), so this one does not ask for
+    # it. One that asks all the same is the case "run-denied" of tests/parity.
+    assert code == EXIT_OK and "425" not in out
+    assert "Tool requested" not in err and "[TOOL]" not in err
+    assert "granted tools=none" in err
+
+
+def test_a_tool_the_workspace_does_not_grant_is_refused_and_the_model_is_told_why(monkeypatch):
+    monkeypatch.setenv("VANTHOR_ALLOWED_TOOLS", ",")
+    code, out, err = cli("run", "Calculate 25 multiplied by 17")
     assert code == EXIT_OK  # the execution completes; the model is told it was denied
-    assert "permission_denied" in out
+    assert "permission_denied" in out and "425" not in out
     assert "[POLICY] Denied" in err
 
 
@@ -241,7 +251,11 @@ def test_max_cost_stops_a_run_that_costs_more(tmp_path, monkeypatch):
     summary = json.loads(out)
     assert code == EXIT_EXECUTION_FAILED
     assert (summary["state"], summary["error_code"]) == ("budget_exhausted", "max_cost")
-    assert summary["model_calls"] == 1 and summary["tool_calls"] == 0
+    # The call that would have cost more is not made. (Before B10 it was
+    # made, and the run was stopped after it: model_calls was 1.)
+    assert summary["model_calls"] == 0 and summary["tool_calls"] == 0
+    assert "the next model call was not made" in summary["error_message"]
+    assert summary["cost"]["total"] == "0"
 
 
 def test_cost_configuration_errors_are_usage_errors(tmp_path, monkeypatch):
@@ -330,19 +344,24 @@ def test_json_output_is_identical_with_stream():
     assert summary == plain
 
 
-def test_stream_writes_delta_events_to_the_events_file(tmp_path):
+def test_stream_keeps_delta_order_without_retaining_delta_text(tmp_path):
     path = tmp_path / "events.jsonl"
     cli("run", "Calculate 2 plus 2", "--quiet", "--stream", "--events-file", str(path))
     events = [json.loads(line) for line in path.read_text().splitlines()]
     assert [e["sequence"] for e in events] == list(range(len(events)))
-    text = "".join(e["data"]["text"] for e in events if e["type"] == "model.delta")
-    assert text == "The result is 4."
+    deltas = [e["data"] for e in events if e["type"] == "model.delta"]
+    assert deltas and all("text" not in data and "iteration" in data for data in deltas)
+    assert events[-1]["data"]["result"] == "The result is 4."
     assert events[-1]["type"] == "execution.completed"
 
 
-def test_stream_cut_scenario_fails_when_streamed_and_recovers_when_not():
-    code, out, err = cli("run", "x", "--scenario", "stream-cut", "--stream")
+def test_stream_cut_scenario_fails_when_streamed_and_recovers_when_not(tmp_path):
+    path = tmp_path / "cut.jsonl"
+    code, out, err = cli(
+        "run", "x", "--scenario", "stream-cut", "--stream", "--events-file", str(path)
+    )
     assert code == EXIT_EXECUTION_FAILED
+    assert "The answer is" not in path.read_text(encoding="utf-8")
     assert "[STREAM] The answer is \n[CORE] State: running -> failed" in err
     assert "Retrying" not in err
     assert "interrupted after output had started" in out

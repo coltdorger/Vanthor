@@ -634,14 +634,12 @@ class OllamaProvider:
 
     @staticmethod
     def _decode_stop_reason(done_reason: object, *, has_calls: bool) -> StopReason:
-        if has_calls:
-            # Ollama reports "stop" even when the model asked for tools, so the
-            # presence of tool calls is the signal, not done_reason.
-            return StopReason.TOOL_USE
-        if done_reason is None or done_reason == "stop":
-            return StopReason.END_TURN
         if done_reason == "length":
             return StopReason.MAX_TOKENS
+        if done_reason is None or done_reason == "stop":
+            # Only a normal stop lets the calls determine the reason. Even a
+            # complete call can precede a length stop on the final stream line.
+            return StopReason.TOOL_USE if has_calls else StopReason.END_TURN
         shown = clip_detail(done_reason, 40) if isinstance(done_reason, str) else "non-string"
         raise InvalidModelResponse(f"ollama returned an unknown done_reason ({shown})")
 

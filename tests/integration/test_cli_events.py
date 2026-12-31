@@ -581,12 +581,43 @@ def test_the_log_of_a_task_that_has_none(db):
     assert code == EXIT_EXECUTION_FAILED and "no task tsk_missing" in err
 
 
-def test_no_secret_of_the_harness_reaches_the_stored_log(db, monkeypatch):
+@pytest.mark.parametrize(
+    ("kind", "spec"),
+    [("trigger", ("a", "completed", "b")), ("schedule", ("a", "every 15m"))],
+)
+def test_automatic_objectives_refuse_credentials_before_preview(db, monkeypatch, kind, spec):
+    create("a", "b")
+    monkeypatch.setenv("OPENAI_API_KEY", CANARY)
+    add = ("agents", kind, "add", "example", *spec)
+    code, out, err = cli(*add, CANARY, "--yes")
+    assert code != EXIT_OK and "credential" in err and CANARY not in out + err
+    ok(*add, SUM, "--yes")
+    code, out, err = cli("agents", kind, "update", "example", "--objective", CANARY, "--yes")
+    assert code != EXIT_OK and "credential" in err and CANARY not in out + err
+    assert CANARY.encode() not in db.read_bytes()
+
+
+def test_credential_is_refused_at_enqueue_and_rechecked_by_worker(db, monkeypatch):
+    create("a")
+    objective = f"Calculate 2 plus 2 with {CANARY}"
+    task_id = enqueue("a", objective)
+    monkeypatch.setenv("OPENAI_API_KEY", CANARY)
+    code, out, err = cli("agents", "enqueue", "a", objective)
+    assert code != EXIT_OK and "credential" in err and CANARY not in out + err
+    code, summary, err = run_due()
+    assert code == EXIT_EXECUTION_FAILED and CANARY not in err
+    (task,) = summary["tasks"]
+    assert task["error_code"] == "credential_in_prompt"
+    assert not raw(db, "SELECT data FROM agent_run_events WHERE task_id = ?", task_id)
+
+
+def test_no_secret_of_the_harness_reaches_the_stored_log(db, monkeypatch, inject_event_objective):
     """The objective is in the run's first event. Here it holds what the
     environment knows as a provider key: the event is stored without it."""
     monkeypatch.setenv("OPENAI_API_KEY", CANARY)
     create("a")
-    task_id = enqueue("a", f"Calculate 2 plus 2 with {CANARY}")
+    inject_event_objective(f"Calculate 2 plus 2 with {CANARY}")
+    task_id = enqueue("a", "Calculate 2 plus 2")
     code, _summary, _err = run_due()
     assert code == EXIT_OK
     as_json = ok("agents", "log", task_id, "--json")

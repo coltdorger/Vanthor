@@ -45,6 +45,7 @@ from vanthor.security.secrets import (
     SECRETS_CAPABILITY,
     EnvironmentSecretBroker,
     harness_tokens,
+    redactor,
     reserved_variable,
     too_short,
 )
@@ -101,6 +102,14 @@ def stored_text_secrets(
         return frozenset(value for value in found if len(value) >= MIN_SECRET_CHARS)
 
     return values
+
+
+def workspace_cleaner(
+    settings: Settings, endpoint_keys: frozenset[str] = frozenset()
+) -> Callable[[str], str]:
+    """Resolve known credentials without importing plugins or starting a run."""
+    mapped = broker(settings, security.load_policy(settings).document)
+    return redactor(stored_text_secrets(settings, mapped, endpoint_keys)())
 
 
 def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:

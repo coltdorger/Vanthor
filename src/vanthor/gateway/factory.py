@@ -18,7 +18,7 @@ from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
-from vanthor.core.errors import ConfigurationError
+from vanthor.core.errors import ConfigurationError, ProviderError
 from vanthor.gateway.adapter_support import clip_detail
 from vanthor.gateway.anthropic import DEFAULT_BASE_URL as DEFAULT_ANTHROPIC_BASE_URL
 from vanthor.gateway.anthropic import AnthropicProvider
@@ -33,7 +33,7 @@ from vanthor.gateway.openai_compat import (
     build_endpoint_provider,
     endpoint_of,
 )
-from vanthor.gateway.provider import ModelProvider
+from vanthor.gateway.provider import ModelProvider, ModelRequest, ModelResponse
 from vanthor.gateway.routing import (
     CHAIN_PREFIX,
     ROUTER_NAME,
@@ -318,6 +318,31 @@ _BUILDERS: dict[str, Callable[[ProviderConfig], ModelProvider]] = {
     ROUTER_NAME: _build_router,
 }
 
+# Not a model provider, and never built here (ADR-0026, decision 7). An
+# agent stored with this word named the Claude Code CLI as Forge's coder.
+# Nothing starts that CLI now (ADR-0030: the bridge was removed), and every
+# task of such an agent is refused. The word stays a provider's *name* so
+# that a stored agent can still be read and shown, and so that every rule
+# about where a model is treats it as "not on this machine". Nothing in
+# ``gateway/`` knows more of it than this.
+CODER_PROCESS_NAME = "claude_code"
+
+
+class NoModel:
+    """What stands where a run's model provider would stand, for an agent
+    whose provider word is ``claude_code`` (ADR-0026, section 8). It is no
+    provider: :func:`build_provider` builds nothing for that word, and the
+    worker refuses every task of such an agent before anything is called
+    (ADR-0030). Should anything call it all the same, it answers nothing."""
+
+    name = CODER_PROCESS_NAME
+
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        raise ProviderError(
+            f"{CODER_PROCESS_NAME} is not a model provider: it answers no model call"
+        )
+
+
 PROVIDER_NAMES: tuple[str, ...] = tuple(sorted(_BUILDERS))
 # How a person is told what a provider may be named.
 PROVIDER_NAMES_SHOWN = (
@@ -331,7 +356,12 @@ def is_provider_name(name: str) -> bool:
     for an endpoint of the endpoints file, or ``route_NAME`` for a chain of
     the routes file. Whether a file has that endpoint or that chain is known
     only when the file is read."""
-    return name in _BUILDERS or endpoint_of(name) is not None or chain_of(name) is not None
+    return (
+        name in _BUILDERS
+        or name == CODER_PROCESS_NAME
+        or endpoint_of(name) is not None
+        or chain_of(name) is not None
+    )
 
 
 def provider_name(value: str) -> str:
@@ -350,12 +380,36 @@ def provider_name(value: str) -> str:
     return value
 
 
+_NO_MODEL = (
+    f"'{CODER_PROCESS_NAME}' is not a model provider: it names the Claude Code CLI, "
+    "which this build of VANTHOR never starts (ADR-0030). Choose a model provider"
+)
+
+
+def model_provider_name(value: str) -> str:
+    """As :func:`provider_name`, for a command that stores the name for
+    runs to come (``agents create``, ``agents update``).
+
+    The word of the removed coder bridge is still a provider's *name*: an
+    agent stored with it is read, shown and refused. It names no model,
+    though, and no run of an agent that has it is ever started, so a
+    command does not store it any more (review of Phase 1, 2026-12-21).
+    Refused here, a person learns it where the word is typed, not from a
+    task that failed.
+    """
+    if value == CODER_PROCESS_NAME:
+        raise argparse.ArgumentTypeError(_NO_MODEL)
+    return provider_name(value)
+
+
 def build_provider(config: ProviderConfig) -> ModelProvider:
     """Construct the configured provider.
 
     Raises :class:`ConfigurationError` for an unknown provider name, a missing
     model, or provider settings the adapter rejects.
     """
+    if config.provider == CODER_PROCESS_NAME:
+        raise ConfigurationError(_NO_MODEL)
     builder = _BUILDERS.get(config.provider) or _adapter(config.provider)
     if builder is None and chain_of(config.provider) is not None:
         builder = _build_chain

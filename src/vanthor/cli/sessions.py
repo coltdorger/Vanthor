@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import TextIO
 
+from vanthor.cli import secrets as secrets_cli
 from vanthor.config.settings import Settings
 from vanthor.core.errors import StorageError
 from vanthor.core.messages import Message
@@ -58,9 +60,9 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     delete.add_argument("session_id")
 
 
-def open_store(path: Path) -> SessionStore:
+def open_store(path: Path, *, clean: Callable[[str], str] | None = None) -> SessionStore:
     """The one place the CLI chooses a storage backend."""
-    return SQLiteSessionStore(path)
+    return SQLiteSessionStore(path, clean=clean)
 
 
 def run(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) -> int:
@@ -81,7 +83,8 @@ def run(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) 
                 _list(args, (), path, scope, out, err)
                 return EXIT_OK
             return _not_found(args.session_id, path, scope, err)
-        store = open_store(path)
+        clean = secrets_cli.workspace_cleaner(settings)
+        store = open_store(path, clean=clean)
         if args.action == "list":
             _list(args, store.list_sessions(scope, limit=args.limit), path, scope, out, err)
             return EXIT_OK
@@ -93,6 +96,9 @@ def run(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) 
             _show(args, record, store.load_messages(scope, session_id), out)
             return EXIT_OK
         if args.action == "rename":
+            if clean(args.title) != args.title:
+                print("error: session title contains a known credential", file=err)
+                return EXIT_USAGE
             if not store.rename_session(scope, session_id, args.title):
                 return _not_found(session_id, path, scope, err)
             print(terminal_safe(f"Renamed session {session_id}."), file=out)

@@ -443,14 +443,19 @@ def test_a_push_asks_then_records_the_intent_then_calls_github():
     body = source[source.index('"""', source.index('"""') + 3) :]
     order = [
         body.index("_token_source("),
-        body.index("_confirmed("),
+        body.index("_confirmed_in_person("),
         body.index("writer.start_push("),
         body.index("github.GitHubClient("),
         body.index("github.push("),
         body.index("writer.finish_push("),
     ]
     assert order == sorted(order)
-    for once in ("_confirmed(", "writer.start_push(", "github.push(", "writer.finish_push("):
+    for once in (
+        "_confirmed_in_person(",
+        "writer.start_push(",
+        "github.push(",
+        "writer.finish_push(",
+    ):
         assert body.count(once) == 1, once
     # Nothing is asked of GitHub by any other function of the command but
     # (slice 6) `forge sync` and the helper it settles a started push
@@ -513,7 +518,7 @@ def test_a_sync_only_reads_and_never_asks_and_records_what_it_read():
     body = source[source.index('"""', source.index('"""') + 3) :]
     # No question: typing the command is the consent, and it changes
     # nothing on GitHub.
-    assert "_confirmed(" not in body and "github.push(" not in body
+    assert "_confirmed" not in body and "github.push(" not in body
     assert body.index("_token_source(") < body.index("github.GitHubClient(")
     assert body.index("github.read_checks(") < body.index("writer.record_checks(")
     # The log's host is asked only behind the flag a person typed.
@@ -571,7 +576,11 @@ def test_a_fix_round_is_started_by_a_person_and_speaks_to_nobody():
     source = inspect.getsource(forge_cli._fix)
     body = source[source.index('"""', source.index('"""') + 3) :]
     assert "settings.forge_runs" in body
-    order = [body.index("_print_data("), body.index("_confirmed("), body.index(".start_fix(")]
+    order = [
+        body.index("_print_data("),
+        body.index("_confirmed_in_person("),
+        body.index(".start_fix("),
+    ]
     assert order == sorted(order) and body.count(".start_fix(") == 1
     # The worker never starts one: a round follows a person's command.
     for name in ("cli/worker.py", "cli/forge_run.py", "runtime/loop.py"):

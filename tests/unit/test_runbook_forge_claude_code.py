@@ -21,7 +21,7 @@ from vanthor.cli.main import build_parser
 from vanthor.config.settings import Settings, env_name
 from vanthor.gateway.accounting import load_price_table
 from vanthor.gateway.openai_compat import endpoint_of, load_endpoints
-from vanthor.memory.forge import TOKEN_VARIABLE_PATTERN
+from vanthor.memory.forge import CODER_PROCESS_PROVIDER, TOKEN_VARIABLE_PATTERN
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNBOOK = ROOT / "docs" / "runbooks" / "forge-with-claude-code.md"
@@ -124,6 +124,9 @@ def test_every_vanthor_command_in_it_is_one_the_command_line_has(command):
     # A command the parser refuses raises SystemExit, and fails this test.
     parsed = build_parser().parse_args(arguments)
     provider = getattr(parsed, "provider", None)
+    # No command of the runbook names the Claude Code CLI as a provider: the
+    # bridge that ran it was removed (ADR-0030).
+    assert provider != CODER_PROCESS_PROVIDER
     if provider is not None:
         assert endpoint_of(provider) == "openrouter"
 
@@ -228,6 +231,10 @@ def test_the_files_and_the_model_it_names_load():
     table = load_price_table(ROOT / values["VANTHOR_PRICE_TABLE"].replace("\\", "/"))
     created = [command for command in TYPED if command.startswith("agents create ")]
     assert len(created) == 3
+    # No agent of the runbook names the Claude Code CLI, and the example
+    # price table has no line for it: the bridge was removed (ADR-0030).
+    assert not [command for command in created if CODER_PROCESS_PROVIDER in command]
+    assert all(price.provider != CODER_PROCESS_PROVIDER for price in table.prices)
     for command in created:
         parsed = build_parser().parse_args(shlex.split(command))
         assert parsed.provider in {each.provider for each in endpoints}
@@ -259,3 +266,26 @@ def test_the_runbook_holds_nothing_shaped_like_a_real_key_or_token():
     assert not re.search(r"github_pat_[A-Za-z0-9_]{20,}", TEXT)
     assert not re.search(r"\bgh[pousr]_[A-Za-z0-9]{20,}", TEXT)
     assert "PASTE-THE-KEY-HERE" in TEXT and "PASTE-THE-TOKEN-HERE" in TEXT
+
+
+def test_the_coder_section_says_the_bridge_is_gone_and_starts_nothing():
+    """The section that told a person how to start the Claude Code CLI as
+    Forge's coder now says that it was removed, and why. Nothing in the
+    runbook starts the CLI for VANTHOR or sets the variable that did."""
+    section = TEXT.split("## Claude Code as the coder")[1].split("## Letting Claude Code drive")[0]
+    flat = " ".join(section.split())
+    assert "Removed on 2026-12-15" in flat and "ADR-0030" in flat and "ADR-0026" in flat
+    assert "VANTHOR did not confine that process" in flat
+    assert "separately approved and verified confinement design" in flat
+    # No block of commands in it: there is nothing to type.
+    assert "```" not in section
+    # What a stored agent of that kind does now, in the code's own words.
+    assert f"--provider {CODER_PROCESS_PROVIDER}" in section
+    assert "forge_coder_process_off" in section and "forge_coder_process_only" in section
+    # The variable of the removed bridge is named nowhere, and no line of
+    # the runbook starts the CLI with the flags the bridge used.
+    assert "VANTHOR_CLAUDE_CODE_PATH" not in TEXT
+    assert not [line for line in POWERSHELL if "| claude -p " in line]
+    assert "--restricted" not in " ".join(POWERSHELL)
+    # Nothing in it signs in for anyone or carries a credential.
+    assert "ANTHROPIC_API_KEY" not in section and "setup-token" not in section

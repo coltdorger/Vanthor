@@ -36,14 +36,14 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Literal
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from vanthor.core.errors import (
     AgentBudgetExceeded,
@@ -72,6 +72,7 @@ from vanthor.memory.usage import (
     Budget,
     BudgetPeriod,
     BudgetStatus,
+    CapSource,
     ChainUse,
     PeriodStatus,
     Reservation,
@@ -348,48 +349,70 @@ class SQLiteUsageStore:
                 if budgets
                 else None
             )
+            # Whose remainder the cap is (``Reservation.lowered_by``): each
+            # check below can only lower it, so the last one that did is
+            # the one that holds. What is the same for every run (its own
+            # limit, the workspace's budget per run) is nobody's remainder.
+            same_for_all = [
+                amount
+                for amount in (max_cost, *(b.amount for b in budgets if b.period == "run"))
+                if amount is not None
+            ]
+            lowered_by: CapSource = ""
+            whose = ""
+            if cap is not None and (not same_for_all or cap < min(same_for_all)):
+                lowered_by = "workspace"
             allowance = self._allowance
             if allowance is not None and allowance.limited:
                 # After the workspace's check and under the same lock: the
                 # agent's budget can only lower what the workspace admitted.
+                before = max_cost if cap is None else cap
                 cap = _admit_agent(
                     connection,
                     scope,
                     allowance,
                     currency,
-                    max_cost if cap is None else cap,
+                    before,
                     now,
                     spends_nothing,
                 )
+                if before is None or cap < before:
+                    lowered_by, whose = "agent", allowance.agent_id
             also = self._also
             if also is not None and also.limited:
                 # The second agent's budget, under the same lock, after the
                 # first: it can only lower what the others admitted. A run
                 # counted against two agents needs room in both.
+                before = max_cost if cap is None else cap
                 cap = _admit_agent(
                     connection,
                     scope,
                     also,
                     currency,
-                    max_cost if cap is None else cap,
+                    before,
                     now,
                     spends_nothing,
                 )
+                if before is None or cap < before:
+                    lowered_by, whose = "agent", also.agent_id
             assignment = self._assignment
             if assignment is not None:
                 # Last, under the same lock: what every run of the
                 # assignment has reserved or was charged is compared with
                 # the limit a person stored with it, and this run gets at
                 # most what is left. It can only lower.
-                cap = _admit_assignment(
+                before = max_cost if cap is None else cap
+                cap, held = _admit_assignment(
                     connection,
                     scope,
                     assignment,
                     currency,
-                    max_cost if cap is None else cap,
+                    before,
                     spends_nothing,
                     now,
                 )
+                if before is None or cap < before:
+                    lowered_by, whose = "assignment_held" if held else "assignment", ""
             expires = now + timedelta(seconds=timeout_seconds + RESERVATION_GRACE_SECONDS)
             connection.execute(
                 _SQL_INSERT_RUN,
@@ -410,7 +433,13 @@ class SQLiteUsageStore:
                     "" if assignment is None else assignment.assignment_id,
                 ),
             )
-        return Reservation(execution_id=execution_id, cap=cap, currency=currency)
+        return Reservation(
+            execution_id=execution_id,
+            cap=cap,
+            currency=currency,
+            lowered_by=lowered_by,
+            agent_id=whose,
+        )
 
     def settle(self, scope: Scope, execution_id: str, usage: RunUsage) -> RunRecord:
         key = (scope.user_id, scope.workspace_id)
@@ -1036,10 +1065,13 @@ def _admit_assignment(
     cap: Decimal | None,
     spends_nothing: bool,
     now: datetime,
-) -> Decimal:
+) -> tuple[Decimal, bool]:
     """The most a run that is a stage of this assignment may spend, or a
     refusal. ``cap`` is what the run's own limit, the workspace's budgets
     and the agents' budgets left it (None: none of them says anything).
+    With it, whether another run of the assignment that has not ended holds
+    part of what is left: what this run is admitted with can then grow back
+    when that one settles, and can't otherwise.
 
     Two refusals, which mean different things:
 
@@ -1082,7 +1114,7 @@ def _admit_assignment(
             f"{what} admits only a run whose every model is priced at 0, and a model that "
             "may answer this run has a price above 0 or no price"
         )
-    return admitted
+    return admitted, held > 0
 
 
 def _period_status(
@@ -1280,3 +1312,59 @@ def _rows(totals: dict[tuple[str, str, str, str], _Total]) -> tuple[UsageRow, ..
         )
         for (day, provider, model, currency), total in sorted(totals.items())
     )
+
+
+class ModelUse(BaseModel):
+    """One model a run called, from the ledger: a line of ``vanthor report``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    provider: str
+    model: str
+    calls: int = Field(ge=0)
+    input_tokens: int = Field(ge=0)
+    output_tokens: int = Field(ge=0)
+
+
+_SQL_EXECUTION_MODELS = (
+    "SELECT provider, model, calls, input_tokens, output_tokens FROM usage_models "
+    "WHERE user_id = ? AND workspace_id = ? AND execution_id = ? ORDER BY provider, model"
+)
+
+
+def read_execution_models(
+    path: Path, scope: Scope, execution_ids: Sequence[str]
+) -> dict[str, tuple[ModelUse, ...]]:
+    """Which models each of ``execution_ids`` called, for a command that
+    only looks (``vanthor report``): it creates no file and runs no
+    migration. Every column named has been in the table since it was
+    created. A run the ledger does not know has no entry: a run with no
+    workspace budget and no price table is recorded nowhere but in its own
+    row."""
+    if not path.is_file() or not execution_ids:
+        return {}
+    database = SQLiteDatabase(path, label="usage database", read_only=True)
+    found: dict[str, tuple[ModelUse, ...]] = {}
+    with database.transaction(write=False) as connection:
+        if connection.execute(_SQL_TABLE_EXISTS, ("usage_models",)).fetchone() is None:
+            return {}
+        for execution_id in execution_ids:
+            rows = connection.execute(
+                _SQL_EXECUTION_MODELS, (scope.user_id, scope.workspace_id, execution_id)
+            ).fetchall()
+            try:
+                uses = tuple(
+                    ModelUse(
+                        provider=str(row[0]),
+                        model=str(row[1]),
+                        calls=row[2],
+                        input_tokens=row[3],
+                        output_tokens=row[4],
+                    )
+                    for row in rows
+                )
+            except ValidationError as exc:
+                raise StorageError("a stored usage line can't be read") from exc
+            if uses:
+                found[execution_id] = uses
+    return found

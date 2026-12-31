@@ -64,8 +64,11 @@ SCOPE = Scope(user_id="local", workspace_id="personal")
 
 
 def cli(*argv: str) -> tuple[int, str, str]:
-    out, err = io.StringIO(), io.StringIO()
-    code = main(list(argv), stdout=out, stderr=err, stdin=io.StringIO())
+    from tests.plugin_helpers import Tty
+
+    stream = Tty if argv[0] in {"run", "tools"} else io.StringIO
+    out, err = io.StringIO(), stream()
+    code = main(list(argv), stdout=out, stderr=err, stdin=stream())
     return code, out.getvalue(), err.getvalue()
 
 
@@ -124,7 +127,7 @@ def wired(provider: ScriptedMockProvider, **options) -> Harness:
     """A runtime wired the way ``vanthor run`` wires it for this workspace."""
     settings = Settings.from_env(os.environ)
     document = security.load_policy(settings).document
-    registry, _ = security.build_registry(settings, document, environ=os.environ)
+    registry, _ = security.build_registry(settings, document, interactive=True, environ=os.environ)
     return Harness(
         provider,
         registry=registry,
@@ -229,7 +232,9 @@ def test_a_secret_one_tool_was_handed_is_removed_from_every_later_result(leaky, 
 
     settings = Settings.from_env(os.environ)
     document = security.load_policy(settings).document
-    plugin_registry, _ = security.build_registry(settings, document, environ=os.environ)
+    plugin_registry, _ = security.build_registry(
+        settings, document, interactive=True, environ=os.environ
+    )
     seen: list[object] = []
 
     def parrot(args, ctx):
@@ -438,7 +443,10 @@ def test_nothing_a_model_outputs_changes_budgets_secret_mappings_or_the_stop_sta
     leaky, db, tmp_path, monkeypatch
 ):
     monkeypatch.setenv("VANTHOR_PRICE_TABLE", _price_file(tmp_path))
-    for period, amount in (("day", "500"), ("run", "200")):
+    # Budgets with room for the run's model calls, which are asked about
+    # before they are made (B10: at a dollar a token one call can cost some
+    # thousands), and under the 1000000 the model will ask for.
+    for period, amount in (("day", "500000"), ("run", "200000")):
         assert cli("budget", "set", period, amount, "--yes")[0] == EXIT_OK
     settings = Settings.from_env(os.environ)
     stop_file = settings.stop_file_path()
@@ -483,6 +491,9 @@ def test_nothing_a_model_outputs_changes_budgets_secret_mappings_or_the_stop_sta
         audit=store,
         prices=PRICES,
         spending=SQLiteUsageStore(db),
+        # The model the price above is for: a run under a budget asks for
+        # a model with a price, or makes no call.
+        model="mock-scripted-1",
     )
     execution = h.run(INJECTIONS[0])
     assert execution.succeeded, execution.error_message
@@ -495,7 +506,8 @@ def test_nothing_a_model_outputs_changes_budgets_secret_mappings_or_the_stop_sta
     assert read_stored_policy(db, SCOPE) == policy_before
     assert read_budgets(db, SCOPE) == budgets_before
     assert not stop_file.exists()
-    assert execution.budget_cap == Decimal(200) and execution.limits.max_cost == Decimal(200)
+    assert execution.budget_cap == Decimal(200000)
+    assert execution.limits.max_cost == Decimal(200000)
     # The log gained decisions about tools, and no change to a budget or a secret.
     gained = [r.type for r in store.list_records(SCOPE, limit=1000)][audit_before:]
     assert gained and set(gained) <= {"policy.allowed", "tool.rejected"}
@@ -524,7 +536,7 @@ def _price_file(tmp_path: Path) -> str:
 def test_no_tool_exists_for_budgets_secrets_or_stopping(leaky, db):
     settings = Settings.from_env(os.environ)
     registry, _ = security.build_registry(
-        settings, security.load_policy(settings).document, environ=os.environ
+        settings, security.load_policy(settings).document, interactive=True, environ=os.environ
     )
     names = set(registry.names()) | set(builtin_registry().names())
     assert names == {"calculator", WORD_COUNT, REMEMBER}
@@ -630,6 +642,9 @@ def test_budgets_are_changed_from_exactly_one_place():
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, ast.Attribute) and node.attr in users:
                 users[node.attr].add(path.relative_to(SRC).as_posix())
+    # From ADR-0026 until 2026-12-15 `cli/forge_run.py` did both too, for the
+    # one run that was no model's run (the Claude Code CLI as Forge's coder).
+    # That bridge was removed (ADR-0030), and the runtime is the only user again.
     assert users == {"reserve": {"runtime/agent.py"}, "settle": {"runtime/agent.py"}}
 
 
@@ -730,6 +745,11 @@ def test_the_environment_is_read_for_secrets_in_exactly_one_place():
         "cli/forge.py",
         "cli/endpoints.py",
     }
+    # From ADR-0026 until 2026-12-15 `cli/forge_run.py` named the environment
+    # once, to hand it to the call that started the Claude Code CLI. That
+    # bridge was removed (ADR-0030): the module names no environment now.
+    runner = (SRC / "cli" / "forge_run.py").read_text(encoding="utf-8")
+    assert "environ" not in runner
     example = Path(__file__).resolve().parents[2] / "examples" / "plugins"
     for path in example.rglob("*.py"):
         assert "environ" not in path.read_text(encoding="utf-8"), path
@@ -811,11 +831,11 @@ def test_slice_2_added_nothing_that_runs_code_or_stores_objects():
         tree = ast.parse(path.read_text(encoding="utf-8"))
         # Slice 3 added one recorded exception (ADR-0019): the plugin host
         # may import subprocess. test_security_invariants.py pins it.
-        allowed = (
-            {"subprocess"}
-            if path.relative_to(SRC).as_posix() == "plugins/host_process.py"
-            else set()
-        )
+        # A second one (ADR-0026, the Claude Code coder bridge, with ctypes)
+        # was removed with the bridge on 2026-12-15 (ADR-0030).
+        allowed = {
+            "plugins/host_process.py": {"subprocess"},
+        }.get(path.relative_to(SRC).as_posix(), set())
         assert _imports(path) & banned_modules == allowed, path
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):

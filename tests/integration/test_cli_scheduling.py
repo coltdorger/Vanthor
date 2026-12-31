@@ -12,6 +12,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import signal
 import sqlite3
 import sys
@@ -477,17 +478,32 @@ def test_the_budget_holds_a_scheduled_task_and_the_schedule_does_not_pile_up(
     create()
     schedule("every 15m")
     clock.set(at(12, 15))
-    code, summary, _err = run_due()
-    # The first scheduled run used up the day's budget and was stopped by it.
-    assert code == EXIT_EXECUTION_FAILED
-    assert [(e["state"], e["error_code"]) for e in summary["tasks"]] == [
-        ("budget_exhausted", "max_cost")
-    ]
-    clock.set(at(12, 30))
     code, summary, err = run_due()
-    # The next one is not admitted: handed back, and the worker stops.
+    # One model call can cost more than the 100 the day has: the first
+    # scheduled run makes none, is handed back, and the worker stops.
+    # (Before B10 it made the call, passed the budget and failed.)
     assert code == EXIT_EXECUTION_FAILED and "workspace_budget" in err
     assert [(e["state"], e["status"]) for e in summary["tasks"]] == [("budget_exhausted", "queued")]
+    held = shown("agents", "task", tasks()[0]["id"])
+    said = re.search(r"can cost up to (\d+) USD", held["error_message"])
+    assert said is not None
+    # Nothing is queued behind a task that is still waiting.
+    clock.set(at(12, 16))
+    assert run_due()[1]["fired"] == []
+
+    # Room for one model call of a run and not for two.
+    ok("budget", "set", "day", str(int(said.group(1)) + 10), "--yes")
+    clock.set(at(12, 30))
+    code, summary, err = run_due()
+    # The task that waited makes its one call and is stopped by the budget
+    # before the next: an attempt, and its only one. With that task over,
+    # the firing that was due is made up for, and its task is not admitted:
+    # handed back, and the worker stops.
+    assert code == EXIT_EXECUTION_FAILED and "workspace_budget" in err
+    assert [(e["state"], e["error_code"], e["status"]) for e in summary["tasks"]] == [
+        ("budget_exhausted", "max_cost", "failed"),
+        ("budget_exhausted", "workspace_budget", "queued"),
+    ]
     # For the rest of the day the schedule queues nothing behind that task.
     for minute in (45, 46):
         clock.set(at(12, minute))

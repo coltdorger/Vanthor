@@ -1,5 +1,6 @@
 import asyncio
 import json
+import threading
 
 import pytest
 from pydantic import BaseModel
@@ -8,7 +9,7 @@ from tests.conftest import run
 from vanthor.core.errors import ToolExecutionError, ToolRegistrationError
 from vanthor.tools.base import RiskLevel, Tool, ToolContext
 from vanthor.tools.builtin import builtin_registry, calculator_tool
-from vanthor.tools.registry import MAX_RESULT_CHARS, ToolRegistry, normalize_output
+from vanthor.tools.registry import MAX_RESULT_CHARS, ToolRegistry, normalize_output, off_loop
 
 CTX = ToolContext(execution_id="e", tool_call_id="c", user_id="u", workspace_id="w")
 
@@ -120,6 +121,91 @@ def test_tool_timeout():
     tool = make_tool(handler=slow, timeout_seconds=0.05)
     outcome = run(ToolRegistry().execute(tool, NoArgs(), CTX))
     assert outcome.error_code == "tool_timeout"
+
+
+def test_a_timeout_does_not_say_that_nothing_happened():
+    """B11. A synchronous handler runs in a thread that can't be ended: it
+    is still running when its caller is told ``tool_timeout``, and what it
+    had begun it finishes. The answer has to say so."""
+    go_on, finished = threading.Event(), threading.Event()
+
+    def slow(args, ctx):
+        go_on.wait(10)
+        finished.set()
+        return "late"
+
+    async def timed_out():
+        tool = make_tool(handler=slow, timeout_seconds=0.05)
+        outcome = await ToolRegistry().execute(tool, NoArgs(), CTX)
+        still_running = not finished.is_set()
+        go_on.set()
+        return outcome, still_running
+
+    outcome, still_running = run(timed_out())
+    assert outcome.error_code == "tool_timeout" and still_running and finished.is_set()
+    message = json.loads(outcome.content)["error"]["message"]
+    assert message.startswith("tool timed out after 0.05s")
+    assert "had already begun may still be completed" in message and "look at the result" in message
+
+
+def test_work_that_left_the_loop_runs_in_a_thread_and_is_handed_its_answer_back():
+    """B11. ``off_loop`` runs blocking work elsewhere: while nobody has
+    stopped waiting, the question it hands the work answers no."""
+    loop_thread = threading.get_ident()
+
+    def work(caller_left):
+        return threading.get_ident(), caller_left()
+
+    worked_in, left = run(off_loop(work))
+    assert worked_in != loop_thread and left is False
+
+
+def test_work_that_left_the_loop_is_told_when_its_coroutine_tool_timed_out():
+    """B11. A coroutine handler is cancelled by the tool's timeout, and
+    ``off_loop`` turns that into an answer its thread can ask for. The
+    thread is not ended: it is told, and decides."""
+    asked, go_on, seen = threading.Event(), threading.Event(), []
+
+    def work(caller_left):
+        seen.append(caller_left())
+        asked.set()
+        assert go_on.wait(10)
+        seen.append(caller_left())
+        return "late"
+
+    async def handler(args, ctx):
+        return await off_loop(work)
+
+    async def timed_out():
+        tool = make_tool(handler=handler, timeout_seconds=0.05)
+        outcome = await ToolRegistry().execute(tool, NoArgs(), CTX)
+        assert asked.is_set()
+        go_on.set()
+        return outcome
+
+    outcome = run(timed_out())
+    assert outcome.error_code == "tool_timeout"
+    assert seen == [False, True]
+
+
+def test_work_that_left_the_loop_is_told_when_the_run_that_waited_was_stopped():
+    asked, go_on, seen = threading.Event(), threading.Event(), []
+
+    def work(caller_left):
+        asked.set()
+        assert go_on.wait(10)
+        seen.append(caller_left())
+
+    async def stopped():
+        waiting = asyncio.ensure_future(off_loop(work))
+        assert await asyncio.to_thread(asked.wait, 10)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        go_on.set()
+
+    run(stopped())
+    assert seen == [True]
 
 
 @pytest.mark.parametrize(

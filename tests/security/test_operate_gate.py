@@ -238,11 +238,21 @@ def test_a_task_a_run_and_an_event_are_deleted_in_one_module_only():
         if relative(path) == "memory/sqlite_retention.py":
             continue
         text = path.read_text(encoding="utf-8")
-        for table in ("agent_tasks", "agent_runs", "agent_run_events", "agents ", "audit_log"):
+        for table in (
+            "agent_tasks",
+            "agent_runs",
+            "agent_run_events",
+            # The recorded tool calls of a task (ADR-0031): they decide
+            # whether it may run again, so nothing else may remove one.
+            "agent_task_effects",
+            "agents ",
+            "audit_log",
+        ):
             assert f"DELETE FROM {table}" not in text, (path, table)  # noqa: S608 - text match, no query
     deleting = {name: sql for name, sql in statements().items() if sql.startswith("DELETE")}
     assert sorted(deleting) == [
         "_SQL_DELETE_TASK",
+        "_SQL_DELETE_TASK_EFFECTS",
         "_SQL_DELETE_TASK_EVENTS",
         "_SQL_DELETE_TASK_RUNS",
     ]

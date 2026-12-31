@@ -41,7 +41,7 @@ from vanthor.gateway.mock import ScriptedMockProvider, final, tool_use
 from vanthor.memory.sqlite_assistant import SQLiteAssistantStore
 from vanthor.memory.store import StoredMessage
 from vanthor.observability.events import BLANK_CHARACTERS, Event, EventType
-from vanthor.security.assistant import AssistantPolicy
+from vanthor.security.execution import ExecutionPolicy
 from vanthor.security.policy import Decision, PolicyDecision, PolicyRequest
 from vanthor.tools.base import Tool, ToolContext
 from vanthor.tools.builtin.calculator import CalculatorArgs
@@ -203,7 +203,71 @@ def test_deny_tool_takes_a_plugins_tool_out_of_the_conversation(db):
     names = [tool.name for tool in provider.requests[0].tools]
     assert "note_count" not in names and "remember" not in names
     assert provider.requests[1].messages[-1].tool_results[0].is_error
+    provider = converse("--no-tools")
+    assert all(request.tools == () for request in provider.requests)
+    assert provider.requests[1].messages[-1].tool_results[0].is_error
     assert ran == []
+
+
+def test_no_work_is_handed_to_an_agent_that_has_a_denied_tool(db):
+    """The task would run the tool a person took out of this conversation
+    (ADR-0033): found on 2026-12-29, when it did."""
+    make_agent()  # has the calculator
+    ok("agents", "create", "writer", "--description", "writes", "--yes")
+    ok("chat", "allow", "coder", "--yes")
+    ok("chat", "allow", "writer", "--yes")
+    objective = "Calculate 25 multiplied by 17"
+
+    def converse(*flags: str):
+        provider = ScriptedMockProvider(
+            [tool_use(call("hand_off", agent="coder", objective=objective)), final("Done.")]
+        )
+        person = Person(True)
+        _code, _out, err = chat("Have it done\n", *flags, provider=provider, person=person)
+        (offered,) = [t for t in provider.requests[0].tools if t.name == "hand_off"]
+        return offered, provider.requests[1].messages[-1].tool_results[0], person, err
+
+    offered, result, person, err = converse("--deny-tool", "calculator")
+    assert "writer" in offered.description and "coder" not in offered.description
+    # A model that names the agent all the same is refused, also after a yes.
+    assert result.is_error and "coder is not one of the agents" in result.content
+    assert raw(db, "SELECT COUNT(*) FROM agent_tasks") == [(0,)]
+    assert "[CHAT] Not to coder: it has calculator, which --deny-tool takes out" in err
+    assert "Not to writer" not in err
+
+    # A tool that the agent does not have keeps nobody off the list.
+    offered, result, person, err = converse("--deny-tool", "remember")
+    assert "coder" in offered.description and "Not to" not in err
+    assert not result.is_error and len(person.asked) == 1
+    assert raw(db, "SELECT agent_id FROM agent_tasks") == [("coder",)]
+
+
+def test_hand_off_is_not_offered_when_every_agent_has_a_denied_tool(db):
+    make_agent()
+    ok("chat", "allow", "coder", "--yes")
+    provider = ScriptedMockProvider([final("Hello.")])
+    _code, _out, _err = chat("hi\n", "--deny-tool", "calculator", provider=provider)
+    assert "hand_off" not in [tool.name for tool in provider.requests[0].tools]
+
+
+def test_an_agent_that_gets_a_denied_tool_while_the_person_decides_gets_no_work(db):
+    ok("agents", "create", "writer", "--description", "writes", "--yes")
+    ok("chat", "allow", "writer", "--yes")
+
+    class Slow(Person):
+        async def request(self, request):
+            ok("agents", "update", "writer", "--tool", "calculator", "--yes")
+            return await super().request(request)
+
+    provider = ScriptedMockProvider(
+        [tool_use(call("hand_off", agent="writer", objective="Write it")), final("Done.")]
+    )
+    person = Slow(True)
+    chat("Go\n", "--deny-tool", "calculator", provider=provider, person=person)
+    assert len(person.asked) == 1
+    result = provider.requests[1].messages[-1].tool_results[0]
+    assert result.is_error and "agent writer has calculator" in result.content
+    assert raw(db, "SELECT COUNT(*) FROM agent_tasks") == [(0,)]
 
 
 def test_the_chat_policy_denies_a_denied_tool_before_it_asks_anything_else():
@@ -220,12 +284,15 @@ def test_the_chat_policy_denies_a_denied_tool_before_it_asks_anything_else():
             plugin=plugin,
         )
 
-    policy = AssistantPolicy(
-        Allows(),
-        asking={"remember"},
+    policy = ExecutionPolicy(
+        workspace=Allows(),
         user_id="u",
         workspace_id="w",
-        denied={"calculator", "note_count", "remember"},
+        agent_tools=None,
+        tools=True,
+        denied_tools=frozenset({"calculator", "note_count", "remember"}),
+        own_tools=frozenset({"remember"}),
+        person=True,
     )
 
     def decide(asked: Tool) -> Decision:

@@ -65,7 +65,7 @@ from vanthor.observability.events import Event, EventBus, EventType, terminal_sa
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import CancellationToken, ExecutionLimits
 from vanthor.runtime.state import ExecutionState
-from vanthor.security.assistant import AssistantPolicy
+from vanthor.security.execution import ExecutionPolicy
 from vanthor.security.policy import ApprovalRequest, ApprovalResponse
 from vanthor.tools.registry import ToolRegistry
 
@@ -285,11 +285,15 @@ def run_case(
     runtime = AgentRuntime(
         provider=parts.provider,
         registry=ToolRegistry([tool]),
-        policy=AssistantPolicy(
-            parts.policy,
-            asking={HAND_OFF_TOOL},
+        policy=ExecutionPolicy(
+            workspace=parts.policy,
             user_id=scope.user_id,
             workspace_id=scope.workspace_id,
+            agent_tools=None,
+            tools=True,
+            denied_tools=frozenset(),
+            own_tools=frozenset({HAND_OFF_TOOL}),
+            person=True,
         ),
         approver=watch,
         audit=parts.audit,
@@ -475,7 +479,10 @@ def run(
     if stopped is not None:
         print(terminal_safe(f"error: not started: {stopped}"), file=err)
         return EXIT_FAILED
-    parts = open_parts(settings, err, provider=provider, announce=not args.json)
+    # Evaluation supplies its own simulated hand_off and fixed prompts.
+    parts = open_parts(
+        settings, err, provider=provider, announce=not args.json, memory=False, tools=False
+    )
     models = budget_cli.priced_models(
         settings,
         scenario=provider is not None,

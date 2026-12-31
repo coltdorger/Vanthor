@@ -153,6 +153,15 @@ class Tool:
     # loader sets it after checking the tool against the plugin's manifest;
     # whatever a plugin put here itself is overwritten (ADR-0018).
     plugin: str | None = None
+    # For a tool that changes something: a second call after one whose
+    # outcome is not known does no harm, because the tool itself refuses a
+    # change that no longer fits (``repo_write`` writes only over the exact
+    # bytes it was shown) or because doing it twice is the same as doing it
+    # once. Such a tool is exempt from the rule that a tool whose call
+    # ended without an answer is not run again on a model's word
+    # (ADR-0031). It is a claim about the handler, made in its source by
+    # whoever wrote it: a plugin can't make it (the loader clears it).
+    repeat_safe: bool = False
 
     def __post_init__(self) -> None:
         if not TOOL_NAME_PATTERN.fullmatch(self.name):
@@ -172,6 +181,12 @@ class Tool:
             raise ToolRegistrationError(
                 f"destructive tool {self.name!r} must require human approval"
             )
+
+    @property
+    def changes_something(self) -> bool:
+        """Whether a call of this tool can leave something changed, by what
+        the tool declares of itself: every risk but ``read_only``."""
+        return self.risk is not RiskLevel.READ_ONLY
 
     def spec(self) -> ToolSpec:
         """The model-facing description of this tool."""

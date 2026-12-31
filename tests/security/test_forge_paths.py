@@ -459,6 +459,7 @@ def test_todays_built_in_list_protects_an_assignment_approved_with_a_shorter_one
             lease_token=lease_of(db, calls.task_id),
         ),
         apply=lambda: applied.append("written"),
+        read=lambda _: None,
     )
     assert (answer.accepted, answer.reason) == (False, "protected") and applied == []
     assert not (checkout / "pyproject.toml").exists()

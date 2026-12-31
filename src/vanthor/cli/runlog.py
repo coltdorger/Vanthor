@@ -45,7 +45,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -65,7 +65,14 @@ from vanthor.memory.runlog import (
 )
 from vanthor.memory.sqlite_runlog import SQLiteRunLog
 from vanthor.memory.store import Scope
-from vanthor.observability.events import Event, EventSink, EventType, render
+from vanthor.observability.events import (
+    Event,
+    EventSink,
+    EventType,
+    Undelivered,
+    event_file_problem,
+    render,
+)
 from vanthor.security.secrets import redactor
 
 # A log write waits this long for the database and no longer: it happens on
@@ -99,6 +106,40 @@ def open_log(path: Path) -> SQLiteRunLog:
     return SQLiteRunLog(path, busy_timeout_seconds=LOG_BUSY_TIMEOUT_SECONDS)
 
 
+# What the sinks outside the database are called when one of them did not
+# get an event (Phase 1, B08): in the JSON summary and in what is said.
+CONSOLE = "console"
+EVENTS_FILE = "events_file"
+
+
+def events_file_refusal(path: Path) -> str | None:
+    """Why a command must not start with ``--events-file PATH``, in words
+    for a person, or None when the file can be appended to. Asked before
+    anything is opened, built or claimed: see
+    :func:`vanthor.observability.events.event_file_problem`."""
+    problem = event_file_problem(path)
+    if problem is None:
+        return None
+    return f"--events-file {path} can't be written ({problem})"
+
+
+def loss_lines(lost: Iterable[Undelivered], whose: str, events_file: Path | None) -> list[str]:
+    """One sentence per sink that did not get every event of ``whose``
+    ("this run", "task tsk_..."): how many, where they were going, and the
+    reason of the first. Without a full stop: the caller says what follows
+    from it."""
+    lines = []
+    for entry in lost:
+        if entry.sink == EVENTS_FILE and events_file is not None:
+            where = f"written to --events-file {events_file}"
+        elif entry.sink == CONSOLE:
+            where = "printed"
+        else:
+            where = f"delivered to {entry.sink}"
+        lines.append(f"{entry.events} event(s) of {whose} were not {where} ({entry.error})")
+    return lines
+
+
 def read_log(path: Path) -> SQLiteRunLog:
     """The run log, for ``agents log``: it migrates nothing and can't append."""
     return SQLiteRunLog(path, read_only=True)
@@ -120,9 +161,8 @@ class CleanedSink:
     once more), without the cutting: how long a line of a file may be is
     its reader's business.
 
-    A piece of streamed text (``model.delta``) is cleaned as the piece it
-    is. A secret that arrives split over two pieces is not recognised in
-    either. A background run does not stream, so its file has no pieces.
+    Retain delta positions and iteration numbers, never the text. A
+    credential can span any number of deltas (ADR-0028).
     """
 
     def __init__(self, inner: EventSink, secrets: Callable[[], frozenset[str]]) -> None:
@@ -135,7 +175,10 @@ class CleanedSink:
         values = self._secrets()
         if values != self._known:
             self._known, self._clean = values, redactor(values)
-        data = cleaned_data(event.model_dump(mode="json")["data"], self._clean)
+        payload = event.model_dump(mode="json")["data"]
+        if event.type is EventType.MODEL_DELTA:
+            payload.pop("text", None)
+        data = cleaned_data(payload, self._clean)
         self._inner.handle(event.model_copy(update={"data": data}))
 
 

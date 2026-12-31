@@ -80,6 +80,47 @@ def test_a_tool_named_before_the_run_is_approved_without_a_question():
     assert ask(approver, other) == ApprovalResponse(approved=False, method="non_interactive")
 
 
+# What the runtime says when a call of this tool ended without an answer
+# earlier in the run (ADR-0031): the harness's sentence, not the model's.
+EARLIER = (
+    "an earlier call of example_notes_remember in this run ended without an answer "
+    "(tool_timeout), so what it changed is not known"
+)
+AGAIN = ApprovalRequest(
+    execution_id="exe_1",
+    tool_call_id="c2",
+    tool_name="example_notes_remember",
+    arguments={"note": "hello"},
+    reason=f"{EARLIER}. Running 'example_notes_remember' again may do the same thing twice",
+    plugin="example-notes",
+    risk="local_write",
+    unknown_outcome=EARLIER,
+)
+
+
+def test_an_approval_given_before_the_run_does_not_cover_a_repeat_after_an_unknown_outcome():
+    # With no terminal nobody can be asked: declined, although the tool was
+    # approved beforehand for this run.
+    err = io.StringIO()
+    approver = ConsoleApprover(stdin=io.StringIO(), err=err, preapproved=["example_notes_remember"])
+    assert ask(approver, AGAIN) == ApprovalResponse(approved=False, method="non_interactive")
+    assert err.getvalue() == ""
+    # The same approver still approves an ordinary call of the tool.
+    assert ask(approver) == ApprovalResponse(approved=True, method="preapproved")
+
+
+@pytest.mark.parametrize(("typed", "approved"), [("y\n", True), ("n\n", False), ("", False)])
+def test_on_a_terminal_a_repeat_is_asked_even_of_a_tool_approved_beforehand(typed, approved):
+    err = Tty()
+    approver = ConsoleApprover(stdin=Tty(typed), err=err, preapproved=["example_notes_remember"])
+    assert ask(approver, AGAIN) == ApprovalResponse(approved=approved, method="interactive")
+    first, second = err.getvalue().splitlines()[:2]
+    # What happened comes first, in the harness's words, then the call.
+    assert first == f"[APPROVAL] AGAIN, AFTER AN UNKNOWN OUTCOME: {EARLIER}"
+    assert second.startswith("[APPROVAL] The model wants to call example_notes_remember")
+    assert describe_in_full(AGAIN)[0] == first
+
+
 @pytest.mark.parametrize(
     ("typed", "approved"),
     [("y\n", True), ("yes\n", True), ("n\n", False), ("\n", False), ("", False)],

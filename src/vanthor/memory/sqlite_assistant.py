@@ -37,7 +37,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from vanthor.core.errors import StorageError
+from vanthor.core.errors import SessionConflict, StorageError
 from vanthor.memory.assistant import (
     EXTERNAL_KINDS,
     MAX_FACT_CHARS,
@@ -72,7 +72,13 @@ from vanthor.memory.audit import (
     AuditEntry,
 )
 from vanthor.memory.knowledge import ChunkVector
-from vanthor.memory.sqlite import DEFAULT_BUSY_TIMEOUT_SECONDS, Connection, SQLiteDatabase
+from vanthor.memory.sqlite import (
+    DEFAULT_BUSY_TIMEOUT_SECONDS,
+    Connection,
+    SQLiteDatabase,
+    delete_session_at,
+    session_revision,
+)
 from vanthor.memory.sqlite_security import append_record
 from vanthor.memory.store import Scope
 
@@ -460,10 +466,18 @@ class SQLiteAssistantStore:
         covers_to: datetime,
         pieces: Sequence[NewPiece],
         actor: str,
+        revision: str,
         anchor: str = "",
     ) -> tuple[Summary, tuple[Piece, ...]]:
         """One summary of a range of turns, the recalled pieces of the same
         turns, and how far the session is summarised now: all or none.
+
+        ``revision`` is the session's revision when the turns were read.
+        Writing a summary takes a model seconds, and the conversation can be
+        forgotten or rewound in them: if the session is not at that revision
+        any more, :class:`~vanthor.core.errors.SessionConflict` is raised and
+        nothing is stored, so no text of deleted turns comes back as their
+        memory.
 
         ``anchor`` is stored with the mark and handed back by
         :meth:`summary_mark`: the caller's digest of the identity of the
@@ -478,6 +492,11 @@ class SQLiteAssistantStore:
         key, now, summary_id = (scope.user_id, scope.workspace_id), _now(), _new_id("sum")
         stored: list[Piece] = []
         with self._database.transaction(write=True) as connection:
+            if session_revision(connection, scope, session_id) != revision:
+                raise SessionConflict(
+                    f"session {session_id} changed while it was being summarised: "
+                    "a summary of what it was is not stored"
+                )
             connection.execute(
                 _SQL_INSERT_SUMMARY,
                 (
@@ -658,15 +677,35 @@ class SQLiteAssistantStore:
             )
         return int(pieces)
 
-    def forget_session(self, scope: Scope, session_id: str, *, actor: str) -> dict[str, int]:
-        """Delete everything remembered *of one session*: its summaries, its
-        recalled pieces with their embeddings, how far it was summarised and
-        its hand-off rows. Facts are the workspace's and stay. The turns
-        themselves are the session store's: the caller deletes those."""
+    def forget_session(
+        self, scope: Scope, session_id: str, *, actor: str, revision: str
+    ) -> dict[str, int]:
+        """One conversation, deleted whole: its turns, and everything
+        remembered *of it* (its summaries, its recalled pieces with their
+        embeddings, how far it was summarised and its hand-off rows). Facts
+        are the workspace's and stay.
+
+        **One write transaction.** The turns are the session store's rows
+        and the rest is this store's, and they are in one file, so they are
+        deleted together with the audit record or not at all. Two writes
+        (the memory, then the turns) could be parted by a crash or by a chat
+        that summarised again in between, and either way something outlived
+        what it was made from.
+
+        ``revision`` is the session's revision as the person was shown it
+        (:data:`~vanthor.memory.store.NO_REVISION` if only its memory was
+        left). If the session is not at that revision any more,
+        :class:`~vanthor.core.errors.SessionConflict` is raised and nothing
+        is deleted.
+        """
         key, now = (scope.user_id, scope.workspace_id), _now()
         with self._database.transaction(write=True) as connection:
+            # First, and before any row of this store is touched: this is
+            # the statement that can refuse.
+            messages = delete_session_at(connection, scope, session_id, revision=revision)
             connection.execute(_SQL_DELETE_SESSION_PIECE_VECTORS, (*key, *key, session_id))
             gone = {
+                "messages": messages,
                 "summaries": connection.execute(
                     _SQL_DELETE_SESSION_SUMMARIES, (*key, session_id)
                 ).rowcount,
@@ -686,6 +725,7 @@ class SQLiteAssistantStore:
                 now,
                 kind="session",
                 id=session_id,
+                messages=gone["messages"],
                 summaries=gone["summaries"],
                 pieces=gone["pieces"],
                 handoffs=gone["handoffs"],

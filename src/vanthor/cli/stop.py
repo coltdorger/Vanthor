@@ -25,6 +25,13 @@ What it is, and is not:
   again, like everything else in this slice.
 * Nothing a model produces reaches it: no tool creates or removes it, and
   the runtime only ever asks whether it is there.
+* ``vanthor stop`` writes into the file which account set the brake and in
+  which workspace. **Stopping never reads that.** ``vanthor stop --clear``
+  does (ADR-0024, decision 126): the file covers every workspace, a members
+  list is per workspace, and a brake set in a workspace with a list is
+  released from that workspace, where its list is asked. A file that names
+  no workspace (made by ``touch``, or by an older VANTHOR) is released as
+  before.
 
 It is in ``cli`` because it looks at a file. The runtime is handed a function
 to ask.
@@ -34,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import os
 import stat
 from collections.abc import Callable
@@ -41,11 +49,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
 
-from vanthor.cli import security
+from vanthor.cli import members, security
 from vanthor.config.settings import Settings
+from vanthor.memory.store import Scope
 from vanthor.observability.events import terminal_safe
 
 EXIT_OK, EXIT_FAILED = 0, 1
+# The line of the stop file that says who set the brake, and where.
+_SET_MARK = "vanthor_stop"
+# The most of a stop file that is read. What `vanthor stop` writes is far
+# shorter, and whatever else is at the path is not read into memory.
+_MAX_READ = 4096
 
 
 def stop_reason(path: Path) -> str | None:
@@ -96,14 +110,14 @@ def run(args: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO) 
         return EXIT_FAILED if reason else EXIT_OK
     try:
         if args.clear:
-            return _clear(path, shown, out, err)
-        return _create(path, shown, out)
+            return _clear(path, shown, settings, out, err)
+        return _create(path, shown, settings.scope(), out)
     except OSError as exc:
         print(f"error: {shown}: {terminal_safe(exc.strerror or type(exc).__name__)}", file=err)
         return EXIT_FAILED
 
 
-def _create(path: Path, shown: str, out: TextIO) -> int:
+def _create(path: Path, shown: str, scope: Scope, out: TextIO) -> int:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         # Created, never overwritten: whatever is already there is already a stop.
@@ -112,8 +126,23 @@ def _create(path: Path, shown: str, out: TextIO) -> int:
         print(f"Runs are already stopped: {shown} exists.", file=out)
         return EXIT_OK
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        # For the person who finds the file later. Nothing reads it.
-        handle.write(f"stopped by {security.actor()} at {datetime.now(UTC).isoformat()}\n")
+        # The first line is for the person who finds the file later. The
+        # second is read by `stop --clear` and by nothing else: who set the
+        # brake, and in which workspace (decision 126).
+        actor = security.actor()
+        handle.write(f"stopped by {actor} at {datetime.now(UTC).isoformat()}\n")
+        handle.write(
+            json.dumps(
+                {
+                    _SET_MARK: 1,
+                    "actor": actor,
+                    "user_id": scope.user_id,
+                    "workspace_id": scope.workspace_id,
+                },
+                ensure_ascii=True,
+            )
+            + "\n"
+        )
     print(f"Stopped. Created {shown}.", file=out)
     print(
         "  No run starts while it exists, and running ones end before their next model or "
@@ -123,7 +152,43 @@ def _create(path: Path, shown: str, out: TextIO) -> int:
     return EXIT_OK
 
 
-def _clear(path: Path, shown: str, out: TextIO, err: TextIO) -> int:
+def set_in(path: Path) -> tuple[Scope, str] | None:
+    """The workspace a stop file says the brake was set in, and by which
+    account, or None for a file that says neither: one made by hand or by an
+    older VANTHOR, a link, or anything that can't be read as what ``vanthor
+    stop`` writes. Never follows a link, and reads a bounded piece."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        # The look first, for a platform that has no ``O_NOFOLLOW``.
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None
+        descriptor = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return None
+        text = os.read(descriptor, _MAX_READ).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+    for line in text.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            found = json.loads(line)
+            if not isinstance(found, dict) or found.get(_SET_MARK) != 1:
+                continue
+            scope = Scope(user_id=found["user_id"], workspace_id=found["workspace_id"])
+            actor = found.get("actor")
+        except (ValueError, KeyError, TypeError, RecursionError):
+            continue
+        return scope, actor if isinstance(actor, str) else ""
+    return None
+
+
+def _clear(path: Path, shown: str, settings: Settings, out: TextIO, err: TextIO) -> int:
     try:
         info = os.lstat(path)
     except FileNotFoundError:
@@ -133,6 +198,9 @@ def _clear(path: Path, shown: str, out: TextIO, err: TextIO) -> int:
         # A directory, or something stranger. Not created by `vanthor stop`,
         # so not removed by it either.
         print(f"error: {shown} is not a file: remove it yourself to let runs go on", file=err)
+        return EXIT_FAILED
+    setter = set_in(path) if stat.S_ISREG(info.st_mode) else None
+    if setter is not None and members.brake_refusal(settings, setter[0], setter[1], err):
         return EXIT_FAILED
     with contextlib.suppress(FileNotFoundError):
         os.unlink(path)
