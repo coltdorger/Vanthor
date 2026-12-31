@@ -6,6 +6,30 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed (Phase 2, A4)
+
+- **What the assistant remembers is behind a narrow interface.** Collecting
+  facts, summaries and recalled turns for a line, and summarising afterwards,
+  moved from `cli/chat.py` to `vanthor.application.assistant_memory`. It
+  names the few things it needs of a store, and deleting or editing a memory
+  is not among them. No command, setting or table changed. The old code
+  stays behind the same constant as the old wiring until A6.
+
+### Fixed (Phase 2, A4)
+
+All four need the same conversation in two windows, or a conversation
+changed by a command while it is open.
+
+- **A deleted conversation was sent once more.** After `sessions delete` (or
+  a rewind) in another window, an open `vanthor chat` sent its summary and
+  recalled turns to the model with the next line.
+- **Memory stayed off after `memory forget --session`** until the chat was
+  left, though the message said "until they are removed".
+- **A conversation with outdated memory searched another one**, if one was
+  called `NAME.none`.
+- **The same turns could be summarised twice**, once from each window. The
+  second is refused.
+
 ### Changed (Phase 2, A3)
 
 - **One execution policy per run** (ADR-0033). What the workspace, the

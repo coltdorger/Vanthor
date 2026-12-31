@@ -4044,6 +4044,14 @@ long the session grows, until `vanthor memory forget --session NAME`. While it i
 stale nothing is sent from the old memory and nothing new is summarised on top of it:
 older turns that do not fit are simply not sent, and the warning says so on every
 start. After the forget the mark is gone and summarising starts at position 0 again.
+*(Changed in Phase 2, item A4, 2026-12-31: the comparison is made for every turn,
+before anything is collected. It was made when a conversation was opened and after
+each turn, so one deleted in another window was sent once more with the next line.
+The warning is said once while a conversation is open, and memory works again as soon
+as the outdated part is forgotten, without leaving the conversation. The search of a
+conversation with outdated memory finds no old turns: it looked for them under
+`NAME.none`, which is a name a person can use. And a summary of turns that another
+window summarised in the meantime is refused by the store.)*
 It is checked at the start and again before each summary, since another terminal can
 rewind while a conversation is open. *Why not repair it automatically.* The repair
 deletes a model's summaries and the pieces of turns: a memory is thrown away by a

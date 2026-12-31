@@ -515,7 +515,7 @@ class AssistantMemory:
         blocks until that is done: where a loop runs, call it in a thread."""
         parts = self._parts
         self.embed_facts()
-        if not (parts.memory and parts.save) or self._outdated or self._summary_failed:
+        if not (parts.memory and parts.save) or self._summary_failed:
             return
         try:
             self._summarise()
