@@ -477,7 +477,8 @@ class SQLiteAssistantStore:
         forgotten or rewound in them: if the session is not at that revision
         any more, :class:`~vanthor.core.errors.SessionConflict` is raised and
         nothing is stored, so no text of deleted turns comes back as their
-        memory.
+        memory. The same if turns from ``first_position`` on were summarised
+        meanwhile: a turn is summarised once.
 
         ``anchor`` is stored with the mark and handed back by
         :meth:`summary_mark`: the caller's digest of the identity of the
@@ -496,6 +497,15 @@ class SQLiteAssistantStore:
                 raise SessionConflict(
                     f"session {session_id} changed while it was being summarised: "
                     "a summary of what it was is not stored"
+                )
+            # Two windows on one conversation can ask a model about the same
+            # turns. The revision doesn't tell them apart: a summary is not
+            # a turn. The first one to write is the one that is kept.
+            progress = connection.execute(self._sql_progress, (*key, session_id)).fetchone()
+            if progress is not None and int(progress[0]) > first_position:
+                raise SessionConflict(
+                    f"these turns of session {session_id} were summarised meanwhile: "
+                    "a second summary of them is not stored"
                 )
             connection.execute(
                 _SQL_INSERT_SUMMARY,

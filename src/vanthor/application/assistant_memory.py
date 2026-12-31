@@ -75,6 +75,9 @@ from vanthor.tools.registry import ToolRegistry
 RECALL_TOP_K = 8
 MAX_STATUS_WAITING = 8
 SUMMARY_AGENT = "assistant-summary"
+# The recall of no conversation. Not a name a session can have
+# (``IDENTIFIER_PATTERN``), so it finds nobody's turns.
+NO_SESSION = "/"
 
 
 # ================================================================ what is needed
@@ -212,7 +215,8 @@ class NotEmbedded:
 @dataclass(frozen=True, slots=True)
 class Outdated:
     """What was summarised is not what is stored any more: neither
-    summaries nor recalled turns are used (:meth:`AssistantMemory.check`)."""
+    summaries nor recalled turns are used (:meth:`AssistantMemory.check`).
+    Said when it is found, and not again while it stays so."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -387,6 +391,7 @@ class AssistantMemory:
         parts = self._parts
         if not parts.memory:
             return Collected()
+        self.check()
         reports, owners = self.reports(announce=announce)
         pinned = tuple(
             MemoryItem(
@@ -415,9 +420,8 @@ class AssistantMemory:
         self, line: str
     ) -> tuple[tuple[MemoryItem, ...], tuple[tuple[str, int | None, int | None], ...]]:
         parts = self._parts
-        # Facts are the workspace's and are found all the same. The view of
-        # a session that can't exist (its name is too long) finds no turn.
-        session = parts.session_id if not self._outdated else f"{parts.session_id}.none"
+        # Facts are the workspace's and are found all the same.
+        session = parts.session_id if not self._outdated else NO_SESSION
         retriever = KnowledgeRetriever(
             RecallView(parts.store, session), embedder=parts.embedder, limit=RECALL_TOP_K
         )
@@ -465,40 +469,38 @@ class AssistantMemory:
                 self._parts.store.mark_reported(self._parts.scope, owner)
 
     # ---------------------------------------------------------- is it still true
-    def _mark_is_outdated(self) -> bool:
-        """Whether what was summarised is not what is stored any more.
-
-        The mark of a session says how far it is summarised and carries the
-        anchor of the last message a summary covers. It is this session's
-        only while that very message is still at that position. A session
-        that was deleted and begun again, or rewound and continued, has
-        another message there (or none), and then every summary and
-        recalled piece describes a conversation that no longer exists,
-        however long the new one has grown since. Counting messages can't
-        tell that: the count passes the old mark again (decision 95)."""
-        parts = self._parts
-        through, anchor = parts.store.summary_mark(parts.scope, parts.session_id)
-        if through == 0:
-            return False
-        stored = parts.sessions.load_session(parts.scope, parts.session_id).messages
-        last = next((item for item in stored if item.position == through - 1), None)
-        if last is None:
-            return True
-        # A mark without an anchor was written before anchors existed: it
-        # is held to the count alone, which is what there is.
-        return bool(anchor) and message_anchor(last) != anchor
-
     def check(self) -> None:
-        """Summaries of turns that are not in the session any more (it was
+        """Whether what was summarised is still what is stored.
+
+        Summaries of turns that are not in the session any more (it was
         deleted or rewound with ``vanthor sessions``) describe a
         conversation that no longer exists: they are not sent, and nothing
         is summarised on top of them. It stays so until a person removes
         them: the harness never decides by itself that a memory is to be
-        thrown away."""
-        if not self._parts.memory or not self._mark_is_outdated():
+        thrown away.
+
+        Asked when a conversation is opened and **again for every turn**:
+        it can stay open for hours, and be deleted in another window."""
+        parts = self._parts
+        if not parts.memory:
             return
-        self._outdated = True
-        self._parts.tell(Outdated())
+        mark = parts.store.summary_mark(parts.scope, parts.session_id)
+        if mark[0] == 0:
+            # Nothing is summarised: never was, or a person removed it.
+            self._outdated = False
+        else:
+            stored = parts.sessions.load_session(parts.scope, parts.session_id).messages
+            self._compare(mark, stored)
+
+    def _compare(self, mark: tuple[int, str], stored: Sequence[StoredMessage]) -> None:
+        if _describes_another(mark, stored):
+            if not self._outdated:
+                self._parts.tell(Outdated())
+            self._outdated = True
+        elif mark[1]:
+            # The anchor says so. A mark without one is only a count, and
+            # a conversation that grows passes it without being the same.
+            self._outdated = False
 
     # ------------------------------------------------------------ after a turn
     def fact_stored(self, fact_id: str) -> None:
@@ -509,15 +511,11 @@ class AssistantMemory:
     def after_turn(self) -> None:
         """What is owed after an answer was shown and before the next line:
         the embeddings of new facts, and a summary of the turns that no
-        longer fit, when there are enough of them."""
+        longer fit, when there are enough of them. It can ask a model, and
+        blocks until that is done: where a loop runs, call it in a thread."""
         parts = self._parts
         self.embed_facts()
         if not (parts.memory and parts.save) or self._outdated or self._summary_failed:
-            return
-        if self._mark_is_outdated():
-            # Another command rewound or deleted the session while this
-            # conversation was open.
-            self.check()
             return
         try:
             self._summarise()
@@ -564,7 +562,11 @@ class AssistantMemory:
         # if the conversation is still this one when the model is done.
         loaded = parts.sessions.load_session(parts.scope, parts.session_id)
         stored = loaded.messages
-        if not stored:
+        # Held against these very messages, and not against a read of its
+        # own: another command may have rewound or deleted the session.
+        mark = parts.store.summary_mark(parts.scope, parts.session_id)
+        self._compare(mark, stored)
+        if self._outdated or not stored:
             return
         room = _room_for_turns(parts.caps)
         kept = fit_to_budget(
@@ -572,8 +574,7 @@ class AssistantMemory:
             ContextBudget(max_messages=parts.max_messages, max_chars=room, max_knowledge_chars=0),
         )
         out_of_view = stored[: len(stored) - len(kept)]
-        through, _anchor = parts.store.summary_mark(parts.scope, parts.session_id)
-        turns = past_turns([item for item in out_of_view if item.position >= through])
+        turns = past_turns([item for item in out_of_view if item.position >= mark[0]])
         if not turns or sum(len(turn.text) for turn in turns) < max(room // 4, 1_000):
             return
         taken: list[PastTurn] = []
@@ -680,6 +681,28 @@ def _room_for_turns(caps: LayerCaps) -> int:
     every other layer's cap."""
     others = caps.pinned + caps.summaries + caps.retrieved + caps.reports + caps.status
     return max(caps.total - others, caps.total // 4)
+
+
+def _describes_another(mark: tuple[int, str], stored: Sequence[StoredMessage]) -> bool:
+    """Whether ``mark`` was made of other messages than ``stored``.
+
+    The mark of a session says how far it is summarised and carries the
+    anchor of the last message a summary covers. It is this session's only
+    while that very message is still at that position. A session that was
+    deleted and begun again, or rewound and continued, has another message
+    there (or none), and then every summary and recalled piece describes a
+    conversation that no longer exists, however long the new one has grown
+    since. Counting messages can't tell that: the count passes the old mark
+    again (decision 95)."""
+    through, anchor = mark
+    if through == 0:
+        return False
+    last = next((item for item in stored if item.position == through - 1), None)
+    if last is None:
+        return True
+    # A mark without an anchor was written before anchors existed: it is
+    # held to the count alone, which is what there is.
+    return bool(anchor) and message_anchor(last) != anchor
 
 
 def message_anchor(item: StoredMessage) -> str:
