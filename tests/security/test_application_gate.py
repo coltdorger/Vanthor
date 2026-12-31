@@ -44,7 +44,9 @@ def test_it_touches_no_file_no_setting_no_process_and_no_terminal():
         for name in _imports(path)
         if not name.startswith("vanthor")
     }
-    assert modules <= {"__future__", "asyncio", "collections", "dataclasses", "enum"}
+    # None of these opens anything. ``hashlib`` makes the anchor of a message.
+    allowed = {"__future__", "asyncio", "collections", "dataclasses", "enum"}
+    assert modules <= allowed | {"contextlib", "datetime", "hashlib", "typing"}
     for path in FILES:
         called = {
             node.func.id

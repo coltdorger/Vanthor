@@ -36,7 +36,7 @@ nothing runs.
 from __future__ import annotations
 
 import argparse
-import hashlib
+import contextlib
 import json
 import re
 import uuid
@@ -45,7 +45,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Protocol, TextIO
+from typing import TextIO, assert_never
 
 from vanthor.agents.assistant import (
     HandOffRefused,
@@ -61,6 +61,21 @@ from vanthor.agents.external import (
     simulated_bridges,
 )
 from vanthor.application import ConversationContext, Keep, Turn, TurnParts, run_turn_sync
+from vanthor.application.assistant_memory import (
+    AssistantMemory,
+    MemoryParts,
+    Merging,
+    NotEmbedded,
+    Notice,
+    NotSummarised,
+    Outdated,
+    Reported,
+    Summarising,
+    SummaryRun,
+    TaskReader,
+    Waits,
+    WordsOnly,
+)
 from vanthor.cli import chat_eval, locality, security, turns
 from vanthor.cli import sessions as sessions_cli
 from vanthor.cli.approval import (
@@ -74,23 +89,17 @@ from vanthor.cli.approval import (
 )
 from vanthor.cli.interrupt import InterruptHandler, handling_interrupts
 from vanthor.cli.knowledge import build_embedder
+from vanthor.cli.old_chat_memory import OldChatMemory
 from vanthor.cli.worker import RunParts, RunUnavailable, open_store, read_store
 from vanthor.config.settings import Settings, env_name
 from vanthor.context.assistant import (
     ChatContextBuilder,
-    ChatLayers,
     Fitted,
-    MemoryItem,
-    SummaryContextBuilder,
     chat_system_prompt,
     fit_layers,
-    summary_objective,
-    unlabelled,
 )
-from vanthor.context.budget import ContextBudget, fit_to_budget
 from vanthor.core.errors import (
     ConfigurationError,
-    SessionConflict,
     StorageError,
     VanthorError,
 )
@@ -106,26 +115,16 @@ from vanthor.memory.assistant import (
     EXTERNAL_KINDS,
     HAND_OFF_TOOL,
     MAX_FACT_CHARS,
-    MAX_PIECE_CHARS,
-    MAX_SUMMARY_CHARS,
-    MAX_SUMMARY_INPUT_CHARS,
     MAX_TOTAL_CHARS,
     MIN_TOTAL_CHARS,
     REMEMBER_TOOL,
-    Handoff,
     Inventory,
     LayerCaps,
-    NewPiece,
-    PieceRole,
-    Summary,
     caps_for,
 )
 from vanthor.memory.audit import arguments_digest
-from vanthor.memory.delegated import DelegatedResult, prepared
-from vanthor.memory.knowledge import chunk_text
-from vanthor.memory.recall import RecallView
 from vanthor.memory.redaction import clean_message
-from vanthor.memory.retrieval import Embedder, KnowledgeRetriever, RetrievedChunk
+from vanthor.memory.retrieval import Embedder, RetrievedChunk
 from vanthor.memory.sqlite_agents import has_agent_tables
 from vanthor.memory.sqlite_assistant import SQLiteAssistantStore, has_assistant_tables
 from vanthor.memory.store import (
@@ -150,9 +149,6 @@ EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
 # so it is given at least this long whatever VANTHOR_TIMEOUT_SECONDS says
 # (decision 89).
 MIN_TURN_SECONDS = 300.0
-# How many pieces the assistant's own retrieval brings back for one line.
-RECALL_TOP_K = 8
-MAX_STATUS_WAITING = 8
 ANSWER_TAG = "VANTHOR: "
 # In front of every line of an answer after its first. An answer is a
 # model's text on the person's screen: without this, a line of it could be
@@ -177,24 +173,9 @@ A line that begins with / is a command to the harness and is never sent to the m
 OpenParts = Callable[..., RunParts]
 
 
-class _Waits(Protocol):
-    """What the status layer reads of one thing that waits for a person
-    (``cli.status.Waiting``): the harness's words and two identifiers,
-    never a text a model wrote."""
-
-    @property
-    def kind(self) -> str: ...
-
-    @property
-    def id(self) -> str: ...
-
-    @property
-    def what(self) -> str: ...
-
-
 # What waits at a gate, said by the command that owns the gate: handed in by
 # ``cli/main.py``, as ``vanthor status`` is handed it.
-Source = Callable[[Path, Scope], Sequence[_Waits]]
+Source = Callable[[Path, Scope], Sequence[Waits]]
 
 
 def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -481,7 +462,7 @@ def _targets(
 class EphemeralSessions:
     """The session of a ``--no-save`` conversation: in this process only.
 
-    A :class:`SessionStore` that keeps nothing on disk. It is what keeps a
+    A :class:`~vanthor.memory.store.SessionLog` that keeps nothing on disk. It is what keeps a
     conversation that stores nothing a conversation: the next line still
     sees the turns before it.
     """
@@ -528,18 +509,6 @@ class EphemeralSessions:
             updated_at=now,
             message_count=len(held),
         )
-
-    def get_session(self, scope: Scope, session_id: str) -> SessionRecord | None:
-        return None
-
-    def list_sessions(self, scope: Scope, *, limit: int = 50) -> tuple[SessionRecord, ...]:
-        return ()
-
-    def rename_session(self, scope: Scope, session_id: str, title: str) -> bool:
-        return False
-
-    def delete_session(self, scope: Scope, session_id: str) -> bool:
-        return self._messages.pop(session_id, None) is not None
 
     def rewind_session(self, scope: Scope, session_id: str, *, turns: int = 1) -> int:
         held = self._messages.get(session_id, [])
@@ -684,16 +653,6 @@ class TurnApprover:
         return answer
 
 
-def message_anchor(item: StoredMessage) -> str:
-    """What identifies one stored message of a session: a digest of its
-    position, the run that wrote it and when. No text of it. Two sessions
-    of one name (one deleted, one begun later) and a session before and
-    after a rewind have different messages at a position, and so different
-    anchors (ADR-0024, decision 95)."""
-    identity = f"{item.position}\n{item.execution_id}\n{item.created_at.isoformat()}"
-    return hashlib.sha256(identity.encode()).hexdigest()
-
-
 @dataclass
 class _Totals:
     turns: int = 0
@@ -762,10 +721,7 @@ class Conversation:
         self.caps: LayerCaps = caps_for(settings.chat_context_chars)
         self.totals = _Totals()
         self.last: _Request | None = None
-        self._new_facts: list[str] = []
-        self._summary_failed = False
-        self._stale = False
-        self._degraded_said = False
+        self.remembered = self._remembers()
 
     # ---------------------------------------------------------------- helpers
     def say(self, text: str) -> None:
@@ -851,55 +807,6 @@ class Conversation:
         return (
             f"{found.pinned} pinned note(s), {found.facts} fact(s), {found.summaries} "
             f"summary(ies){covering}, {found.pieces} piece(s) of older turns searchable {how}"
-        )
-
-    def _mark_is_stale(self) -> bool:
-        """Whether what was summarised is not what is stored any more.
-
-        The mark of a session says how far it is summarised and carries the
-        anchor of the last message a summary covers. It is this session's
-        only while that very message is still at that position. A session
-        that was deleted and begun again, or rewound and continued, has
-        another message there (or none), and then every summary and
-        recalled piece describes a conversation that no longer exists,
-        however long the new one has grown since. Counting messages can't
-        tell that: the count passes the old mark again (decision 95)."""
-        through, anchor = self.store.summary_mark(self.scope, self.session_id)
-        if through == 0:
-            return False
-        stored = self.stored_sessions.load_messages(self.scope, self.session_id)
-        last = next((item for item in stored if item.position == through - 1), None)
-        if last is None:
-            return True
-        # A mark without an anchor was written before anchors existed: it
-        # is held to the count alone, which is what there is.
-        return bool(anchor) and message_anchor(last) != anchor
-
-    def check_stale(self) -> None:
-        """Summaries of turns that are not in the session any more (it was
-        deleted or rewound with ``vanthor sessions``) describe a
-        conversation that no longer exists: they are not sent, and nothing
-        is summarised on top of them. It stays so until a person removes
-        them: the harness never decides by itself that a memory is to be
-        thrown away."""
-        if not self.memory or not self._mark_is_stale():
-            return
-        self._stale = True
-        if not self.save:
-            # Nothing of this conversation is stored, so nothing here is
-            # to be repaired, and the command that repairs deletes turns.
-            self.say(
-                f"[MEMORY] The summaries and recalled turns of {self.session_id} do not "
-                "match the stored conversation. They are not used here."
-            )
-            return
-        self.say(
-            f"[MEMORY] The summaries and recalled turns of {self.session_id} were made of "
-            "turns that are no longer in the session (it was deleted or rewound). They are "
-            "not used, and no new summary is made, until they are removed: older turns "
-            "that no longer fit are simply not sent. `vanthor memory forget --session "
-            f"{self.session_id}` removes them, and it also deletes the turns that are "
-            "stored now."
         )
 
     # ---------------------------------------------------------------- tools
@@ -1035,21 +942,8 @@ class Conversation:
 
     def _store_fact(self, text: str) -> str:
         fact = self.store.add_fact(self.scope, text, origin="model", actor=security.actor())
-        self._new_facts.append(fact.id)
+        self.remembered.fact_stored(fact.id)
         return fact.id
-
-    def _open_handoffs(self) -> list[tuple[Handoff, str]]:
-        """This session's handed-off tasks that were not reported yet, each
-        with how its task stands."""
-        path = self._path()
-        agents = read_store(path) if has_agent_tables(path) else None
-        found: list[tuple[Handoff, str]] = []
-        for handoff in self.store.list_handoffs(self.scope, self.session_id):
-            if handoff.kind != "agent" or handoff.reported_at is not None:
-                continue
-            task = None if agents is None else agents.get_task(self.scope, handoff.task_id)
-            found.append((handoff, "removed" if task is None else task.status))
-        return found
 
     def _registry(self) -> tuple[ToolRegistry, frozenset[str]]:
         registry = ToolRegistry()
@@ -1082,7 +976,7 @@ class Conversation:
                         bridges=simulated_bridges(self._record_dispatch),
                         open_count=lambda: sum(
                             1
-                            for _handoff, status in self._open_handoffs()
+                            for _handoff, status in self.remembered.open_handoffs()
                             if status in {"queued", "running"}
                         ),
                         clean=self._clean(),
@@ -1090,131 +984,125 @@ class Conversation:
                 )
         return tuple(built)
 
-    # ---------------------------------------------------------------- layers
-    def _reports(self, *, announce: bool) -> tuple[tuple[DelegatedResult, ...], dict[str, str]]:
-        """What handed-off tasks answered since the last turn, as a model
-        may be shown it, and which hand-off each belongs to.
-
-        The answer is taken only from a task that is the one the hand-off
-        queued: the same agent and the same objective. A hand-off queues an
-        ordinary task through ``enqueue``, so it is never a Forge stage's
-        task, and a stage's answer never comes this way (ADR-0022,
-        decision 5).
-        """
-        path = self._path()
-        agents = read_store(path) if has_agent_tables(path) else None
-        results: list[DelegatedResult] = []
-        owners: dict[str, str] = {}
-        for handoff, status in reversed(self._open_handoffs()):
-            if status not in {"completed", "failed", "cancelled", "removed"}:
-                continue
-            task = None if agents is None else agents.get_task(self.scope, handoff.task_id)
-            same = (
-                task is not None
-                and task.agent_id == handoff.target
-                and task.objective == handoff.objective
+    # ---------------------------------------------------------------- memory
+    def _remembers(self) -> AssistantMemory | OldChatMemory:
+        """What this conversation remembers: the use case, with what this
+        command opened. Its notices come back as lines on the screen."""
+        clean = self._clean()
+        if not turns.TURN_SERVICE:
+            return OldChatMemory(
+                settings=self.settings,
+                parts=self.parts,
+                session_id=self.session_id,
+                sessions=self.sessions,
+                stored_sessions=self.stored_sessions,
+                store=self.store,
+                save=self.save,
+                memory=self.memory,
+                caps=self.caps,
+                sources=self.sources,
+                embedder=self.embedder,
+                stop_check=self.stop_check,
+                clean=clean,
+                ran=self._count_summary,
+                say=self.say,
+                err=self.err,
             )
-            if task is None or not same:
-                shown = DelegatedResult(
-                    task_id=handoff.task_id,
-                    agent_id=handoff.target,
-                    parent_run=0,
-                    status="removed" if task is None else "unreadable",
-                    objective=handoff.objective,
-                )
-            else:
-                shown = DelegatedResult(
-                    task_id=task.id,
-                    agent_id=task.agent_id,
-                    parent_run=0,
-                    status=task.status,
-                    objective=handoff.objective,
-                    result=task.result if task.status == "completed" else None,
-                    error_code=task.error_code,
-                )
-            if announce:
+        return AssistantMemory(
+            MemoryParts(
+                scope=self.scope,
+                session_id=self.session_id,
+                memory=self.memory,
+                save=self.save,
+                caps=self.caps,
+                max_messages=self.settings.max_context_messages,
+                store=self.store,
+                sessions=self.stored_sessions,
+                tasks=self._task_reader,
+                waiting=self._waiting,
+                embedder=self.embedder,
+                clean=clean,
+                summary=SummaryRun(
+                    provider=self.parts.provider,
+                    model=self.parts.model,
+                    prices=self.parts.prices,
+                    policy=self.parts.policy,
+                    audit=self.parts.audit,
+                    audit_key=self.parts.audit_key,
+                    spending=self.parts.spending,
+                    stop_check=self.stop_check,
+                    limits=self.settings.limits(),
+                    max_output_tokens=self.settings.max_output_tokens,
+                    interruptible=lambda token: handling_interrupts(
+                        InterruptHandler(token, self.err, announce=True)
+                    ),
+                    ran=self._count_summary,
+                ),
+                tell=self._told,
+            )
+        )
+
+    def _task_reader(self) -> TaskReader | None:
+        path = self._path()
+        return read_store(path) if has_agent_tables(path) else None
+
+    def _waiting(self) -> list[Waits]:
+        found: list[Waits] = []
+        for source in self.sources:
+            # A gate that can't be read is left out, not a turn that fails.
+            with contextlib.suppress(VanthorError):
+                found.extend(source(self._path(), self.scope))
+        return found
+
+    def _told(self, notice: Notice) -> None:
+        """Say what happened to the conversation's memory. Which command
+        helps is known here, not where it happened."""
+        match notice:
+            case Reported():
                 when = (
-                    f", {task.finished_at:%Y-%m-%d %H:%M} UTC"
-                    if task is not None and task.finished_at is not None
+                    f", {notice.finished_at:%Y-%m-%d %H:%M} UTC"
+                    if notice.finished_at is not None
                     else ""
                 )
                 self.say(
-                    f"[HANDOFF] task {handoff.task_id} by {handoff.target}: {shown.status}{when}"
+                    f"[HANDOFF] task {notice.task_id} by {notice.agent}: {notice.status}{when}"
                 )
-            results.append(shown)
-            owners[handoff.task_id] = handoff.id
-        return prepared(results, self._clean()), owners
+            case WordsOnly():
+                self.say(f"[MEMORY] Searching by words only: {notice.why}")
+            case NotEmbedded():
+                self.say(f"[MEMORY] Not embedded, so found by words only: {notice.why}")
+            case Outdated():
+                self._say_outdated()
+            case Summarising():
+                self.say(
+                    f"[MEMORY] Summarising {notice.turns} older turn(s) "
+                    f"({notice.first:%Y-%m-%d} to {notice.last:%Y-%m-%d}) with the chat "
+                    "model. The turns themselves stay stored."
+                )
+            case Merging():
+                self.say(f"[MEMORY] Summarising the {notice.summaries} oldest summaries into one.")
+            case NotSummarised():
+                stay = "" if notice.changed else " The older turns stay."
+                self.say(f"[MEMORY] No summary was stored ({notice.why}).{stay}")
+            case _:
+                assert_never(notice)
 
-    def _status(self) -> tuple[str, ...]:
-        lines: list[str] = []
-        for handoff, status in self._open_handoffs():
-            if status in {"queued", "running"}:
-                lines.append(
-                    f"handed-off task {handoff.task_id} for agent {handoff.target}: {status}"
-                )
-        waiting = 0
-        for source in self.sources:
-            try:
-                found = source(self._path(), self.scope)
-            except VanthorError:
-                continue
-            for item in found:
-                waiting += 1
-                if waiting <= MAX_STATUS_WAITING:
-                    lines.append(f"waits for the person: {item.what} ({item.kind} {item.id})")
-        if waiting > MAX_STATUS_WAITING:
-            lines.append(f"and {waiting - MAX_STATUS_WAITING} more that wait for the person")
-        if waiting:
-            lines.append("the person answers those with `vanthor inbox`: you can't")
-        return tuple(lines)
-
-    def layers(
-        self, line: str | None, *, announce: bool
-    ) -> tuple[ChatLayers, dict[str, str], tuple[tuple[str, int | None, int | None], ...]]:
-        """The layers for a turn that sends ``line`` (None: no line is
-        known yet, so nothing is retrieved)."""
-        if not self.memory:
-            return ChatLayers(), {}, ()
-        reports, owners = self._reports(announce=announce)
-        clean = self._clean()
-        pinned = tuple(
-            MemoryItem(
-                "pinned", fact.id, f"pinned note, {fact.created_at:%Y-%m-%d}", clean(fact.text)
+    def _say_outdated(self) -> None:
+        if not self.save:
+            # Nothing of this conversation is stored, so nothing here is
+            # to be repaired, and the command that repairs deletes turns.
+            self.say(
+                f"[MEMORY] The summaries and recalled turns of {self.session_id} do not "
+                "match the stored conversation. They are not used here."
             )
-            for fact in reversed(self.store.list_facts(self.scope))
-            if fact.pinned
-        )
-        summaries: tuple[MemoryItem, ...] = ()
-        retrieved: list[MemoryItem] = []
-        ranks: list[tuple[str, int | None, int | None]] = []
-        if not self._stale:
-            summaries = tuple(
-                MemoryItem("summary", item.id, _covers(item), clean(item.text))
-                for item in self.store.list_summaries(self.scope, self.session_id)
-            )
-        if line is not None:
-            session = self.session_id if not self._stale else f"{self.session_id}.none"
-            retriever = KnowledgeRetriever(
-                RecallView(self.store, session), embedder=self.embedder, limit=RECALL_TOP_K
-            )
-            result = retriever.retrieve(self.scope, line)
-            if result.degraded is not None and not self._degraded_said:
-                self._degraded_said = True
-                self.say(f"[MEMORY] Searching by words only: {result.degraded}")
-            for hit in result.hits:
-                retrieved.append(
-                    MemoryItem(
-                        "fact" if hit.document_id.startswith("fct_") else "turn",
-                        hit.document_id,
-                        clean(hit.title),
-                        clean(hit.text),
-                    )
-                )
-                ranks.append((hit.document_id, hit.lexical_rank, hit.semantic_rank))
-        return (
-            ChatLayers(pinned, summaries, tuple(retrieved), reports, self._status()),
-            owners,
-            tuple(ranks),
+            return
+        self.say(
+            f"[MEMORY] The summaries and recalled turns of {self.session_id} were made of "
+            "turns that are no longer in the session (it was deleted or rewound). They are "
+            "not used, and no new summary is made, until they are removed: older turns "
+            "that no longer fit are simply not sent. `vanthor memory forget --session "
+            f"{self.session_id}` removes them, and it also deletes the turns that are "
+            "stored now."
         )
 
     # ---------------------------------------------------------------- a turn
@@ -1225,8 +1113,8 @@ class Conversation:
         )
 
     def turn(self, line: str) -> Execution:
-        layers, owners, ranks = self.layers(line, announce=True)
-        fitted = fit_layers(layers, self.caps)
+        collected = self.remembered.collect(line, announce=True)
+        fitted = fit_layers(collected.layers, self.caps)
         scope = self.scope
         sink = ChatSink(self.out, self.err, live=self.stream)
         approver = TurnApprover(self.approver, self.say)
@@ -1279,14 +1167,9 @@ class Conversation:
             execution = self._old_turn(line, fitted, sink, approver, token)
         sink.shown(execution)
         self._count(execution)
-        self.last = _Request(fitted, tuple(execution.knowledge), ranks)
+        self.last = _Request(fitted, tuple(execution.knowledge), collected.ranks)
         if execution.succeeded:
-            # Once per task: an answer that was in front of a turn that
-            # completed is not put there again.
-            for result in fitted.layers.reports:
-                owner = owners.get(result.task_id)
-                if owner is not None:
-                    self.store.mark_reported(scope, owner)
+            self.remembered.sent(collected, fitted.layers.reports)
         return execution
 
     def _old_turn(
@@ -1359,180 +1242,10 @@ class Conversation:
             totals.cost += execution.cost.total
         totals.currency = execution.cost.currency or totals.currency
 
-    # ---------------------------------------------------------------- after a turn
-    def after_turn(self) -> None:
-        """What is owed after an answer was shown and before the next
-        prompt: the embeddings of new facts, and a summary of the turns
-        that no longer fit, when there are enough of them."""
-        self._embed_facts()
-        if not (self.memory and self.save) or self._stale or self._summary_failed:
-            return
-        if self._mark_is_stale():
-            # Another command rewound or deleted the session while this
-            # conversation was open.
-            self.check_stale()
-            return
-        try:
-            self._summarise()
-        except SessionConflict as exc:
-            # Forgotten, rewound or continued elsewhere while the model
-            # wrote. Nothing is wrong with summarising: the next turn looks
-            # at the conversation as it is then.
-            self.say(f"[MEMORY] No summary was stored ({exc.message}).")
-        except VanthorError as exc:
-            self._summary_failed = True
-            self.say(f"[MEMORY] No summary was stored ({exc.message}). The older turns stay.")
-
-    def _embed(self, kind: str, ids_and_texts: Sequence[tuple[str, str]]) -> None:
-        if self.embedder is None or not ids_and_texts:
-            return
-        try:
-            vectors = self.embedder.embed([text for _, text in ids_and_texts])
-            for (ref, _text), vector in zip(ids_and_texts, vectors, strict=True):
-                self.store.put_vector(
-                    self.scope, kind, ref, model=self.embedder.model, vector=vector
-                )
-        except (VanthorError, ValueError) as exc:
-            message = exc.message if isinstance(exc, VanthorError) else type(exc).__name__
-            self.say(f"[MEMORY] Not embedded, so found by words only: {message}")
-
-    def _embed_facts(self) -> None:
-        pending, self._new_facts = self._new_facts, []
-        texts = [
-            (fact.id, fact.text)
-            for fact_id in pending
-            if (fact := self.store.get_fact(self.scope, fact_id)) is not None
-        ]
-        self._embed("fact", texts)
-
-    def _ask_summary(self, text: str, what: str) -> str:
-        """One summarising call, as a run of its own: no tool, no session,
-        and the workspace's budget, limits, stop file and ledger as for any
-        run. Returns "" when nothing usable came back."""
-        runtime = AgentRuntime(
-            provider=self.parts.provider,
-            registry=ToolRegistry(),
-            policy=self.parts.policy,
-            audit=self.parts.audit,
-            audit_key=self.parts.audit_key,
-            model=self.parts.model,
-            limits=self.settings.limits(),
-            prices=self.parts.prices,
-            context=SummaryContextBuilder(
-                text=self._clean()(text),
-                what=what,
-                max_output_tokens=self.settings.max_output_tokens,
-            ),
-            spending=self.parts.spending,
-            stop_check=self.stop_check,
-        )
-        token = CancellationToken()
-        with handling_interrupts(InterruptHandler(token, self.err, announce=True)):
-            execution = runtime.run_sync(
-                summary_objective(MAX_SUMMARY_CHARS),
-                agent_id="assistant-summary",
-                user_id=self.scope.user_id,
-                workspace_id=self.scope.workspace_id,
-                tools=frozenset(),
-                cancel=token,
-            )
+    def _count_summary(self, execution: Execution) -> None:
+        """A summarising run costs tokens and is not a turn."""
         self._count(execution)
         self.totals.turns -= 1
-        if not execution.succeeded:
-            raise StorageError(f"the summarising call ended as {execution.state.value}")
-        # Cleaned of known secrets first, cut second.
-        return self._clean()(execution.result or "").strip()[:MAX_SUMMARY_CHARS]
-
-    def _summarise(self) -> None:
-        # With the revision these messages have: the summary is stored only
-        # if the conversation is still this one when the model is done.
-        loaded = self.sessions.load_session(self.scope, self.session_id)
-        stored = loaded.messages
-        if not stored:
-            return
-        # What the recent-turns layer is sure to have room for: the total
-        # less every other layer's cap.
-        caps = self.caps
-        room = max(
-            caps.total - caps.pinned - caps.summaries - caps.retrieved - caps.reports - caps.status,
-            caps.total // 4,
-        )
-        kept = fit_to_budget(
-            [item.message for item in stored],
-            ContextBudget(
-                max_messages=self.settings.max_context_messages,
-                max_chars=room,
-                max_knowledge_chars=0,
-            ),
-        )
-        out_of_view = stored[: len(stored) - len(kept)]
-        through = self.store.summarised_through(self.scope, self.session_id)
-        turns = _turns([item for item in out_of_view if item.position >= through])
-        waiting = sum(len(turn.text) for turn in turns)
-        if not turns or waiting < max(room // 4, 1_000):
-            return
-        taken: list[_Turn] = []
-        size = 0
-        for turn in turns:
-            if taken and size + len(turn.text) > MAX_SUMMARY_INPUT_CHARS:
-                break
-            taken.append(turn)
-            size += len(turn.text)
-        first, last = taken[0].first, taken[-1].last
-        self.say(
-            f"[MEMORY] Summarising {len(taken)} older turn(s) "
-            f"({first.created_at:%Y-%m-%d} to {last.created_at:%Y-%m-%d}) with the chat "
-            "model. The turns themselves stay stored."
-        )
-        transcript = "\n\n".join(turn.text for turn in taken)[:MAX_SUMMARY_INPUT_CHARS]
-        text = self._ask_summary(transcript, "an earlier part of a conversation")
-        if not text:
-            raise StorageError("the model returned nothing usable")
-        # A piece is what one side said, word for word, and which side is
-        # a column beside it: no label is written into the text, so no text
-        # can carry a forged one (decision 102).
-        pieces = [
-            NewPiece(
-                position=turn.first.position,
-                said_at=turn.first.created_at,
-                text=piece,
-                role=role,
-            )
-            for turn in taken
-            for role, said in turn.said
-            for piece in chunk_text(said, max_chars=MAX_PIECE_CHARS)
-        ]
-        _summary, kept_pieces = self.store.store_summary(
-            self.scope,
-            self.session_id,
-            text=text,
-            first_position=first.position,
-            last_position=last.position,
-            covers_from=first.created_at,
-            covers_to=last.created_at,
-            pieces=pieces,
-            actor="assistant",
-            revision=loaded.revision,
-            anchor=message_anchor(last),
-        )
-        self._embed("turn", [(piece.id, piece.text) for piece in kept_pieces])
-        self._roll_up()
-
-    def _roll_up(self) -> None:
-        """When the summaries together pass their cap, the oldest are
-        summarised again into one: vaguer, and still one row a person can
-        read and delete."""
-        summaries = self.store.list_summaries(self.scope, self.session_id)
-        if sum(len(item.text) for item in summaries) <= self.caps.summaries or len(summaries) < 3:
-            return
-        oldest: Sequence[Summary] = list(reversed(summaries))[: max(2, len(summaries) // 2)]
-        self.say(f"[MEMORY] Summarising the {len(oldest)} oldest summaries into one.")
-        text = self._ask_summary(
-            "\n\n".join(item.text for item in oldest)[:MAX_SUMMARY_INPUT_CHARS],
-            "several summaries of earlier parts of a conversation, oldest first",
-        )
-        if text:
-            self.store.merge_summaries(self.scope, oldest, text=text, actor="assistant")
 
     # ---------------------------------------------------------------- commands
     def command(self, line: str, *, pasted: bool = False, stdin: TextIO | None = None) -> bool:
@@ -1546,8 +1259,10 @@ class Conversation:
         if word == "/help":
             print(HELP, file=self.err)
         elif word == "/context":
-            layers, _owners, ranks = self.layers(rest or None, announce=False)
-            self._show_request(_Request(fit_layers(layers, self.caps), (), ranks), rest or None)
+            found = self.remembered.collect(rest or None, announce=False)
+            self._show_request(
+                _Request(fit_layers(found.layers, self.caps), (), found.ranks), rest or None
+            )
         elif word == "/why":
             if self.last is None:
                 self.say("[CHAT] No turn was sent yet in this conversation.")
@@ -1640,8 +1355,8 @@ class Conversation:
                 self.say("[MEMORY] Nothing was stored.")
                 return
         fact = self.store.add_fact(self.scope, text, origin="person", actor=security.actor())
-        self._new_facts.append(fact.id)
-        self._embed_facts()
+        self.remembered.fact_stored(fact.id)
+        self.remembered.embed_facts()
         self.say(f"[MEMORY] Stored as {fact.id}. `vanthor memory pin {fact.id}` sends it always.")
 
     def _forget_last(self, rest: str) -> None:
@@ -1670,7 +1385,7 @@ class Conversation:
         if not handoffs:
             self.say("[HANDOFF] This conversation handed nothing off.")
             return
-        open_now = {handoff.id: status for handoff, status in self._open_handoffs()}
+        open_now = {handoff.id: status for handoff, status in self.remembered.open_handoffs()}
         for handoff in handoffs:
             if handoff.kind == "external":
                 state = "SIMULATED: recorded only, nothing ran"
@@ -1700,59 +1415,6 @@ class Conversation:
             f"{totals.output_tokens} output tokens, cost {cost}. `vanthor usage --by route` "
             "has the ledger."
         )
-
-
-def _covers(summary: Summary) -> str:
-    vague = "" if summary.level == 1 else f", summarised {summary.level} times"
-    return (
-        f"summary of turns from {summary.covers_from:%Y-%m-%d} to "
-        f"{summary.covers_to:%Y-%m-%d}{vague}"
-    )
-
-
-@dataclass(frozen=True)
-class _Turn:
-    """One turn of a session on its way into memory. ``text`` is the turn
-    as the summarising model is shown it, with a label the harness wrote in
-    front of what each side said. ``said`` is what each side said, word for
-    word, for the recalled pieces."""
-
-    first: StoredMessage
-    last: StoredMessage
-    text: str
-    said: tuple[tuple[PieceRole, str], ...]
-
-
-def _turns(stored: Sequence[StoredMessage]) -> list[_Turn]:
-    """``stored`` as turns: the person's line and the assistant's words,
-    not tool calls and not tool results.
-
-    In the transcript the only lines that begin as a speaker's line are the
-    ones written here: such a beginning inside what somebody said is broken
-    up (:func:`unlabelled`), so an answer can't carry a line that reads as
-    the person's (decision 102)."""
-    turns: list[list[StoredMessage]] = []
-    for item in stored:
-        if item.message.role is Role.USER or not turns:
-            turns.append([])
-        turns[-1].append(item)
-    found: list[_Turn] = []
-    for turn in turns:
-        lines: list[str] = []
-        said: list[tuple[PieceRole, str]] = []
-        for item in turn:
-            text = (item.message.text or "").strip()
-            if not text:
-                continue
-            if item.message.role is Role.USER:
-                lines.append(f"Person ({item.created_at:%Y-%m-%d}): {unlabelled(text)}")
-                said.append(("person", text))
-            elif item.message.role is Role.ASSISTANT:
-                lines.append(f"Assistant: {unlabelled(text)}")
-                said.append(("assistant", text))
-        if lines:
-            found.append(_Turn(turn[0], turn[-1], "\n".join(lines), tuple(said)))
-    return found
 
 
 def _converse(
@@ -1820,7 +1482,7 @@ def _converse(
         err=err,
     )
     conversation.banner()
-    conversation.check_stale()
+    conversation.remembered.check()
     interactive = is_interactive(stdin, err)
     failed = False
     while True:
@@ -1838,7 +1500,7 @@ def _converse(
             if not memory:
                 continue
             # An empty line is enough to hear about handed-off work.
-            reports, _owners = conversation._reports(announce=True)
+            reports, _owners = conversation.remembered.reports(announce=True)
             if reports:
                 conversation.say("[HANDOFF] Your next line shows the assistant these answers.")
             continue
@@ -1870,7 +1532,7 @@ def _converse(
                 "[CHAT] Another `vanthor chat` wrote to this conversation. Leave one of them."
             )
         if execution.succeeded:
-            conversation.after_turn()
+            conversation.remembered.after_turn()
     if save:
         conversation.say(
             f"[CHAT] Left. The conversation is stored as {session_id}: `vanthor chat"

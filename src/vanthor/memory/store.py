@@ -87,26 +87,12 @@ def title_from(text: str) -> str:
     return " ".join(text.split())[:MAX_TITLE_CHARS]
 
 
-@runtime_checkable
-class SessionStore(Protocol):
-    """Durable conversations, isolated by scope.
+class SessionLog(Protocol):
+    """What a turn needs of a conversation: read it, and add to its end.
 
-    Every method raises :class:`~vanthor.core.errors.StorageError` when the
-    storage itself fails. "Not found" is not an error: it is ``None``,
-    ``False``, ``0`` or an empty tuple.
+    Not a way to list, rename, rewind or delete one. Those are a person's
+    commands, and the runtime is not handed them (ADR-0032).
     """
-
-    def get_session(self, scope: Scope, session_id: str) -> SessionRecord | None:
-        """The session, or None if this scope has no session with that ID."""
-        ...
-
-    def list_sessions(self, scope: Scope, *, limit: int = 50) -> tuple[SessionRecord, ...]:
-        """This scope's sessions, most recently used first."""
-        ...
-
-    def load_messages(self, scope: Scope, session_id: str) -> tuple[StoredMessage, ...]:
-        """The session's messages in order. Empty if the session doesn't exist."""
-        ...
 
     def load_session(self, scope: Scope, session_id: str) -> LoadedSession:
         """The session's messages and the revision they belong to, read together.
@@ -145,6 +131,28 @@ class SessionStore(Protocol):
 
         ``title`` is used only when the session is created.
         """
+        ...
+
+
+@runtime_checkable
+class SessionStore(SessionLog, Protocol):
+    """Durable conversations, isolated by scope.
+
+    Every method raises :class:`~vanthor.core.errors.StorageError` when the
+    storage itself fails. "Not found" is not an error: it is ``None``,
+    ``False``, ``0`` or an empty tuple.
+    """
+
+    def get_session(self, scope: Scope, session_id: str) -> SessionRecord | None:
+        """The session, or None if this scope has no session with that ID."""
+        ...
+
+    def list_sessions(self, scope: Scope, *, limit: int = 50) -> tuple[SessionRecord, ...]:
+        """This scope's sessions, most recently used first."""
+        ...
+
+    def load_messages(self, scope: Scope, session_id: str) -> tuple[StoredMessage, ...]:
+        """The session's messages in order. Empty if the session doesn't exist."""
         ...
 
     def rename_session(self, scope: Scope, session_id: str, title: str) -> bool:
