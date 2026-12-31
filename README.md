@@ -41,7 +41,8 @@ demonstrated too:
 
 | Command | What it shows |
 |---|---|
-| `vanthor run "Calculate 25 multiplied by 17" --deny-tool calculator` | Default-deny policy blocks the tool and the model is told why |
+| `vanthor policy deny calculator`, then `vanthor run "Calculate 25 multiplied by 17"` | Default-deny policy blocks the tool and the model is told why (`vanthor policy allow calculator` takes it back) |
+| `vanthor run "Calculate 25 multiplied by 17" --deny-tool calculator` | A tool taken away for one run is not shown to the model at all |
 | `vanthor run x --scenario unknown-tool` | A model asking for a tool that doesn't exist (`shell`) is rejected safely |
 | `vanthor run x --scenario invalid-args` | Schema validation rejects `"a": "twenty-five"` before policy or execution |
 | `vanthor run x --scenario runaway --max-iterations 3` | A model stuck in a tool loop ends in `budget_exhausted` |

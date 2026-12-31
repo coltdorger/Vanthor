@@ -63,7 +63,6 @@ from vanthor.agents.delegation import delegate_tool
 from vanthor.cli import budget as budget_cli
 from vanthor.cli import effects as effects_cli
 from vanthor.cli import forge_run, runlog, security
-from vanthor.cli.approval import NON_INTERACTIVE, PREAPPROVED
 from vanthor.cli.interrupt import (
     EXIT_INTERRUPTED,
     INTERRUPT_SOURCE,
@@ -124,7 +123,14 @@ from vanthor.memory.verification import for_checking
 from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink, terminal_safe
 from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import CancellationToken, Execution, ExecutionLimits
-from vanthor.security.policy import ApprovalRequest, ApprovalResponse, PermissionPolicy
+from vanthor.security.execution import ExecutionPolicy
+from vanthor.security.policy import (
+    NON_INTERACTIVE,
+    PREAPPROVED,
+    ApprovalRequest,
+    ApprovalResponse,
+    PermissionPolicy,
+)
 from vanthor.security.secrets import SecretBroker, redactor
 from vanthor.tools.registry import ToolRegistry
 
@@ -1653,11 +1659,30 @@ def _run_claim(
             # nothing to know.
             effects = effects_cli.open_effects(settings.database_path())
             earlier = effects.list_effects(scope, task.id)
+            # The one policy of this run (ADR-0033). ``config`` is already
+            # under the ceiling of whoever delegated the task. Nobody is
+            # here to be asked, also in a worker a person started.
+            policy = ExecutionPolicy(
+                workspace=parts.policy,
+                user_id=scope.user_id,
+                workspace_id=scope.workspace_id,
+                agent_tools=(
+                    frozenset(config.tools)
+                    if stage is None
+                    else frozenset(config.tools) & stage.tools
+                ),
+                tools=True,
+                denied_tools=frozenset(),
+                own_tools=frozenset(),
+                person=False,
+            )
             runtime = AgentRuntime(
                 provider=parts.provider,
-                registry=parts.registry,
-                policy=parts.policy,
-                approver=BackgroundApprover(config.preapproved, config.preapproved_from),
+                registry=policy.offered(parts.registry),
+                policy=policy,
+                approver=policy.approver(
+                    BackgroundApprover(config.preapproved, config.preapproved_from)
+                ),
                 audit=parts.audit,
                 audit_key=parts.audit_key,
                 model=parts.model,
@@ -1686,11 +1711,6 @@ def _run_claim(
                 agent_id=claim.agent.id,
                 user_id=scope.user_id,
                 workspace_id=scope.workspace_id,
-                tools=(
-                    frozenset(config.tools) & known
-                    if stage is None
-                    else frozenset(config.tools) & stage.tools
-                ),
                 cancel=token,
                 delegated=shown,
                 unknown_outcomes=effects_cli.told(earlier),

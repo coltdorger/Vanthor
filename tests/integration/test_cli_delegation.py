@@ -700,6 +700,22 @@ def test_a_tool_or_a_limit_taken_from_the_delegating_agent_is_taken_from_queued_
     assert "tool.requested" not in [e["type"] for e in events(child["task"])]
 
 
+def test_a_retry_of_delegated_work_does_not_get_back_what_the_delegating_agent_lost(db):
+    team()
+    ok("agents", "update", "math", "--max-iterations", "1", "--max-attempts", "2", "--yes")
+    lead = enqueue()
+    run_due("--max-tasks", "1")
+    (child,) = shown("agents", "task", lead)["delegated"]
+    run_due("--max-tasks", "1", "--retry-delay", "0")
+    stored = shown("agents", "task", child["task"])
+    assert (stored["status"], stored["attempts"]) == ("queued", 1)
+    ok("agents", "update", "lead", "--tool", "delegate", "--yes")
+    run_due("--max-tasks", "1", "--retry-delay", "0")
+    assert shown("agents", "task", child["task"])["attempts"] == 2
+    created = [e for e in events(child["task"]) if e["type"] == "execution.created"]
+    assert [entry["data"]["tools"] for entry in created] == [["calculator"], []]
+
+
 def test_a_withdrawn_delegation_fails_the_work_that_is_still_queued(db):
     """M2, the list itself. `lead` may no longer ask `math`: what it asked
     and `math` has not begun is not done. Failed, not left waiting: the

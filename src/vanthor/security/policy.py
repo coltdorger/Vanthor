@@ -118,6 +118,10 @@ class ApprovalRequest:
 # How an approval was reached, as an approver reports it. ``interactive``: a
 # person was shown the request and typed the answer.
 INTERACTIVE = "interactive"
+# The operator named the tool before the run, for the run or with its agent.
+PREAPPROVED = "preapproved"
+# Nobody could be asked. Never a yes.
+NON_INTERACTIVE = "non_interactive"
 
 
 @dataclass(frozen=True, slots=True)

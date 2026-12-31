@@ -7,6 +7,7 @@ from pydantic import BaseModel, ValidationError
 
 from vanthor.security import (
     Decision,
+    ExecutionPolicy,
     PermissionPolicy,
     PluginGrant,
     PolicyRequest,
@@ -53,7 +54,7 @@ def policy(document: WorkspacePolicy, **kwargs: object) -> WorkspacePermissionPo
     return WorkspacePermissionPolicy(document, **(defaults | kwargs))  # type: ignore[arg-type]
 
 
-def ask(p: WorkspacePermissionPolicy, t: Tool, *, workspace: str = "personal", user: str = "colt"):
+def ask(p: PermissionPolicy, t: Tool, *, workspace: str = "personal", user: str = "colt"):
     return p.evaluate(
         PolicyRequest(tool=t, arguments=_Args(), user_id=user, workspace_id=workspace, agent_id="a")
     )
@@ -178,7 +179,19 @@ def test_approval_comes_from_the_rule_or_from_the_tool():
 
 def test_a_run_can_deny_a_tool_whatever_the_document_says():
     document = WorkspacePolicy.default(["calculator"])
-    decision = ask(policy(document, denied=["calculator"]), calculator_tool)
+    granted = policy(document)
+    assert ask(granted, calculator_tool).decision is Decision.ALLOW
+    run = ExecutionPolicy(
+        workspace=granted,
+        user_id="colt",
+        workspace_id="personal",
+        agent_tools=None,
+        tools=True,
+        denied_tools=frozenset({"calculator"}),
+        own_tools=frozenset(),
+        person=True,
+    )
+    decision = ask(run, calculator_tool)
     assert decision.decision is Decision.DENY and "denied for this run" in decision.reason
 
 

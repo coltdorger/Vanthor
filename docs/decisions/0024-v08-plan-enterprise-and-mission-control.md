@@ -3757,7 +3757,7 @@ of no second command, and `sessions delete` still deletes turns alone.)*
 worker, Forge and `vanthor run` never build them. A wrapper around the workspace's
 policy (`AssistantPolicy`) answers "ask" for these two names whatever the stored
 policy says. There is no path in it that returns "allow" for them, and `--approve` does
-not exist on `chat`. `--deny-tool NAME` and `--no-tools` take them away for one
+not exist on `chat`. (Since ADR-0033 this is `ExecutionPolicy`, with the same rule.) `--deny-tool NAME` and `--no-tools` take them away for one
 conversation. *Why no stored opt-in, unlike every other tool*: the tools exist only
 where a person is at the terminal and already asked for them by starting the command,
 each call is a question to that person, and the allow list of `hand_off` is the stored,

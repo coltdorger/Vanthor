@@ -23,7 +23,7 @@ from vanthor.agents.assistant import (
 from vanthor.agents.external import DispatchRequest, SimulatedBridge, simulated_bridges
 from vanthor.cli import forge_run, locality
 from vanthor.memory.assistant import CHAT_TOOLS, EXTERNAL_KINDS
-from vanthor.security.assistant import AssistantPolicy
+from vanthor.security.execution import ExecutionPolicy
 from vanthor.security.policy import AllowlistPolicy, Decision, PolicyRequest
 from vanthor.tools.builtin import builtin_registry
 
@@ -163,11 +163,15 @@ def test_both_tools_ask_and_the_chat_policy_never_allows_one_without_a_question(
         pass
 
     # Even over a policy that allows everything.
-    policy = AssistantPolicy(
-        AllowlistPolicy(CHAT_TOOLS),
-        asking=CHAT_TOOLS,
+    policy = ExecutionPolicy(
+        workspace=AllowlistPolicy(CHAT_TOOLS),
         user_id="u",
         workspace_id="w",
+        agent_tools=None,
+        tools=True,
+        denied_tools=frozenset(),
+        own_tools=frozenset(CHAT_TOOLS),
+        person=True,
     )
     for tool in (remember, hand_off):
         decision = policy.evaluate(
@@ -182,7 +186,7 @@ def test_both_tools_ask_and_the_chat_policy_never_allows_one_without_a_question(
             )
         )
         assert other.decision is Decision.DENY
-    source = _sources()["security/assistant.py"]
+    source = _sources()["security/execution.py"]
     assert "Decision.ALLOW" not in source
 
 
