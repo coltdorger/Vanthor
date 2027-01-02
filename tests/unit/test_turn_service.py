@@ -361,6 +361,18 @@ def test_standing_instructions_come_after_the_rules_and_do_not_replace_them():
     assert system.startswith(DEFAULT_SYSTEM_PROMPT) and system.endswith("Answer in French.")
 
 
+def test_a_task_is_cut_to_the_request_it_was_given():
+    budget = ContextBudget(max_messages=7)
+    asked = turn(
+        context=TaskContext(budget=budget, max_output_tokens=321, instructions="", delegated=())
+    )
+    given = parts()
+    assert service._context(asked, ChatLayers(), builtin_registry())._budget is budget
+    run_turn_sync(asked, given)
+    assert isinstance(given.provider, ScriptedMockProvider)
+    assert given.provider.requests[0].max_output_tokens == 321
+
+
 def test_a_delegated_answer_is_shown_as_data_and_is_a_source():
     answered = DelegatedResult(
         task_id="tsk_1", agent_id="researcher", parent_run=1, status="completed", result="BLUE"

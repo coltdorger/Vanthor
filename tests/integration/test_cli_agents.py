@@ -7,15 +7,18 @@ import json
 import os
 import re
 import threading
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from tests.plugin_helpers import Tty
-from vanthor.cli import worker
+from vanthor.cli import main as main_cli
+from vanthor.cli import turns, worker
 from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK, EXIT_USAGE, main
 from vanthor.cli.worker import BackgroundApprover, LeaseKeeper, limits_of
+from vanthor.config.settings import Settings
 from vanthor.context.builder import DEFAULT_SYSTEM_PROMPT, agent_system_prompt
 from vanthor.core.errors import StorageError
 from vanthor.gateway.mock import ArithmeticMockProvider
@@ -894,6 +897,39 @@ def test_a_claim_lost_to_another_worker_is_not_a_failure(db, monkeypatch):
     stored = task(task_id)
     assert stored["status"] == "running" and stored["worker"] == "wrk_other"
     assert stored["attempts"] == 1
+
+
+def test_what_was_opened_for_a_task_is_what_its_run_is_given(monkeypatch):
+    """A worker loads no plugin, so no tool of it is handed a secret, and a
+    broker that is lost on the way shows in nothing a task does. Nor does a
+    bound no task reaches."""
+    monkeypatch.setenv("VANTHOR_MAX_CONTEXT_CHARS", "4321")
+    monkeypatch.setenv("VANTHOR_RECORD_USAGE", "true")
+    monkeypatch.setattr(turns, "TURN_SERVICE", True)
+    opened, asked, broker = [], [], object()
+    original, run = main_cli._open_background_run, worker.run_turn_sync
+    monkeypatch.setattr(
+        main_cli,
+        "_open_background_run",
+        lambda *given, **more: (
+            opened.append(replace(original(*given, **more), broker=broker)) or opened[-1]
+        ),
+    )
+    monkeypatch.setattr(
+        worker, "run_turn_sync", lambda turn, parts: asked.append((turn, parts)) or run(turn, parts)
+    )
+    create()
+    enqueue()
+    ok("agents", "run-due")
+    ((turn, given),) = asked
+    # The ledger is another object: it is bound to the agent's own budget.
+    names = ("provider", "model", "prices", "registry", "policy", "audit", "audit_key", "knowledge")
+    for name in names:
+        assert getattr(given, name) is getattr(opened[-1], name), name
+    assert given.secrets is broker
+    assert given.spending is not None and given.audit is not None
+    assert turn.context.budget == Settings.from_env().context_budget()
+    assert turn.context.budget.max_chars == 4321
 
 
 # ================================================================ small pieces

@@ -194,3 +194,34 @@ store and its tables, and needs a decision of its own.
 The old wiring is `cli/old_chat_memory.py`, chosen by the same constant as
 the rest, until A6. It keeps the faults it had. The store's new refusal holds
 for both.
+
+## What item A5 moved (2027-01-02)
+
+The run of a queued task is built by the same service. What only a task has
+is in the turn, named:
+
+- `agent_tools`: what its agent was given, under the ceiling of whoever
+  delegated the task. `run` and `chat` say `None`, no agent narrows them.
+- `unknown_outcomes`: the tools whose last call ended without an answer.
+- `TaskContext`: the agent's standing instructions and what other agents
+  answered. The instructions come after the harness's rules, and the service
+  puts them there, so no interface can put them instead of the rules.
+
+**The worker says `person=False`**, also when it was started at a terminal.
+From then on no yes counts that was not given before the run (ADR-0033), and
+that is decided in the service, not in the worker.
+
+**What stayed in the worker:** the claim and its lease, whether a task may
+run at all (a missing tool, a credential, a stage of an assignment), the
+stored event log, and the write of the outcome. They are about the queue.
+*The alternative* was a use case "run a task" that has all of it. It would
+be one caller's code in a shared place, and its protocols would be the
+queue's whole interface.
+
+**What guards a write is not moved and not copied.** The record of a call
+and the write of a file each ask the database whether the claim is still
+this worker's. Neither knows who built the run.
+
+**A task and a foreground run are compared.** Both are asked the same
+questions, and a test holds the two recordings against each other whole.
+What may differ is a list in that test, each with its reason.

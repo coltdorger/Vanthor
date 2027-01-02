@@ -20,6 +20,8 @@ from __future__ import annotations
 import io
 import json
 
+import pytest
+
 from tests.forge_helpers import make_checkout
 from tests.integration.test_cli_forge_review import review_of, verdict_line
 from tests.integration.test_cli_forge_run import (
@@ -41,6 +43,7 @@ from tests.integration.test_cli_forge_run import (
     in_person,
     in_person_ok,
     ok,
+    raw,
     refusals,
     register,
     run_due,
@@ -48,7 +51,9 @@ from tests.integration.test_cli_forge_run import (
     status,
     team,
 )
+from vanthor.cli import effects as effects_cli
 from vanthor.cli import forge as forge_cli
+from vanthor.cli import turns
 from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK, EXIT_USAGE, main
 from vanthor.gateway.mock import ScriptedMockProvider, final, tool_use
 from vanthor.memory.knowledge import content_hash
@@ -548,3 +553,68 @@ def test_the_mark_switches_nothing_on(
     approve(assignment)
     assert status(assignment) == "approved" and shown("agents", "tasks")["tasks"] == []
     assert run_due()[1]["tasks"] == []
+
+
+# ------------------------------------------------- the write boundary (Phase 2, A5)
+class LosesItsTask(ScriptedMockProvider):
+    """A coder whose task another worker takes over while the model thinks
+    about its write: the queue's token is a new one from then on."""
+
+    def __init__(self, script, *, path) -> None:
+        super().__init__(script)
+        self.path = path
+
+    def _next_step(self, request):
+        raw(
+            self.path,
+            "UPDATE agent_tasks SET lease_token = 'another worker' "
+            "WHERE status = 'running' AND agent_id = 'coder'",
+        )
+        return super()._next_step(request)
+
+
+@pytest.mark.parametrize(
+    ("recorded", "why"),
+    [
+        (True, "the start of this call could not be written down"),
+        (False, "its claim was lost: nothing more is read or written by it"),
+    ],
+    ids=["the-record-of-the-call", "the-write-itself"],
+)
+@pytest.mark.parametrize("service", [True, False], ids=["service", "old-wiring"])
+def test_a_coder_that_lost_its_task_writes_nothing_however_its_run_was_built(
+    db,  # noqa: F811
+    checkout,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    service,
+    recorded,
+    why,
+):
+    """Two places ask the database whether the task is still this worker's:
+    the record of a call that may change something (ADR-0031), and the
+    write of a file (ADR-0022, decision 65). Each refuses without the
+    other, whatever built the run."""
+    if not recorded:
+        monkeypatch.setattr(effects_cli, "claimed", lambda *_: None)
+    monkeypatch.setattr(turns, "TURN_SERVICE", service)
+    write = call(
+        "repo_write", path="src/calc.py", expected_sha256=content_hash(CALC), content=ADDED
+    )
+    coder = LosesItsTask((tool_use(write), final("Done.")), path=db)
+    models = Models(monkeypatch, planner=PLANNER_SCRIPT, coder=coder)
+    team()
+    register(checkout, NAME)
+    assignment = draft(tmp_path, NAME)
+    approve(assignment)
+    assert run_due()[0] == EXIT_OK
+    approve_plan(assignment)
+    before = files(checkout)
+    _code, summary, _err = run_due("--agent", "coder")
+    (answer,) = models.results("coder")
+    assert why in answer["error"]["message"]
+    assert files(checkout) == before
+    assert "forge.file.written" not in forge_trail()
+    (entry,) = summary["tasks"]
+    assert (entry["status"], entry["recorded"]) == ("lease_lost", False)
+    assert status(assignment) == "working"  # it is the other worker's now
