@@ -3,7 +3,7 @@
 **Accepted 2026-12-27 by the founder ("New application layer"), for Phase 2,
 item A2. Proposed 2026-12-22.** It changes the dependency direction of
 AGENTS.md §5 and the module map of ARCHITECTURE.md by one row. Built on the
-day it was accepted; what the building added is in the last section.
+day it was accepted; what the building added is in the sections at the end.
 
 ## Context
 
@@ -11,7 +11,8 @@ A turn needs about twenty things put together: a model, tools, a policy, an
 approver, an audit log and its key, limits, prices, a context builder, a
 session store, knowledge, a spending ledger, a stop check, secrets, a
 cleaner. `AgentRuntime` takes them as arguments and is the same for everyone.
-The putting together is not. It is written out by hand in three places:
+The putting together is not. It is written out by hand in three places (until
+A6, last section):
 
 | Place | For |
 | --- | --- |
@@ -225,3 +226,26 @@ this worker's. Neither knows who built the run.
 **A task and a foreground run are compared.** Both are asked the same
 questions, and a test holds the two recordings against each other whole.
 What may differ is a list in that test, each with its reason.
+
+## What item A6 deleted (2027-01-02)
+
+The constant that chose between two wirings, the branches it chose, and
+`cli/old_chat_memory.py`. Both recording suites passed with old and new on
+the last commit that had both. Going back is now a `git revert`, no longer a
+one-line change. Phase 2 added no migration, so the database does not stand
+in the way of it.
+
+**`vanthor chat eval` asks the service too.** A2 left that fifth copy alone,
+because nobody's turn depended on it. It had gone wrong in the meantime, in
+the way this record describes. Its instructions told the model about
+`remember`, which the evaluation does not offer. A chat turn stopped doing
+that on 2026-12-21, and the copy was not told. *The alternative* was to fix
+the copy and keep it. Then the evaluation measures a request that
+`vanthor chat` does not send, again, the next time one of them changes.
+
+**The rule is a test now, not a sentence.** `AgentRuntime`, `ExecutionPolicy`
+and the context builders are named in `application/` and where they are
+defined, and nowhere else in `src/`. The one other builder is the run that
+writes a summary: no tool, no session, no person, and its own two limits. It
+is in `application/` as well. Folding it into `Turn` would add a switch to
+every turn for something that is not one.

@@ -11,6 +11,7 @@ import io
 import json
 import os
 import sqlite3
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 
@@ -23,10 +24,11 @@ from vanthor.cli.knowledge import build_embedder
 from vanthor.cli.main import EXIT_OK, build_parser, main
 from vanthor.cli.worker import RunUnavailable
 from vanthor.config.settings import Settings
+from vanthor.context.assistant import chat_system_prompt
 from vanthor.core.errors import StorageError
 from vanthor.core.messages import Role, ToolCall
 from vanthor.gateway.mock import final, tool_use
-from vanthor.memory.assistant import EXTERNAL_KINDS
+from vanthor.memory.assistant import EXTERNAL_KINDS, caps_for
 from vanthor.security.secrets import RESERVED_VARIABLES
 
 
@@ -375,6 +377,10 @@ def test_a_model_that_dispatches_well_scores_full_marks_and_nothing_is_stored(db
     # nothing of a session, of memory or of knowledge.
     first = provider.requests[0]
     assert [tool.name for tool in first.tools] == ["hand_off"]
+    # The instructions are those of a chat turn with these tools. The
+    # evaluation used to describe `remember` too, which it does not offer.
+    assert {request.system for request in provider.requests} == {chat_system_prompt(["hand_off"])}
+    assert "`remember`" not in first.system
     assert [message.text for message in first.messages] == [chat_eval.CASES[0].line]
     for kind in EXTERNAL_KINDS:
         assert kind in first.tools[0].description
@@ -522,6 +528,65 @@ def test_a_request_that_could_pass_what_is_left_of_the_cap_is_not_sent(db, monke
     # could pass what is left.
     assert code != EXIT_OK and report["ran"] == 1 and "not sent" in report["stopped"]
     assert Decimal(report["spent"]) <= per_case
+
+
+def test_a_request_of_the_evaluation_has_its_bounds_and_nothing_else(db, monkeypatch):
+    """The parts may hold more than a request is to have: they are opened
+    here as for a conversation with every tool."""
+    monkeypatch.setenv("VANTHOR_CHAT_CONTEXT_CHARS", "9000")
+    monkeypatch.setenv("VANTHOR_MAX_OUTPUT_TOKENS", "321")
+    monkeypatch.setenv("VANTHOR_RECORD_USAGE", "true")
+    settings = Settings.from_env()
+    parts = main_cli._open_chat_run(
+        settings, io.StringIO(), provider=(provider := Dispatcher()), announce=False
+    )
+    parts = replace(parts, broker=object())
+    assert parts.registry.names() and parts.spending is not None
+    asked, interruptible = [], []
+    handler = chat_eval.InterruptHandler
+    monkeypatch.setattr(
+        chat_eval,
+        "InterruptHandler",
+        lambda token, *given, **more: interruptible.append(token) or handler(token, *given, **more),
+    )
+    run = chat_eval.run_turn_sync
+    monkeypatch.setattr(
+        chat_eval, "run_turn_sync", lambda *given: asked.append(given) or run(*given)
+    )
+
+    def stopped() -> str | None:
+        return None
+
+    chat_eval.run_case(
+        chat_eval.CASES[0],
+        settings=settings,
+        parts=parts,
+        max_cost=None,
+        stop_check=stopped,
+        err=io.StringIO(),
+    )
+    ((turn, given),) = asked
+    assert turn.agent_id == "assistant-eval" and turn.cancel is interruptible[0]
+    assert turn.context.caps == caps_for(9000)
+    assert {request.max_output_tokens for request in provider.requests} == {321}
+    assert {tuple(tool.name for tool in request.tools) for request in provider.requests} == {
+        ("hand_off",)
+    }
+    assert given.spending is parts.spending and given.stop_check is stopped
+    assert given.secrets is given.knowledge is given.sessions is None
+
+
+def test_the_estimate_of_a_request_counts_its_instructions(db, monkeypatch):
+    def tokens() -> Decimal:
+        price = [(Decimal(1_000_000), Decimal(0))]
+        return chat_eval.worst_case(chat_eval.CASES[0], settings=Settings.from_env(), prices=price)
+
+    before, real = tokens(), chat_eval.chat_system_prompt
+    monkeypatch.setattr(chat_eval, "chat_system_prompt", lambda tools: real(tools) + "x" * 100)
+    calls = chat_eval.CASE_LIMITS["max_iterations"]
+    assert tokens() - before == 100 * calls
+    monkeypatch.setattr(chat_eval, "chat_system_prompt", lambda _tools: "")
+    assert before - tokens() == len(real(["hand_off"]).encode()) * calls
 
 
 def test_a_cost_cap_must_be_a_sensible_number(db):

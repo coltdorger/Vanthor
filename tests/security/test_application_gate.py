@@ -63,6 +63,49 @@ def test_only_the_interfaces_import_it():
         assert not any(name.startswith("vanthor.application") for name in _imports_any(path)), path
 
 
+# What a run is put together from, and the files that may do it: the turn,
+# and the run that writes a summary. ``context`` and ``runtime/agent.py``
+# define these classes and may name them.
+TURN, SUMMARY = "application/turn.py", "application/assistant_memory.py"
+BUILT_BY = {
+    "AgentRuntime": {TURN, SUMMARY},
+    "ExecutionPolicy": {TURN},
+    "ContextBuilder": {TURN},
+    "ChatContextBuilder": {TURN},
+    "SummaryContextBuilder": {SUMMARY},
+}
+DEFINED_IN = ("context/", "runtime/agent.py", "security/execution.py")
+# These two only hand the name on.
+REEXPORTED = ("runtime/__init__.py", "security/__init__.py")
+
+
+def _names(path: Path) -> set[str]:
+    """Every name a file uses, also as ``module.Name`` or ``import Name as x``."""
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Name):
+            found.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            found.add(node.attr)
+        elif isinstance(node, ast.ImportFrom):
+            found.update(alias.name for alias in node.names)
+    return found
+
+
+def test_a_run_is_put_together_in_one_place():
+    """Since item A6 no interface has wiring of its own. A copy loses a part
+    without a sign: ``chat eval`` had one, and told the model about a tool
+    that it did not offer."""
+    used: dict[str, set[str]] = {name: set() for name in BUILT_BY}
+    for path in sorted(SRC.rglob("*.py")):
+        where = path.relative_to(SRC).as_posix()
+        if where.startswith(DEFINED_IN) or where in REEXPORTED:
+            continue
+        for name in _names(path) & set(BUILT_BY):
+            used[name].add(where)
+    assert used == BUILT_BY
+
+
 def _imports_any(path: Path) -> set[str]:
     return {
         node.module or ""
