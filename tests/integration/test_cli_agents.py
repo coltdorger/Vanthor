@@ -15,7 +15,7 @@ import pytest
 
 from tests.plugin_helpers import Tty
 from vanthor.cli import main as main_cli
-from vanthor.cli import turns, worker
+from vanthor.cli import worker
 from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK, EXIT_USAGE, main
 from vanthor.cli.worker import BackgroundApprover, LeaseKeeper, limits_of
 from vanthor.config.settings import Settings
@@ -905,7 +905,6 @@ def test_what_was_opened_for_a_task_is_what_its_run_is_given(monkeypatch):
     bound no task reaches."""
     monkeypatch.setenv("VANTHOR_MAX_CONTEXT_CHARS", "4321")
     monkeypatch.setenv("VANTHOR_RECORD_USAGE", "true")
-    monkeypatch.setattr(turns, "TURN_SERVICE", True)
     opened, asked, broker = [], [], object()
     original, run = main_cli._open_background_run, worker.run_turn_sync
     monkeypatch.setattr(

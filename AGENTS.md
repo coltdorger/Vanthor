@@ -145,8 +145,8 @@ src/vanthor/
                   what the worker does for an assignment's task in cli/forge_run.py
   runtime/        execution record, state machine, the agent loop (Core)
   application/    what an interface asks for, without the interface (ADR-0032).
-                  `turn.py`: builds the runtime for one turn of `run` or `chat`, and for a
-                  queued task's run in `cli/worker.py`, from what is asked, what is
+                  `turn.py`: builds the runtime for one turn of `run`, `chat` or
+                  `chat eval`, and for a queued task's run, from what is asked, what is
                   permitted and what the interface opened, and says how it ended.
                   `assistant_memory.py`: what one open conversation remembers, collected
                   for a turn and kept up after it, over protocols that name only what it calls
@@ -170,8 +170,10 @@ tests/parity      what a `run` and a `chat` turn do, recorded, and held against 
 with `plugins`, `agents` and `forge` beside the runtime, imported only by `cli`.
 `application` imports no `cli`, `config`, `plugins`, `agents`, `forge` or SQLite adapter, and
 opens no file, setting or terminal: an interface opens what a turn needs and hands it in
-(ADR-0032). `cli` may still import the runtime itself. Don't build an `AgentRuntime` in
-another place of `cli`: ask `run_turn_sync`, and say `person=False` where nobody can answer.
+(ADR-0032). `cli` may import the runtime's types (limits, a cancellation token, an
+`Execution`), and never puts a run together: no `AgentRuntime`, `ExecutionPolicy` or context
+builder outside `application/`. Ask `run_turn_sync`, and say `person=False` where nobody can
+answer. `tests/security/test_application_gate.py` holds the list of who builds what.
 What a queued task may do differently from `vanthor run` is the list `DIFFERENT` in
 `tests/parity/test_parity.py`. Another difference needs a reason in that list.
 `gateway`, `tools`, `security` and `memory` must never import `runtime`.
@@ -693,8 +695,7 @@ loop of its own, and don't change the runtime for it** beyond `extra_messages`.
 **Only `cli/chat.py` and `cli/memory.py` open the assistant's store**. `cli/chat.py` hands
 it to `application/assistant_memory.py`, which decides what a turn is sent and when to
 summarise. Its `RememberedStore` has no method that deletes, edits, pins or stores a fact:
-don't add one, and don't let it hold a transaction (ADR-0032, "What item A4 moved"). Until
-A6 `cli/old_chat_memory.py` is the way back: don't fix or extend it. The worker,
+don't add one, and don't let it hold a transaction (ADR-0032, "What item A4 moved"). The worker,
 `cli/agents.py`, Forge and `vanthor run` name nothing of it: a background agent still has
 no memory, and a Forge stage's answer never enters the conversation (a report is taken
 only from the task a hand-off queued). **Remembered text is data**: it goes in a user

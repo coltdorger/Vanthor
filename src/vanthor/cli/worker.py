@@ -63,7 +63,7 @@ from vanthor.agents.delegation import delegate_tool
 from vanthor.application import Keep, TaskContext, Turn, TurnParts, run_turn_sync
 from vanthor.cli import budget as budget_cli
 from vanthor.cli import effects as effects_cli
-from vanthor.cli import forge_run, runlog, security, turns
+from vanthor.cli import forge_run, runlog, security
 from vanthor.cli.interrupt import (
     EXIT_INTERRUPTED,
     INTERRUPT_SOURCE,
@@ -72,7 +72,6 @@ from vanthor.cli.interrupt import (
     handling_interrupts,
 )
 from vanthor.config.settings import Settings
-from vanthor.context.builder import ContextBuilder, agent_system_prompt
 from vanthor.core.errors import ConfigurationError, StorageError, ToolRegistrationError
 from vanthor.gateway.accounting import PriceTable, format_money
 from vanthor.gateway.provider import ModelProvider
@@ -122,9 +121,7 @@ from vanthor.memory.store import Scope
 from vanthor.memory.usage import AgentAllowance, AgentSpending, PeriodStatus, SpendingLedger
 from vanthor.memory.verification import for_checking
 from vanthor.observability.events import ConsoleSink, EventBus, JsonlSink, terminal_safe
-from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import CancellationToken, Execution, ExecutionLimits
-from vanthor.security.execution import ExecutionPolicy
 from vanthor.security.policy import (
     NON_INTERACTIVE,
     PREAPPROVED,
@@ -1663,98 +1660,54 @@ def _run_claim(
             objective = task.objective + effects_cli.note(earlier)
             approver = BackgroundApprover(config.preapproved, config.preapproved_from)
             recorded = effects_cli.claimed(effects, scope, claim)
-            if turns.TURN_SERVICE:
-                execution = run_turn_sync(
-                    Turn(
-                        scope=scope,
-                        text=objective,
-                        agent_id=claim.agent.id,
-                        # A task continues no conversation and leaves none.
-                        session_id=None,
-                        session_revision=None,
-                        keep=Keep.NOTHING,
-                        tools=True,
-                        denied_tools=frozenset(),
-                        agent_tools=agent_tools,
-                        unknown_outcomes=effects_cli.told(earlier),
-                        memory=parts.knowledge is not None,
-                        stream=False,
-                        limits=limits_of(config),
-                        context=TaskContext(
-                            budget=settings.context_budget(),
-                            max_output_tokens=settings.max_output_tokens,
-                            instructions=config.instructions,
-                            delegated=shown,
-                        ),
-                        cancel=token,
-                    ),
-                    TurnParts(
-                        provider=parts.provider,
-                        model=parts.model,
-                        prices=parts.prices,
-                        registry=parts.registry,
-                        own_tools=(),
-                        policy=parts.policy,
-                        # Nobody is here to be asked, also in a worker that a
-                        # person started at a terminal.
-                        person=False,
-                        approver=approver,
-                        audit=parts.audit,
-                        audit_key=parts.audit_key,
-                        sessions=None,
-                        in_memory_sessions=None,
-                        knowledge=parts.knowledge,
-                        spending=spending,
-                        stop_check=stop_reason,
-                        secrets=parts.broker,
-                        clean=clean_context,
-                        effects=recorded,
-                        events=events,
-                    ),
-                ).execution
-            else:
-                policy = ExecutionPolicy(
-                    workspace=parts.policy,
-                    user_id=scope.user_id,
-                    workspace_id=scope.workspace_id,
-                    agent_tools=agent_tools,
+            execution = run_turn_sync(
+                Turn(
+                    scope=scope,
+                    text=objective,
+                    agent_id=claim.agent.id,
+                    # A task continues no conversation and leaves none.
+                    session_id=None,
+                    session_revision=None,
+                    keep=Keep.NOTHING,
                     tools=True,
                     denied_tools=frozenset(),
-                    own_tools=frozenset(),
-                    person=False,
-                )
-                runtime = AgentRuntime(
-                    provider=parts.provider,
-                    registry=policy.offered(parts.registry),
-                    policy=policy,
-                    approver=policy.approver(approver),
-                    audit=parts.audit,
-                    audit_key=parts.audit_key,
-                    model=parts.model,
+                    agent_tools=agent_tools,
+                    unknown_outcomes=effects_cli.told(earlier),
+                    memory=parts.knowledge is not None,
+                    stream=False,
                     limits=limits_of(config),
-                    events=events,
-                    prices=parts.prices,
-                    context=ContextBuilder(
-                        system_prompt=agent_system_prompt(config.instructions),
+                    context=TaskContext(
                         budget=settings.context_budget(),
                         max_output_tokens=settings.max_output_tokens,
+                        instructions=config.instructions,
+                        delegated=shown,
                     ),
+                    cancel=token,
+                ),
+                TurnParts(
+                    provider=parts.provider,
+                    model=parts.model,
+                    prices=parts.prices,
+                    registry=parts.registry,
+                    own_tools=(),
+                    policy=parts.policy,
+                    # Nobody is here to be asked, also in a worker that a
+                    # person started at a terminal.
+                    person=False,
+                    approver=approver,
+                    audit=parts.audit,
+                    audit_key=parts.audit_key,
+                    sessions=None,
+                    in_memory_sessions=None,
                     knowledge=parts.knowledge,
                     spending=spending,
                     stop_check=stop_reason,
                     secrets=parts.broker,
-                    clean_context=clean_context,
+                    clean=clean_context,
                     effects=recorded,
-                )
-                execution = runtime.run_sync(
-                    objective,
-                    agent_id=claim.agent.id,
-                    user_id=scope.user_id,
-                    workspace_id=scope.workspace_id,
-                    cancel=token,
-                    delegated=shown,
-                    unknown_outcomes=effects_cli.told(earlier),
-                )
+                    events=events,
+                ),
+            ).execution
             # The answer and the error message are stored with the task, so
             # they are cleaned like the log is, and before they are cut.
             outcome = _cleaned(

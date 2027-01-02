@@ -117,7 +117,7 @@ from vanthor.cli import chat as chat_cli
 from vanthor.cli import endpoints as endpoints_cli
 from vanthor.cli import forge as forge_cli
 from vanthor.cli import knowledge as knowledge_cli
-from vanthor.cli import locality, security, turns
+from vanthor.cli import locality, security
 from vanthor.cli import members as members_cli
 from vanthor.cli import memory as memory_cli
 from vanthor.cli import plugins as plugins_cli
@@ -134,7 +134,6 @@ from vanthor.cli.interrupt import EXIT_INTERRUPTED, InterruptHandler, handling_i
 from vanthor.cli.scenarios import SCENARIOS, build_scenario
 from vanthor.cli.worker import RunParts, RunUnavailable
 from vanthor.config.settings import Settings
-from vanthor.context.builder import ContextBuilder
 from vanthor.core.errors import ConfigurationError, PluginError, StorageError
 from vanthor.gateway.accounting import PriceTable
 from vanthor.gateway.factory import (
@@ -155,10 +154,8 @@ from vanthor.observability.events import (
     JsonlSink,
     terminal_safe,
 )
-from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import CancellationToken, Execution
 from vanthor.runtime.state import ExecutionState
-from vanthor.security.execution import ExecutionPolicy
 from vanthor.security.secrets import EnvironmentSecretBroker
 from vanthor.security.workspace import WorkspacePermissionPolicy
 from vanthor.tools.registry import ToolRegistry
@@ -553,92 +550,51 @@ def _cmd_run(
     approver = ConsoleApprover(stdin=stdin, err=err, preapproved=args.approve)
     token = CancellationToken()
     with handling_interrupts(InterruptHandler(token, err, announce=not args.json)):
-        if turns.TURN_SERVICE:
-            execution = run_turn_sync(
-                Turn(
-                    scope=settings.scope(),
-                    text=args.objective,
-                    agent_id="default",
-                    session_id=session_id,
-                    session_revision=None,
-                    keep=Keep.NOTHING if store is None else Keep.STORED,
-                    tools=True,
-                    denied_tools=frozenset(args.deny_tool),
-                    agent_tools=None,
-                    unknown_outcomes={},
-                    memory=retriever is not None,
-                    stream=args.stream,
-                    limits=settings.limits(),
-                    context=ObjectiveContext(
-                        budget=settings.context_budget(),
-                        max_output_tokens=settings.max_output_tokens,
-                    ),
-                    cancel=token,
-                ),
-                TurnParts(
-                    provider=provider,
-                    model=model,
-                    prices=prices,
-                    registry=registry,
-                    own_tools=(),
-                    policy=policy,
-                    # Someone typed the command. The approver knows whether
-                    # they are at a terminal, and declines if they aren't.
-                    person=True,
-                    approver=approver,
-                    audit=audit,
-                    audit_key=audit_key,
-                    sessions=store,
-                    in_memory_sessions=None,
-                    knowledge=retriever,
-                    spending=spending,
-                    stop_check=stop_cli.stop_check(stop_file),
-                    secrets=broker,
-                    clean=clean,
-                    effects=None,
-                    events=events,
-                ),
-            ).execution
-        else:
-            narrowed = ExecutionPolicy(
-                workspace=policy,
-                user_id=settings.user_id,
-                workspace_id=settings.workspace_id,
-                agent_tools=None,
+        execution = run_turn_sync(
+            Turn(
+                scope=settings.scope(),
+                text=args.objective,
+                agent_id="default",
+                session_id=session_id,
+                session_revision=None,
+                keep=Keep.NOTHING if store is None else Keep.STORED,
                 tools=True,
                 denied_tools=frozenset(args.deny_tool),
-                own_tools=frozenset(),
-                person=True,
-            )
-            runtime = AgentRuntime(
+                agent_tools=None,
+                unknown_outcomes={},
+                memory=retriever is not None,
+                stream=args.stream,
+                limits=settings.limits(),
+                context=ObjectiveContext(
+                    budget=settings.context_budget(),
+                    max_output_tokens=settings.max_output_tokens,
+                ),
+                cancel=token,
+            ),
+            TurnParts(
                 provider=provider,
-                registry=narrowed.offered(registry),
-                policy=narrowed,
+                model=model,
+                prices=prices,
+                registry=registry,
+                own_tools=(),
+                policy=policy,
+                # Someone typed the command. The approver knows whether
+                # they are at a terminal, and declines if they aren't.
+                person=True,
                 approver=approver,
                 audit=audit,
                 audit_key=audit_key,
-                model=model,
-                limits=settings.limits(),
-                events=events,
-                prices=prices,
-                stream=args.stream,
-                context=ContextBuilder(
-                    budget=settings.context_budget(), max_output_tokens=settings.max_output_tokens
-                ),
                 sessions=store,
+                in_memory_sessions=None,
                 knowledge=retriever,
                 spending=spending,
                 stop_check=stop_cli.stop_check(stop_file),
                 secrets=broker,
-                clean_context=clean,
-            )
-            execution = runtime.run_sync(
-                args.objective,
-                session_id=session_id,
-                user_id=settings.user_id,
-                workspace_id=settings.workspace_id,
-                cancel=token,
-            )
+                clean=clean,
+                effects=None,
+                events=events,
+            ),
+        ).execution
 
     # Events a sink did not get (B08). Said on standard error whatever the
     # output is, and in the JSON summary. It changes nothing else: the run's

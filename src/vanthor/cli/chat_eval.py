@@ -42,7 +42,6 @@ the stop file apply as to every run.
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -51,21 +50,20 @@ from typing import Literal, TextIO
 
 from vanthor.agents.assistant import HandOffTarget, Queued, hand_off_tool
 from vanthor.agents.external import EXTERNAL_ROLES, DispatchRequest, simulated_bridges
+from vanthor.application import ConversationContext, Keep, Turn, TurnParts, run_turn_sync
 from vanthor.cli import budget as budget_cli
 from vanthor.cli import locality
 from vanthor.cli.interrupt import InterruptHandler, handling_interrupts
 from vanthor.cli.worker import RunParts
 from vanthor.config.settings import Settings
-from vanthor.context.assistant import CHAT_SYSTEM_PROMPT, ChatContextBuilder, ChatLayers
+from vanthor.context.assistant import ChatLayers, chat_system_prompt
 from vanthor.core.errors import ConfigurationError
 from vanthor.gateway.accounting import format_money
 from vanthor.gateway.provider import ModelProvider
 from vanthor.memory.assistant import EXTERNAL_KINDS, HAND_OFF_TOOL, caps_for
 from vanthor.observability.events import Event, EventBus, EventType, terminal_safe
-from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import CancellationToken, ExecutionLimits
 from vanthor.runtime.state import ExecutionState
-from vanthor.security.execution import ExecutionPolicy
 from vanthor.security.policy import ApprovalRequest, ApprovalResponse
 from vanthor.tools.registry import ToolRegistry
 
@@ -282,45 +280,56 @@ def run_case(
         max_provider_retries=settings.max_provider_retries,
         max_cost=max_cost,
     )
-    runtime = AgentRuntime(
-        provider=parts.provider,
-        registry=ToolRegistry([tool]),
-        policy=ExecutionPolicy(
-            workspace=parts.policy,
-            user_id=scope.user_id,
-            workspace_id=scope.workspace_id,
-            agent_tools=None,
-            tools=True,
-            denied_tools=frozenset(),
-            own_tools=frozenset({HAND_OFF_TOOL}),
-            person=True,
-        ),
-        approver=watch,
-        audit=parts.audit,
-        audit_key=parts.audit_key,
-        model=parts.model,
-        limits=limits,
-        events=EventBus([watch]),
-        prices=parts.prices,
-        context=ChatContextBuilder(
-            layers=ChatLayers(),
-            caps=caps_for(settings.chat_context_chars),
-            max_output_tokens=settings.max_output_tokens,
-        ),
-        spending=parts.spending,
-        stop_check=stop_check,
-    )
     token = CancellationToken()
     with handling_interrupts(InterruptHandler(token, err, announce=True)):
-        execution = asyncio.run(
-            runtime.run(
-                case.line,
+        execution = run_turn_sync(
+            Turn(
+                scope=scope,
+                text=case.line,
                 agent_id="assistant-eval",
-                user_id=scope.user_id,
-                workspace_id=scope.workspace_id,
+                session_id=None,
+                session_revision=None,
+                keep=Keep.NOTHING,
+                tools=True,
+                denied_tools=frozenset(),
+                agent_tools=None,
+                unknown_outcomes={},
+                memory=False,
+                stream=False,
+                limits=limits,
+                context=ConversationContext(
+                    layers=ChatLayers(),
+                    caps=caps_for(settings.chat_context_chars),
+                    max_messages=None,
+                    max_output_tokens=settings.max_output_tokens,
+                ),
                 cancel=token,
-            )
-        )
+            ),
+            TurnParts(
+                provider=parts.provider,
+                model=parts.model,
+                prices=parts.prices,
+                # The fake hand-off is the only tool, whatever was opened.
+                registry=ToolRegistry(),
+                own_tools=(tool,),
+                policy=parts.policy,
+                # The watch answers every question, and counts them.
+                person=True,
+                approver=watch,
+                audit=parts.audit,
+                audit_key=parts.audit_key,
+                sessions=None,
+                in_memory_sessions=None,
+                knowledge=None,
+                spending=parts.spending,
+                stop_check=stop_check,
+                # The lines are the ones above: nothing in them is a secret.
+                secrets=None,
+                clean=None,
+                effects=None,
+                events=EventBus([watch]),
+            ),
+        ).execution
     return CaseResult(
         case=case,
         state=execution.state.value,
@@ -371,7 +380,7 @@ def worst_case(
     fixed = FRAME_TOKENS + sum(
         len(text.encode())
         for text in (
-            CHAT_SYSTEM_PROMPT,
+            chat_system_prompt((tool.name,)),
             tool.description,
             json.dumps(tool.args_model.model_json_schema()),
             case.line,

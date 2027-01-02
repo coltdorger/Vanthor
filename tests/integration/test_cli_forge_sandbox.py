@@ -53,7 +53,6 @@ from tests.integration.test_cli_forge_run import (
 )
 from vanthor.cli import effects as effects_cli
 from vanthor.cli import forge as forge_cli
-from vanthor.cli import turns
 from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK, EXIT_USAGE, main
 from vanthor.gateway.mock import ScriptedMockProvider, final, tool_use
 from vanthor.memory.knowledge import content_hash
@@ -581,23 +580,20 @@ class LosesItsTask(ScriptedMockProvider):
     ],
     ids=["the-record-of-the-call", "the-write-itself"],
 )
-@pytest.mark.parametrize("service", [True, False], ids=["service", "old-wiring"])
-def test_a_coder_that_lost_its_task_writes_nothing_however_its_run_was_built(
+def test_a_coder_that_lost_its_task_writes_nothing(
     db,  # noqa: F811
     checkout,  # noqa: F811
     tmp_path,
     monkeypatch,
-    service,
     recorded,
     why,
 ):
     """Two places ask the database whether the task is still this worker's:
     the record of a call that may change something (ADR-0031), and the
     write of a file (ADR-0022, decision 65). Each refuses without the
-    other, whatever built the run."""
+    other."""
     if not recorded:
         monkeypatch.setattr(effects_cli, "claimed", lambda *_: None)
-    monkeypatch.setattr(turns, "TURN_SERVICE", service)
     write = call(
         "repo_write", path="src/calc.py", expected_sha256=content_hash(CALC), content=ADDED
     )

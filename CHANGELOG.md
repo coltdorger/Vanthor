@@ -6,6 +6,21 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Removed (Phase 2, A6)
+
+- **The old wiring of `run`, `chat` and the worker**, with the constant that
+  chose it and `cli/old_chat_memory.py`. Nothing outside `application/` puts
+  a run together any more, and a test says so. No command, setting or table
+  changed. [Setup](docs/development/setup.md#updating-a-copy-you-already-have)
+  says what updating past Phase 2 takes, and how to go back.
+
+### Fixed (Phase 2, A6)
+
+- **`vanthor chat eval` measured a request that `vanthor chat` does not
+  send.** Its instructions described `remember`, which the evaluation does
+  not offer. It now asks the same service as a chat turn. Scores from before
+  are not exactly comparable with new ones.
+
 ### Changed (Phase 2, A5)
 
 - **A queued task is run by the service `run` and `chat` use.**
