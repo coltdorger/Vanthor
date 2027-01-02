@@ -1,14 +1,20 @@
 # ADR-0025: v0.9 plan: the home assistant (three brains, lane-first routing, routines on every screen)
 
 - **Date:** 2026-12-09
-- **Status:** Proposed. **A plan only: nothing in it is built, and this ADR adds no code.** It
+- **Status:** Accepted (plan). **The founder said yes to all 13 decisions as recommended on
+  2026-12-11** (section 13), with decision 9 amended for a Google TV box. **Nothing in it is
+  built, and this ADR adds no code.** It
   is the spec for v0.9, "Ambient intelligence" (FOUNDATION.md §12), written from the founder's
   own description of how he wants to use VANTHOR at home. It builds on ADR-0024 (v0.8: the
   OpenAI-compatible adapter, routes by purpose, the assistant with memory, the operator view)
   and **revises one recommendation of it** (section 2.3). Every new account, device, purchase,
   admin install and program that VANTHOR would start is listed in section 12 and waits for the
   founder's yes.
-- **Deciders:** claude (the plan), founder (everything in sections 12 and 13)
+- **Amended:** 2026-12-31. The assistant is named **Winston** and VANTHOR is the whole system.
+  Winston gets his own memory, the wake words "Hey Winston" and "Winston", and a long-thinking
+  model in the PC's RAM beside Ergo. See [section 14](#14-amendment-2026-12-31-winston-and-the-pc-that-was-bought),
+  which wins over earlier sections. Its three decisions are open.
+- **Deciders:** claude (the plan), founder (everything in sections 12 to 14)
 
 ## Context
 
@@ -80,6 +86,7 @@ authorized physical-device automation." The founder's day is that gate, made con
 |---|---|---|---|
 | **Front desk** (local) | An open-weight model on the always-on PC through Ollama. Today: gemma4:e4b, thinking off | Picks the lane for every request, holds the conversation, runs routines and device commands, answers simple questions, reads results aloud | Fast (about 1.5 s), free per call, works when the internet is down, and the house's audio and devices never leave the box for a simple command |
 | **Deep thinker** (hosted) | Ergo (`amazon/ergo-1.0`) via OpenRouter, `reasoning.effort=low` by default | The daily debrief, analysis, planning, building new dashboards, anything the front desk routes to `hard` | Far better reasoning than a model that fits in RAM, and it costs fractions of a cent per call. It is slow (5 to 70 s), so it never sits in the path of "turn on the lights" |
+| **Long thinker at home** (local, added 2026-12-31) | A larger open-weight model in the PC's RAM | Private, offline and nobody-waiting work (section 14.6) | Nothing leaves the house and there is no price per call. It takes minutes, not seconds |
 | **Builder** (subscription CLI) | Claude Code, on the founder's subscription | All Forge coding. Sandbox repository only (v0.7 decisions 2, 3 and 5) | The best coding agent available to him, at a flat cost. VANTHOR dispatches and tracks it; it does not use it as a chat brain |
 | **Backup brain** (hosted) | DeepSeek V4.1 Flash via OpenRouter | Takes the front desk's job when the local model is down, overloaded or being updated | Very cheap, already evaluated for dispatch. Without it, a crashed Ollama means a silent house |
 
@@ -256,7 +263,7 @@ the same `media.*` tools.
 | Piece | Choice | Notes |
 |---|---|---|
 | Room device (mic + speaker) | A voice satellite per room: a small device that listens for the wake word and streams audio to the PC. Candidates: Home Assistant Voice Preview Edition, or a Raspberry Pi with a USB mic array and speaker running `wyoming-satellite` | Each costs money; a decision per room (section 12) |
-| Wake word | "Hey Vanthor", a custom openWakeWord model (the prototype in `roku-voice`), run on the satellite or the PC | Detection is local. No audio leaves the room until the wake word fires |
+| Wake word | "Hey Winston", and "Winston" alone with a second check (section 14.7): custom openWakeWord models, run on the satellite or the PC. The `roku-voice` prototype still uses "Hey Vanthor" | Detection is local. No audio leaves the room until the wake word fires |
 | Speech to text | Whisper on the PC (about 1.0 s in the prototype) | Local. Nothing is sent to a cloud speech service |
 | Text to speech | Kokoro on the PC, with a **British English voice** (about 0.25 s) | The accent is just which voice file is loaded. Easy to change later |
 | Protocol | Wyoming (the protocol Home Assistant's voice pieces speak) | Lets satellites, wake word, STT and TTS be swapped independently |
@@ -288,8 +295,15 @@ How a screen opens a page depends on the screen:
 
 - **A browser kiosk** (the smart mirror, a spare tablet, a mini PC behind a TV): the easiest.
   It keeps a page open that listens for "show this" from VANTHOR.
-- **A Roku TV:** a Roku can't simply open a web page. Options are a small Roku channel we write
-  (more work), casting from another device, or an HDMI stick that runs a browser. Decision 9.
+- **A Google TV box or stick** (the founder's choice, decision 9): it runs Android apps, so a
+  browser app on it opens the dashboard page, and Home Assistant's Android TV integration can
+  turn it on and off, switch inputs and launch apps. The main TV gets a Google TV box; other
+  TVs get cheap Google TV sticks, so every screen is the same platform with one way to show a
+  page. Which browser app, and whether "show this" can open a page directly or needs the app
+  to keep a page open that listens, is checked in phase 4.
+- **A Roku TV:** a Roku can't simply open a web page. It stays controlled by the existing
+  Roku plugin (power, apps), and a Google TV stick in one of its HDMI ports can show dashboards
+  if that TV needs them.
 
 **New dashboards come from Ergo, through a person.** Ergo writes the definition file, which is
 data, not code: a list of widgets from a fixed set. It lands in the approval inbox (ADR-0024
@@ -334,9 +348,9 @@ mini brain test.
 |---|---|---|---|
 | 0 | Finish v0.8 slice 4 (the assistant, PR #113) and the Claude Code bridge design (decision 91) | Merged | Nothing new |
 | 1 | **The front desk in the harness:** Ollama as a local provider route, the lane call, lanes with their tool sets, spoken-result templates, DeepSeek fallback. Text only, at the terminal | The 20-request test (grown to about 40 with home and routine requests) passes 100% inside VANTHOR, with the mock house | Nothing new |
-| 2 | **One room, voice:** fold `roku-voice` into VANTHOR as a voice channel (wake word, Whisper, Kokoro British voice) on the PC's own mic and speaker. Roku control through the existing plugin | "Hey Vanthor, turn off the TV" works end to end, with the spoken result coming from the tool | Starting STT/TTS programs from VANTHOR (process exception) |
+| 2 | **One room, voice:** fold `roku-voice` into VANTHOR as a voice channel (wake word, Whisper, Kokoro British voice) on the PC's own mic and speaker. Roku control through the existing plugin | "Hey Winston, turn off the TV" works end to end, with the spoken result coming from the tool | Starting STT/TTS programs from VANTHOR (process exception) |
 | 3 | **Home Assistant and routines:** install it, the Home Assistant plugin, routine files, House Mood and low light/bedtime in one room | The bedtime sequence runs by voice in one room | Admin install (Docker/VM), any smart devices bought |
-| 4 | **Screens and dashboards:** the LAN dashboard server, `tomorrow` and `forge`, one screen | "Display tomorrow on my TV" works | A listening port on the LAN; a TV stick or kiosk device |
+| 4 | **Screens and dashboards:** the LAN dashboard server, `tomorrow` and `forge`, one screen | "Display tomorrow on my TV" works | A listening port on the LAN; a Google TV box or stick |
 | 5 | **Data and the debrief:** calendar, Canvas, Asana, nutrition (or VANTHOR's log), Spotify; the scheduled debrief with Ergo | "What's on the plate" answers in under 4 s with today's real data | Each new account/token; personal data to Ergo |
 | 6 | **Every room:** satellites per room, room-aware replies; then the smart mirror | A command in any room acts and answers in that room | Each satellite and the mirror hardware |
 | 7 | **Ergo builds dashboards, and games:** dashboard definitions through the inbox; trivia | A new dashboard is proposed, approved and shown by voice | Nothing new |
@@ -413,7 +427,7 @@ Nothing below is bought, created, installed or started without his explicit yes 
 | Home Assistant (Docker Desktop or a VM) | Admin install | 3 |
 | Smart bulbs/switches, lamp plugs, blind motors | Spending, devices | 3 |
 | A listening port on the LAN for dashboards and satellites | Security change | 4 |
-| A TV stick or kiosk device per screen | Spending, devices | 4 |
+| A Google TV box for the main TV, Google TV sticks for others | Spending, devices | 4 |
 | Canvas, Asana, calendar, Spotify (Premium) tokens or app registrations | New accounts / keys | 5 |
 | A nutrition app's API, if not VANTHOR's own log | New account | 5 |
 | Personal data (assignments, tasks, calendar) sent to Ergo | Data to a hosted provider | 5 |
@@ -426,6 +440,10 @@ Nothing below is bought, created, installed or started without his explicit yes 
 
 Recommended answers are in **bold**. Each can be changed later; the ones marked *blocking* stop
 their phase.
+
+**Answered 2026-12-11: the founder said yes to all 13 as recommended**, with decision 9 changed
+from a generic browser stick to Google TV (below). None of the purchases, accounts or installs in
+section 12 are approved by this: each still gets his yes when its phase starts.
 
 1. *Blocking phase 1.* **Lane-first routing with lanes `chat`, `home`, `routine`, `hard`,
    `cant`.** Alternative: keep the v0.8 single router.
@@ -440,12 +458,197 @@ their phase.
 7. **The debrief is prepared on a schedule** (for example 7 AM and 3 PM, local time) rather
    than on demand.
 8. **Nutrition: start with VANTHOR's own food log**, connect an app later if it has an API.
-9. **TV screens through an HDMI browser stick** rather than writing a Roku channel.
+9. **TV screens through Google TV**: a Google TV box on the main TV and cheap Google TV sticks
+   on the others, each showing dashboards in a browser app and controlled through Home
+   Assistant, rather than writing a Roku channel or mixing different browser sticks.
+   *(Amended 2026-12-11: the founder is getting a Google TV box.)*
 10. **Spoken "yes" counts only for the middle column of section 11**; spending and Forge still
     need the inbox or the terminal.
 11. **Locks, alarms, garage doors and heat sources are not connected in v0.9 at all.**
 12. **The British voice is the default**, changeable by a setting.
 13. **Speaker identification waits until a second person lives with him** (phase 8).
+    *(Its condition is already met: see section 14.9 and decision 16.)*
+
+### 14. Amendment, 2026-12-31: Winston, and the PC that was bought
+
+The founder's words:
+
+> Vanthor will be the name of the whole software and system. The name I want to call my home
+> assistant will be Winston. So the wake word will be Winston or Hey Winston. [...] He'll need
+> to have his own memory and his voice model will run on the GPU along with his main quick
+> model. His longer thinking more capable model will be on the RAM and the Ergo API.
+
+Where this section and an earlier one disagree, this one wins. **Nothing here is built or
+measured on the PC.** Numbers are marked as somebody else's measurement or as an estimate.
+
+#### 14.1 Names
+
+**VANTHOR** is the system: the harness, its policy, audit, agents, Forge and dashboards.
+**Winston** is the assistant the founder talks to, by voice or by text. He is the front desk of
+section 1 and its voice. He asks VANTHOR to do things and has no authority of his own: every
+tool call passes the same policy as before. Packages, commands and settings keep the name
+`vanthor`. Where sections 1 to 13 say VANTHOR hears, speaks or answers, read Winston.
+
+#### 14.2 The machine
+
+From the seller's listing, not yet checked: Dell Precision 7920 Tower, two Xeon Gold 6230R,
+RTX A4000 with 16 GB, 128 GB of RAM as four 32 GB DDR4-2666 modules, 1 TB NVMe. The chosen
+system is Ubuntu. This replaces the "32 GB PC" of the earlier sections.
+
+#### 14.3 What runs where
+
+| Part of Winston | Place | Start with |
+|---|---|---|
+| Hearing (speech to text) | GPU | Whisper |
+| Voice (text to speech) | GPU | Kokoro with a British male voice. Its authors grade `bm_george` and `bm_fable` C and `bm_daniel` D, so the founder should pick by ear |
+| Quick model | GPU | gemma4:e4b, thinking off: the model that passed the lane test |
+| Long-thinking model | RAM and CPU | gpt-oss-120b as the first candidate, chosen for its size and because a comparable machine has been measured. The quality test decides |
+| Hosted long thinking | Ergo API | As in section 1 |
+
+The prototype speaks with a hosted ElevenLabs voice. "On the GPU" makes the local voice the
+normal one, so what Winston says stays in the house. The hosted voice becomes an option that is
+off by default.
+
+#### 14.4 Do the voice and the quick model fit in 16 GB?
+
+**Yes with gemma4:e4b, with little to spare. Not with the larger quick models.**
+
+| On the card | GB | Basis |
+|---|---|---|
+| Ubuntu desktop and monitors | 1 to 1.5 | Estimate. Grows with four monitors and animated screens |
+| Whisper large-v3 (float16) | 3.2 loaded, 5.1 peak | [Measured by LumaDock](https://lumadock.com/tutorials/kokoro-tts-whisper-gpu-vps) on another 16 GB card. The peak was a 9.5 minute recording, far longer than a command |
+| Kokoro | 0.8 loaded, 1.7 peak | Same measurement |
+| gemma4:e4b | about 8 | Estimate: 6.6 GB on disk (mini brain test), plus a modest context |
+| **Total** | **about 13 to 16** | |
+
+- **The top of that range is full.** Start with a smaller Whisper, and move up only if
+  it mishears.
+- **Load all three at start and keep them loaded.** Loading on demand would add seconds to the
+  first command. If memory runs short, shrink the quick model's context first.
+- **A smarter quick model does not fit beside the voice.** On an A4000,
+  [Qwen4-35B-A3B used about 14.2 GB](https://dev.to/_bd591a1907f9af94491a9/qwen4-35b-a3b-benchmark-a4000-16gb-vs-l4-24gb-gem)
+  with part of it already in RAM, at about 44 tokens a second. Gemma 4 26B is
+  [estimated at 16 GB](https://dev.to/thurmon_demich/how-much-vram-for-gemma-4-every-variant-explained-3p8k)
+  before any voice. Pushing more of either into RAM frees the card but leans on this PC's
+  slowest part (14.5). Worth a test later, not the starting point.
+
+#### 14.5 How fast is a large model in RAM?
+
+**Estimate: 4 to 8 tokens a second for gpt-oss-120b.** Speech is about 3 to 4 tokens a second,
+so it could keep up once it starts talking, but it thinks first. An answer with 1,000 to 2,000
+tokens of thinking would take roughly **2 to 9 minutes**. Ergo took 5 to 70 seconds.
+
+- **The closest measurement:** a [Dell R740 with two Xeon Gold 6252](https://github.com/medtech1/Local-LLM-Performance-Comparison---Dell-R740),
+  the same processor generation, ran this model at 15 to 21 tokens a second. It had a small GPU
+  helping with the parts that were not in RAM.
+- **Why this PC should be slower:** producing each token means reading gigabytes from RAM, so
+  RAM bandwidth sets the speed, not the 52 cores. Each processor has
+  [six memory channels, and Dell advises filling all six](https://japancatalog.dell.com/c/wp-content/uploads/Precision_7920_Tower_Technical_Guidebook.pdf).
+  Four modules fill two per processor, a third of the possible bandwidth: about 43 GB/s per
+  processor instead of 128. The estimate scales the R740 by that, assuming its channels were
+  full, which its author has not confirmed.
+- **Two processors do not double it.** Each reaches the other's RAM slowly. The model file is
+  63 to 65 GB and each processor has 64 GB, so it has to be split across both. On the R740,
+  splitting cost about a fifth of the speed.
+- **More threads can hurt.** The R740 was fastest at 16 and much slower at 48. That also leaves
+  cores for everything else.
+- **What would help:** more memory modules, to fill the channels. That is spending, so measure
+  first. It is not needed for Winston to work.
+
+It fits: about 65 GB of 128 GB, leaving room for the rest of the system.
+
+#### 14.6 When Winston uses the RAM model, and when Ergo
+
+The lane call still picks `hard`. A fixed rule, not a model, then picks the place:
+
+| Situation | Goes to |
+|---|---|
+| The material is marked local-only | RAM model, always. If it can't, Winston says so |
+| No internet, Ergo down, or its spending cap reached | RAM model. Winston says it will take a few minutes |
+| Nobody is waiting: reviewing a day's conversations for memory, long summaries, overnight work | RAM model |
+| The founder is waiting for the answer | Ergo |
+| The founder names one ("think about it here", "ask Ergo") | That one, unless the first row forbids it |
+
+**The tradeoff:** the RAM model is private, has no price per call and works offline, but is
+slow. Ergo is fast and costs a fraction of a cent, but the question leaves the house. So waiting
+decides, and privacy overrules waiting. Every Ergo call still passes the disclosure and cost
+gate of [R2](../specs/02-assistant-and-routing.md). This table chooses a destination and
+approves nothing.
+
+- **The debrief** keeps going to Ergo (decision 6). It runs on a schedule, so the RAM model could
+  write it privately. Compare the two on the same day's data before changing that.
+- **Winston never waits in silence.** For a RAM job he says it will take a while, stays
+  available on the quick model, and reports when it is done.
+- **The RAM model must earn its place.** Run the same set of hard questions through the quick
+  model, the RAM model and Ergo. If it is not clearly better than the quick model, drop it.
+
+#### 14.7 Wake words: "Hey Winston" and "Winston"
+
+**Both stay, and "Winston" alone should be expected to trigger by accident more often.** It is
+a long enough word: seven speech sounds, against the
+[six Picovoice advises as a minimum](https://picovoice.ai/docs/tips/choosing-a-wake-word/). The
+trouble is that it is a real name. People and TV shows say it, and he will be *talked about*
+as well as talked to. Home Assistant suggests
+[three to four syllables that are not commonly used](https://www.home-assistant.io/voice_control/create_wake_word):
+"Hey Winston" has three, "Winston" two. "Hey" also signals that someone is being addressed.
+
+So the two are treated differently:
+
+1. **"Hey Winston"** wakes him directly.
+2. **"Winston" alone needs a second check.** Its own, stricter threshold, and then the local
+   transcript must start with "Winston" and go on to a request. If not, he stays silent and the
+   audio is dropped. "Winston, turn off the lights" works. "I asked Winston earlier" does not.
+3. **A week's test in the real room, TV on, before "Winston" alone is switched on.**
+   Proposed limits: at most one false wake a day for "Winston", one a week for "Hey Winston".
+   openWakeWord's own target is under 0.5 an hour, up to 12 a day, too many for a bedroom.
+4. Waking him never approves anything. Section 11 still applies.
+
+Both need new custom models. The prototype still answers to "Hey Vanthor", and the Home
+Assistant room devices do not come with "Winston".
+
+#### 14.8 Winston's own memory
+
+I read "his own memory" as memory that belongs to Winston and to no other agent:
+
+- **His alone.** Forge and other agents can't read or write it. A hand-off carries only what
+  the task needs. He may read project knowledge, with its source.
+- **One Winston everywhere.** The same memory in every room, on the screen and by text.
+- **Not inside a model.** The quick model, the RAM model and Ergo are given what they need for
+  one turn, so changing a model loses nothing. Ergo sees only what 14.6 allows.
+- **The founder can read, correct and delete it.** His direction of 2026-12-10 is an Obsidian
+  vault, so this becomes a `Winston/` area of it in
+  [Phase 3](../specs/01-architecture-and-knowledge.md).
+
+Today assistant memory is stored per user and workspace, with no notion of *which* assistant.
+Phase 3 settles whether Winston gets a workspace of his own (no change to the tables) or an
+assistant ID in every key. **No storage change comes from this ADR**: Phase 2 is reworking
+that code now. Phase 3 must also settle an open conflict: the founder wants memories learned
+automatically, and the Phase 3 spec has a person approve each one.
+
+#### 14.9 A correction to decision 13
+
+Decision 13 put off telling voices apart "until a second person lives with him". **The founder
+has roommates, so that condition is already met.** Until Winston can tell who is speaking, he
+should treat a voice in a shared room as anybody: lights and music yes, the founder's schedule,
+tasks, nutrition and memories no. Speaker identification then moves ahead of any shared-room
+microphone (phase 6). The first room is the founder's own, so phases 1 to 5 are not held up.
+
+#### 14.10 What to measure when the PC arrives
+
+1. The real hardware: `nvidia-smi`, and `dmidecode` for which memory slots are filled.
+2. The lane test (20 of 20), with voice and quick model loaded together: GPU memory at rest and
+   at peak, and the time from end of speech to first word.
+3. The RAM model alone and while Winston is talking: tokens a second, time to a full answer.
+4. The hard-question comparison of 14.6, and the wake word week of 14.7.
+
+#### 14.11 Decisions for the founder
+
+14. **A waiting hard question goes to Ergo by default**, and the RAM model takes private,
+    offline and nobody-waiting work. Alternative: RAM model first, and wait minutes.
+15. **"Winston" alone is switched on only after it passes the week's test.** Alternative: on
+    from the first day, and live with the accidents.
+16. **In shared rooms, no private answers until Winston can tell voices apart** (replaces
+    decision 13).
 
 ## Not planned for v0.9
 
@@ -453,4 +656,4 @@ their phase.
 - Anything reachable from outside the house (no remote access, no port forwarding).
 - Cameras and video.
 - A phone app. The phone is reached the way it is today (notifications).
-- Running the deep-thinker model locally.
+- Running Ergo itself locally. A different, larger local model is now planned (section 14.5).

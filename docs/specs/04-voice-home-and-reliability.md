@@ -18,6 +18,12 @@ an action. Keep consequential confirmations on the existing authenticated
 path. Defer wake words, always-on microphones, internet-facing endpoints,
 speaker identification and unattended voice approvals.
 
+The assistant is called Winston. When wake words are taken up, start from
+[ADR-0025, section 14.7](../decisions/0025-v09-plan-home-assistant.md#147-wake-words-hey-winston-and-winston):
+"Hey Winston" first, and "Winston" alone only after a week's false-wake test.
+Before any shared-room microphone, he must tell voices apart or give no
+private answers.
+
 ## v0.14 — Home Assistant
 
 Use [ADR-0025](../decisions/0025-v09-plan-home-assistant.md) as a source of

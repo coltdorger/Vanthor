@@ -63,7 +63,7 @@ real account or real money.** Where that exists, it is listed as "Reported".
 | **Operator view** (`status`, `inbox`, `report`) | Shipped, read-only | Observed 2026-12-16: [status](../../tests/unit/test_status.py), [commands](../../tests/integration/test_cli_operate.py), [gates](../../tests/security/test_status_gate.py) | The inbox shows what waits. It does not hold an approval open | Operations (C1 to C4) |
 | **Workspaces as tenants**: members, roles, four-eyes (`members`) | Shipped | Observed 2026-12-16: [tenants](../../tests/integration/test_cli_tenants.py), [members](../../tests/unit/test_members.py), [roles](../../tests/security/test_roles_gate.py) | A role is a recorded rule for honest use, not a security boundary. VANTHOR has no authentication: a member is the operating-system account that ran the command, and whoever can write the database file is not stopped | Security (V3, W5) |
 | **Platforms** | Linux and Windows | Observed 2026-12-16: GitHub CI at `1c32e32`, Linux 3.12 and 3.13, base install, Windows, all passed. `mypy` passes for both platforms | macOS has never been run. The Windows job takes 45 to 53 minutes | CI |
-| **Voice and home** | Proposed (ADR-0025) | None: nothing of it is in `src/` | Everything | Founder, then V1 to V4 and H1 to H4 |
+| **Voice and home** (the assistant Winston) | Proposed (ADR-0025) | None: nothing of it is in `src/` | Everything | Founder, then V1 to V4 and H1 to H4 |
 
 ## Known defects that are not in a row
 
