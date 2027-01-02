@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from vanthor.application.assistant_memory import AssistantMemory
 from vanthor.cli import chat as chat_cli
 from vanthor.cli import main as main_cli
 from vanthor.cli.main import EXIT_OK, build_parser, main
@@ -332,8 +333,8 @@ def test_off_switches_skip_plugin_and_knowledge_setup(db, monkeypatch):
 
     monkeypatch.setattr(main_cli.security, "build_registry", forbidden)
     monkeypatch.setattr(main_cli, "_open_knowledge", forbidden)
-    monkeypatch.setattr(chat_cli.Conversation, "_status", forbidden)
-    monkeypatch.setattr(chat_cli.Conversation, "_reports", forbidden)
+    monkeypatch.setattr(AssistantMemory, "_status", forbidden)
+    monkeypatch.setattr(AssistantMemory, "reports", forbidden)
     provider = ScriptedMockProvider([final("Hi.")])
     code, _, err = chat("\n/context\nHi\n", "--no-memory", "--no-tools", provider=provider)
     assert code == EXIT_OK, err

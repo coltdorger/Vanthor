@@ -146,7 +146,9 @@ src/vanthor/
   runtime/        execution record, state machine, the agent loop (Core)
   application/    what an interface asks for, without the interface (ADR-0032).
                   `turn.py`: builds the runtime for one turn from what is asked, what is
-                  permitted and what the interface opened, and says how it ended
+                  permitted and what the interface opened, and says how it ended.
+                  `assistant_memory.py`: what one open conversation remembers, collected
+                  for a turn and kept up after it, over protocols that name only what it calls
   observability/  structured events and sinks
   config/         validated settings from VANTHOR_* env vars
   cli/            the `vanthor` command, the worker that runs queued tasks and
@@ -684,7 +686,11 @@ The assistant (ADR-0024, sections 14 and 19; founder decisions 13 and 17): `vant
 chat` is a run like `vanthor run --session`, built by `_open_chat_run` from the same
 functions, with `ChatContextBuilder` in place of the plain builder. **Don't give it a
 loop of its own, and don't change the runtime for it** beyond `extra_messages`.
-**Only `cli/chat.py` and `cli/memory.py` open the assistant's store**, and the worker,
+**Only `cli/chat.py` and `cli/memory.py` open the assistant's store**. `cli/chat.py` hands
+it to `application/assistant_memory.py`, which decides what a turn is sent and when to
+summarise. Its `RememberedStore` has no method that deletes, edits, pins or stores a fact:
+don't add one, and don't let it hold a transaction (ADR-0032, "What item A4 moved"). Until
+A6 `cli/old_chat_memory.py` is the way back: don't fix or extend it. The worker,
 `cli/agents.py`, Forge and `vanthor run` name nothing of it: a background agent still has
 no memory, and a Forge stage's answer never enters the conversation (a report is taken
 only from the task a hand-off queued). **Remembered text is data**: it goes in a user
@@ -709,7 +715,8 @@ made** (decision 91): don't build one, don't add a second place that starts a pr
 and don't let a fake's receipt be worded as if something ran.
 **Since the review (section 19.10):** a summary mark is this session's only while the
 message it ends at is still there (`message_anchor`, decision 95): never go back to
-counting messages, and never clear stale memory without a person's `memory forget`.
+counting messages, never clear stale memory without a person's `memory forget`, and keep
+the comparison in front of every turn (another window can delete the conversation).
 `--deny-tool` removes any tool, from what is offered and in the policy (96), and
 `hand_off` refuses an agent that has one of them (ADR-0033): keep both checks, the list
 and the one after the yes. A recalled

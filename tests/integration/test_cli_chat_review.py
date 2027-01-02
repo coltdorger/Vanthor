@@ -29,6 +29,7 @@ from tests.integration.test_cli_chat import (
 )
 from tests.plugin_helpers import Tty
 from vanthor.agents.assistant import as_shown
+from vanthor.application.assistant_memory import message_anchor
 from vanthor.cli import chat as chat_cli
 from vanthor.cli import main as main_cli
 from vanthor.cli.approval import SharedInput
@@ -134,13 +135,13 @@ def test_the_anchor_is_the_identity_of_a_message_and_holds_no_text():
         position=3, execution_id="exe_a", created_at=when, message=Message.user("secret words")
     )
     same = one.model_copy(update={"message": Message.user("other words")})
-    assert chat_cli.message_anchor(one) == chat_cli.message_anchor(same)
+    assert message_anchor(one) == message_anchor(same)
     for other in (
         one.model_copy(update={"position": 4}),
         one.model_copy(update={"execution_id": "exe_b"}),
         one.model_copy(update={"created_at": when.replace(second=1)}),
     ):
-        assert chat_cli.message_anchor(other) != chat_cli.message_anchor(one)
+        assert message_anchor(other) != message_anchor(one)
 
 
 # ============================================================ M2: --deny-tool

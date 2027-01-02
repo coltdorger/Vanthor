@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -880,7 +881,10 @@ def test_a_report_of_a_task_says_who_asked_in_which_role_what_ran_and_what_it_re
     assert "helper" in run_line and "mock/mock-arithmetic-1 (log)" in run_line
     assert "| unknown |" in run_line and "It is not zero" in text
     # A model's answer is not in it unless it is asked for.
-    assert "425" not in text and "`--with-answers` includes each" in text
+    # Ids and hashes are left out of the search: a random one can hold "425".
+    readable = re.sub(r"[0-9a-f]{16,}", "", text)
+    assert task[4:] in text and task[4:] not in readable
+    assert "425" not in readable and "`--with-answers` includes each" in text
     # What it rests on, by sequence number.
     numbers = {
         record["sequence"]
@@ -897,6 +901,10 @@ def test_a_report_of_a_task_says_who_asked_in_which_role_what_ran_and_what_it_re
     assert record["actor"] == "os:adam" and record["data"]["actor_role"] == "auditor"
     assert record["data"]["task"] == task and record["data"]["with_answers"] is False
     assert record["data"]["sha256"] == hashlib.sha256(data).hexdigest()
+    # The search above finds an answer that is there.
+    be("adam")
+    ok("report", task, "--with-answers", "--to", str(out_dir / "with.md"))
+    assert "425" in re.sub(r"[0-9a-f]{16,}", "", (out_dir / "with.md").read_text("utf-8"))
 
 
 def test_an_answer_is_in_a_report_only_when_asked_for_and_then_as_marked_data(

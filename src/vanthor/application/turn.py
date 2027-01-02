@@ -41,7 +41,7 @@ from vanthor.memory.assistant import REMEMBER_TOOL, LayerCaps
 from vanthor.memory.audit import AuditLog
 from vanthor.memory.effects import EffectLog
 from vanthor.memory.retrieval import Retriever
-from vanthor.memory.store import Scope, SessionStore
+from vanthor.memory.store import Scope, SessionLog
 from vanthor.memory.usage import SpendingLedger
 from vanthor.observability.events import EventBus
 from vanthor.runtime.agent import AgentRuntime, StopCheck
@@ -134,8 +134,8 @@ class TurnParts:
     audit_key: bytes | None
     # The two places a session can be: for ``Keep.STORED`` and for
     # ``Keep.IN_MEMORY``. A turn uses the one it asks for, never the other.
-    sessions: SessionStore | None
-    in_memory_sessions: SessionStore | None
+    sessions: SessionLog | None
+    in_memory_sessions: SessionLog | None
     knowledge: Retriever | None
     spending: SpendingLedger | None
     stop_check: StopCheck | None
@@ -286,7 +286,7 @@ def _context(turn: Turn, layers: ChatLayers, registry: ToolRegistry) -> ContextB
     )
 
 
-def _sessions(turn: Turn, parts: TurnParts) -> SessionStore | None:
+def _sessions(turn: Turn, parts: TurnParts) -> SessionLog | None:
     if turn.keep is Keep.NOTHING:
         return None
     store = parts.sessions if turn.keep is Keep.STORED else parts.in_memory_sessions

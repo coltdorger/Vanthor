@@ -150,3 +150,47 @@ they see, not what was stored since.
 - **A turn that is to be kept and has no store for it is refused**
   (`ValueError`), before anything runs. Answering and then not keeping it
   would be the quiet mistake this layer is there to end.
+
+## What item A4 moved (2026-12-31)
+
+Section 3 said A4 would give what the assistant remembers a narrow interface
+and move it. It is `application/assistant_memory.py`. `cli/chat.py` opens the
+stores and hands them over.
+
+- **The interface is written where it is used.** `RememberedStore` names the
+  12 methods a conversation calls, `SessionReader` one, `TaskReader` one. The
+  SQLite stores fit without knowing it. *The alternative* was one interface
+  per store, beside the store, with everything it can do. Then the code that
+  collects a turn could also delete a memory or change who work may be
+  handed to, and only a reader would notice. Now it can't be written: the
+  type has no such method.
+- **The runtime asks for less too.** `SessionLog` is loading a session and
+  appending to it. Listing, renaming and deleting stay in `SessionStore`,
+  which only commands use.
+- **A transaction belongs to the store that keeps the promise.** A summary,
+  its pieces and the mark are one method. The use case never begins, holds or
+  commits anything. *The alternative*, a unit of work that the use case opens
+  around several calls, makes every caller responsible for the rule, and one
+  of them would hold a write lock while a model answers.
+- **What two windows can do to each other is refused by the store**, inside
+  the transaction that writes: a summary of turns that another window
+  summarised meanwhile is a `SessionConflict`, as a changed conversation was
+  already. A check before the model call can't see what happens during it.
+- **The use case prints nothing.** It says what happened (`Notice`). The
+  words, and which command helps, are the interface's.
+- **The memory is held against the conversation for every turn.** See the
+  note at decision 95 of ADR-0024.
+
+**What stayed in the command line, on purpose:** queueing a hand-off, storing
+a fact and taking the last one back. Each follows a person's yes at the
+terminal, and moving the write away from the question would hide which
+question allowed it.
+
+**An assistant with a memory of its own fits.** `MemoryParts.store` is handed
+in, and the use case never asks whose it is. A store bound to one assistant
+satisfies `RememberedStore` as it stands. Whose memory it is belongs in the
+store and its tables, and needs a decision of its own.
+
+The old wiring is `cli/old_chat_memory.py`, chosen by the same constant as
+the rest, until A6. It keeps the faults it had. The store's new refusal holds
+for both.

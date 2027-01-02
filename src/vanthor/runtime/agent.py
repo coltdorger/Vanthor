@@ -154,7 +154,7 @@ from vanthor.memory.effects import (
 )
 from vanthor.memory.redaction import clean_message
 from vanthor.memory.retrieval import Retriever
-from vanthor.memory.store import IDENTIFIER_PATTERN, Scope, SessionRecord, SessionStore
+from vanthor.memory.store import IDENTIFIER_PATTERN, Scope, SessionLog, SessionRecord
 from vanthor.memory.usage import Reservation, RunRecord, RunUsage, SpendingLedger, UsageLine
 from vanthor.observability.events import Event, EventBus, EventType
 from vanthor.runtime.execution import (
@@ -266,7 +266,7 @@ class AgentRuntime:
         events: EventBus | None = None,
         prices: PriceTable | None = None,
         stream: bool = False,
-        sessions: SessionStore | None = None,
+        sessions: SessionLog | None = None,
         knowledge: Retriever | None = None,
         audit: AuditLog | None = None,
         audit_key: bytes | None = None,
