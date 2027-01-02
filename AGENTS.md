@@ -145,7 +145,8 @@ src/vanthor/
                   what the worker does for an assignment's task in cli/forge_run.py
   runtime/        execution record, state machine, the agent loop (Core)
   application/    what an interface asks for, without the interface (ADR-0032).
-                  `turn.py`: builds the runtime for one turn from what is asked, what is
+                  `turn.py`: builds the runtime for one turn of `run` or `chat`, and for a
+                  queued task's run in `cli/worker.py`, from what is asked, what is
                   permitted and what the interface opened, and says how it ended.
                   `assistant_memory.py`: what one open conversation remembers, collected
                   for a turn and kept up after it, over protocols that name only what it calls
@@ -169,7 +170,10 @@ tests/parity      what a `run` and a `chat` turn do, recorded, and held against 
 with `plugins`, `agents` and `forge` beside the runtime, imported only by `cli`.
 `application` imports no `cli`, `config`, `plugins`, `agents`, `forge` or SQLite adapter, and
 opens no file, setting or terminal: an interface opens what a turn needs and hands it in
-(ADR-0032). `cli` may still import the runtime itself.
+(ADR-0032). `cli` may still import the runtime itself. Don't build an `AgentRuntime` in
+another place of `cli`: ask `run_turn_sync`, and say `person=False` where nobody can answer.
+What a queued task may do differently from `vanthor run` is the list `DIFFERENT` in
+`tests/parity/test_parity.py`. Another difference needs a reason in that list.
 `gateway`, `tools`, `security` and `memory` must never import `runtime`.
 `plugins` imports only `tools` and `core`, and only `cli` imports `plugins`: the runtime is
 handed a registry and never loads code. It does not know whether a tool's handler runs in this

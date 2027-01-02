@@ -1,4 +1,7 @@
-"""One turn: a person's text in, an outcome out (ADR-0032, Phase 2, item A2).
+"""One turn: a text in, an outcome out (ADR-0032, Phase 2, items A2 and A5).
+
+The text is a person's, from ``vanthor run`` or ``vanthor chat``, or the
+objective of a queued task, which a worker runs with nobody there.
 
 An interface opens the stores, asks the person and shows the answer. The
 runtime enforces: limits, policy, approval, audit, in that order, for every
@@ -28,17 +31,18 @@ No I/O, no settings, no environment, and nothing printed.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 
 from vanthor.context.assistant import ChatContextBuilder, ChatLayers, chat_system_prompt
 from vanthor.context.budget import ContextBudget
-from vanthor.context.builder import ContextBuilder
+from vanthor.context.builder import ContextBuilder, agent_system_prompt
 from vanthor.gateway.accounting import PriceTable
 from vanthor.gateway.provider import ModelProvider
 from vanthor.memory.assistant import REMEMBER_TOOL, LayerCaps
 from vanthor.memory.audit import AuditLog
+from vanthor.memory.delegated import DelegatedResult
 from vanthor.memory.effects import EffectLog
 from vanthor.memory.retrieval import Retriever
 from vanthor.memory.store import Scope, SessionLog
@@ -73,6 +77,20 @@ class ObjectiveContext:
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
+class TaskContext:
+    """The model is sent the general instructions, then what a person wrote
+    for this agent, and the objective of one task."""
+
+    budget: ContextBudget
+    max_output_tokens: int
+    # The agent's standing instructions. Empty: it has none.
+    instructions: str
+    # What other agents answered for this task, cleaned and cut by the
+    # caller (:func:`vanthor.memory.delegated.prepared`). Shown as data.
+    delegated: tuple[DelegatedResult, ...]
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
 class ConversationContext:
     """The model is sent the assistant's instructions, what is remembered,
     and the recent turns that fit. ``layers`` is already cut to ``caps``
@@ -102,12 +120,20 @@ class Turn:
     tools: bool
     # Not offered, and denied by the policy should the model ask anyway.
     denied_tools: frozenset[str]
+    # The tools of the agent whose run this is, under the ceiling of whoever
+    # delegated to it: every other tool is taken away. None: the turn is a
+    # person's, and no agent narrows it.
+    agent_tools: frozenset[str] | None
+    # Tools of which an earlier run of the same task left a call without an
+    # answer, each with the sentence about that call. None of them runs
+    # again in this turn without a person's yes (ADR-0031).
+    unknown_outcomes: Mapping[str, str]
     # False: nothing remembered is looked up or sent, and nothing new is
     # remembered. The session's own turns are not memory in this sense.
     memory: bool
     stream: bool
     limits: ExecutionLimits
-    context: ObjectiveContext | ConversationContext
+    context: ObjectiveContext | ConversationContext | TaskContext
     cancel: CancellationToken
 
 
@@ -148,8 +174,8 @@ class TurnParts:
 @dataclass(frozen=True, slots=True)
 class Source:
     """Something stored that the model was shown in this turn. ``kind`` is
-    ``document`` for project knowledge, ``report`` for a handed-off task's
-    answer, and otherwise the kind of what the assistant remembers
+    ``document`` for project knowledge, ``report`` for a handed-off or
+    delegated task's answer, and otherwise the kind of what the assistant remembers
     (``pinned``, ``summary``, ``fact``, ``turn``)."""
 
     kind: str
@@ -195,6 +221,8 @@ async def run_turn(turn: Turn, parts: TurnParts) -> TurnResult:
         user_id=turn.scope.user_id,
         workspace_id=turn.scope.workspace_id,
         cancel=turn.cancel,
+        delegated=_delegated(turn),
+        unknown_outcomes=turn.unknown_outcomes,
     )
     return TurnResult(
         execution=execution,
@@ -240,7 +268,7 @@ def _policy(turn: Turn, parts: TurnParts) -> ExecutionPolicy:
         workspace=parts.policy,
         user_id=turn.scope.user_id,
         workspace_id=turn.scope.workspace_id,
-        agent_tools=None,  # a queued task's turn does not come this way yet (A5)
+        agent_tools=turn.agent_tools,
         tools=turn.tools,
         denied_tools=turn.denied_tools,
         own_tools=frozenset(tool.name for tool in _own_tools(turn, parts)),
@@ -271,10 +299,20 @@ def _layers(turn: Turn) -> ChatLayers:
     return ChatLayers()
 
 
+def _delegated(turn: Turn) -> tuple[DelegatedResult, ...]:
+    return turn.context.delegated if isinstance(turn.context, TaskContext) else ()
+
+
 def _context(turn: Turn, layers: ChatLayers, registry: ToolRegistry) -> ContextBuilder:
     context = turn.context
     if isinstance(context, ObjectiveContext):
         return ContextBuilder(budget=context.budget, max_output_tokens=context.max_output_tokens)
+    if isinstance(context, TaskContext):
+        return ContextBuilder(
+            system_prompt=agent_system_prompt(context.instructions),
+            budget=context.budget,
+            max_output_tokens=context.max_output_tokens,
+        )
     return ChatContextBuilder(
         layers=layers,
         caps=context.caps,
@@ -300,6 +338,9 @@ def _sessions(turn: Turn, parts: TurnParts) -> SessionLog | None:
 def _sources(layers: ChatLayers, execution: Execution) -> tuple[Source, ...]:
     return (
         *(Source(item.kind, item.id, item.label) for item in layers.items),
-        *(Source("report", report.task_id, report.agent_id) for report in layers.reports),
+        *(
+            Source("report", report.task_id, report.agent_id)
+            for report in (*layers.reports, *execution.delegated)
+        ),
         *(Source("document", chunk.ref, chunk.title) for chunk in execution.knowledge),
     )

@@ -564,6 +564,8 @@ def _cmd_run(
                     keep=Keep.NOTHING if store is None else Keep.STORED,
                     tools=True,
                     denied_tools=frozenset(args.deny_tool),
+                    agent_tools=None,
+                    unknown_outcomes={},
                     memory=retriever is not None,
                     stream=args.stream,
                     limits=settings.limits(),

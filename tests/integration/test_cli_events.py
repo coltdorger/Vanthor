@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -661,7 +662,7 @@ def test_stored_events_are_shown_safely(db):
     # The forged line is there, and it is not a line: it stays inside the
     # one line of the event it came with.
     (line,) = [line for line in text.splitlines() if "[AUDIT] forged line" in line]
-    assert line.startswith("    2026-") and "[TOOL] Execution completed" in line
+    assert re.match(r"    \d{4}-\d\d-\d\d \d\d:\d\d:\d\d  \[TOOL\] Execution completed", line)
     assert line.endswith("[cut]")
     assert all(line.startswith(("Task ", "  ")) for line in text.splitlines())
     assert "(a stored row that can't be read)" in text

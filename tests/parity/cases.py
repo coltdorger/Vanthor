@@ -31,7 +31,7 @@ Model = Callable[[], ArithmeticMockProvider | ScriptedMockProvider]
 class Case:
     name: str
     about: str
-    command: Literal["run", "chat"]
+    command: Literal["run", "chat", "task"]
     # What the person types, and their answers to the questions it leads to.
     lines: tuple[tuple[str, tuple[str, ...]], ...] = ((QUESTION, ()),)
     model: Model = ArithmeticMockProvider
@@ -53,6 +53,14 @@ class Case:
     knowledge: tuple[tuple[str, str], ...] = ()  # (file name, text)
     stopped: bool = False
     audit_fails: bool = False
+    # What the workspace may spend in a day, in the currency of the prices.
+    budget_day: str = ""
+    # The workspace wants a person's yes for each call of the calculator.
+    asks: bool = False
+    # task only: what the person wrote for the agent, and whether they
+    # approved the calculator for it beforehand.
+    instructions: str = ""
+    preapproved: bool = False
     # Why the command line does not reach the runtime at all, where that is
     # so. The in-memory run then ends in its own words, which are recorded
     # beside the command's: both refuse, and neither does anything.
@@ -131,9 +139,14 @@ def _both(name: str, about: str, **fields: object) -> tuple[Case, Case]:
     )
 
 
+def _all(name: str, about: str, **fields: object) -> tuple[Case, Case, Case]:
+    """The same case for both, and for a queued task a worker runs."""
+    return (*_both(name, about, **fields), Case(f"task-{name}", about, "task", **fields))  # type: ignore[arg-type]
+
+
 CASES: tuple[Case, ...] = (
     # ------------------------------------------------------------ tool success
-    *_both("tool-success", "the calculator answers, once, and the turn is stored"),
+    *_all("tool-success", "the calculator answers, once, and the turn is stored"),
     Case(
         "run-watched",
         "the same run as a person watches it: the event lines and the answer",
@@ -154,7 +167,7 @@ CASES: tuple[Case, ...] = (
         model=_calls_then(tool_use(_remember("call_1")), final("I will remember it.")),
     ),
     # ------------------------------------------------------------------ denial
-    *_both(
+    *_all(
         "denied",
         "the tool is taken away with --deny-tool, and the model asks for it anyway",
         denied=("calculator",),
@@ -174,27 +187,53 @@ CASES: tuple[Case, ...] = (
         tools=False,
         model=_INSISTS_ON_A_TOOL,
     ),
-    # -------------------------------------------------------------------- stop
     *_both(
+        "asked-yes",
+        "the workspace wants a yes for the calculator, and the person gives it",
+        lines=((QUESTION, ("y",)),),
+        asks=True,
+    ),
+    Case(
+        "task-nobody-to-ask",
+        "the same workspace, and nobody is there: the tool does not run",
+        "task",
+        asks=True,
+        model=_INSISTS_ON_A_TOOL,
+    ),
+    Case(
+        "task-preapproved",
+        "the same workspace, and the person approved the tool for this agent beforehand",
+        "task",
+        asks=True,
+        preapproved=True,
+    ),
+    # ------------------------------------------------------------------ budget
+    *_all(
+        "budget-has-no-room",
+        "what is left of the day would not pay for the first model call",
+        budget_day="0.01",
+    ),
+    # -------------------------------------------------------------------- stop
+    *_all(
         "stopped-before",
         "the stop file is there before the command starts",
         stopped=True,
         refused_before_the_runtime="the command looks for the stop file before it opens anything",
     ),
-    *_both(
+    *_all(
         "stopped-during",
         "the stop file appears during the first model call, which asks for a tool",
         during={0: STOP_FILE},
     ),
-    *_both(
+    *_all(
         "interrupted",
         "Ctrl-C during the second model call, after the tool ran",
         during={1: CTRL_C},
     ),
     # ----------------------------------------------------- unavailable provider
-    *_both("provider-unavailable", "the model's service answers neither time", model=_UNAVAILABLE),
+    *_all("provider-unavailable", "the model's service answers neither time", model=_UNAVAILABLE),
     # -------------------------------------------------------------- truncation
-    *_both(
+    *_all(
         "output-truncated",
         "the model hits its output limit in an answer that also asks for a tool",
         model=lambda: ScriptedMockProvider([_cut_off(_calculate("call_1"), text="Let me calc")]),
@@ -218,8 +257,16 @@ CASES: tuple[Case, ...] = (
         history=_LONG,
         model=lambda: ScriptedMockProvider([tool_use(_calculate("call_1"))], repeat_last=True),
     ),
+    Case(
+        "task-own-settings",
+        "the same for a task: the limits are the agent's, set when it was registered",
+        "task",
+        env=_OWN_SETTINGS,
+        model=lambda: ScriptedMockProvider([tool_use(_calculate("call_1"))], repeat_last=True),
+        instructions="Answer in one sentence.",
+    ),
     # ------------------------------------------------------------------ memory
-    *_both(
+    *_all(
         "memory-on",
         "a stored note is found and shown to the model as reference data",
         lines=(("Where does the workshop key hang?", ()),),
@@ -254,20 +301,20 @@ CASES: tuple[Case, ...] = (
         recorded=False,
     ),
     # ------------------------------------- what must refuse before any effect
-    *_both(
+    *_all(
         "audit-fails",
         "the audit log can't be written: the tool that needs the record does not run",
         model=_INSISTS_ON_A_TOOL,
         audit_fails=True,
     ),
-    *_both(
+    *_all(
         "credential-in-prompt",
         "the person pastes a credential VANTHOR knows",
         lines=((f"Please use {CREDENTIAL} for this", ()),),
         env={"OPENAI_API_KEY": CREDENTIAL},
         refused_before_the_runtime="the command looks at the text before it starts a run",
     ),
-    *_both(
+    *_all(
         "credential-echoed",
         "the model writes a known credential into a tool call and into its answer",
         env={"OPENAI_API_KEY": CREDENTIAL},

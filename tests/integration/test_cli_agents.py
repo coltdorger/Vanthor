@@ -7,16 +7,19 @@ import json
 import os
 import re
 import threading
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from tests.plugin_helpers import Tty
-from vanthor.cli import worker
+from vanthor.cli import main as main_cli
+from vanthor.cli import turns, worker
 from vanthor.cli.main import EXIT_EXECUTION_FAILED, EXIT_OK, EXIT_USAGE, main
-from vanthor.cli.worker import BackgroundApprover, LeaseKeeper, limits_of, system_prompt
-from vanthor.context.builder import DEFAULT_SYSTEM_PROMPT
+from vanthor.cli.worker import BackgroundApprover, LeaseKeeper, limits_of
+from vanthor.config.settings import Settings
+from vanthor.context.builder import DEFAULT_SYSTEM_PROMPT, agent_system_prompt
 from vanthor.core.errors import StorageError
 from vanthor.gateway.mock import ArithmeticMockProvider
 from vanthor.memory import Scope
@@ -825,17 +828,17 @@ def test_a_result_that_arrives_after_the_lease_was_lost_is_not_recorded(db, monk
     been taken back. Its answer must not become the task's answer."""
     create()
     task_id = enqueue()
-    real_run = AgentRuntime.run_sync
+    real_run = AgentRuntime.run
 
-    def slow_run(self, objective, **options):
-        execution = real_run(self, objective, **options)
+    async def slow_run(self, objective, **options):
+        execution = await real_run(self, objective, **options)
         # While this worker was busy, its lease ran out and another start
         # of the worker took the task back.
         future = datetime.now(UTC) + timedelta(hours=2)
         assert SQLiteAgentStore(db, clock=lambda: future).recover_expired(SCOPE)
         return execution
 
-    monkeypatch.setattr(AgentRuntime, "run_sync", slow_run)
+    monkeypatch.setattr(AgentRuntime, "run", slow_run)
     code, summary, err = cli("agents", "run-due")
     assert code == EXIT_EXECUTION_FAILED
     assert "completed -> lease_lost" in summary
@@ -850,10 +853,10 @@ def test_a_worker_that_fails_reports_the_attempt_instead_of_leaving_it(db, monke
     create()
     task_id = enqueue()
 
-    def broken(self, objective, **options):
+    async def broken(self, objective, **options):
         raise RuntimeError("secret detail that must not be stored")
 
-    monkeypatch.setattr(AgentRuntime, "run_sync", broken)
+    monkeypatch.setattr(AgentRuntime, "run", broken)
     code, summary, _err = run_due()
     assert code == EXIT_EXECUTION_FAILED
     assert summary["tasks"][0]["error_code"] == "worker_error"
@@ -896,11 +899,44 @@ def test_a_claim_lost_to_another_worker_is_not_a_failure(db, monkeypatch):
     assert stored["attempts"] == 1
 
 
+def test_what_was_opened_for_a_task_is_what_its_run_is_given(monkeypatch):
+    """A worker loads no plugin, so no tool of it is handed a secret, and a
+    broker that is lost on the way shows in nothing a task does. Nor does a
+    bound no task reaches."""
+    monkeypatch.setenv("VANTHOR_MAX_CONTEXT_CHARS", "4321")
+    monkeypatch.setenv("VANTHOR_RECORD_USAGE", "true")
+    monkeypatch.setattr(turns, "TURN_SERVICE", True)
+    opened, asked, broker = [], [], object()
+    original, run = main_cli._open_background_run, worker.run_turn_sync
+    monkeypatch.setattr(
+        main_cli,
+        "_open_background_run",
+        lambda *given, **more: (
+            opened.append(replace(original(*given, **more), broker=broker)) or opened[-1]
+        ),
+    )
+    monkeypatch.setattr(
+        worker, "run_turn_sync", lambda turn, parts: asked.append((turn, parts)) or run(turn, parts)
+    )
+    create()
+    enqueue()
+    ok("agents", "run-due")
+    ((turn, given),) = asked
+    # The ledger is another object: it is bound to the agent's own budget.
+    names = ("provider", "model", "prices", "registry", "policy", "audit", "audit_key", "knowledge")
+    for name in names:
+        assert getattr(given, name) is getattr(opened[-1], name), name
+    assert given.secrets is broker
+    assert given.spending is not None and given.audit is not None
+    assert turn.context.budget == Settings.from_env().context_budget()
+    assert turn.context.budget.max_chars == 4321
+
+
 # ================================================================ small pieces
 def test_an_agents_instructions_follow_the_harness_rules_and_never_replace_them():
-    assert system_prompt(AgentConfig()) == DEFAULT_SYSTEM_PROMPT
-    assert system_prompt(AgentConfig(instructions="   ")) == DEFAULT_SYSTEM_PROMPT
-    prompt = system_prompt(AgentConfig(instructions="Answer in French."))
+    assert agent_system_prompt("") == DEFAULT_SYSTEM_PROMPT
+    assert agent_system_prompt("   ") == DEFAULT_SYSTEM_PROMPT
+    prompt = agent_system_prompt("Answer in French.")
     assert prompt.startswith(DEFAULT_SYSTEM_PROMPT) and prompt.endswith("Answer in French.")
 
 
@@ -1002,14 +1038,14 @@ def test_a_stored_provider_that_does_not_exist_stops_the_start_before_a_claim(db
 def test_ctrl_c_ends_the_task_reports_it_and_stops_the_worker(monkeypatch):
     create()
     first, second = enqueue(), enqueue()
-    real_run = AgentRuntime.run_sync
+    real_run = AgentRuntime.run
 
-    def interrupted(self, objective, **options):
+    async def interrupted(self, objective, **options):
         # What the signal handler does on the first Ctrl-C.
         options["cancel"].interrupt("interrupted by the user (Ctrl-C)", source="interrupt")
-        return real_run(self, objective, **options)
+        return await real_run(self, objective, **options)
 
-    monkeypatch.setattr(AgentRuntime, "run_sync", interrupted)
+    monkeypatch.setattr(AgentRuntime, "run", interrupted)
     code, summary, _err = run_due("--retry-delay", "0")
     assert code == 130 and summary["interrupted"] is True
     # The run was cancelled before its first model call: reported, handed
@@ -1266,13 +1302,13 @@ def test_the_stop_file_appearing_during_a_run_hands_the_task_back_and_stops_the_
     keeps its attempt, and the worker claims nothing more."""
     create()
     first, second = enqueue(), enqueue()
-    real_run = AgentRuntime.run_sync
+    real_run = AgentRuntime.run
 
-    def stopped_meanwhile(self, objective, **options):
+    async def stopped_meanwhile(self, objective, **options):
         ok("stop")
-        return real_run(self, objective, **options)
+        return await real_run(self, objective, **options)
 
-    monkeypatch.setattr(AgentRuntime, "run_sync", stopped_meanwhile)
+    monkeypatch.setattr(AgentRuntime, "run", stopped_meanwhile)
     code, summary, _err = run_due("--retry-delay", "0")
     assert code == EXIT_EXECUTION_FAILED
     (entry,) = summary["tasks"]
@@ -1290,7 +1326,7 @@ def test_the_stop_file_appearing_during_a_run_hands_the_task_back_and_stops_the_
     cancelled = [r for r in audit() if r["type"] == "run.cancelled"]
     assert [r["data"]["source"] for r in cancelled] == ["stop_file"]
 
-    monkeypatch.setattr(AgentRuntime, "run_sync", real_run)
+    monkeypatch.setattr(AgentRuntime, "run", real_run)
     ok("stop", "--clear")
     code, summary, _err = run_due()
     assert code == EXIT_OK
@@ -1301,13 +1337,13 @@ def test_the_stop_file_appearing_during_a_run_hands_the_task_back_and_stops_the_
 def test_a_task_that_keeps_being_handed_back_fails_after_a_bounded_number_of_times(monkeypatch):
     create()
     task_id = enqueue()
-    real_run = AgentRuntime.run_sync
+    real_run = AgentRuntime.run
 
-    def stopped_meanwhile(self, objective, **options):
+    async def stopped_meanwhile(self, objective, **options):
         ok("stop")
-        return real_run(self, objective, **options)
+        return await real_run(self, objective, **options)
 
-    monkeypatch.setattr(AgentRuntime, "run_sync", stopped_meanwhile)
+    monkeypatch.setattr(AgentRuntime, "run", stopped_meanwhile)
     for number in range(1, MAX_HAND_BACKS + 1):
         code, summary, err = cli("agents", "run-due", "--retry-delay", "0")
         assert code == EXIT_EXECUTION_FAILED
@@ -1325,7 +1361,7 @@ def test_a_task_that_keeps_being_handed_back_fails_after_a_bounded_number_of_tim
     assert f"handed back {MAX_HAND_BACKS} times" in stored["error_message"]
     assert "handed_back_too_often" in ok("agents", "tasks")
     # Nothing claims it again by itself.
-    monkeypatch.setattr(AgentRuntime, "run_sync", real_run)
+    monkeypatch.setattr(AgentRuntime, "run", real_run)
     code, out, _err = cli("agents", "run-due")
     assert code == EXIT_OK and "Nothing is due" in out
     assert [record["type"] for record in audit()].count("task.claimed") == MAX_HAND_BACKS

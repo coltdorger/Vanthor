@@ -48,6 +48,7 @@ from vanthor.application import (
     ConversationContext,
     Keep,
     ObjectiveContext,
+    TaskContext,
     Turn,
     TurnParts,
     run_turn_sync,
@@ -80,10 +81,10 @@ from vanthor.memory.sqlite_security import SQLiteSecurityStore
 from vanthor.memory.store import LoadedSession, Scope, SessionRecord, StoredMessage
 from vanthor.memory.usage import Reservation, RunRecord, RunUsage
 from vanthor.observability.events import EventBus
-from vanthor.runtime.execution import CancellationToken
+from vanthor.runtime.execution import CancellationToken, ExecutionLimits
 from vanthor.security.policy import ApprovalRequest, ApprovalResponse
 from vanthor.security.secrets import redactor
-from vanthor.security.workspace import WorkspacePermissionPolicy, WorkspacePolicy
+from vanthor.security.workspace import ToolRule, WorkspacePermissionPolicy, WorkspacePolicy
 from vanthor.tools.builtin import builtin_registry
 
 # Both adapters are handed this key, so a digest of a call's arguments is
@@ -144,6 +145,12 @@ def ask_cli(case: Case, directory: Path, monkeypatch: pytest.MonkeyPatch) -> Rec
         SQLiteAssistantStore(database, digest=_digest).add_fact(
             case.scope, text, origin="person", actor=ACTOR, pinned=True
         )
+    if case.asks:
+        assert _command(["policy", "require-approval", "calculator", "--yes"])[0] == 0
+    if case.budget_day:
+        assert _command(["budget", "set", "day", case.budget_day, "--yes"])[0] == 0
+    if case.command == "task":
+        _queue(case, settings, monkeypatch)
     if case.history:
         store = SQLiteSessionStore(database)
         for count, (execution_id, messages) in enumerate(_earlier(case)):
@@ -173,22 +180,29 @@ def ask_cli(case: Case, directory: Path, monkeypatch: pytest.MonkeyPatch) -> Rec
     )
     monkeypatch.setattr(main_cli, "build_provider", lambda _config: model)
     answered = any(answers for _line, answers in case.lines)
-    typed = "".join(f"{text}\n" for line, answers in case.lines for text in (line, *answers))
-    code, out, err = (
-        _command(_run_arguments(case))
-        if case.command == "run"
-        else _command(_chat_arguments(case), typed, terminal=answered)
+    typed = "".join(
+        f"{text}\n"
+        for line, answers in case.lines
+        for text in ((line, *answers) if case.command == "chat" else answers)
     )
+    arguments = {"run": _run_arguments, "chat": _chat_arguments, "task": _task_arguments}[
+        case.command
+    ](case)
+    # A worker is not typed at, also when it is started from a terminal.
+    code, out, err = _command(arguments, typed, terminal=answered or case.command == "task")
 
     normal = Normalizer(directory)
     stored = _tables(database)
     behavior = normal.value(
-        {"turns": [turn.as_json() for turn in recorder.turns], "stored": _stored(stored)}
+        {
+            "turns": [turn.as_json() for turn in recorder.turns],
+            "stored": _stored(stored, {turn.outcome["execution_id"] for turn in recorder.turns}),
+        }
     )
-    json_output = case.command == "run" and case.json and bool(out)
+    json_output = case.command != "chat" and case.json and bool(out)
     interface = {
-        "arguments": _run_arguments(case) if case.command == "run" else _chat_arguments(case),
-        "typed": typed.splitlines() if case.command == "chat" else [],
+        "arguments": arguments,
+        "typed": typed.splitlines(),
         "exit_code": code,
         "stdout": json.loads(out) if json_output else out.splitlines(),
         "stderr": err.splitlines(),
@@ -199,6 +213,7 @@ def ask_cli(case: Case, directory: Path, monkeypatch: pytest.MonkeyPatch) -> Rec
         "files": sorted(
             path.name for path in directory.iterdir() if not path.name.endswith(("-wal", "-shm"))
         ),
+        **({"task": _task_rows(stored)} if case.command == "task" else {}),
     }
     return Recording(behavior, normal.value(interface))
 
@@ -254,6 +269,61 @@ def _chat_arguments(case: Case) -> list[str]:
     ]
 
 
+def _task_arguments(_case: Case) -> list[str]:
+    return ["agents", "run-due", "--json"]
+
+
+AGENT = "helper"
+
+
+def _queue(case: Case, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Register an agent with the limits a foreground run would have, and
+    queue the question for it. A credential of the case is configured only
+    afterwards: a queue that knows it refuses the question itself."""
+    limits = settings.limits()
+    ((line, _answers),) = case.lines
+    with monkeypatch.context() as before:
+        for name, value in case.env.items():
+            if value == CREDENTIAL:
+                before.delenv(name)
+        code, _out, err = _command(
+            [
+                *("agents", "create", AGENT, "--yes"),
+                *(f"--tool={name}" for name in ("calculator",) if name not in case.denied),
+                *(["--approve", "calculator"] if case.preapproved else []),
+                *(["--instructions", case.instructions] if case.instructions else []),
+                *("--max-iterations", str(limits.max_iterations)),
+                *("--max-tool-calls", str(limits.max_tool_calls)),
+                *("--timeout", str(limits.timeout_seconds)),
+                *(
+                    ("--max-total-tokens", str(limits.max_total_tokens))
+                    if limits.max_total_tokens is not None
+                    else ()
+                ),
+                *(("--max-cost", str(limits.max_cost)) if limits.max_cost is not None else ()),
+            ]
+        )
+        assert code == 0, err
+        code, _out, err = _command(["agents", "enqueue", AGENT, line])
+        assert code == 0, err
+
+
+def _task_rows(tables: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    """What became of the task, and every audit record of its life: the
+    run's own are in ``behavior`` as well."""
+    (task,) = tables["agent_tasks"]
+    kept = ("status", "attempts", "runs", "hand_backs", "execution_id")
+    said = ("result", "error_code", "error_message")
+    return {
+        **{name: task[name] for name in (*kept, *said)},
+        "events": [
+            {"type": row["type"], "data": json.loads(row["data"])}
+            for row in tables.get("agent_run_events", [])
+        ],
+        "audit": [[row["type"], row["execution_id"]] for row in tables.get("audit_log", [])],
+    }
+
+
 def _tables(database: Path) -> dict[str, list[dict[str, Any]]]:
     """Every row of every table, without the full-text index's own tables."""
     if not database.exists():
@@ -276,6 +346,8 @@ def _tables(database: Path) -> dict[str, list[dict[str, Any]]]:
         }
 
 
+# The audit records of a person's command and of a worker, not of a turn.
+_AROUND = ("agent.", "task.", "budget.changed", "policy.changed")
 _USAGE = (
     "execution_id",
     "status",
@@ -290,8 +362,22 @@ _USAGE = (
 )
 
 
-def _stored(tables: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
-    """What a turn left in the database, in the words ``_Stores`` uses."""
+def _stored(tables: dict[str, list[dict[str, Any]]], turns: set[str]) -> dict[str, Any]:
+    """What a turn left in the database, in the words ``_Stores`` uses.
+
+    The audit log also has what happened around a turn (a person set a
+    budget, a worker claimed the task). That is the interface's, so of a
+    database with such records only the turns' own are here, counted from
+    the first of them."""
+    audit = tables.get("audit_log", [])
+    if any(row["type"].startswith(_AROUND) for row in audit):
+        audit = [
+            {**row, "sequence": place}
+            for place, row in enumerate(
+                (row for row in audit if row["execution_id"] in turns), start=1
+            )
+            if not row["type"].startswith(_AROUND)
+        ]
     written = {
         (row["user_id"], row["workspace_id"])
         for name in ("messages", "audit_log", "usage_runs", "assistant_facts")
@@ -316,7 +402,7 @@ def _stored(tables: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
                 "execution_id": row["execution_id"],
                 "data": json.loads(row["data"]),
             }
-            for row in tables.get("audit_log", [])
+            for row in audit
         ],
         "usage": [{name: row[name] for name in _USAGE} for row in tables.get("usage_runs", [])],
         "facts": [
@@ -340,6 +426,7 @@ class _Stores:
         self._scope = case.scope
         self._clean = clean
         self._audit_fails = case.audit_fails
+        self._left = Decimal(case.budget_day) if case.budget_day else None
         self._written: set[tuple[str, str]] = set()
         self.messages: dict[str, list[StoredMessage]] = {}
         self.audit: list[AuditRecord] = []
@@ -449,7 +536,12 @@ class _Stores:
             input_tokens=0,
             output_tokens=0,
         )
-        return Reservation(execution_id=execution_id, cap=None, currency=currency)
+        return Reservation(
+            execution_id=execution_id,
+            cap=self._left,
+            currency=currency,
+            lowered_by="" if self._left is None else "workspace",
+        )
 
     def settle(self, scope: Scope, execution_id: str, usage: RunUsage) -> RunRecord:
         # Without a budget there is no reservation, so an unknown cost is
@@ -574,6 +666,17 @@ class _Person:
         return ApprovalResponse(approved=self._answers.pop(0) == "y", method="interactive")
 
 
+class _BackgroundApproval:
+    """Answers for a run nobody watches: what was approved beforehand, or a
+    yes of its own, which must not count (``person=False``)."""
+
+    def __init__(self, beforehand: bool) -> None:
+        self._method = "preapproved" if beforehand else "interactive"
+
+    async def request(self, request: ApprovalRequest) -> ApprovalResponse:
+        return ApprovalResponse(approved=True, method=self._method)
+
+
 def ask_in_memory(case: Case, directory: Path, monkeypatch: pytest.MonkeyPatch) -> Recording:
     settings = prepare(case, directory, monkeypatch)
     recorder = Recorder()
@@ -604,14 +707,20 @@ def ask_in_memory(case: Case, directory: Path, monkeypatch: pytest.MonkeyPatch) 
             STOP_FILE: stop,
         },
     )
-    chat = case.command == "chat"
+    chat, task = case.command == "chat", case.command == "task"
+    document = WorkspacePolicy.default(settings.allowed_tools)
     policy = WorkspacePermissionPolicy(
-        WorkspacePolicy.default(settings.allowed_tools),
+        document.with_tool("calculator", ToolRule.APPROVAL) if case.asks else document,
         user_id=case.scope.user_id,
         workspace_id=case.scope.workspace_id,
         builtin_allowlist=settings.allowed_tools,
     )
     limits, audited = settings.limits(), case.recorded or chat
+    if task:
+        # A registered agent has no number of retries of its own.
+        limits = limits.model_copy(
+            update={"max_provider_retries": ExecutionLimits().max_provider_retries}
+        )
     if chat:
         limits = limits.model_copy(
             update={"timeout_seconds": max(limits.timeout_seconds, CHAT_TURN_SECONDS)}
@@ -622,12 +731,21 @@ def ask_in_memory(case: Case, directory: Path, monkeypatch: pytest.MonkeyPatch) 
             Turn(
                 scope=case.scope,
                 text=line,
-                agent_id="assistant" if chat else "default",
+                agent_id={"run": "default", "chat": "assistant", "task": AGENT}[case.command],
                 session_id=_session(case) if chat or case.history else None,
                 session_revision=None,
-                keep=(Keep.STORED if case.save else Keep.IN_MEMORY if chat else Keep.NOTHING),
+                keep=(
+                    Keep.NOTHING
+                    if task or not (case.save or chat)
+                    else Keep.STORED
+                    if case.save
+                    else Keep.IN_MEMORY
+                ),
                 tools=case.tools,
-                denied_tools=frozenset(case.denied),
+                # What a run is denied, a task's agent was never given.
+                denied_tools=frozenset() if task else frozenset(case.denied),
+                agent_tools=frozenset({"calculator"} - set(case.denied)) if task else None,
+                unknown_outcomes={},
                 memory=case.memory,
                 stream=chat,
                 limits=limits,
@@ -641,8 +759,8 @@ def ask_in_memory(case: Case, directory: Path, monkeypatch: pytest.MonkeyPatch) 
                 registry=builtin_registry(),
                 own_tools=(remember_tool(stores.remember, clean=clean),) if chat else (),
                 policy=policy,
-                person=True,
-                approver=_Person(answers),
+                person=not task,
+                approver=(_BackgroundApproval(case.preapproved) if task else _Person(answers)),
                 audit=stores if audited else None,
                 audit_key=AUDIT_KEY if audited else None,
                 sessions=stores,  # type: ignore[arg-type]
@@ -652,7 +770,7 @@ def ask_in_memory(case: Case, directory: Path, monkeypatch: pytest.MonkeyPatch) 
                     if stores.notes
                     else None
                 ),
-                spending=stores if case.recorded else None,
+                spending=stores if case.recorded or case.budget_day else None,
                 stop_check=why_stopped,
                 secrets=None,
                 clean=clean,
@@ -673,7 +791,14 @@ def ask_in_memory(case: Case, directory: Path, monkeypatch: pytest.MonkeyPatch) 
 
 def _context(
     case: Case, stores: _Stores, settings: Settings
-) -> ObjectiveContext | ConversationContext:
+) -> ObjectiveContext | ConversationContext | TaskContext:
+    if case.command == "task":
+        return TaskContext(
+            budget=settings.context_budget(),
+            max_output_tokens=settings.max_output_tokens,
+            instructions=case.instructions,
+            delegated=(),
+        )
     if case.command == "run":
         return ObjectiveContext(
             budget=settings.context_budget(), max_output_tokens=settings.max_output_tokens

@@ -383,16 +383,16 @@ def test_l8_a_run_whose_claim_was_lost_reports_that_its_events_are_not_stored(db
     task, and the summary said "events_stored": true all the same."""
     create("a")
     task_id = enqueue()
-    real_run = AgentRuntime.run_sync
+    real_run = AgentRuntime.run
 
-    def taken_back_before_it_starts(self, objective, **options):
+    async def taken_back_before_it_starts(self, objective, **options):
         # While this worker was getting ready, its lease ran out and another
         # start of the worker took the task back.
         future = START + timedelta(hours=2)
         assert SQLiteAgentStore(db, clock=lambda: future).recover_expired(SCOPE)
-        return real_run(self, objective, **options)
+        return await real_run(self, objective, **options)
 
-    monkeypatch.setattr(AgentRuntime, "run_sync", taken_back_before_it_starts)
+    monkeypatch.setattr(AgentRuntime, "run", taken_back_before_it_starts)
     code, out, _err = cli("agents", "run-due", "--json")
     assert code == EXIT_EXECUTION_FAILED
     (ran,) = json.loads(out)["tasks"]

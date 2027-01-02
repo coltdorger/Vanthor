@@ -1,0 +1,194 @@
+{
+ "case": "task-budget-has-no-room",
+ "about": "what is left of the day would not pay for the first model call",
+ "behavior": {
+  "turns": [
+   {
+    "outcome": {
+     "execution_id": "<exe 1>",
+     "user_id": "local",
+     "workspace_id": "personal",
+     "agent_id": "helper",
+     "session_id": "<ses 1>",
+     "provider": "mock",
+     "model": "mock-arithmetic-1",
+     "available_tools": ["calculator"],
+     "limits": {"max_iterations": 8, "max_tool_calls": 16, "timeout_seconds": 60.0, "max_total_tokens": null, "max_provider_retries": 1, "max_cost": "0.01"},
+     "state": "budget_exhausted",
+     "result": null,
+     "error_code": "workspace_budget",
+     "error_message": "the next model call was not made: it can cost up to 6.421 USD, 0 USD is spent, and the cost limit of 0.01 USD (what the workspace's budget had left for this run) leaves 0.01 USD",
+     "cancelled_by": null,
+     "iterations": 0,
+     "tool_calls": 0,
+     "resumed_messages": 0,
+     "session_saved": false,
+     "messages_left_out": 0,
+     "knowledge": [],
+     "usage": {"model_calls": 0, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "by_model": []},
+     "cost": {"currency": "USD", "total": "0", "known_subtotal": "0", "by_model": []},
+     "calculator": "allow: tool 'calculator' is granted by policy"
+    },
+    "requests": [],
+    "tools_run": [],
+    "events": [
+     {
+      "type": "execution.created",
+      "execution_id": "<exe 1>",
+      "sequence": 0,
+      "data": {
+       "session_id": "<ses 1>",
+       "agent_id": "helper",
+       "objective": "Calculate 25 multiplied by 17",
+       "tools": ["calculator"],
+       "limits": {"max_iterations": 8, "max_tool_calls": 16, "timeout_seconds": 60.0, "max_total_tokens": null, "max_provider_retries": 1, "max_cost": null}
+      }
+     },
+     {"type": "execution.state_changed", "execution_id": "<exe 1>", "sequence": 1, "data": {"from": "created", "to": "running"}},
+     {"type": "budget.reserved", "execution_id": "<exe 1>", "sequence": 2, "data": {"cap": "0.01", "currency": "USD"}},
+     {"type": "limit.reached", "execution_id": "<exe 1>", "sequence": 3, "data": {"limit": "workspace_budget", "detail": "0 + 6.421 > 0.01 USD"}},
+     {"type": "execution.state_changed", "execution_id": "<exe 1>", "sequence": 4, "data": {"from": "running", "to": "budget_exhausted"}},
+     {
+      "type": "usage.reported",
+      "execution_id": "<exe 1>",
+      "sequence": 5,
+      "data": {
+       "model_calls": 0,
+       "input_tokens": 0,
+       "output_tokens": 0,
+       "total_tokens": 0,
+       "by_model": [],
+       "cost": {"currency": "USD", "total": "0", "known_subtotal": "0", "by_model": []}
+      }
+     },
+     {
+      "type": "execution.failed",
+      "execution_id": "<exe 1>",
+      "sequence": 6,
+      "data": {
+       "state": "budget_exhausted",
+       "code": "workspace_budget",
+       "message": "the next model call was not made: it can cost up to 6.421 USD, 0 USD is spent, and the cost limit of 0.01 USD (what the workspace's budget had left for this run) leaves 0.01 USD",
+       "iterations": 0,
+       "tool_calls": 0,
+       "model_calls": 0,
+       "input_tokens": 0,
+       "output_tokens": 0
+      }
+     },
+     {"type": "budget.settled", "execution_id": "<exe 1>", "sequence": 7, "data": {"charged": "0", "currency": "USD", "cost_known": true}}
+    ]
+   }
+  ],
+  "stored": {
+   "scopes": [["local", "personal"]],
+   "messages": [],
+   "audit": [],
+   "usage": [
+    {
+     "execution_id": "<exe 1>",
+     "status": "settled",
+     "state": "budget_exhausted",
+     "currency": "USD",
+     "cost": "0",
+     "known_cost": "0",
+     "charged": "0",
+     "model_calls": 0,
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   ],
+   "facts": []
+  }
+ },
+ "interface": {
+  "arguments": ["agents", "run-due", "--json"],
+  "typed": [],
+  "exit_code": 1,
+  "stdout": {
+   "user_id": "local",
+   "workspace_id": "personal",
+   "worker": "<wrk 1>",
+   "tasks": [
+    {
+     "task": "<tsk 1>",
+     "agent": "helper",
+     "run": 1,
+     "execution_id": "<exe 1>",
+     "state": "budget_exhausted",
+     "error_code": "workspace_budget",
+     "recorded": true,
+     "events_stored": true,
+     "events_undelivered": 0,
+     "status": "queued"
+    }
+   ],
+   "recovered": [],
+   "fired": [],
+   "schedule_notices": [],
+   "triggered": [],
+   "trigger_notices": [],
+   "over_budget": [],
+   "held": [],
+   "problems": ["stopped after task <tsk 1> was handed back (workspace_budget): nothing else was claimed"],
+   "interrupted": false
+  },
+  "stderr": ["error: stopped after task <tsk 1> was handed back (workspace_budget): nothing else was claimed"],
+  "audit_chain_ok": true,
+  "rows": {"agent_run_events": 8, "agent_runs": 1, "agent_tasks": 1, "agents": 1, "audit_log": 5, "usage_runs": 1, "workspace_budgets": 1},
+  "files": ["prices.json", "vanthor.db", "vanthor.db.audit-key"],
+  "task": {
+   "status": "queued",
+   "attempts": 0,
+   "runs": 1,
+   "hand_backs": 1,
+   "execution_id": "<exe 1>",
+   "result": null,
+   "error_code": "workspace_budget",
+   "error_message": "the next model call was not made: it can cost up to 6.421 USD, 0 USD is spent, and the cost limit of 0.01 USD (what the workspace's budget had left for this run) leaves 0.01 USD",
+   "events": [
+    {
+     "type": "execution.created",
+     "data": {
+      "agent_id": "helper",
+      "execution_id": "<exe 1>",
+      "limits": {"max_cost": null, "max_iterations": 8, "max_provider_retries": 1, "max_tool_calls": 16, "max_total_tokens": null, "timeout_seconds": 60.0},
+      "objective": "Calculate 25 multiplied by 17",
+      "session_id": "<ses 1>",
+      "tools": ["calculator"]
+     }
+    },
+    {"type": "execution.state_changed", "data": {"from": "created", "to": "running"}},
+    {"type": "budget.reserved", "data": {"cap": "0.01", "currency": "USD"}},
+    {"type": "limit.reached", "data": {"detail": "0 + 6.421 > 0.01 USD", "limit": "workspace_budget"}},
+    {"type": "execution.state_changed", "data": {"from": "running", "to": "budget_exhausted"}},
+    {
+     "type": "usage.reported",
+     "data": {
+      "by_model": [],
+      "cost": {"by_model": [], "currency": "USD", "known_subtotal": "0", "total": "0"},
+      "input_tokens": 0,
+      "model_calls": 0,
+      "output_tokens": 0,
+      "total_tokens": 0
+     }
+    },
+    {
+     "type": "execution.failed",
+     "data": {
+      "code": "workspace_budget",
+      "input_tokens": 0,
+      "iterations": 0,
+      "message": "the next model call was not made: it can cost up to 6.421 USD, 0 USD is spent, and the cost limit of 0.01 USD (what the workspace's budget had left for this run) leaves 0.01 USD",
+      "model_calls": 0,
+      "output_tokens": 0,
+      "state": "budget_exhausted",
+      "tool_calls": 0
+     }
+    },
+    {"type": "budget.settled", "data": {"charged": "0", "cost_known": true, "currency": "USD"}}
+   ],
+   "audit": [["budget.changed", ""], ["agent.created", ""], ["task.enqueued", ""], ["task.claimed", ""], ["task.finished", "<exe 1>"]]
+  }
+ }
+}

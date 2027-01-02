@@ -6,6 +6,15 @@ All notable changes to VANTHOR are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed (Phase 2, A5)
+
+- **A queued task is run by the service `run` and `chat` use.**
+  `cli/worker.py` put its own runtime together. It now asks
+  `vanthor.application` and keeps what is about the queue: the claim, the
+  lease, the stored log, the outcome. What a task does is unchanged. 15
+  cases were recorded from the old worker first, and a test compares each
+  with the same question asked with `vanthor run`.
+
 ### Changed (Phase 2, A4)
 
 - **What the assistant remembers is behind a narrow interface.** Collecting

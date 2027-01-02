@@ -60,9 +60,10 @@ from typing import Protocol, TextIO
 from pydantic import ValidationError
 
 from vanthor.agents.delegation import delegate_tool
+from vanthor.application import Keep, TaskContext, Turn, TurnParts, run_turn_sync
 from vanthor.cli import budget as budget_cli
 from vanthor.cli import effects as effects_cli
-from vanthor.cli import forge_run, runlog, security
+from vanthor.cli import forge_run, runlog, security, turns
 from vanthor.cli.interrupt import (
     EXIT_INTERRUPTED,
     INTERRUPT_SOURCE,
@@ -71,7 +72,7 @@ from vanthor.cli.interrupt import (
     handling_interrupts,
 )
 from vanthor.config.settings import Settings
-from vanthor.context.builder import DEFAULT_SYSTEM_PROMPT, ContextBuilder
+from vanthor.context.builder import ContextBuilder, agent_system_prompt
 from vanthor.core.errors import ConfigurationError, StorageError, ToolRegistrationError
 from vanthor.gateway.accounting import PriceTable, format_money
 from vanthor.gateway.provider import ModelProvider
@@ -1477,15 +1478,6 @@ def limits_of(config: AgentConfig) -> ExecutionLimits:
     )
 
 
-def system_prompt(config: AgentConfig) -> str:
-    """The system prompt of an agent's runs: the harness's own, then what
-    the operator wrote for this agent. The harness's rules come first and
-    are never replaced."""
-    if not config.instructions.strip():
-        return DEFAULT_SYSTEM_PROMPT
-    return f"{DEFAULT_SYSTEM_PROMPT}\n\nYour standing instructions:\n{config.instructions.strip()}"
-
-
 def _run_claim(
     args: argparse.Namespace,
     settings: Settings,
@@ -1659,62 +1651,110 @@ def _run_claim(
             # nothing to know.
             effects = effects_cli.open_effects(settings.database_path())
             earlier = effects.list_effects(scope, task.id)
-            # The one policy of this run (ADR-0033). ``config`` is already
-            # under the ceiling of whoever delegated the task. Nobody is
-            # here to be asked, also in a worker a person started.
-            policy = ExecutionPolicy(
-                workspace=parts.policy,
-                user_id=scope.user_id,
-                workspace_id=scope.workspace_id,
-                agent_tools=(
-                    frozenset(config.tools)
-                    if stage is None
-                    else frozenset(config.tools) & stage.tools
-                ),
-                tools=True,
-                denied_tools=frozenset(),
-                own_tools=frozenset(),
-                person=False,
-            )
-            runtime = AgentRuntime(
-                provider=parts.provider,
-                registry=policy.offered(parts.registry),
-                policy=policy,
-                approver=policy.approver(
-                    BackgroundApprover(config.preapproved, config.preapproved_from)
-                ),
-                audit=parts.audit,
-                audit_key=parts.audit_key,
-                model=parts.model,
-                limits=limits_of(config),
-                events=events,
-                prices=parts.prices,
-                context=ContextBuilder(
-                    system_prompt=system_prompt(config),
-                    budget=settings.context_budget(),
-                    max_output_tokens=settings.max_output_tokens,
-                ),
-                knowledge=parts.knowledge,
-                # A stage's run of an assignment with a cost limit of its
-                # own reserves with the same ledger, bound to that limit
-                # too: it can only narrow.
-                spending=(
-                    parts.spending if stage is None or stage.spending is None else stage.spending
-                ),
-                stop_check=stop_reason,
-                secrets=parts.broker,
-                clean_context=clean_context,
-                effects=effects_cli.claimed(effects, scope, claim),
-            )
-            execution = runtime.run_sync(
-                task.objective + effects_cli.note(earlier),
-                agent_id=claim.agent.id,
-                user_id=scope.user_id,
-                workspace_id=scope.workspace_id,
-                cancel=token,
-                delegated=shown,
-                unknown_outcomes=effects_cli.told(earlier),
-            )
+            # ``config`` is already under the ceiling of whoever delegated
+            # the task (ADR-0033), and a stage has its own tools only.
+            agent_tools = frozenset(config.tools)
+            if stage is not None:
+                agent_tools &= stage.tools
+            # A stage's run of an assignment with a cost limit of its own
+            # reserves with the same ledger, bound to that limit too: it can
+            # only narrow.
+            spending = parts.spending if stage is None or stage.spending is None else stage.spending
+            objective = task.objective + effects_cli.note(earlier)
+            approver = BackgroundApprover(config.preapproved, config.preapproved_from)
+            recorded = effects_cli.claimed(effects, scope, claim)
+            if turns.TURN_SERVICE:
+                execution = run_turn_sync(
+                    Turn(
+                        scope=scope,
+                        text=objective,
+                        agent_id=claim.agent.id,
+                        # A task continues no conversation and leaves none.
+                        session_id=None,
+                        session_revision=None,
+                        keep=Keep.NOTHING,
+                        tools=True,
+                        denied_tools=frozenset(),
+                        agent_tools=agent_tools,
+                        unknown_outcomes=effects_cli.told(earlier),
+                        memory=parts.knowledge is not None,
+                        stream=False,
+                        limits=limits_of(config),
+                        context=TaskContext(
+                            budget=settings.context_budget(),
+                            max_output_tokens=settings.max_output_tokens,
+                            instructions=config.instructions,
+                            delegated=shown,
+                        ),
+                        cancel=token,
+                    ),
+                    TurnParts(
+                        provider=parts.provider,
+                        model=parts.model,
+                        prices=parts.prices,
+                        registry=parts.registry,
+                        own_tools=(),
+                        policy=parts.policy,
+                        # Nobody is here to be asked, also in a worker that a
+                        # person started at a terminal.
+                        person=False,
+                        approver=approver,
+                        audit=parts.audit,
+                        audit_key=parts.audit_key,
+                        sessions=None,
+                        in_memory_sessions=None,
+                        knowledge=parts.knowledge,
+                        spending=spending,
+                        stop_check=stop_reason,
+                        secrets=parts.broker,
+                        clean=clean_context,
+                        effects=recorded,
+                        events=events,
+                    ),
+                ).execution
+            else:
+                policy = ExecutionPolicy(
+                    workspace=parts.policy,
+                    user_id=scope.user_id,
+                    workspace_id=scope.workspace_id,
+                    agent_tools=agent_tools,
+                    tools=True,
+                    denied_tools=frozenset(),
+                    own_tools=frozenset(),
+                    person=False,
+                )
+                runtime = AgentRuntime(
+                    provider=parts.provider,
+                    registry=policy.offered(parts.registry),
+                    policy=policy,
+                    approver=policy.approver(approver),
+                    audit=parts.audit,
+                    audit_key=parts.audit_key,
+                    model=parts.model,
+                    limits=limits_of(config),
+                    events=events,
+                    prices=parts.prices,
+                    context=ContextBuilder(
+                        system_prompt=agent_system_prompt(config.instructions),
+                        budget=settings.context_budget(),
+                        max_output_tokens=settings.max_output_tokens,
+                    ),
+                    knowledge=parts.knowledge,
+                    spending=spending,
+                    stop_check=stop_reason,
+                    secrets=parts.broker,
+                    clean_context=clean_context,
+                    effects=recorded,
+                )
+                execution = runtime.run_sync(
+                    objective,
+                    agent_id=claim.agent.id,
+                    user_id=scope.user_id,
+                    workspace_id=scope.workspace_id,
+                    cancel=token,
+                    delegated=shown,
+                    unknown_outcomes=effects_cli.told(earlier),
+                )
             # The answer and the error message are stored with the task, so
             # they are cleaned like the log is, and before they are cut.
             outcome = _cleaned(
