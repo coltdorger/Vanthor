@@ -410,6 +410,15 @@ def render_reference(chunks: Sequence[RetrievedChunk], *, nonce: str | None = No
     return "\n\n".join([header, *excerpts, f"{REFERENCE_FOOTER} {token}."])
 
 
+def agent_system_prompt(instructions: str) -> str:
+    """The system prompt of an agent's runs: the harness's own, then what
+    the operator wrote for this agent. The harness's rules come first and
+    are never replaced."""
+    if not instructions.strip():
+        return DEFAULT_SYSTEM_PROMPT
+    return f"{DEFAULT_SYSTEM_PROMPT}\n\nYour standing instructions:\n{instructions.strip()}"
+
+
 class ContextBuilder:
     def __init__(
         self,

@@ -46,7 +46,7 @@
      "execution_id": "<exe 1>",
      "user_id": "local",
      "workspace_id": "personal",
-     "agent_id": "default",
+     "agent_id": "helper",
      "session_id": "<ses 1>",
      "provider": "mock",
      "model": "mock-arithmetic-1",
@@ -76,7 +76,7 @@
       "sequence": 0,
       "data": {
        "session_id": "<ses 1>",
-       "agent_id": "default",
+       "agent_id": "helper",
        "objective": "Calculate 25 multiplied by 17",
        "tools": ["calculator"],
        "limits": {"max_iterations": 8, "max_tool_calls": 16, "timeout_seconds": 60.0, "max_total_tokens": null, "max_provider_retries": 1, "max_cost": null}

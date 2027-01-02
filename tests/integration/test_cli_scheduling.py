@@ -625,13 +625,13 @@ def test_ctrl_c_during_a_task_of_a_looping_worker_records_the_task_and_ends_the_
 ):
     create()
     schedule("every 5m", "tick", "reporter", "--start-now")
-    real_run = AgentRuntime.run_sync
+    real_run = AgentRuntime.run
 
-    def interrupted(self, objective, **options):
+    async def interrupted(self, objective, **options):
         options["cancel"].interrupt("interrupted by the user (Ctrl-C)", source="interrupt")
-        return real_run(self, objective, **options)
+        return await real_run(self, objective, **options)
 
-    monkeypatch.setattr(AgentRuntime, "run_sync", interrupted)
+    monkeypatch.setattr(AgentRuntime, "run", interrupted)
     code, out, _err = cli("agents", "work", "--poll", "60", "--quiet")
     assert code == EXIT_INTERRUPTED
     assert out.splitlines()[-1].endswith("ended (interrupted) after 1 look(s).")
@@ -1182,13 +1182,13 @@ def test_a_real_sigterm_during_a_task_cancels_it_records_it_and_ends_the_loop(wa
     create()
     shown("agents", "enqueue", "reporter", OBJECTIVE)
     before = signal.getsignal(signal.SIGTERM)
-    real_run = AgentRuntime.run_sync
+    real_run = AgentRuntime.run
 
-    def signalled(self, objective, **options):
+    async def signalled(self, objective, **options):
         signal.raise_signal(signal.SIGTERM)  # `kill`, while the task's handler is installed
-        return real_run(self, objective, **options)
+        return await real_run(self, objective, **options)
 
-    monkeypatch.setattr(AgentRuntime, "run_sync", signalled)
+    monkeypatch.setattr(AgentRuntime, "run", signalled)
     code, out, err = cli("agents", "work", "--poll", "60")
     assert code == EXIT_INTERRUPTED and "Interrupted: ending the run" in err
     assert out.splitlines()[-1].endswith("ended (interrupted) after 1 look(s).")

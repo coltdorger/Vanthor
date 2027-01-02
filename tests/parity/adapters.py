@@ -48,6 +48,7 @@ from vanthor.application import (
     ConversationContext,
     Keep,
     ObjectiveContext,
+    TaskContext,
     Turn,
     TurnParts,
     run_turn_sync,
@@ -80,7 +81,7 @@ from vanthor.memory.sqlite_security import SQLiteSecurityStore
 from vanthor.memory.store import LoadedSession, Scope, SessionRecord, StoredMessage
 from vanthor.memory.usage import Reservation, RunRecord, RunUsage
 from vanthor.observability.events import EventBus
-from vanthor.runtime.execution import CancellationToken
+from vanthor.runtime.execution import CancellationToken, ExecutionLimits
 from vanthor.security.policy import ApprovalRequest, ApprovalResponse
 from vanthor.security.secrets import redactor
 from vanthor.security.workspace import ToolRule, WorkspacePermissionPolicy, WorkspacePolicy
@@ -665,6 +666,17 @@ class _Person:
         return ApprovalResponse(approved=self._answers.pop(0) == "y", method="interactive")
 
 
+class _BackgroundApproval:
+    """Answers for a run nobody watches: what was approved beforehand, or a
+    yes of its own, which must not count (``person=False``)."""
+
+    def __init__(self, beforehand: bool) -> None:
+        self._method = "preapproved" if beforehand else "interactive"
+
+    async def request(self, request: ApprovalRequest) -> ApprovalResponse:
+        return ApprovalResponse(approved=True, method=self._method)
+
+
 def ask_in_memory(case: Case, directory: Path, monkeypatch: pytest.MonkeyPatch) -> Recording:
     settings = prepare(case, directory, monkeypatch)
     recorder = Recorder()
@@ -695,7 +707,7 @@ def ask_in_memory(case: Case, directory: Path, monkeypatch: pytest.MonkeyPatch) 
             STOP_FILE: stop,
         },
     )
-    chat = case.command == "chat"
+    chat, task = case.command == "chat", case.command == "task"
     document = WorkspacePolicy.default(settings.allowed_tools)
     policy = WorkspacePermissionPolicy(
         document.with_tool("calculator", ToolRule.APPROVAL) if case.asks else document,
@@ -704,6 +716,11 @@ def ask_in_memory(case: Case, directory: Path, monkeypatch: pytest.MonkeyPatch) 
         builtin_allowlist=settings.allowed_tools,
     )
     limits, audited = settings.limits(), case.recorded or chat
+    if task:
+        # A registered agent has no number of retries of its own.
+        limits = limits.model_copy(
+            update={"max_provider_retries": ExecutionLimits().max_provider_retries}
+        )
     if chat:
         limits = limits.model_copy(
             update={"timeout_seconds": max(limits.timeout_seconds, CHAT_TURN_SECONDS)}
@@ -714,12 +731,21 @@ def ask_in_memory(case: Case, directory: Path, monkeypatch: pytest.MonkeyPatch) 
             Turn(
                 scope=case.scope,
                 text=line,
-                agent_id="assistant" if chat else "default",
+                agent_id={"run": "default", "chat": "assistant", "task": AGENT}[case.command],
                 session_id=_session(case) if chat or case.history else None,
                 session_revision=None,
-                keep=(Keep.STORED if case.save else Keep.IN_MEMORY if chat else Keep.NOTHING),
+                keep=(
+                    Keep.NOTHING
+                    if task or not (case.save or chat)
+                    else Keep.STORED
+                    if case.save
+                    else Keep.IN_MEMORY
+                ),
                 tools=case.tools,
-                denied_tools=frozenset(case.denied),
+                # What a run is denied, a task's agent was never given.
+                denied_tools=frozenset() if task else frozenset(case.denied),
+                agent_tools=frozenset({"calculator"} - set(case.denied)) if task else None,
+                unknown_outcomes={},
                 memory=case.memory,
                 stream=chat,
                 limits=limits,
@@ -733,8 +759,8 @@ def ask_in_memory(case: Case, directory: Path, monkeypatch: pytest.MonkeyPatch) 
                 registry=builtin_registry(),
                 own_tools=(remember_tool(stores.remember, clean=clean),) if chat else (),
                 policy=policy,
-                person=True,
-                approver=_Person(answers),
+                person=not task,
+                approver=(_BackgroundApproval(case.preapproved) if task else _Person(answers)),
                 audit=stores if audited else None,
                 audit_key=AUDIT_KEY if audited else None,
                 sessions=stores,  # type: ignore[arg-type]
@@ -765,7 +791,14 @@ def ask_in_memory(case: Case, directory: Path, monkeypatch: pytest.MonkeyPatch) 
 
 def _context(
     case: Case, stores: _Stores, settings: Settings
-) -> ObjectiveContext | ConversationContext:
+) -> ObjectiveContext | ConversationContext | TaskContext:
+    if case.command == "task":
+        return TaskContext(
+            budget=settings.context_budget(),
+            max_output_tokens=settings.max_output_tokens,
+            instructions=case.instructions,
+            delegated=(),
+        )
     if case.command == "run":
         return ObjectiveContext(
             budget=settings.context_budget(), max_output_tokens=settings.max_output_tokens

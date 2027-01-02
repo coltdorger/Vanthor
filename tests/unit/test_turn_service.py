@@ -20,6 +20,7 @@ from vanthor.application.turn import (
     Keep,
     ObjectiveContext,
     Source,
+    TaskContext,
     Turn,
     TurnParts,
     TurnResult,
@@ -28,6 +29,7 @@ from vanthor.application.turn import (
 )
 from vanthor.context.assistant import ChatLayers, MemoryItem
 from vanthor.context.budget import ContextBudget
+from vanthor.context.builder import DEFAULT_SYSTEM_PROMPT
 from vanthor.core.messages import ToolCall
 from vanthor.gateway.accounting import PriceTable
 from vanthor.gateway.mock import ScriptedMockProvider, final, tool_use
@@ -89,6 +91,8 @@ def turn(**changes: Any) -> Turn:
         "keep": Keep.NOTHING,
         "tools": True,
         "denied_tools": frozenset(),
+        "agent_tools": None,
+        "unknown_outcomes": {},
         "memory": True,
         "stream": False,
         "limits": ExecutionLimits(),
@@ -150,7 +154,9 @@ def offered(given: TurnParts) -> list[list[str]]:
 
 
 # ------------------------------------------------------- nothing is left out in silence
-@pytest.mark.parametrize("kind", [Turn, TurnParts, ObjectiveContext, ConversationContext])
+@pytest.mark.parametrize(
+    "kind", [Turn, TurnParts, ObjectiveContext, ConversationContext, TaskContext]
+)
 def test_no_field_has_a_default(kind):
     quiet = [
         field.name
@@ -175,6 +181,22 @@ def test_the_runtime_is_told_everything_it_can_be_told(monkeypatch):
     run_turn_sync(turn(), parts())
     accepts = set(inspect.signature(AgentRuntime.__init__).parameters) - {"self"}
     assert set(told) == accepts
+
+
+def test_a_run_is_told_everything_it_can_be_told(monkeypatch):
+    """The same for what is said of one run."""
+    told: dict[str, Any] = {}
+    run = AgentRuntime.run
+
+    async def watched(self: AgentRuntime, objective: str, **given: Any) -> Any:
+        told.update(given)
+        return await run(self, objective, **given)
+
+    monkeypatch.setattr(AgentRuntime, "run", watched)
+    run_turn_sync(turn(), parts())
+    accepts = set(inspect.signature(run).parameters) - {"self", "objective"}
+    # These two can only repeat what the runtime was built with.
+    assert set(told) == accepts - {"tools", "limits"}
 
 
 def test_each_part_is_handed_on_and_not_another(monkeypatch):
@@ -302,6 +324,74 @@ def test_memory_off_sends_nothing_remembered_and_remembers_nothing():
     assert "SECRET PLAN" not in repr(given.provider.requests)
     assert "remember" not in offered(given)[0]
     assert knowledge.asked == 0 and stored == [] and result.sources == ()
+
+
+# ------------------------------------------------------------------ a queued task
+def task(**changes: Any) -> Turn:
+    context = {"instructions": "", "delegated": (), **changes.pop("context", {})}
+    return turn(
+        context=TaskContext(budget=ContextBudget(), max_output_tokens=500, **context),
+        agent_id="helper",
+        session_id=None,
+        **{"agent_tools": frozenset({"calculator"}), **changes},
+    )
+
+
+@pytest.mark.parametrize("shown", [False, True])
+def test_a_task_has_the_tools_of_its_agent_and_no_other(shown, monkeypatch):
+    """Two controls, as for a tool that is denied: not shown, and refused."""
+    if shown:
+        monkeypatch.setattr(service, "_tools", lambda _turn, held, _policy: held.registry)
+    given = parts(SUM, final("I can't."))
+    result = run_turn_sync(task(agent_tools=frozenset({"knowledge_search"})), given)
+    assert ("calculator" in offered(given)[0]) is shown
+    assert result.effects == () and result.execution.agent_id == "helper"
+
+
+def test_an_agent_does_not_grant_what_the_workspace_denies():
+    given = parts(SUM, final("I can't."), policy=AllowlistPolicy([]))
+    assert run_turn_sync(task(), given).effects == ()
+
+
+def test_standing_instructions_come_after_the_rules_and_do_not_replace_them():
+    given = parts()
+    run_turn_sync(task(context={"instructions": "Answer in French."}), given)
+    assert isinstance(given.provider, ScriptedMockProvider)
+    system = given.provider.requests[0].system or ""
+    assert system.startswith(DEFAULT_SYSTEM_PROMPT) and system.endswith("Answer in French.")
+
+
+def test_a_delegated_answer_is_shown_as_data_and_is_a_source():
+    answered = DelegatedResult(
+        task_id="tsk_1", agent_id="researcher", parent_run=1, status="completed", result="BLUE"
+    )
+    given = parts()
+    result = run_turn_sync(task(context={"delegated": (answered,)}), given)
+    assert isinstance(given.provider, ScriptedMockProvider)
+    (request,) = given.provider.requests
+    assert "BLUE" in repr(request.messages) and "BLUE" not in (request.system or "")
+    assert result.sources == (Source("report", "tsk_1", "researcher"),)
+
+
+@pytest.mark.parametrize("person", [True, False])
+def test_a_tool_whose_last_call_has_no_known_outcome_needs_a_person(person):
+    """Allowed by the workspace and approved beforehand: neither is a yes to
+    doing it a second time (ADR-0031)."""
+    ran: list[int] = []
+    registry = builtin_registry()
+    registry.register(tool("send", lambda *_: ran.append(1) or "sent"))
+    approver = Person()
+    given = parts(
+        call("send", {}),
+        final("Perhaps."),
+        registry=registry,
+        policy=AllowlistPolicy(["send"]),
+        approver=approver,
+        person=person,
+    )
+    asked = task(agent_tools=frozenset({"send"}), unknown_outcomes={"send": "a call of send"})
+    run_turn_sync(asked, given)
+    assert approver.asked == ["send"] and ran == ([1] if person else [])
 
 
 # ------------------------------------------------------------- sources and effects

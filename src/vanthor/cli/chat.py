@@ -1129,6 +1129,8 @@ class Conversation:
                 keep=Keep.STORED if self.save else Keep.IN_MEMORY,
                 tools=self.tools,
                 denied_tools=self.denied,
+                agent_tools=None,
+                unknown_outcomes={},
                 memory=self.memory,
                 stream=self.stream,
                 limits=self.limits(),

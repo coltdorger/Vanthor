@@ -16,7 +16,7 @@ from tests.parity.recorder import Normalizer, differences, written
 from vanthor.application import run_turn_sync
 from vanthor.cli import chat as chat_cli
 from vanthor.cli import main as main_cli
-from vanthor.cli import turns
+from vanthor.cli import turns, worker
 from vanthor.runtime.agent import AgentRuntime
 
 RECORDINGS = Path(__file__).parent / "recordings"
@@ -50,7 +50,7 @@ def test_the_command_does_what_was_recorded(case, service, tmp_path, monkeypatch
     now = {"case": case.name, "about": case.about, **vars(found)}
     if os.environ.get(RECORD) == "1":
         with pytest.MonkeyPatch.context() as patch:
-            if case.refused_before_the_runtime and case.command != "task":
+            if case.refused_before_the_runtime:
                 memory = tmp_path / "in-memory"
                 memory.mkdir()
                 now["refused_before_the_runtime"] = case.refused_before_the_runtime
@@ -64,10 +64,10 @@ def test_the_command_does_what_was_recorded(case, service, tmp_path, monkeypatch
     assert differences(now["interface"], was["interface"]) == []
 
 
-@pytest.mark.parametrize("name", ["run-tool-success", "chat-tool-success"])
+@pytest.mark.parametrize("name", ["run-tool-success", "chat-tool-success", "task-tool-success"])
 def test_one_constant_chooses_and_a_turn_is_built_once(name, tmp_path, monkeypatch):
     (case,) = (case for case in CASES if case.name == name)
-    built, module = [], main_cli if case.command == "run" else chat_cli
+    built, module = [], {"run": main_cli, "chat": chat_cli, "task": worker}[case.command]
     ask = run_turn_sync
     monkeypatch.setattr(
         module, "run_turn_sync", lambda *given: built.append("service") or ask(*given)
@@ -100,7 +100,7 @@ def test_chat_says_what_is_switched_off(name, tmp_path, monkeypatch):
     assert {(turn.memory, turn.tools) for turn in asked} == {(case.memory, case.tools)}
 
 
-@pytest.mark.parametrize("case", [case for case in CASES if case.command != "task"], ids=str)
+@pytest.mark.parametrize("case", CASES, ids=str)
 def test_the_in_memory_run_does_the_same(case, tmp_path, monkeypatch):
     was = recorded(case.name)
     found = ask_in_memory(case, tmp_path, monkeypatch).behavior
