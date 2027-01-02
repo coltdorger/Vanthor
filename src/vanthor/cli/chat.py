@@ -76,7 +76,7 @@ from vanthor.application.assistant_memory import (
     Waits,
     WordsOnly,
 )
-from vanthor.cli import chat_eval, locality, security, turns
+from vanthor.cli import chat_eval, locality, security
 from vanthor.cli import sessions as sessions_cli
 from vanthor.cli.approval import (
     ConsoleApprover,
@@ -89,13 +89,10 @@ from vanthor.cli.approval import (
 )
 from vanthor.cli.interrupt import InterruptHandler, handling_interrupts
 from vanthor.cli.knowledge import build_embedder
-from vanthor.cli.old_chat_memory import OldChatMemory
 from vanthor.cli.worker import RunParts, RunUnavailable, open_store, read_store
 from vanthor.config.settings import Settings, env_name
 from vanthor.context.assistant import (
-    ChatContextBuilder,
     Fitted,
-    chat_system_prompt,
     fit_layers,
 )
 from vanthor.core.errors import (
@@ -136,13 +133,10 @@ from vanthor.memory.store import (
     StoredMessage,
 )
 from vanthor.observability.events import Event, EventBus, EventType, render, terminal_safe
-from vanthor.runtime.agent import AgentRuntime
 from vanthor.runtime.execution import CancellationToken, Execution, ExecutionLimits
-from vanthor.security.execution import ExecutionPolicy
 from vanthor.security.policy import ApprovalRequest, ApprovalResponse, Approver
 from vanthor.security.secrets import redactor
 from vanthor.tools.base import Tool
-from vanthor.tools.registry import ToolRegistry
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
 # A turn includes the time a person takes to read a question and answer it,
@@ -945,21 +939,6 @@ class Conversation:
         self.remembered.fact_stored(fact.id)
         return fact.id
 
-    def _registry(self) -> tuple[ToolRegistry, frozenset[str]]:
-        registry = ToolRegistry()
-        if not self.tools:
-            return registry, frozenset()
-        for name in self.parts.registry.names():
-            tool = self.parts.registry.get(name)
-            # --deny-tool takes any tool out of the turn: the model is not
-            # shown it, and the policy denies it too (decision 96).
-            if tool is not None and name not in self.denied:
-                registry.register(tool)
-        built = self._own_tools()
-        for tool in built:
-            registry.register(tool)
-        return registry, frozenset(tool.name for tool in built)
-
     def _own_tools(self) -> tuple[Tool, ...]:
         """The assistant's own tools, as this turn may have them."""
         names = self._tool_names()
@@ -985,29 +964,9 @@ class Conversation:
         return tuple(built)
 
     # ---------------------------------------------------------------- memory
-    def _remembers(self) -> AssistantMemory | OldChatMemory:
+    def _remembers(self) -> AssistantMemory:
         """What this conversation remembers: the use case, with what this
         command opened. Its notices come back as lines on the screen."""
-        clean = self._clean()
-        if not turns.TURN_SERVICE:
-            return OldChatMemory(
-                settings=self.settings,
-                parts=self.parts,
-                session_id=self.session_id,
-                sessions=self.sessions,
-                stored_sessions=self.stored_sessions,
-                store=self.store,
-                save=self.save,
-                memory=self.memory,
-                caps=self.caps,
-                sources=self.sources,
-                embedder=self.embedder,
-                stop_check=self.stop_check,
-                clean=clean,
-                ran=self._count_summary,
-                say=self.say,
-                err=self.err,
-            )
         return AssistantMemory(
             MemoryParts(
                 scope=self.scope,
@@ -1021,7 +980,7 @@ class Conversation:
                 tasks=self._task_reader,
                 waiting=self._waiting,
                 embedder=self.embedder,
-                clean=clean,
+                clean=self._clean(),
                 summary=SummaryRun(
                     provider=self.parts.provider,
                     model=self.parts.model,
@@ -1119,119 +1078,57 @@ class Conversation:
         sink = ChatSink(self.out, self.err, live=self.stream)
         approver = TurnApprover(self.approver, self.say)
         token = CancellationToken()
-        if turns.TURN_SERVICE:
-            asked = Turn(
-                scope=scope,
-                text=line,
-                agent_id="assistant",
-                session_id=self.session_id,
-                session_revision=None,
-                keep=Keep.STORED if self.save else Keep.IN_MEMORY,
-                tools=self.tools,
-                denied_tools=self.denied,
-                agent_tools=None,
-                unknown_outcomes={},
-                memory=self.memory,
-                stream=self.stream,
-                limits=self.limits(),
-                context=ConversationContext(
-                    layers=fitted.layers,
-                    caps=self.caps,
-                    max_messages=self.settings.max_context_messages,
-                    max_output_tokens=self.settings.max_output_tokens,
-                ),
-                cancel=token,
-            )
-            parts = TurnParts(
-                provider=self.parts.provider,
-                model=self.parts.model,
-                prices=self.parts.prices,
-                registry=self.parts.registry,
-                own_tools=self._own_tools() if self.tools else (),
-                policy=self.parts.policy,
-                person=True,
-                approver=approver,
-                audit=self.parts.audit,
-                audit_key=self.parts.audit_key,
-                sessions=self.sessions if self.save else None,
-                in_memory_sessions=None if self.save else self.sessions,
-                knowledge=self.parts.knowledge,
-                spending=self.parts.spending,
-                stop_check=self.stop_check,
-                secrets=self.parts.broker,
-                clean=self._clean(),
-                effects=None,
-                events=EventBus([sink]),
-            )
-            with handling_interrupts(InterruptHandler(token, self.err, announce=True)):
-                execution = run_turn_sync(asked, parts).execution
-        else:
-            execution = self._old_turn(line, fitted, sink, approver, token)
+        asked = Turn(
+            scope=scope,
+            text=line,
+            agent_id="assistant",
+            session_id=self.session_id,
+            session_revision=None,
+            keep=Keep.STORED if self.save else Keep.IN_MEMORY,
+            tools=self.tools,
+            denied_tools=self.denied,
+            agent_tools=None,
+            unknown_outcomes={},
+            memory=self.memory,
+            stream=self.stream,
+            limits=self.limits(),
+            context=ConversationContext(
+                layers=fitted.layers,
+                caps=self.caps,
+                max_messages=self.settings.max_context_messages,
+                max_output_tokens=self.settings.max_output_tokens,
+            ),
+            cancel=token,
+        )
+        parts = TurnParts(
+            provider=self.parts.provider,
+            model=self.parts.model,
+            prices=self.parts.prices,
+            registry=self.parts.registry,
+            own_tools=self._own_tools() if self.tools else (),
+            policy=self.parts.policy,
+            person=True,
+            approver=approver,
+            audit=self.parts.audit,
+            audit_key=self.parts.audit_key,
+            sessions=self.sessions if self.save else None,
+            in_memory_sessions=None if self.save else self.sessions,
+            knowledge=self.parts.knowledge,
+            spending=self.parts.spending,
+            stop_check=self.stop_check,
+            secrets=self.parts.broker,
+            clean=self._clean(),
+            effects=None,
+            events=EventBus([sink]),
+        )
+        with handling_interrupts(InterruptHandler(token, self.err, announce=True)):
+            execution = run_turn_sync(asked, parts).execution
         sink.shown(execution)
         self._count(execution)
         self.last = _Request(fitted, tuple(execution.knowledge), collected.ranks)
         if execution.succeeded:
             self.remembered.sent(collected, fitted.layers.reports)
         return execution
-
-    def _old_turn(
-        self,
-        line: str,
-        fitted: Fitted,
-        sink: ChatSink,
-        approver: Approver,
-        token: CancellationToken,
-    ) -> Execution:
-        """The wiring before ADR-0032. Goes in item A6 (``cli/turns.py``)."""
-        registry, built = self._registry()
-        scope = self.scope
-        policy = ExecutionPolicy(
-            workspace=self.parts.policy,
-            user_id=scope.user_id,
-            workspace_id=scope.workspace_id,
-            agent_tools=None,
-            tools=self.tools,
-            denied_tools=self.denied,
-            own_tools=built,
-            person=True,
-        )
-        runtime = AgentRuntime(
-            provider=self.parts.provider,
-            registry=registry,
-            policy=policy,
-            approver=approver,
-            audit=self.parts.audit,
-            audit_key=self.parts.audit_key,
-            model=self.parts.model,
-            limits=self.limits(),
-            events=EventBus([sink]),
-            prices=self.parts.prices,
-            stream=self.stream,
-            context=ChatContextBuilder(
-                layers=fitted.layers,
-                caps=self.caps,
-                max_messages=self.settings.max_context_messages,
-                # The instructions name the tools this turn offers, and
-                # only those (review finding R9).
-                system_prompt=chat_system_prompt(registry.names()),
-                max_output_tokens=self.settings.max_output_tokens,
-            ),
-            sessions=self.sessions,
-            knowledge=self.parts.knowledge if self.memory else None,
-            spending=self.parts.spending,
-            stop_check=self.stop_check,
-            secrets=self.parts.broker,
-            clean_context=self._clean(),
-        )
-        with handling_interrupts(InterruptHandler(token, self.err, announce=True)):
-            return runtime.run_sync(
-                line,
-                agent_id="assistant",
-                session_id=self.session_id,
-                user_id=scope.user_id,
-                workspace_id=scope.workspace_id,
-                cancel=token,
-            )
 
     def _count(self, execution: Execution) -> None:
         totals = self.totals

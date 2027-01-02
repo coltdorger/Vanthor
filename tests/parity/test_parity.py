@@ -16,7 +16,7 @@ from tests.parity.recorder import Normalizer, differences, written
 from vanthor.application import run_turn_sync
 from vanthor.cli import chat as chat_cli
 from vanthor.cli import main as main_cli
-from vanthor.cli import turns, worker
+from vanthor.cli import worker
 from vanthor.runtime.agent import AgentRuntime
 
 RECORDINGS = Path(__file__).parent / "recordings"
@@ -41,11 +41,8 @@ def recorded(name: str) -> dict[str, Any]:
     return json.loads(_path(name).read_text(encoding="utf-8"))
 
 
-@pytest.mark.parametrize("service", [True, False], ids=["service", "old-wiring"])
 @pytest.mark.parametrize("case", CASES, ids=str)
-def test_the_command_does_what_was_recorded(case, service, tmp_path, monkeypatch):
-    """Both wirings, until item A6 removes the old one (ADR-0032)."""
-    monkeypatch.setattr(turns, "TURN_SERVICE", service)
+def test_the_command_does_what_was_recorded(case, tmp_path, monkeypatch):
     found = ask_cli(case, tmp_path, monkeypatch)
     now = {"case": case.name, "about": case.about, **vars(found)}
     if os.environ.get(RECORD) == "1":
@@ -65,24 +62,21 @@ def test_the_command_does_what_was_recorded(case, service, tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("name", ["run-tool-success", "chat-tool-success", "task-tool-success"])
-def test_one_constant_chooses_and_a_turn_is_built_once(name, tmp_path, monkeypatch):
+def test_a_turn_is_built_once_and_by_the_service(name, tmp_path, monkeypatch):
+    """No command puts a runtime together next to the one it asked for."""
     (case,) = (case for case in CASES if case.name == name)
     built, module = [], {"run": main_cli, "chat": chat_cli, "task": worker}[case.command]
-    ask = run_turn_sync
+    ask, start = run_turn_sync, AgentRuntime.__init__
     monkeypatch.setattr(
         module, "run_turn_sync", lambda *given: built.append("service") or ask(*given)
     )
-    old = AgentRuntime.run_sync
     monkeypatch.setattr(
-        AgentRuntime, "run_sync", lambda *given, **more: built.append("old") or old(*given, **more)
+        AgentRuntime,
+        "__init__",
+        lambda *given, **more: built.append("runtime") or start(*given, **more),
     )
-    for service, by in ((True, "service"), (False, "old")):
-        built.clear()
-        monkeypatch.setattr(turns, "TURN_SERVICE", service)
-        directory = tmp_path / by
-        directory.mkdir()
-        ask_cli(case, directory, monkeypatch)
-        assert built == [by]
+    ask_cli(case, tmp_path, monkeypatch)
+    assert built == ["service", "runtime"]
 
 
 @pytest.mark.parametrize("name", ["chat-memory-off", "chat-tools-off", "chat-memory-on"])
