@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -49,7 +50,7 @@ def test_the_command_does_what_was_recorded(case, service, tmp_path, monkeypatch
     now = {"case": case.name, "about": case.about, **vars(found)}
     if os.environ.get(RECORD) == "1":
         with pytest.MonkeyPatch.context() as patch:
-            if case.refused_before_the_runtime:
+            if case.refused_before_the_runtime and case.command != "task":
                 memory = tmp_path / "in-memory"
                 memory.mkdir()
                 now["refused_before_the_runtime"] = case.refused_before_the_runtime
@@ -99,7 +100,7 @@ def test_chat_says_what_is_switched_off(name, tmp_path, monkeypatch):
     assert {(turn.memory, turn.tools) for turn in asked} == {(case.memory, case.tools)}
 
 
-@pytest.mark.parametrize("case", CASES, ids=str)
+@pytest.mark.parametrize("case", [case for case in CASES if case.command != "task"], ids=str)
 def test_the_in_memory_run_does_the_same(case, tmp_path, monkeypatch):
     was = recorded(case.name)
     found = ask_in_memory(case, tmp_path, monkeypatch).behavior
@@ -115,7 +116,7 @@ def _ran(case_name: str) -> list[str]:
     return [ran["tool"] for turn in behavior["turns"] for ran in turn["tools_run"]]
 
 
-@pytest.mark.parametrize("command", ["run", "chat"])
+@pytest.mark.parametrize("command", ["run", "chat", "task"])
 def test_the_question_is_answered_with_one_authorized_effect(command):
     was = recorded(f"{command}-tool-success")
     (turn,) = was["behavior"]["turns"]
@@ -135,6 +136,8 @@ def test_the_question_is_answered_with_one_authorized_effect(command):
                 [
                     "denied",
                     "declined",
+                    "nobody-to-ask",
+                    "has-no-room",
                     "tools-off",
                     "stopped-before",
                     "stopped-during",
@@ -191,6 +194,91 @@ def test_a_credential_never_reaches_a_model_or_the_disk():
         # Refused, and not repeated in the refusal.
         shown = recorded(f"{command}-credential-in-prompt")["interface"]
         assert CREDENTIAL not in json.dumps([shown["stdout"], shown["stderr"]])
+
+
+# What a queued task may do differently from the same question asked with
+# ``vanthor run``, and nothing else may (item A5). Each has a reason.
+DIFFERENT = {
+    "agent_id": "it is the agent's run, and says so",
+    "session_id": "a task continues no conversation",
+    "session_saved": "so there is none to add to",
+    "resumed_messages": "nor turns to be shown",
+    "messages_left_out": "nor too many of them",
+}
+# The events of a conversation: loaded, cut to what a request carries, kept.
+CONVERSATION = ("session.", "context.trimmed")
+
+
+def _comparable(recording: dict[str, Any]) -> dict[str, Any]:
+    """``behavior`` without what :data:`DIFFERENT` names."""
+    behavior = json.loads(json.dumps(recording["behavior"]))
+    for turn in behavior["turns"]:
+        for place in (turn["outcome"], turn["events"][0]["data"]):
+            for name in DIFFERENT:
+                place.pop(name, None)
+        turn["events"] = [
+            {"type": event["type"], "data": event["data"]}
+            for event in turn["events"]
+            if not event["type"].startswith(CONVERSATION)
+        ]
+    behavior["stored"].pop("messages")
+    behavior["stored"].pop("scopes")
+    return behavior
+
+
+_QUEUED = [case.name.removeprefix("task-") for case in CASES if case.command == "task"]
+
+
+@pytest.mark.parametrize(
+    "name", [name for name in _QUEUED if f"run-{name}" in {case.name for case in CASES}]
+)
+def test_a_task_is_bound_like_the_same_question_in_the_foreground(name):
+    """Cancellation, the stop file, budgets, limits, what is cleaned and
+    what the audit log says: compared whole, request for request, event for
+    event and record for record."""
+    found = differences(_comparable(recorded(f"task-{name}")), _comparable(recorded(f"run-{name}")))
+    places = {line.split(":")[0] for line in found}
+    expected: dict[str, set[str]] = {
+        # Denied for the run, or not among the agent's tools: both are no.
+        "denied": {"turns[0].outcome.calculator"},
+        # The foreground run continues a conversation, which is in each of
+        # its requests, and this agent has standing instructions. A worker
+        # does not read VANTHOR_MAX_PROVIDER_RETRIES.
+        "own-settings": {
+            "turns[0].outcome.limits.max_provider_retries",
+            "turns[0].events[0].data.limits.max_provider_retries",
+            *(f"turns[0].requests[{call}].{part}" for call in range(3) for part in _PROMPT),
+        },
+    }
+    assert {re.sub(r"\.messages.*", ".messages", place) for place in places} == expected.get(
+        name, set()
+    ), found
+
+
+_PROMPT = ("system", "messages")
+
+
+def test_a_yes_at_the_terminal_is_not_there_for_a_task():
+    """The same workspace asks for a yes. In the foreground a person gives
+    it. A worker started from a terminal does not ask there."""
+    assert _ran("run-asked-yes") == _ran("chat-asked-yes") == ["calculator"]
+    assert _ran("task-nobody-to-ask") == []
+    assert _ran("task-preapproved") == ["calculator"]
+    methods = {
+        name: [entry["data"]["method"] for entry in recorded(name)["behavior"]["stored"]["audit"]]
+        for name in ("run-asked-yes", "task-nobody-to-ask", "task-preapproved")
+    }
+    assert methods == {
+        "run-asked-yes": ["interactive"],
+        "task-nobody-to-ask": ["non_interactive"],
+        "task-preapproved": ["preapproved"],
+    }
+
+
+def test_what_a_worker_keeps_of_a_task_is_cleaned():
+    was = recorded("task-credential-echoed")["interface"]
+    assert was["task"]["events"] and was["task"]["result"]
+    assert CREDENTIAL not in json.dumps(was)
 
 
 def test_there_is_a_recording_for_every_case_and_no_other():

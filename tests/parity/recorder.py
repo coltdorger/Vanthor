@@ -196,7 +196,7 @@ class WatchedModel:
 # ------------------------------------------------------------------ normalizing
 _GENERATED = re.compile(
     # An ID with its prefix, then a bare delimiter token of the same length.
-    r"\b(?P<kind>exe|ses|fct|doc)_[0-9a-f]{12,16}\b"
+    r"\b(?P<kind>exe|ses|fct|doc|tsk|wrk)_[0-9a-f]{12,16}\b"
     r"|(?<![0-9a-zA-Z_])(?P<token>[0-9a-f]{16})(?![0-9a-zA-Z_])"
     r"|(?P<time>\b\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)?)"
     r"|(?P<date>\b\d{4}-\d\d-\d\d\b)"
